@@ -56,14 +56,25 @@ fn valid_manifest_id(id: &str) -> bool {
     id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+struct RegisteredTableFile {
+    rel_path: String,
+    byte_size: u64,
+    sha256: String,
+}
+
 #[derive(Default)]
 pub(in crate::manager) struct PitSectorLookup {
     listed: HashMap<SecurityId, (TradeDate, Option<TradeDate>)>,
     industries: HashMap<SecurityId, Vec<SecurityIndustry>>,
+    registered_files: Vec<RegisteredTableFile>,
 }
 
 impl PitSectorLookup {
-    fn from_tables(rows: Vec<SecurityIndustry>, infos: Vec<qsuite_core::SecurityInfo>) -> Self {
+    fn from_tables(
+        rows: Vec<SecurityIndustry>,
+        infos: Vec<qsuite_core::SecurityInfo>,
+        registered_files: Vec<RegisteredTableFile>,
+    ) -> Self {
         let listed = infos
             .into_iter()
             .map(|info| (info.security_id, (info.list_date, info.delist_date)))
@@ -72,7 +83,40 @@ impl PitSectorLookup {
         for row in rows {
             industries.entry(row.security_id).or_default().push(row);
         }
-        Self { listed, industries }
+        Self {
+            listed,
+            industries,
+            registered_files,
+        }
+    }
+
+    fn verify_registered_files(&self, market_root: &Path) -> Result<()> {
+        use sha2::{Digest, Sha256};
+        for entry in &self.registered_files {
+            let path = market_root.join(&entry.rel_path);
+            let bytes = std::fs::read(&path).map_err(|err| {
+                JobsError::Io(std::io::Error::other(format!(
+                    "failed to read registered table {}: {err}",
+                    entry.rel_path
+                )))
+            })?;
+            if bytes.len() as u64 != entry.byte_size {
+                return Err(JobsError::Io(std::io::Error::other(format!(
+                    "integrity mismatch for {}: expected {} bytes, got {}",
+                    entry.rel_path,
+                    entry.byte_size,
+                    bytes.len()
+                ))));
+            }
+            let actual_sha = format!("{:x}", Sha256::digest(&bytes));
+            if actual_sha != entry.sha256.to_ascii_lowercase() {
+                return Err(JobsError::Io(std::io::Error::other(format!(
+                    "integrity mismatch for {}: sha256 mismatch (expected {}, got {actual_sha})",
+                    entry.rel_path, entry.sha256
+                ))));
+            }
+        }
+        Ok(())
     }
 
     fn sector_on(&self, security_id: SecurityId, date: TradeDate) -> Option<&str> {
@@ -196,6 +240,28 @@ impl JobManager {
         cache.push_back((norm, lookup));
     }
 
+    fn evict_pit_sector_lookup(&self, manifest_id: &str) {
+        let norm = manifest_id.to_ascii_lowercase();
+        let mut cache = self
+            .inner
+            .pit_sector_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cache.retain(|(id, _)| id != &norm);
+    }
+
+    fn verify_or_evict_cached_lookup(
+        &self,
+        manifest_id: &str,
+        cached: Arc<PitSectorLookup>,
+    ) -> Result<Arc<PitSectorLookup>> {
+        if let Err(err) = cached.verify_registered_files(self.inner.market_data.root()) {
+            self.evict_pit_sector_lookup(manifest_id);
+            return Err(err);
+        }
+        Ok(cached)
+    }
+
     fn load_pinned_sector_lookup(
         &self,
         requested_manifest: Option<&str>,
@@ -213,7 +279,9 @@ impl JobManager {
                 )));
             }
             if let Some(cached) = self.cached_pit_sector_lookup(id) {
-                return Ok((id.to_ascii_lowercase(), cached));
+                let norm = id.to_ascii_lowercase();
+                let verified = self.verify_or_evict_cached_lookup(&norm, cached)?;
+                return Ok((norm, verified));
             }
         }
         let (manifest_id, pinned) = match self.inner.market_data.open_snapshot(requested_manifest) {
@@ -232,19 +300,32 @@ impl JobManager {
             }
         };
         if let Some(cached) = self.cached_pit_sector_lookup(&manifest_id) {
-            return Ok((manifest_id, cached));
+            let verified = self.verify_or_evict_cached_lookup(&manifest_id, cached)?;
+            return Ok((manifest_id, verified));
         }
         let manifest = pinned
             .read_manifest()
             .map_err(|err| map_store_error("failed to read pinned market manifest", err))?;
-        let lookup = if manifest.tables.security_industry.is_some() {
+        let lookup = if let Some(ind_entry) = manifest.tables.security_industry.as_ref() {
             let rows = pinned.read_security_industry().map_err(|err| {
                 map_store_error("failed to read registered security_industry", err)
             })?;
             let infos = pinned
                 .read_security_info()
                 .map_err(|err| map_store_error("failed to read registered security_info", err))?;
-            Arc::new(PitSectorLookup::from_tables(rows, infos))
+            let mut registered_files = vec![RegisteredTableFile {
+                rel_path: ind_entry.path.clone(),
+                byte_size: ind_entry.byte_size,
+                sha256: ind_entry.sha256.clone(),
+            }];
+            if let Some(info_entry) = manifest.tables.security_info.as_ref() {
+                registered_files.push(RegisteredTableFile {
+                    rel_path: info_entry.path.clone(),
+                    byte_size: info_entry.byte_size,
+                    sha256: info_entry.sha256.clone(),
+                });
+            }
+            Arc::new(PitSectorLookup::from_tables(rows, infos, registered_files))
         } else {
             Arc::new(PitSectorLookup::default())
         };

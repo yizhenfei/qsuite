@@ -458,14 +458,103 @@ async fn cli_backtest_export_pins_industry_snapshot_errors_on_corrupt_and_handle
     assert!(out_crypto.join("export.json").is_file());
     server.abort();
 
-    // 3. Corrupt registered security_industry.parquet -> fresh server + CLI export MUST fail non-zero
-    //    and leave no degraded positions.csv or export.json behind.
+    // 3. Same-length tamper of registered security_industry.parquet on a WARM server ->
+    //    CLI export MUST fail non-zero (evicting hot cache) and leave no degraded files behind.
     let latest_manifest = store.read_manifest().unwrap();
     let ind_path = layout
         .market_dir()
         .join(latest_manifest.tables.security_industry.unwrap().path);
-    fs::write(&ind_path, b"corrupt-industry-bytes").unwrap();
+    let orig_bytes = fs::read(&ind_path).unwrap();
 
+    // Warm up the server on Revision 2 first.
+    let warm_manager = JobManager::new(JobsConfig::new(layout.clone())).unwrap();
+    let warm_auth = make_auth(&warm_manager.layout().home_dir);
+    let warm_router = build_router_with_auth(warm_manager, root.join("web"), warm_auth);
+    let warm_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let warm_url = format!("http://{}", warm_listener.local_addr().unwrap());
+    let warm_server =
+        tokio::spawn(async move { axum::serve(warm_listener, warm_router).await.unwrap() });
+    let out_warm = root.join("out_warm");
+    let res_warm = run_cli("cn_export", cn_run, &out_warm, &warm_url);
+    assert!(
+        res_warm.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&res_warm.stdout),
+        String::from_utf8_lossy(&res_warm.stderr)
+    );
+    assert!(
+        fs::read_to_string(out_warm.join("positions.csv"))
+            .unwrap()
+            .contains("801080,电子")
+    );
+
+    // Same-length bit flip while server hot cache is warm -> MUST fail closed.
+    let mut tampered = orig_bytes.clone();
+    tampered[0] ^= 0xFF;
+    fs::write(&ind_path, &tampered).unwrap();
+    let out_warm_tamper = root.join("out_warm_tamper");
+    let res_warm_tamper = run_cli("cn_export", cn_run, &out_warm_tamper, &warm_url);
+    assert!(
+        !res_warm_tamper.status.success(),
+        "expected warm-cache CLI failure on same-length tampered security_industry, got success"
+    );
+    assert!(!out_warm_tamper.join("positions.csv").exists());
+    assert!(!out_warm_tamper.join("export.json").exists());
+    warm_server.abort();
+
+    // 4. Mixed-version rolling upgrade simulation: part 0 omits market_manifest (legacy dev, 8-col)
+    //    while part 1 returns market_manifest: Some(...) (new candidate, 10-col) -> CLI MUST reject
+    //    None -> Some drift and clean up staged files.
+    fs::write(&ind_path, &orig_bytes).unwrap();
+    let mix_manager = JobManager::new(JobsConfig::new(layout.clone())).unwrap();
+    let mix_auth = make_auth(&mix_manager.layout().home_dir);
+    let mix_router = build_router_with_auth(mix_manager, root.join("web"), mix_auth).layer(
+        middleware::from_fn(move |req: Request<Body>, next: middleware::Next| {
+            let is_part0 = req.uri().path().ends_with("/export/positions/0");
+            async move {
+                let resp: Response = next.run(req).await;
+                if is_part0 {
+                    let (parts, body) = resp.into_parts();
+                    let raw = axum::body::to_bytes(body, 1024 * 1024).await.unwrap();
+                    let mut val: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.remove("market_manifest");
+                    }
+                    let encoded = serde_json::to_vec(&val).unwrap();
+                    let mut out = Response::from_parts(parts, Body::from(encoded));
+                    out.headers_mut().remove(axum::http::header::CONTENT_LENGTH);
+                    return out;
+                }
+                resp
+            }
+        }),
+    );
+    let mix_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mix_url = format!("http://{}", mix_listener.local_addr().unwrap());
+    let mix_server =
+        tokio::spawn(async move { axum::serve(mix_listener, mix_router).await.unwrap() });
+    let out_mixed = root.join("out_mixed");
+    let res_mixed = run_cli("cn_export", cn_run, &out_mixed, &mix_url);
+    assert!(
+        !res_mixed.status.success(),
+        "expected CLI failure on None -> Some market_manifest drift across parts"
+    );
+    let mixed_output = format!(
+        "{}{}",
+        String::from_utf8_lossy(&res_mixed.stdout),
+        String::from_utf8_lossy(&res_mixed.stderr)
+    );
+    assert!(
+        mixed_output.contains("inconsistent archive market snapshot"),
+        "expected snapshot drift message, got: {mixed_output}"
+    );
+    assert!(!out_mixed.join("positions.csv").exists());
+    assert!(!out_mixed.join("export.json").exists());
+    mix_server.abort();
+
+    // 5. Cold server with corrupt registered security_industry.parquet -> CLI export MUST fail
+    //    non-zero and leave no degraded positions.csv or export.json behind.
+    fs::write(&ind_path, b"corrupt-industry-bytes").unwrap();
     let cold_manager = JobManager::new(JobsConfig::new(layout)).unwrap();
     let cold_auth = make_auth(&cold_manager.layout().home_dir);
     let cold_router = build_router_with_auth(cold_manager, root.join("web"), cold_auth);

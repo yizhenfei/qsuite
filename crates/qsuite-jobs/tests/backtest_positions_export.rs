@@ -968,3 +968,154 @@ fn corrupt_registered_industry_table_errors_explicitly_never_silently_empty() {
             .is_err()
     );
 }
+
+#[test]
+fn hot_cached_industry_lookup_detects_delete_truncate_and_same_length_tamper() {
+    let tmp = tempfile::tempdir().unwrap();
+    let layout = StorageLayout::new(tmp.path().join("home"), PathSource::Cli);
+    layout.ensure_dirs().unwrap();
+    let manager = JobManager::new(JobsConfig::new(layout.clone())).unwrap();
+
+    let d0 = day("2024-01-02");
+    let d1 = day("2024-01-03");
+    let s1: SecurityId = "600000.SH".parse().unwrap();
+    let store = DataStore::new(layout.market_dir());
+    store
+        .publish_trading_calendar(&TradingCalendar::new(vec![CALENDAR_START_DATE, d0, d1]).unwrap())
+        .unwrap();
+    store
+        .publish_security_info(&[SecurityInfo::stock(s1, Board::Main, "S1", d0, None).unwrap()])
+        .unwrap();
+    store
+        .publish_security_industry(&[SecurityIndustry {
+            security_id: s1,
+            in_date: d0,
+            out_date: None,
+            sector: "银行".into(),
+            industry: "股份制银行".into(),
+            subindustry: "股份制银行".into(),
+        }])
+        .unwrap();
+
+    let study = manager
+        .factor_service()
+        .create_study(CreateStudyInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 0.0,
+            name: "hot_cache_verify",
+            description: "Hot Cache Verify",
+            universe: "000300.SH",
+            benchmark: "000300.SH",
+            min_list_days: 0,
+            neutralize: "sector",
+            exec_price: "open",
+            segments: &[StudySegmentInput {
+                name: "Train".into(),
+                start_date: "2024-01-02".into(),
+                end_date: Some("2024-01-03".into()),
+            }],
+            phases: &[StudyPhaseBinding {
+                phase_kind: PhaseKind::StrategyBacktest,
+                segment_seq: 1,
+            }],
+            set_default: false,
+            ignore_discovery_watermark: false,
+            holdout_policy: HoldoutCombinePolicy::default(),
+        })
+        .unwrap();
+    let (strat, build) = seed_strategy_and_build(&manager, "hot_cache_strat", "cn_a");
+    let blobs_dir = layout.blobs_dir();
+    let run = seed_run_with_archive(
+        &manager,
+        study.id,
+        1,
+        strat,
+        build,
+        Some(&BacktestArchive {
+            positions: vec![
+                gz_blob(
+                    &blobs_dir,
+                    "trade_date,security_id,qty,sellable_qty,avg_cost,close_price,market_value,weight\n2024-01-02,600000.SH,100,0,10,10,1000,0.5\n",
+                ),
+                gz_blob(&blobs_dir, "2024-01-03,600000.SH,100,100,10,10,1000,0.5\n"),
+            ],
+            logs: vec![gz_blob(&blobs_dir, "")],
+        }),
+    );
+
+    let manifest = store.read_manifest().unwrap();
+    let ind_path = layout
+        .market_dir()
+        .join(manifest.tables.security_industry.unwrap().path);
+    let original_bytes = std::fs::read(&ind_path).unwrap();
+    assert!(original_bytes.len() > 8);
+
+    // Helper: restore valid file and warm up hot pit_sector_cache on the SAME JobManager.
+    let warmup = || -> String {
+        std::fs::write(&ind_path, &original_bytes).unwrap();
+        let part0 = manager
+            .read_archive_part_with_manifest("hot_cache_verify", run, "positions", 0, None)
+            .unwrap()
+            .unwrap();
+        assert!(part0.text.contains("801780,银行"));
+        part0.market_manifest.unwrap()
+    };
+
+    // Case 1: Hot cache warmed -> DELETE registered security_industry -> fresh export & pinned part MUST fail.
+    let m1 = warmup();
+    std::fs::remove_file(&ind_path).unwrap();
+    let err_del_new = manager
+        .read_archive_part_with_manifest("hot_cache_verify", run, "positions", 0, None)
+        .unwrap_err();
+    assert!(
+        err_del_new.to_string().contains("security_industry"),
+        "expected security_industry delete error, got: {err_del_new}"
+    );
+    // Warm up again and verify pinned part 1 hot-cache hit also fails on delete.
+    let _ = warmup();
+    std::fs::remove_file(&ind_path).unwrap();
+    assert!(
+        manager
+            .read_archive_part_with_manifest("hot_cache_verify", run, "positions", 1, Some(&m1))
+            .is_err()
+    );
+
+    // Case 2: Hot cache warmed -> TRUNCATE registered security_industry -> fresh export MUST fail.
+    let _ = warmup();
+    std::fs::write(&ind_path, &original_bytes[..original_bytes.len() / 2]).unwrap();
+    let err_trunc = manager
+        .read_archive_part_with_manifest("hot_cache_verify", run, "positions", 0, None)
+        .unwrap_err();
+    assert!(
+        err_trunc.to_string().contains("integrity mismatch")
+            && err_trunc.to_string().contains("security_industry"),
+        "expected size integrity mismatch error, got: {err_trunc}"
+    );
+
+    // Case 3: Hot cache warmed -> SAME-LENGTH byte tamper -> fresh export MUST fail on sha256 mismatch.
+    let _ = warmup();
+    let mut tampered = original_bytes.clone();
+    tampered[0] ^= 0xFF;
+    assert_eq!(tampered.len(), original_bytes.len());
+    std::fs::write(&ind_path, &tampered).unwrap();
+    let err_tamper = manager
+        .read_archive_part_with_manifest("hot_cache_verify", run, "positions", 0, None)
+        .unwrap_err();
+    assert!(
+        err_tamper.to_string().contains("sha256 mismatch")
+            && err_tamper.to_string().contains("security_industry"),
+        "expected sha256 mismatch error, got: {err_tamper}"
+    );
+
+    // After restoring the valid file, export succeeds again cleanly (dirty cache entry was evicted).
+    let restored_m = warmup();
+    let part1 = manager
+        .read_archive_part_with_manifest("hot_cache_verify", run, "positions", 1, Some(&restored_m))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        part1.text,
+        "2024-01-03,600000.SH,100,100,10,10,1000,0.5,801780,银行\n"
+    );
+}

@@ -35,7 +35,7 @@ fn download(
         };
         if part == 0 {
             pinned_manifest = resp_manifest;
-        } else if pinned_manifest.is_some() && resp_manifest != pinned_manifest {
+        } else if resp_manifest != pinned_manifest {
             return Err("inconsistent archive market snapshot".into());
         }
         let text = data["text"].as_str().ok_or("missing archive text")?;
@@ -184,7 +184,8 @@ mod tests {
         assert_eq!(bytes, b"h\nr\n");
         assert_eq!(seen, vec![(0, None), (1, Some(m1.clone()))]);
 
-        // Reject snapshot drift on subsequent part.
+        // Reject all three snapshot drift directions on subsequent parts:
+        // 1) Some(a) -> Some(b)
         bytes.clear();
         assert!(
             download(
@@ -201,6 +202,104 @@ mod tests {
             )
             .is_err()
         );
+
+        // 2) None -> Some(m1) (e.g. legacy dev part 0 + new candidate part 1)
+        bytes.clear();
+        assert!(
+            download(
+                |part, _| {
+                    if part == 0 {
+                        Ok(json!({"part": 0, "count": 2, "text": "h\n"}))
+                    } else {
+                        Ok(json!({"part": 1, "count": 2, "text": "r\n", "market_manifest": &m1}))
+                    }
+                },
+                "positions",
+                &mut bytes,
+            )
+            .is_err()
+        );
+
+        // 3) None -> Some("none")
+        bytes.clear();
+        assert!(
+            download(
+                |part, _| {
+                    if part == 0 {
+                        Ok(json!({"part": 0, "count": 2, "text": "h\n"}))
+                    } else {
+                        Ok(json!({"part": 1, "count": 2, "text": "r\n", "market_manifest": "none"}))
+                    }
+                },
+                "positions",
+                &mut bytes,
+            )
+            .is_err()
+        );
+
+        // 4) Some(m1) -> None (e.g. new candidate part 0 + legacy dev part 1)
+        bytes.clear();
+        assert!(
+            download(
+                |part, _| {
+                    if part == 0 {
+                        Ok(json!({"part": 0, "count": 2, "text": "h\n", "market_manifest": &m1}))
+                    } else {
+                        Ok(json!({"part": 1, "count": 2, "text": "r\n"}))
+                    }
+                },
+                "positions",
+                &mut bytes,
+            )
+            .is_err()
+        );
+
+        // 5) Some("none") -> None
+        bytes.clear();
+        assert!(
+            download(
+                |part, _| {
+                    if part == 0 {
+                        Ok(json!({"part": 0, "count": 2, "text": "h\n", "market_manifest": "none"}))
+                    } else {
+                        Ok(json!({"part": 1, "count": 2, "text": "r\n"}))
+                    }
+                },
+                "positions",
+                &mut bytes,
+            )
+            .is_err()
+        );
+
+        // Consistent None -> None and Some("none") -> Some("none") succeed.
+        bytes.clear();
+        download(
+            |part, manifest| {
+                assert_eq!(manifest, None);
+                Ok(json!({"part": part, "count": 2, "text": if part == 0 { "a\n" } else { "b\n" }}))
+            },
+            "positions",
+            &mut bytes,
+        )
+        .unwrap();
+        assert_eq!(bytes, b"a\nb\n");
+
+        bytes.clear();
+        download(
+            |part, manifest| {
+                assert_eq!(manifest, if part == 0 { None } else { Some("none") });
+                Ok(json!({
+                    "part": part,
+                    "count": 2,
+                    "text": if part == 0 { "c\n" } else { "d\n" },
+                    "market_manifest": "none",
+                }))
+            },
+            "positions",
+            &mut bytes,
+        )
+        .unwrap();
+        assert_eq!(bytes, b"c\nd\n");
 
         // Reject malformed market_manifest token.
         bytes.clear();
