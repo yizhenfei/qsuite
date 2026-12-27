@@ -159,6 +159,75 @@ fn gru_signals<'a>(
     Ok((ctx, signals, warmup))
 }
 
+pub(super) fn corr_panel_cache_key(
+    source: &WireFactorSource,
+    blobs: &[u8],
+) -> Result<String, ProtoError> {
+    match source {
+        WireFactorSource::Expr { expr_toml } => Ok(expr_toml.clone()),
+        WireFactorSource::Combine {
+            model_kind,
+            preprocess,
+            sampling,
+            signal_ema_halflife,
+            post_neutralize,
+            winsor_clip_sigma,
+            train_universe,
+            train_benchmark,
+            train_min_list_days,
+            input_exprs,
+            extra_exprs,
+            ts_norm_window,
+            ts_zscore_col_indices,
+            model_sha256,
+            model_blob,
+        } => {
+            let model_bytes = model_blob.bytes(blobs)?;
+            verify_blob_sha256(model_bytes, model_sha256)?;
+            let raw = serde_json::to_vec(&(
+                model_kind,
+                preprocess,
+                sampling,
+                signal_ema_halflife,
+                post_neutralize,
+                winsor_clip_sigma,
+                train_universe,
+                train_benchmark,
+                train_min_list_days,
+                input_exprs,
+                extra_exprs,
+                ts_norm_window,
+                ts_zscore_col_indices,
+                model_sha256,
+            ))?;
+            Ok(format!("combine_v1:{}", sha256_hex(&raw)))
+        }
+        WireFactorSource::Gru {
+            spec_hash,
+            train_universe,
+            train_benchmark,
+            train_min_list_days,
+            gru_config,
+            extra_factors,
+            model_sha256,
+            model_blob,
+        } => {
+            let model_bytes = model_blob.bytes(blobs)?;
+            verify_blob_sha256(model_bytes, model_sha256)?;
+            let raw = serde_json::to_vec(&(
+                spec_hash,
+                train_universe,
+                train_benchmark,
+                train_min_list_days,
+                gru_config,
+                extra_factors,
+                model_sha256,
+            ))?;
+            Ok(format!("gru_v1:{}", sha256_hex(&raw)))
+        }
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "the signal source, model data, observation grid, and projection share a single worker lifetime"
@@ -875,15 +944,6 @@ impl KernelSession<'_> {
                 for (_, source) in queries.iter().chain(targets.iter()) {
                     source.validate_combine_projection()?;
                 }
-                let has_gru = queries
-                    .iter()
-                    .chain(targets.iter())
-                    .any(|(_, s)| matches!(s, WireFactorSource::Gru { .. }));
-                let _lease = if has_gru {
-                    Some(self.lease_external(1, stop)?)
-                } else {
-                    None
-                };
                 let base = sessions
                     .open()
                     .prepare_projection_shared(&eval.signal_data_request(0, FieldSet::new())?)?;
@@ -898,48 +958,68 @@ impl KernelSession<'_> {
                     if !seen.insert(*id) {
                         continue;
                     }
-                    // Model sources must still verify and evaluate their blobs.
-                    let origin = if let WireFactorSource::Expr { expr_toml } = source {
-                        let key = RecomputedPanelSource::new(&base.manifest_id, &base, expr_toml);
-                        if let Some(panel) = self.panel_cache.reusable(&scope, *id, &key) {
-                            panels.insert(*id, panel);
-                            continue;
-                        }
-                        Some(key)
-                    } else {
-                        None
-                    };
+                    let cache_key = corr_panel_cache_key(source, &blobs)?;
+                    let origin = RecomputedPanelSource::new(&base.manifest_id, &base, &cache_key);
+                    if let Some(panel) = self.panel_cache.reusable(&scope, *id, &origin) {
+                        panels.insert(*id, panel);
+                        continue;
+                    }
                     unique_sources.push((*id, source.clone(), origin));
                 }
-                let (panel_rows, _) = self.pool.evaluate_cancellable(
-                    unique_sources,
-                    stop,
-                    move |(id, source, origin), stop| -> Result<_, ProtoError> {
-                        let mut data = sessions.open();
-                        let panel = project_source(
-                            &mut data,
-                            &base,
-                            &eval,
-                            &source,
-                            &blobs,
-                            library.as_deref(),
-                            true,
-                            stop,
-                            |signals| {
-                                EvalContext(&base).extract_dedup_panel_from_signals(signals, &eval)
-                            },
-                        )?;
-                        Ok((id, panel, origin))
-                    },
-                );
-                check_stop(stop)?;
-                for row in panel_rows {
-                    let (id, panel, origin) = row?;
-                    if let Some(origin) = origin {
+                let has_gru = unique_sources
+                    .iter()
+                    .any(|(_, s, _)| matches!(s, WireFactorSource::Gru { .. }));
+                let _lease = if has_gru {
+                    Some(self.lease_external(1, stop)?)
+                } else {
+                    None
+                };
+                let blobs = Arc::new(blobs);
+                let wave_size = self
+                    .pool
+                    .num_threads()
+                    .clamp(1, MAX_CORR_PROJECTION_CONCURRENCY);
+                let mut remaining = unique_sources.into_iter();
+                loop {
+                    let wave: Vec<_> = remaining.by_ref().take(wave_size).collect();
+                    if wave.is_empty() {
+                        break;
+                    }
+                    check_stop(stop)?;
+                    let sessions = sessions.clone();
+                    let base = base.clone();
+                    let eval = eval.clone();
+                    let blobs = blobs.clone();
+                    let library = library.clone();
+                    let (panel_rows, _) = self.pool.evaluate_cancellable(
+                        wave,
+                        stop,
+                        move |(id, source, origin), stop| -> Result<_, ProtoError> {
+                            let mut data = sessions.open();
+                            let panel = project_source(
+                                &mut data,
+                                &base,
+                                &eval,
+                                &source,
+                                &blobs,
+                                library.as_deref(),
+                                true,
+                                stop,
+                                |signals| {
+                                    EvalContext(&base)
+                                        .extract_dedup_panel_from_signals(signals, &eval)
+                                },
+                            )?;
+                            Ok((id, panel, origin))
+                        },
+                    );
+                    check_stop(stop)?;
+                    for row in panel_rows {
+                        let (id, panel, origin) = row?;
                         self.panel_cache
                             .insert_reusable(&scope, id, panel.clone(), origin);
+                        panels.insert(id, panel);
                     }
-                    panels.insert(id, panel);
                 }
                 let pairs: Vec<(i64, i64)> = if targets.is_empty() {
                     let mut out = Vec::new();

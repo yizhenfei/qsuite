@@ -389,6 +389,25 @@ fn wire_error(e: ComputeErrorWire) -> ProtoError {
         ErrorKind::DeterministicInput => ProtoError::Config(e.message),
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RetryFailureKind {
+    Timeout,
+    Disconnected,
+    WorkerError,
+}
+
+fn timeout_exhausted_error(kind: ComputeKind, timeouts: u32) -> ProtoError {
+    let hint = if kind == ComputeKind::RankCorrelation {
+        "reduce matrix size or split into smaller factor correlation batches"
+    } else {
+        "reduce request size or split into smaller chunks"
+    };
+    ProtoError::Storage(format!(
+        "worker chunk timeout: {kind:?} exceeded max timeout retries ({timeouts}/{}); {hint}",
+        scheduler::MAX_EXECUTION_TIMEOUTS
+    ))
+}
+
 #[derive(Clone)]
 struct Dispatch {
     cluster: Arc<WorkerCluster>,
@@ -404,7 +423,7 @@ struct Dispatch {
     drain: Arc<AtomicBool>,
     epoch: Option<i64>,
     #[cfg(test)]
-    timeout: Option<Duration>,
+    timeout: Option<(Duration, usize)>,
 }
 type AttemptResult = (
     Attempt,
@@ -412,7 +431,6 @@ type AttemptResult = (
     Instant,
     Option<Box<Trace>>,
 );
-
 // Keep the original timeout and RTT endpoint. A final receiver poll may
 // start before send() returns. Only its Ready value proves receipt.
 async fn receive_attempt(
@@ -459,6 +477,21 @@ fn collected(
         t.handoff.branch = Some(branch);
     }
     done
+}
+
+#[cfg(test)]
+fn next_test_deadline(timeout: &mut Option<(Duration, usize)>, deadline: Instant) -> Instant {
+    if let Some((d, remaining)) = timeout
+        && *remaining > 0
+    {
+        let override_dur = *d;
+        *remaining -= 1;
+        if *remaining == 0 {
+            *timeout = None;
+        }
+        return Instant::now() + override_dur;
+    }
+    deadline
 }
 
 impl Dispatch {
@@ -668,6 +701,8 @@ impl Dispatch {
                             explicit_demand,
                             market,
                             matrices: Default::default(),
+                            timeout_failures: Default::default(),
+                            transient_failures: Default::default(),
                             input,
                         },
                         priority,
@@ -779,7 +814,7 @@ impl Dispatch {
         error: ProtoError,
         stats: ChunkExecStats,
         release_lease: bool,
-        timed_out: bool,
+        failure_kind: RetryFailureKind,
         mut trace: Option<Box<Trace>>,
     ) -> Result<(), ProtoError> {
         let mut s = self.cluster.scheduler.lock().unwrap();
@@ -807,6 +842,29 @@ impl Dispatch {
             self.cluster.updates.send_replace(());
             return Ok(());
         }
+        let timed_out = failure_kind == RetryFailureKind::Timeout;
+        let item_key = if batch.input.is_ordered() {
+            c.range.start
+        } else {
+            0
+        };
+        let timeout_count = if timed_out {
+            let count = batch.record_timeout(item_key);
+            if count >= scheduler::MAX_EXECUTION_TIMEOUTS {
+                if let Some(id) = self.workload.task_id() {
+                    self.cluster
+                        .observations
+                        .lock()
+                        .unwrap()
+                        .failures
+                        .insert(id);
+                }
+                return Err(timeout_exhausted_error(a.kind, count));
+            }
+            count
+        } else {
+            0
+        };
         // A worker's ResourceLimitExceeded is a fixed output/cell cap (e.g.
         // score export). Adding RAM cannot make that request valid.
         let memory = matches!(error, ProtoError::InsufficientMemory(_));
@@ -910,33 +968,65 @@ impl Dispatch {
             self.cluster.updates.send_replace(());
             return Ok(());
         }
-        c.failures += 1;
-        if c.failures >= 3
-            && let Some(id) = self.workload.task_id()
-        {
-            self.cluster
-                .observations
-                .lock()
-                .unwrap()
-                .failures
-                .insert(id);
+        if timed_out {
+            c.retry_at =
+                Instant::now() + resource_backoff(base, timeout_count, a.attempt_id ^ c.chunk_id);
+            if let Some(t) = &mut trace {
+                t.disposition = "retry";
+            }
+            batch.retries.push(c);
+            self.cluster.updates.send_replace(());
+            return Ok(());
         }
-        if c.failures >= 4 {
-            return Err(error);
+        if failure_kind == RetryFailureKind::Disconnected {
+            c.failures += 1;
+            if c.failures >= 3
+                && let Some(id) = self.workload.task_id()
+            {
+                self.cluster
+                    .observations
+                    .lock()
+                    .unwrap()
+                    .failures
+                    .insert(id);
+            }
+            if c.failures >= scheduler::MAX_DISCONNECT_FAILURES {
+                return Err(error);
+            }
+            c.retry_at = Instant::now()
+                + resource_backoff(
+                    base,
+                    c.failures.saturating_sub(1).max(1),
+                    a.attempt_id ^ c.chunk_id,
+                );
+            if let Some(t) = &mut trace {
+                t.disposition = "retry";
+            }
+            batch.retries.push(c);
+            self.cluster.updates.send_replace(());
+            return Ok(());
         }
-        c.retry_at = Instant::now()
-            + resource_backoff(
-                base,
-                c.failures.saturating_sub(1).max(1),
-                a.attempt_id ^ c.chunk_id,
-            );
         match error {
             ProtoError::ManifestMismatch(_) | ProtoError::Storage(_) => {}
             _ => return Err(error),
         }
+        let fails = batch.record_transient_failure(item_key);
+        c.failures = c.failures.saturating_add(1);
+        if fails >= scheduler::MAX_TRANSIENT_FAILURES {
+            if let Some(id) = self.workload.task_id() {
+                self.cluster
+                    .observations
+                    .lock()
+                    .unwrap()
+                    .failures
+                    .insert(id);
+            }
+            return Err(error);
+        }
         if let Some(t) = &mut trace {
             t.disposition = "retry";
         }
+        c.retry_at = Instant::now() + resource_backoff(base, fails, a.attempt_id ^ c.chunk_id);
         batch.retries.push(c);
         self.cluster.updates.send_replace(());
         Ok(())
@@ -972,18 +1062,23 @@ impl Dispatch {
         let (response, stats) = match result {
             Err(_) => {
                 accounting.add(request, Outcome::Timeout, None);
-                if let Some(n) = self.cluster.nodes.lock().unwrap().get_mut(&a.worker)
+                let still_pending = if let Some(n) =
+                    self.cluster.nodes.lock().unwrap().get_mut(&a.worker)
+                    && n.hello.session_id == a.session_id
                     && let Some(p) = n.pending.get_mut(&a.req_id)
                 {
                     p.progress_tx = None;
                     n.send(MasterToWorker::Cancel { req_id: a.req_id });
-                }
+                    true
+                } else {
+                    false
+                };
                 return self.retry(
                     a,
                     ProtoError::Storage("worker chunk timeout".into()),
                     Default::default(),
-                    false,
-                    true,
+                    !still_pending,
+                    RetryFailureKind::Timeout,
                     trace,
                 );
             }
@@ -994,7 +1089,7 @@ impl Dispatch {
                     ProtoError::Storage("worker disconnected".into()),
                     Default::default(),
                     true,
-                    false,
+                    RetryFailureKind::Disconnected,
                     trace,
                 );
             }
@@ -1004,7 +1099,14 @@ impl Dispatch {
             Ok(o) => o,
             Err(e) => {
                 accounting.add(request, Outcome::Worker(e.kind), Some(stats));
-                return self.retry(a, wire_error(e), stats, true, false, trace);
+                return self.retry(
+                    a,
+                    wire_error(e),
+                    stats,
+                    true,
+                    RetryFailureKind::WorkerError,
+                    trace,
+                );
             }
         };
         if let Some(t) = &mut trace {
@@ -1411,7 +1513,7 @@ impl Dispatch {
                     }
                     let deadline = a.deadline;
                     #[cfg(test)]
-                    let deadline = self.timeout.take().map_or(deadline, |d| Instant::now() + d);
+                    let deadline = next_test_deadline(&mut self.timeout, deadline);
                     tasks.spawn(receive_attempt(a, rx, deadline, trace));
                     tokio::task::yield_now().await;
                     continue;
@@ -1728,7 +1830,7 @@ impl Dispatch {
                     });
                     let deadline = a.deadline;
                     #[cfg(test)]
-                    let deadline = self.timeout.take().map_or(deadline, |d| Instant::now() + d);
+                    let deadline = next_test_deadline(&mut self.timeout, deadline);
                     tasks.spawn(receive_attempt(a, rx, deadline, trace));
                     tokio::task::yield_now().await;
                     continue;
@@ -1848,7 +1950,11 @@ impl ClusterComputeBackend {
     }
     #[cfg(test)]
     pub(super) fn expire_first_attempt(&mut self) {
-        self.dispatch.timeout = Some(Duration::from_millis(20));
+        self.dispatch.timeout = Some((Duration::from_millis(20), 1));
+    }
+    #[cfg(test)]
+    pub(super) fn expire_attempts(&mut self, count: usize, d: Duration) {
+        self.dispatch.timeout = Some((d, count));
     }
     pub(crate) fn new(
         cluster: Arc<WorkerCluster>,
@@ -3506,7 +3612,14 @@ impl KernelBackend for ClusterComputeBackend {
                             s.retry
                                 .reject(&cluster, worker_id, session_id, res.size, reason);
                         }
-                        Err(ProtoError::Storage(_)) if s.retries < 4 => {
+                        Err(ProtoError::Storage(msg))
+                            if s.retries
+                                < if msg.contains("worker chunk timeout") {
+                                    scheduler::MAX_EXECUTION_TIMEOUTS as usize - 1
+                                } else {
+                                    4
+                                } =>
+                        {
                             s.retries += 1;
                             s.tried_workers.insert(worker_id);
                             cluster.screen_revisions.lock().unwrap().remove(&rev_key);

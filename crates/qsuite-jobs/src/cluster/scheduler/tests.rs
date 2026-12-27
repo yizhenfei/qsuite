@@ -5,6 +5,7 @@ mod combine_demand;
 mod gru_occupancy;
 mod observation_tests;
 mod prefetch;
+mod timeout_retry;
 
 fn exact_sample(replace: bool) -> ExactDedupBatch {
     ExactDedupBatch {
@@ -505,6 +506,8 @@ fn batch(task: i64, id: u64, input: Arc<Input>) -> ComputeBatch {
         explicit_demand: None,
         market: Default::default(),
         matrices: Default::default(),
+        timeout_failures: Default::default(),
+        transient_failures: Default::default(),
         input,
     }
 }
@@ -4624,6 +4627,8 @@ fn ordered_combine_shards_enforce_slot_expose_parallelism_and_use_fold_seed_cost
         explicit_demand: None,
         market: Default::default(),
         matrices: Default::default(),
+        timeout_failures: Default::default(),
+        transient_failures: Default::default(),
     };
     c.scheduler.lock().unwrap().submit(b, TaskPriority::Normal);
 
