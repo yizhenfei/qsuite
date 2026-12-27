@@ -3085,6 +3085,7 @@ fn gru_rolling_continuation_combo_with_slice_extension_and_standalone_e2e() {
             status: FactorStatus::Accepted,
             source: FactorSource::Combine,
             mining_arena_id: None,
+            job_id: None,
             study_id: Some(study.id),
             segment_seq: Some(1),
             model_blob_sha256: &combo_sha,
@@ -4972,4 +4973,5 @@ fn cn_a_study_fee_bps_flows_through_seed_factor_sets_combine_continuation_and_is
 
 mod gp;
 mod gru;
+mod gru_5d_recovery;
 mod shard_checkpoint;

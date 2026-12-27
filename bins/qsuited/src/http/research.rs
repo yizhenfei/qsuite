@@ -69,7 +69,21 @@ pub(super) async fn capabilities(
             "factor_dsl": build_factor_dsl_capabilities_for_market(market),
             "combine": build_combine_capabilities_for_market(market),
             "llm_mining": {
-                "models": llm_models
+                "models": llm_models,
+                "canonical_field_groups": qsuite_mining::canonical_field_groups()
+            },
+            "mining_arenas": {
+                "supported_ic_horizons": [1, 5],
+                "default_ic_horizon": 1,
+                "admission_gate_fields": [
+                    "max_two_sided_turnover",
+                    "min_margin_bps",
+                    "min_rank_autocorr_1d",
+                    "ic_horizon",
+                    "min_rank_ic",
+                    "min_rank_ic_ann_ir"
+                ],
+                "rank_ic_ir_definition": "annualized (per_period_icir * sqrt(242 / ic_horizon) for cn_a)"
             },
             "strategy_sdk": {
                 "abi_version": ABI_VERSION,

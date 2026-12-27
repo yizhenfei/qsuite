@@ -2,6 +2,8 @@ use super::*;
 use std::ops::Range;
 mod exact;
 use exact::ExactPlan;
+#[cfg(test)]
+mod score_export_units_tests;
 
 #[derive(Default)]
 struct Size(usize);
@@ -38,6 +40,7 @@ pub(super) fn result_size(out: &ComputeResponse) -> Result<usize, ProtoError> {
 }
 
 pub(super) struct ReadyItem {
+    pub model: Option<usize>,
     pub request: ComputeRequest,
     pub bytes: usize,
     eval_memory: EvalMemoryPlan,
@@ -46,6 +49,7 @@ pub(super) struct ReadyItem {
 impl ReadyItem {
     pub fn new(request: ComputeRequest) -> Result<Self, ProtoError> {
         Ok(Self {
+            model: None,
             bytes: OrderedStreamInput::payload_bytes(&request)?,
             eval_memory: EvalMemoryPlan::prepare(&request)?,
             request,
@@ -231,13 +235,7 @@ impl Input {
                 max_parallelism = b.estimated_parallelism();
                 Vec::new()
             }
-            ExportFactorScores(b) => {
-                work_units = (((b.export_end.as_naive_date() - b.export_start.as_naive_date())
-                    .num_days()
-                    + 1)
-                    * 5
-                    / 7)
-                .max(1) as usize;
+            ExportFactorScores(_) => {
                 max_parallelism = 1;
                 Vec::new()
             }
@@ -441,13 +439,23 @@ impl Input {
         Ok(end)
     }
     pub fn slice(&self, range: Range<usize>) -> ComputeRequest {
+        self.slice_observed(range, None)
+    }
+    pub fn slice_observed(
+        &self,
+        range: Range<usize>,
+        model: Option<&mut Option<usize>>,
+    ) -> ComputeRequest {
         if let Some(ordered) = &self.ordered {
-            return ordered
-                .lock()
-                .unwrap()
-                .request_for(range.start)
-                .expect("ordered request retained until completion")
-                .clone();
+            let ready = ordered.lock().unwrap();
+            let item = ready
+                .ready
+                .get(&range.start)
+                .expect("ordered request retained until completion");
+            if let Some(m) = model {
+                *m = item.model;
+            }
+            return item.request.clone();
         }
         if let (Some(plan), ComputeRequest::ExactDedup(b)) = (&self.exact, &self.payload) {
             return ComputeRequest::ExactDedup(plan.slice(b, range));

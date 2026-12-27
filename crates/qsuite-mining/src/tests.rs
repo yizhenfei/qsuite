@@ -547,6 +547,7 @@ fn feedback_buckets_gate_outcomes_and_caps_unicode_previews() {
                 coverage: expected,
                 stability: expected,
                 failed_checks: vec![QualityFailure::WeakRankIc],
+                style_failures: vec![],
             }
         );
     }
@@ -873,6 +874,7 @@ fn quality_gate_enforces_min_rank_autocorr_1d_and_allows_window_probe() {
         max_two_sided_turnover: Some(0.10),
         min_margin_bps: Some(300.0),
         min_rank_autocorr_1d: Some(1.0),
+        ..Default::default()
     };
     let fail = qsuite_worker_proto::gate::evaluate_arena_admission_gate(&g_report, 100.0, &strict);
     assert!(!fail.passed);
@@ -888,6 +890,7 @@ fn quality_gate_enforces_min_rank_autocorr_1d_and_allows_window_probe() {
         max_two_sided_turnover: Some(0.50),
         min_margin_bps: Some(100.0),
         min_rank_autocorr_1d: Some(0.50),
+        ..Default::default()
     };
     let pass = qsuite_worker_proto::gate::evaluate_arena_admission_gate(&g_report, 100.0, &loose);
     assert!(pass.passed);
@@ -1217,11 +1220,12 @@ fn mining_provider(cfg: &MineConfig, batches: &[&[&str]]) -> MockProvider {
             usage: usage(12, 3),
         })
     }));
-    provider.system_prompt = Some(build_system_prompt(
+    provider.system_prompt = Some(build_system_prompt_with_auto_flip(
         &cfg.llm,
         &cfg.complexity_gate,
         &cfg.window_probe,
         &cfg.eval.universe,
+        cfg.quality_gate.auto_flip_sign,
     ));
     provider
 }

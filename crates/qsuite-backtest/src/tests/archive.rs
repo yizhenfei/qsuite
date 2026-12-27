@@ -64,7 +64,13 @@ fn csv_matches_ledger_through_split_suspension_and_delisting() {
         None,
     )
     .unwrap();
-    let mut lines = std::str::from_utf8(&csv).unwrap().lines().skip(1);
+    let mut lines = std::str::from_utf8(&csv).unwrap().lines();
+    assert_eq!(
+        lines.next(),
+        Some(
+            "trade_date,security_id,qty,sellable_qty,avg_cost,close_price,market_value,weight,sector_code,sector_name"
+        )
+    );
     assert_eq!(result.fills.len(), 1);
     for (row, (qty, sellable)) in
         result
@@ -73,7 +79,7 @@ fn csv_matches_ledger_through_split_suspension_and_delisting() {
             .zip([("100", "0"), ("140", "140"), ("140", "140")])
     {
         let cols = lines.next().unwrap().split(',').collect::<Vec<_>>();
-        assert_eq!(cols.len(), 8);
+        assert_eq!(cols.len(), 10);
         assert_eq!(cols[0], row.trade_date.to_string());
         assert_eq!(&cols[1..4], &[STOCK, qty, sellable]);
         assert_eq!(d(cols[5]) * d(qty), d(cols[6]));
@@ -83,6 +89,7 @@ fn csv_matches_ledger_through_split_suspension_and_delisting() {
             (row.market_value / row.total_equity)
                 .round_dp_with_strategy(12, rust_decimal::RoundingStrategy::MidpointAwayFromZero)
         );
+        assert_eq!(&cols[8..10], &["", ""]);
     }
     assert_eq!(lines.next(), None);
     assert_eq!(result.equity_curve[3].position_count, 0);

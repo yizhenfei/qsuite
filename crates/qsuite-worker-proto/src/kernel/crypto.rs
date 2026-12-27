@@ -321,6 +321,8 @@ impl KernelSession<'_> {
         check_stop(stop)?;
         let mut strategy = qsuite_plugin_loader::DynamicStrategy::load(&path)
             .map_err(|e| ProtoError::Config(e.to_string()))?;
+        // CryptoBacktestEngine does not archive daily positions.csv (intraday bar-based engine);
+        // emit an empty 0-byte placeholder chunk so archive invariants and export remain consistent.
         let mut archive = super::backtest::archive::Archive::default();
         let position_chunks = archive
             .finish_file()

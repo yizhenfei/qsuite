@@ -5,7 +5,7 @@ use qsuite_factor_service::{BackfillTarget, FactorKind, MiningArenaStatus};
 use qsuite_storage::tasks::{TaskKind, TaskPriority, TaskStore};
 use qsuite_worker_proto::{
     ComputeRequest, ComputeResponse, EvalCryptoFactorRequest, EvalGruRequest, EvalGruResponse,
-    EvalSingleFactorRequest, GruEvalTask,
+    EvalSingleFactorRequest, GruEvalTask, observe,
 };
 use rusqlite::{OptionalExtension, params};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -51,7 +51,7 @@ pub struct FactorEvalOverrides {
     pub truncation: Option<f64>,
     pub quantiles: Option<bool>,
     pub booksize: Option<f64>,
-    pub ic_horizon: Option<usize>,
+    pub ic_horizon: Option<RawIcHorizon>,
     pub min_list_days: Option<i32>,
     pub position_mode: Option<qsuite_factor_types::eval::TimeSeriesPositionMode>,
     pub fee_bps: Option<f64>,
@@ -465,6 +465,7 @@ impl JobManager {
         arena_target: &str,
         input: SubmitFactorEval,
     ) -> Result<FactorEvalJobRecord> {
+        let started = observe::now();
         if input.backfill.is_some() {
             return Err(JobsError::Invalid(
                 "backfill is only supported for study factor evaluations".into(),
@@ -550,6 +551,12 @@ impl JobManager {
                 include_series: input.include_series,
             }
         } else {
+            let explicit_horizon = opts
+                .ic_horizon
+                .as_ref()
+                .map(RawIcHorizon::as_i64)
+                .transpose()?;
+            validate_arena_ic_horizon_override(&range, explicit_horizon)?;
             if opts
                 .neutralize
                 .is_some_and(|m| m.to_string() != range.neutralize)
@@ -559,7 +566,7 @@ impl JobManager {
                 || opts.min_list_days.is_some_and(|d| d != range.min_list_days)
             {
                 return Err(JobsError::Conflict(
-                    "mining range forbids overriding neutralize, exec_price, or min_list_days"
+                    "mining range forbids overriding neutralize, exec_price, min_list_days, or ic_horizon"
                         .into(),
                 ));
             }
@@ -599,6 +606,7 @@ impl JobManager {
                 .map_err(|e| JobsError::Invalid(format!("invalid range exec_price: {e}")))?;
             cfg.fee_bps = qsuite_eval::normalize_fee_bps(range.fee_bps);
             cfg.min_list_days = range.min_list_days;
+            cfg.ic_horizon = range.ic_horizon as usize;
             if let Some(d) = opts.decay {
                 cfg.decay = d;
             }
@@ -607,9 +615,6 @@ impl JobManager {
             }
             if let Some(b) = opts.booksize {
                 cfg.booksize = b;
-            }
-            if let Some(h) = opts.ic_horizon {
-                cfg.ic_horizon = h;
             }
             if let Some(q) = opts.quantiles {
                 cfg.quantiles = q;
@@ -629,6 +634,7 @@ impl JobManager {
         let request_json = serde_json::to_string(&spec)?;
         let stamp = timestamp(Utc::now());
         let arena_id = range.id;
+        let tx_start = observe::now();
         let task_id = self.db_pool().write_tx(|tx| {
             let task_id = TaskStore::create_task_in(
                 tx,
@@ -647,6 +653,7 @@ impl JobManager {
             )?;
             Ok::<_, JobsError>(task_id)
         })?;
+        super::tasks::submitted(started, None, tx_start, [task_id]);
         self.wake_tasks();
         Ok(FactorEvalJobRecord {
             eval_id: format!("fe_{task_id}"),
@@ -731,6 +738,7 @@ impl JobManager {
         prepared_factors: &[PreparedFactorEval],
     ) -> Result<HoldoutEvalSubmitResult> {
         let stamp = timestamp(Utc::now());
+        let tx_start = observe::now();
         let (segment_eval_task_id, model_enqueued, factor_eval_task_ids) =
             self.db_pool().write_tx(|tx| {
                 let current = FactorService::resolve_study_in(tx, Some(&study_id.to_string()))?;
@@ -779,6 +787,7 @@ impl JobManager {
                 }
                 Ok::<_, JobsError>((segment_eval_task_id, model_enqueued, factor_eval_task_ids))
             })?;
+        super::tasks::submitted(None, None, tx_start, factor_eval_task_ids.iter().copied());
         if segment_eval_task_id.is_some() || !factor_eval_task_ids.is_empty() {
             self.wake_tasks();
         }
@@ -797,18 +806,21 @@ impl JobManager {
         target: &str,
         input: SubmitFactorEval,
     ) -> Result<FactorEvalJobRecord> {
+        let started = observe::now();
         let store = self.factor_service();
         let study = store.resolve_study(Some(target))?;
         let prep = self.prepare_factor_eval_submission(&store, &study, input)?;
-        self.commit_factor_eval_submission(actor, prep)
+        self.commit_factor_eval_submission(actor, prep, started)
     }
 
     fn commit_factor_eval_submission(
         &self,
         actor: &TaskActor,
         prep: PreparedFactorEval,
+        started: Option<u64>,
     ) -> Result<FactorEvalJobRecord> {
         let stamp = timestamp(Utc::now());
+        let tx_start = observe::now();
         let task_id = self.db_pool().write_tx(|tx| {
             let current = FactorService::resolve_study_in(tx, Some(&prep.study_id.to_string()))?;
             if current.status != StudyStatus::Active {
@@ -825,6 +837,7 @@ impl JobManager {
             }
             insert_factor_eval_task_in(tx, actor, &prep, &stamp)
         })?;
+        super::tasks::submitted(started, None, tx_start, [task_id]);
         self.wake_tasks();
         Ok(FactorEvalJobRecord {
             eval_id: format!("fe_{task_id}"),
@@ -978,7 +991,9 @@ impl JobManager {
                     decay: Some(source.decay.try_into().map_err(|_| invalid())?),
                     truncation: Some(source.truncation),
                     booksize: Some(source.booksize),
-                    ic_horizon: Some(source.ic_horizon.try_into().map_err(|_| invalid())?),
+                    ic_horizon: Some(RawIcHorizon::from_usize(
+                        source.ic_horizon.try_into().map_err(|_| invalid())?,
+                    )),
                     quantiles: Some(source.top_bottom_spread_ann.is_some()),
                     ..FactorEvalOverrides::default()
                 };
@@ -991,6 +1006,11 @@ impl JobManager {
             }
 
             let opts = input.overrides;
+            let requested_ic_horizon = opts
+                .ic_horizon
+                .as_ref()
+                .map(RawIcHorizon::as_positive_usize)
+                .transpose()?;
             let (effective_params, eval_config) = if let Some(locked) =
                 store.holdout_locked_eval_settings(study_id, factor_id, segment_seq)?
             {
@@ -1018,7 +1038,7 @@ impl JobManager {
                     || opts
                         .booksize
                         .is_some_and(|b| f64_bits(b) != f64_bits(locked.booksize))
-                    || opts.ic_horizon.is_some_and(|h| h != locked.ic_horizon)
+                    || requested_ic_horizon.is_some_and(|h| h != locked.ic_horizon)
                 {
                     return Err(JobsError::Conflict(format!(
                         "holdout_audit segment {segment_seq} forbids evaluation config overrides"
@@ -1041,7 +1061,7 @@ impl JobManager {
                     truncation: opts.truncation.unwrap_or(defaults.truncation),
                     decay: opts.decay.unwrap_or(defaults.decay),
                     booksize: opts.booksize.unwrap_or(defaults.booksize),
-                    ic_horizon: opts.ic_horizon.unwrap_or(defaults.ic_horizon),
+                    ic_horizon: requested_ic_horizon.unwrap_or(defaults.ic_horizon),
                     quantiles: opts.quantiles.unwrap_or(defaults.quantiles),
                     ..defaults
                 };
@@ -1078,8 +1098,11 @@ impl JobManager {
         ctx: &TaskContext,
         shutdown: &mut watch::Receiver<bool>,
     ) -> Result<()> {
+        let scope = qsuite_worker_proto::observe::Scope::task(task_id, ctx.task.run_epoch);
+        scope.mark("eval_read_queue");
         let (mining_arena_id, study_id, segment_seq, factor_id, request_json) = self
             .blocking(move |m| {
+                scope.mark("eval_read");
                 let conn = m.db_pool().read();
                 let (mining_arena_id, study_id, segment_seq, factor_id, request_json): (
                     Option<i64>,
@@ -1142,10 +1165,12 @@ impl JobManager {
         let drain = Arc::new(AtomicBool::new(false));
         let (cancel, rx) = watch::channel(false);
         let mut control = ctx.control_signal();
+        scope.mark("eval_queue");
         let work = self.blocking({
             let stop = stop.clone();
             let drain = drain.clone();
             move |m| {
+                scope.mark("construct");
                 let store = m.factor_service();
                 let factor = if mining_arena_id.is_some() {
                     store.get_global_factor(&factor_id.to_string())?
@@ -1163,6 +1188,7 @@ impl JobManager {
                         eval_config: ts_config,
                         include_series: spec.include_series,
                     }));
+                    scope.mark("constructed");
                     let report = m.with_backend(
                         WorkloadId::FactorEval(task_id as u64),
                         rx,
@@ -1178,8 +1204,10 @@ impl JobManager {
                             )),
                         },
                     )?;
+                    scope.mark("serialize");
                     let report_json = serde_json::to_string(&report)?;
                     let stamp = timestamp(Utc::now());
+                    let mut tx_span = scope.span("result_tx");
                     m.db_pool().write_tx(|tx| {
                         if let Some(arena_id) = mining_arena_id {
                             FactorService::save_time_series_eval_in_arena_in(
@@ -1207,6 +1235,7 @@ impl JobManager {
                         )?;
                         Ok::<_, JobsError>(())
                     })?;
+                    tx_span.status = "committed";
                     return Ok(());
                 }
                 let eval_config = spec
@@ -1225,6 +1254,7 @@ impl JobManager {
                     spec.effective_params,
                     spec.include_series,
                 )?;
+                scope.mark("constructed");
                 let mut report = m.with_backend(
                     WorkloadId::FactorEval(task_id as u64),
                     rx,
@@ -1246,7 +1276,9 @@ impl JobManager {
                         let fe_units = request.estimated_units().max(1);
                         backend.report_supply_spec("factor_eval", fe_spec.clone(), fe_units, 1);
                         let fe_res = backend.execute_request(request, &stop);
+                        scope.mark("eval_compute_return");
                         backend.report_supply_spec("factor_eval", fe_spec, 0, 0);
+                        scope.mark("verify_report");
                         let report = match fe_res.map_err(|e| JobsError::External(e.to_string()))? {
                             ComputeResponse::SingleFactorEvaluated(out) => out.report,
                             ComputeResponse::CombineEvaluated(out) => out.report,
@@ -1276,16 +1308,31 @@ impl JobManager {
                     report.daily.clear();
                     report.ic_series.clear();
                 }
+                scope.mark("serialize");
                 let report_json = serde_json::to_string(&report)?;
                 let stamp = timestamp(Utc::now());
+                let mut tx_span = scope.span("result_tx");
                 m.db_pool().write_tx(|tx| {
                     if let Some(arena_id) = mining_arena_id {
-                        FactorService::save_factor_eval_in_arena_in(
-                            tx,
-                            arena_id,
-                            &factor_id.to_string(),
-                            &report,
-                        )?;
+                        let range =
+                            FactorService::resolve_mining_arena_in(tx, &arena_id.to_string())?;
+                        let is_legacy_horizon =
+                            report.config.ic_horizon != range.ic_horizon as usize;
+                        if is_legacy_horizon {
+                            FactorService::save_legacy_factor_eval_in_arena_in(
+                                tx,
+                                arena_id,
+                                &factor_id.to_string(),
+                                &report,
+                            )?;
+                        } else {
+                            FactorService::save_factor_eval_in_arena_in(
+                                tx,
+                                arena_id,
+                                &factor_id.to_string(),
+                                &report,
+                            )?;
+                        }
                     } else {
                         let sid = study_id
                             .ok_or_else(|| JobsError::Invalid("missing eval scope".into()))?;
@@ -1313,12 +1360,18 @@ impl JobManager {
                     )?;
                     Ok::<_, JobsError>(())
                 })?;
+                tx_span.status = "committed";
+                drop(tx_span);
+                scope.mark("eval_save_return");
                 Ok(())
             }
         });
         tokio::pin!(work);
         let result = tokio::select! {
-            result = &mut work => result,
+            result = &mut work => {
+                scope.mark("eval_save_resumed");
+                result
+            },
             _ = control_requested(&mut control) => {
                 stop.store(true, Ordering::Release);
                 cancel.send_replace(true);
@@ -2155,7 +2208,7 @@ mod tests {
         fstore.advance_study(&s_fe.id.to_string()).unwrap();
         let before_fe_commit = count_write_tasks(s_fe.id);
         let err_adv = manager
-            .commit_factor_eval_submission(&TaskActor::Admin, prep_seg1)
+            .commit_factor_eval_submission(&TaskActor::Admin, prep_seg1, None)
             .unwrap_err();
         assert!(matches!(err_adv, JobsError::Conflict(_)), "{err_adv}");
         assert_eq!(count_write_tasks(s_fe.id), before_fe_commit);
@@ -2183,7 +2236,7 @@ mod tests {
             )
             .unwrap();
         let err_seal = manager
-            .commit_factor_eval_submission(&TaskActor::Admin, prep_seg2)
+            .commit_factor_eval_submission(&TaskActor::Admin, prep_seg2, None)
             .unwrap_err();
         assert!(matches!(err_seal, JobsError::Conflict(_)), "{err_seal}");
         assert_eq!(count_write_tasks(s_fe.id), before_fe_commit);

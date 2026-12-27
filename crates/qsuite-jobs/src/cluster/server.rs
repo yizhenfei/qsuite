@@ -20,6 +20,34 @@ use std::{
 use tokio::{fs, net::TcpListener, time::timeout};
 use tokio_util::io::ReaderStream;
 
+enum WireTiming {
+    Writer {
+        taken: std::time::Instant,
+        locked: std::time::Instant,
+        checked: std::time::Instant,
+    },
+    Reply {
+        send: std::time::Instant,
+        sent: std::time::Instant,
+    },
+}
+impl WireTiming {
+    fn fields(self) -> serde_json::Value {
+        use observe::offset;
+        match self {
+            Self::Writer {
+                taken,
+                locked,
+                checked,
+            } => {
+                serde_json::json!({"dequeued_us":offset(taken),"locked_us":offset(locked),"checked_us":offset(checked)})
+            }
+            Self::Reply { send, sent } => {
+                serde_json::json!({"send_us":offset(send),"sent_us":offset(sent)})
+            }
+        }
+    }
+}
 #[derive(Default)]
 struct Catalog {
     current_version: Option<(SystemTime, u64)>,
@@ -468,7 +496,26 @@ async fn pump<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         pending: Default::default(),
         tx,
     };
+    let session = observe::enabled().then(|| observe::Key::new(&node.hello.session_id, 0).session);
     let (id, persisted) = cluster.register_node(node);
+    if let Some(s) = &session {
+        observe::event(
+            "registered",
+            || serde_json::json!({"session":s,"worker_id":id}),
+        );
+    }
+    let wire = |req_id: u64,
+                status: &'static str,
+                started: Option<u64>,
+                decoded: Option<u64>,
+                handoff: Option<WireTiming>| {
+        if let Some(s) = &session {
+            observe::event(
+                "wire",
+                || serde_json::json!({"worker_id":id,"key":{"req_id":req_id,"session":s},"status":status,"start_us":started,"decoded_us":decoded,"handoff":handoff.map(WireTiming::fields)}),
+            );
+        }
+    };
     let _registration = Registration(cluster.clone(), id);
     if let Some((version, raw)) = persisted {
         let target = cluster.clone();
@@ -482,14 +529,26 @@ async fn pump<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let writer = async {
         loop {
+            let mut request = None;
+            let mut handoff = None;
             let (tag, frame) = tokio::select! {
                 biased;
-                Some((tag, frame)) = controls.recv() => (tag, frame),
-                Some((req, frame)) = rx.recv() => {
+                Some((tag, frame)) = controls.recv() => (tag.id, frame),
+                Some((FrameTag { id: req, sampled }, frame)) = rx.recv() => {
+                    let taken = sampled.then(std::time::Instant::now);
+                    let locked;
                     let closed_session = {
                         let mut nodes = cluster.nodes.lock().unwrap();
+                        locked = taken.map(|_| std::time::Instant::now());
                         let Some(n) = nodes.get_mut(&id) else { return Ok(()) };
-                        if n.pending.get(&req).is_none_or(|p| p.reply.is_closed()) {
+                        let mut pending = n.pending.get_mut(&req);
+                        if let Some(p) = pending.as_deref() && session.is_some() && p.workload.observable() {
+                            request = Some(req);
+                        }
+                        if let Some(p) = pending.as_deref_mut() {
+                            p.sampled = sampled;
+                        }
+                        if pending.is_none_or(|p| p.reply.is_closed()) {
                             let sid = n.hello.session_id.clone();
                             n.complete(req, cluster.grace);
                             Some(sid)
@@ -497,7 +556,11 @@ async fn pump<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                             None
                         }
                     };
+                    if let (Some(taken),Some(locked))=(taken,locked) {
+                        handoff=Some(WireTiming::Writer {taken,locked,checked:std::time::Instant::now()});
+                    }
                     if let Some(sid) = closed_session {
+                        wire(req,"unsent_closed",None,None,handoff);
                         cluster.release_lease_by_req(id, &sid, req);
                         cluster.updates.send_replace(());
                         continue;
@@ -506,9 +569,22 @@ async fn pump<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                 },
                 _ = ticks.tick() => (0, WsMessage::Ping(Vec::new()))
             };
-            timeout(limit, write.send(frame))
-                .await
-                .map_err(|_| ProtoError::Invalid("write timeout"))??;
+            let started = request.and_then(|_| observe::now());
+            let result = timeout(limit, write.send(frame)).await;
+            if let Some(req) = request {
+                wire(
+                    req,
+                    match &result {
+                        Ok(Ok(_)) => "written",
+                        Ok(Err(_)) => "write_failed",
+                        Err(_) => "write_timeout",
+                    },
+                    started,
+                    None,
+                    handoff,
+                );
+            }
+            result.map_err(|_| ProtoError::Invalid("write timeout"))??;
             if tag == CONTROL_DRAIN_TAG {
                 let mut schedule_grace = false;
                 if let Some(n) = cluster.nodes.lock().unwrap().get_mut(&id)
@@ -536,10 +612,11 @@ async fn pump<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                 .map_err(|_| ProtoError::Invalid("heartbeat timeout"))??
             {
                 WsMessage::Ping(data) => {
-                    let _ = control.send((0, WsMessage::Pong(data)));
+                    let _ = control.send((FrameTag::control(0), WsMessage::Pong(data)));
                 }
                 WsMessage::Close(_) => return Ok(()),
                 WsMessage::Binary(data) => {
+                    let received = observe::now();
                     let msg = match WorkerToMaster::decode(&data) {
                         Ok(msg) => msg,
                         Err(error) => {
@@ -547,6 +624,7 @@ async fn pump<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                             continue;
                         }
                     };
+                    let decoded = observe::now();
                     let mut nodes = cluster.nodes.lock().unwrap();
                     let Some(node) = nodes.get_mut(&id) else {
                         return Ok(());
@@ -577,6 +655,8 @@ async fn pump<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                             if !telemetry.session_id.is_empty()
                                 && telemetry.session_id != node.hello.session_id
                             {
+                                drop(nodes);
+                                wire(req_id, "wrong_session", received, decoded, None);
                                 continue;
                             }
                             accept_report(&node.hello, &mut node.telemetry, telemetry);
@@ -597,8 +677,24 @@ async fn pump<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                             drop(nodes);
                             cluster.release_lease_by_req(id, &sid, req_id);
                             if let Some(pending) = completed {
-                                let _ = pending.reply.send((result, stats));
+                                let send = pending.sampled.then(std::time::Instant::now);
+                                let delivered = pending.reply.send((result, stats)).is_ok();
+                                let handoff = send.map(|send| WireTiming::Reply {
+                                    send,
+                                    sent: std::time::Instant::now(),
+                                });
                                 cluster.updates.send_replace(());
+                                if pending.workload.observable() || !delivered {
+                                    wire(
+                                        req_id,
+                                        if delivered { "delivered" } else { "late" },
+                                        received,
+                                        decoded,
+                                        handoff,
+                                    );
+                                }
+                            } else {
+                                wire(req_id, "unmatched", received, decoded, None);
                             }
                         }
                         WorkerToMaster::Progress {
@@ -1033,6 +1129,7 @@ async fn malformed_response_fails_only_target_request_and_keeps_worker_alive() {
                 node.pending.insert(
                     1,
                     Pending {
+                        sampled: false,
                         load: None,
                         progress_tx: None,
                         workload: WorkloadId::GpRun(1),
@@ -1042,6 +1139,7 @@ async fn malformed_response_fails_only_target_request_and_keeps_worker_alive() {
                 node.pending.insert(
                     2,
                     Pending {
+                        sampled: false,
                         load: None,
                         progress_tx: None,
                         workload: WorkloadId::BacktestTask(2),

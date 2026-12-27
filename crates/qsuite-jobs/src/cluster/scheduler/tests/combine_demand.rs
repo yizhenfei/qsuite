@@ -642,7 +642,6 @@ fn combine_shards_prefer_64c_surplus_and_hold_tail_against_4c_straggler() {
         chunk_id: 0,
         range: 0..1,
         estimate: 60.0,
-        failures: 1,
         retry_at: now,
         memory_retry: false,
         min_memory_mb: 0,
@@ -904,6 +903,7 @@ fn multi_fast_workers_aggregate_throughput_holds_tail_and_respects_shard_indivis
     s.submit(b, TaskPriority::Normal);
     for (attempt_id, worker_id, req_id) in [(1, 2, 201), (2, 3, 202)] {
         let inflight = Attempt {
+            observed_grant: None,
             batch_id: 2712,
             kind: ComputeKind::RunCombine,
             cost_bucket: CostBucket::CombineFoldSeed,
@@ -915,7 +915,6 @@ fn multi_fast_workers_aggregate_throughput_holds_tail_and_respects_shard_indivis
                 chunk_id: attempt_id,
                 range: (attempt_id as usize - 1)..(attempt_id as usize),
                 estimate: 105.0,
-                failures: 0,
                 retry_at: now,
                 memory_retry: false,
                 min_memory_mb: 0,
@@ -974,7 +973,6 @@ fn multi_fast_workers_aggregate_throughput_holds_tail_and_respects_shard_indivis
             chunk_id: 99,
             range: 2..3,
             estimate: 105.0,
-            failures: 1,
             retry_at: now,
             memory_retry: false,
             min_memory_mb: 0,

@@ -514,6 +514,7 @@ fn execute_gp_run_covers_seeding_screening_dedup_admission_and_guards() {
         .arenas()
         .save_mined_factor(SaveMinedFactorCmd {
             arena_id: arena.id,
+            job_id: None,
             factor: CreateFactorCmd {
                 market: MarketDomain::CnA,
                 name: Some("seed_close"),
@@ -543,6 +544,7 @@ fn execute_gp_run_covers_seeding_screening_dedup_admission_and_guards() {
     svc.arenas()
         .save_rejected_candidate(SaveArenaRejectionCmd {
             arena_id: arena.id,
+            job_id: None,
             checked: &rej_checked,
             origin: ArenaRejectionOrigin::Llm,
             source_model: Some("m1"),
@@ -1072,6 +1074,7 @@ fn curate_screen_propagates_errors_instead_of_silently_bypassing_gate2() {
         .arenas()
         .save_mined_factor(SaveMinedFactorCmd {
             arena_id: arena.id,
+            job_id: None,
             factor: CreateFactorCmd {
                 market: MarketDomain::CnA,
                 name: Some("seed_close_err"),
@@ -1226,6 +1229,7 @@ fn gp_window_probe_and_quota_exceeded_are_recorded() {
         .arenas()
         .save_mined_factor(SaveMinedFactorCmd {
             arena_id: arena.id,
+            job_id: None,
             factor: CreateFactorCmd {
                 market: MarketDomain::CnA,
                 name: Some("seed_probe"),
@@ -1578,6 +1582,7 @@ fn gp_window_probe_rebinds_stored_equivalent_and_tightens_watermark() {
         .arenas()
         .save_mined_factor(SaveMinedFactorCmd {
             arena_id: arena_late.id,
+            job_id: None,
             factor: CreateFactorCmd {
                 market: MarketDomain::CnA,
                 name: Some("gp_late_equiv"),
@@ -1928,6 +1933,7 @@ fn gp_window_probe_rebind_failed_quality_rejects_and_preserves_watermark() {
         .arenas()
         .save_mined_factor(SaveMinedFactorCmd {
             arena_id: arena_late.id,
+            job_id: None,
             factor: CreateFactorCmd {
                 market: MarketDomain::CnA,
                 name: Some("gp_late_corr_pair"),
@@ -2298,6 +2304,7 @@ fn gp_gate2_intra_batch_dedup_is_order_independent_for_mixed_and_plain_batches()
                 .arenas()
                 .save_mined_factor(SaveMinedFactorCmd {
                     arena_id: arena_late.id,
+                    job_id: None,
                     factor: CreateFactorCmd {
                         market: MarketDomain::CnA,
                         name: Some("gp_late_g2_equiv"),

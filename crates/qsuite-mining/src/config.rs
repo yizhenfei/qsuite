@@ -16,6 +16,8 @@ pub struct MineConfig {
     pub complexity_gate: ComplexityGateConfig,
     #[serde(default)]
     pub quality_gate: QualityGateConfig,
+    #[serde(default, skip_serializing_if = "StyleGateConfig::is_empty")]
+    pub style_gate: StyleGateConfig,
     #[serde(default)]
     pub window_probe: WindowProbeConfig,
     #[serde(default)]
@@ -71,6 +73,36 @@ section! { BudgetConfig, "budget",
     max_total_tokens: Option<u64> = None => |v| v.is_none_or(|n| n > 0),
     #[serde(default, skip_serializing_if = "Option::is_none")]
     max_candidates: Option<usize> = None => |v| v.is_none_or(|n| n > 0),
+}
+
+/// Control-plane post-evaluation style exposure guardrails (never serialized over worker protocol).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct StyleGateConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_corr_vol: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_corr_size: Option<f64>,
+}
+
+impl StyleGateConfig {
+    pub fn is_empty(&self) -> bool {
+        self.min_corr_vol.is_none() && self.min_corr_size.is_none()
+    }
+
+    pub fn validate(&self) -> Result<(), LlmError> {
+        if let Some(v) = self.min_corr_vol
+            && (!v.is_finite() || !(-1.0..=1.0).contains(&v))
+        {
+            return Err(LlmError::Config("style_gate.min_corr_vol".into()));
+        }
+        if let Some(v) = self.min_corr_size
+            && (!v.is_finite() || !(-1.0..=1.0).contains(&v))
+        {
+            return Err(LlmError::Config("style_gate.min_corr_size".into()));
+        }
+        Ok(())
+    }
 }
 
 fn eval_err(err: EvalTypeError) -> LlmError {
@@ -205,6 +237,13 @@ impl MineConfig {
 
     pub fn validate_parameters_for_market(&self, market: MarketDomain) -> Result<(), LlmError> {
         self.llm.validate()?;
+        if !self.llm.exclude_field_groups.is_empty() {
+            crate::normalize_field_groups(
+                "llm.exclude_field_groups",
+                &self.llm.exclude_field_groups,
+            )
+            .map_err(LlmError::Config)?;
+        }
         self.eval.validate_for_market(market)?;
         self.complexity_gate
             .validate()
@@ -212,6 +251,20 @@ impl MineConfig {
         self.quality_gate
             .validate()
             .map_err(|field| LlmError::Config(field.into()))?;
+        self.style_gate.validate()?;
+        if market == MarketDomain::Crypto && !self.style_gate.is_empty() {
+            return Err(LlmError::Config(
+                "style_gate (min_corr_vol/min_corr_size) is not supported for crypto".into(),
+            ));
+        }
+        if market == MarketDomain::CnA
+            && crate::is_etf_universe(&self.eval.universe)
+            && self.style_gate.min_corr_size.is_some()
+        {
+            return Err(LlmError::Config(
+                "style_gate.min_corr_size is not supported for all-etf".into(),
+            ));
+        }
         self.window_probe
             .validate()
             .map_err(|field| LlmError::Config(field.into()))?;

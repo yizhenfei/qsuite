@@ -126,6 +126,7 @@ fn create_arena(store: &FactorService, name: &str, start: &str, end: &str) -> i6
             max_two_sided_turnover: None,
             min_margin_bps: None,
             min_rank_autocorr_1d: None,
+            ..Default::default()
         })
         .unwrap()
         .id
@@ -145,6 +146,7 @@ fn add_mined_factor(
     store
         .save_mined_factor(SaveMinedFactorCmd {
             arena_id,
+            job_id: None,
             factor: CreateFactorCmd {
                 market: MarketDomain::CnA,
                 name: None,

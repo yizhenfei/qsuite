@@ -50,6 +50,10 @@ struct ListFactorsParams {
     market: Option<String>,
     #[serde(alias = "arena")]
     mining_arena_id: Option<i64>,
+    #[serde(alias = "job")]
+    job_id: Option<i64>,
+    #[serde(alias = "proposal")]
+    proposal_id: Option<i64>,
     #[serde(alias = "curation")]
     verdict: Option<String>,
     kind: Option<FactorKind>,
@@ -100,9 +104,16 @@ where
 
 async fn list_factors(
     State(manager): State<JobManager>,
+    Extension(principal): Extension<AuthPrincipal>,
     ApiQuery(params): ApiQuery<ListFactorsParams>,
 ) -> Result<Json<FactorPage>, ApiError> {
     let limit = page_limit(params.limit)?;
+    if params.study_id.is_some() && (params.job_id.is_some() || params.proposal_id.is_some()) {
+        return Err(JobsError::Invalid(
+            "proposal_id and job_id filters cannot be used with study_id".into(),
+        )
+        .into());
+    }
     let mut kinds = Vec::new();
     if let Some(raw) = params.kinds.as_deref() {
         if params.kind.is_some() {
@@ -161,6 +172,9 @@ async fn list_factors(
             .and_then(non_blank)
             .map(str::to_owned),
         arena_id: params.mining_arena_id,
+        job_id: params.job_id,
+        proposal_id: params.proposal_id,
+        lineage_visibility: lineage_visibility(&principal),
         verdict: params
             .verdict
             .as_deref()

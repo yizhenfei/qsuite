@@ -17,6 +17,11 @@ use std::{ops::Range, time::Instant};
 const VERSION: i64 = 3;
 const PER_TASK: usize = 8;
 pub(super) const MAX_EXACT_WAVES: usize = 6;
+pub(super) const MAX_EXECUTION_TIMEOUTS: u32 = 3;
+pub(super) const MAX_TRANSIENT_FAILURES: u32 = 3;
+pub(super) const MAX_DISCONNECT_FAILURES: u32 = 4;
+const RANK_CORR_BASE_DEADLINE_SECS: f64 = 300.0;
+const RANK_CORR_MAX_DEADLINE_SECS: f64 = 1800.0;
 const GLOBAL: usize = 128;
 const TASK_BYTES: usize = 4 * MAX_MESSAGE_BYTES;
 pub(super) const STREAM_BUFFER_WATERMARK: usize = TASK_BYTES / 2;
@@ -131,6 +136,52 @@ const MIN_BACKTEST_EMA_DAYS: u64 = 60;
 const BACKTEST_OUTLIER_FACTOR: f64 = 4.0;
 const COMBINE_FEATURE_PREP_THREADS: usize = 16; // Matches qsuite_combine::MAX_FEATURE_THREADS.
 const MAX_COMBINE_EFT_THREADS_PER_UNIT: usize = 4;
+
+fn count_corr_model_sources(task: &GruEvalTask) -> (usize, bool) {
+    match task {
+        GruEvalTask::CorrMatrix { queries, targets } => {
+            let mut seen = HashSet::new();
+            let mut models = 0usize;
+            for (id, src) in queries.iter().chain(targets.iter()) {
+                if seen.insert(*id)
+                    && matches!(
+                        src,
+                        WireFactorSource::Combine { .. } | WireFactorSource::Gru { .. }
+                    )
+                {
+                    models += 1;
+                }
+            }
+            (models, false)
+        }
+        GruEvalTask::CorrPairSpill { .. } => (0, true),
+        _ => (0, false),
+    }
+}
+
+fn rank_correlation_min_deadline_secs(b: &ComputeBatch, chunk: &Chunk) -> f64 {
+    b.input
+        .with_request(chunk.range.start, |req| {
+            let ComputeRequest::EvalGru(eval) = req else {
+                return RANK_CORR_BASE_DEADLINE_SECS;
+            };
+            let days = b.market.days(eval);
+            let day_scale = (days / 500) as f64;
+            let (model_sources, is_spill) = if let Some(plan) = b.matrices.get(&chunk.range.start) {
+                match plan.projected(req) {
+                    Ok((proj, _)) => count_corr_model_sources(&proj.task),
+                    Err(_) => count_corr_model_sources(&eval.task),
+                }
+            } else {
+                count_corr_model_sources(&eval.task)
+            };
+            let extra =
+                (model_sources as f64) * 120.0 + day_scale * if is_spill { 60.0 } else { 30.0 };
+            (RANK_CORR_BASE_DEADLINE_SECS + extra)
+                .clamp(RANK_CORR_BASE_DEADLINE_SECS, RANK_CORR_MAX_DEADLINE_SECS)
+        })
+        .unwrap_or(RANK_CORR_BASE_DEADLINE_SECS)
+}
 
 fn combine_eft_parallelism(req: &ComputeRequest, threads: usize) -> Option<usize> {
     let (folds, seeds, features, explicit_lgbm_threads, is_linear) = match req {
@@ -361,7 +412,6 @@ pub(super) struct Chunk {
     pub chunk_id: u64,
     pub range: Range<usize>,
     pub estimate: f64,
-    pub failures: u32,
     pub retry_at: Instant,
     pub memory_retry: bool,
     pub min_memory_mb: u64,
@@ -424,7 +474,6 @@ impl Chunk {
         self.min_memory_mb = 0;
         self.min_scratch_bytes = 0;
         self.busy_retries = 0;
-        self.failures = 0;
         self.retry_at = Instant::now();
         self.avoid = None;
         self.memory_retry = false;
@@ -432,6 +481,7 @@ impl Chunk {
 }
 
 pub(super) struct ComputeBatch {
+    pub scan: Option<Arc<observation::Scan>>,
     pub prefetch: bool,
     pub streaming: bool,
     pub backpressure_paused: bool,
@@ -458,8 +508,26 @@ pub(super) struct ComputeBatch {
     pub explicit_demand: Option<ResourceDemand>,
     pub market: correlation::MarketShape,
     pub matrices: HashMap<usize, correlation::Plan>,
+    pub timeout_failures: HashMap<usize, u32>,
+    pub transient_failures: HashMap<usize, u32>,
+    pub disconnect_failures: HashMap<usize, u32>,
 }
 impl ComputeBatch {
+    pub fn record_timeout(&mut self, item_key: usize) -> u32 {
+        let count = self.timeout_failures.entry(item_key).or_insert(0);
+        *count = count.saturating_add(1);
+        *count
+    }
+    pub fn record_transient_failure(&mut self, item_key: usize) -> u32 {
+        let count = self.transient_failures.entry(item_key).or_insert(0);
+        *count = count.saturating_add(1);
+        *count
+    }
+    pub fn record_disconnect_failure(&mut self, item_key: usize) -> u32 {
+        let count = self.disconnect_failures.entry(item_key).or_insert(0);
+        *count = count.saturating_add(1);
+        *count
+    }
     fn spilling(&self, idx: usize) -> bool {
         self.matrices
             .get(&idx)
@@ -468,9 +536,9 @@ impl ComputeBatch {
     pub fn pending(&self) -> bool {
         self.cursor < self.input.ordered_enqueued() || !self.retries.is_empty()
     }
-    fn can_advance_cursor(&self) -> bool {
+    fn can_advance_cursor(&self, enqueued: usize) -> bool {
         let at_head = self.input.is_ordered() && self.cursor == self.delivered;
-        self.cursor < self.input.ordered_enqueued()
+        self.cursor < enqueued
             && (at_head || !self.streaming || self.buffered_result_bytes < STREAM_BUFFER_WATERMARK)
     }
     fn retry(&self, now: Instant) -> Option<usize> {
@@ -518,6 +586,7 @@ impl ComputeBatch {
 }
 #[derive(Clone)]
 pub(super) struct Attempt {
+    pub observed_grant: Option<Instant>,
     pub batch_id: u64,
     pub kind: ComputeKind,
     pub cost_bucket: CostBucket,
@@ -1531,6 +1600,9 @@ impl ComputeScheduler {
         true
     }
     pub fn fits(&self, task: WorkloadId, bytes: usize, new: bool) -> bool {
+        self.rejection(task, bytes, new).is_none()
+    }
+    pub fn rejection(&self, task: WorkloadId, bytes: usize, new: bool) -> Option<&'static str> {
         let mut total = bytes;
         let mut own = bytes;
         let mut count = 0;
@@ -1548,9 +1620,13 @@ impl ComputeScheduler {
                 }
             }
         }
-        total <= GLOBAL_BYTES
-            && own <= TASK_BYTES
-            && (!new || (count < PER_TASK && self.batches.len() < GLOBAL))
+        if total > GLOBAL_BYTES || own > TASK_BYTES {
+            Some("bytes")
+        } else if new && (count >= PER_TASK || self.batches.len() >= GLOBAL) {
+            Some("batches")
+        } else {
+            None
+        }
     }
     pub fn debit_forecast_item(
         &mut self,
@@ -1765,7 +1841,7 @@ impl ComputeScheduler {
         for (_, bid) in starving {
             let b = &self.batches[&bid];
             let retry = b.retry(now);
-            if retry.is_none() && !b.can_advance_cursor() {
+            if retry.is_none() && !b.can_advance_cursor(b.input.ordered_enqueued()) {
                 continue;
             }
             let c = retry.map(|i| &b.retries[i]);
@@ -1828,19 +1904,38 @@ impl ComputeScheduler {
             refs.into_iter().map(|b| b.batch_id).collect()
         };
         let cloud_enabled = self.cloud_enabled;
+        let mut traced_choice = false;
         for bid in batch_ids.drain(..) {
             let b = &self.batches[&bid];
+            if let Some(s) = &b.scan {
+                s.first.get_or_init(Instant::now);
+            }
             if b.backpressure_paused || b.hard_error.is_some() {
                 continue;
             }
             let flow_key = b.task_id.flow_key();
             if choices.contains_key(&flow_key) {
+                if let Some(s) = &b.scan {
+                    s.same.fetch_add(1, Ordering::Relaxed);
+                }
                 continue;
             }
             let retry = b.retry(now);
             let is_ordered = b.input.is_ordered();
-            if retry.is_none() && !b.can_advance_cursor() {
-                continue;
+            if retry.is_none() {
+                let enqueued = b.input.ordered_enqueued();
+                if !b.can_advance_cursor(enqueued) {
+                    // retry(None) already established that no retry is due.
+                    // Reuse the cursor check's queue snapshot under this lock.
+                    if let Some(s) = &b.scan
+                        && b.active.is_empty()
+                        && !b.retries.is_empty()
+                        && b.cursor >= enqueued
+                    {
+                        s.backoff.fetch_add(1, Ordering::Relaxed);
+                    }
+                    continue;
+                }
             }
             let c = retry.map(|i| &b.retries[i]);
             let ordered_spec = is_ordered
@@ -1954,6 +2049,14 @@ impl ComputeScheduler {
                 })
                 .collect();
             if candidates.is_empty() {
+                if let Some(s) = &b.scan {
+                    let counter = if eligible_ids.is_empty() {
+                        &s.empty
+                    } else {
+                        &s.busy
+                    };
+                    counter.fetch_add(1, Ordering::Relaxed);
+                }
                 if !eligible_budgets.is_empty() {
                     let demand = eligible_budgets
                         .iter()
@@ -2308,6 +2411,10 @@ impl ComputeScheduler {
                         continue;
                     }
                 }
+                if let Some(s) = &b.scan {
+                    traced_choice = true;
+                    s.candidate.get_or_init(Instant::now);
+                }
                 choices.insert(flow_key, choice);
             }
         }
@@ -2329,7 +2436,7 @@ impl ComputeScheduler {
         Ok(choices
             .into_iter()
             .min_by(|(a, x), (b, y)| {
-                self.flows[a]
+                let order = self.flows[a]
                     .service
                     .total_cmp(&self.flows[b].service)
                     .then_with(|| {
@@ -2337,7 +2444,12 @@ impl ComputeScheduler {
                             .submitted_at
                             .cmp(&self.batches[&y.batch].submitted_at)
                     })
-                    .then(x.batch.cmp(&y.batch))
+                    .then(x.batch.cmp(&y.batch));
+                let loser = if order.is_gt() { x } else { y };
+                if traced_choice && let Some(s) = &self.batches[&loser.batch].scan {
+                    s.cross.fetch_add(1, Ordering::Relaxed);
+                }
+                order
             })
             .map(|(_, c)| c))
     }
@@ -2363,7 +2475,6 @@ impl ComputeScheduler {
                 chunk_id: start as u64,
                 range: start..choice.end,
                 estimate: choice.estimate,
-                failures: 0,
                 retry_at: now,
                 memory_retry: false,
                 min_memory_mb: 0,
@@ -2506,23 +2617,31 @@ impl ComputeScheduler {
             occupancy,
             report_seq: n.telemetry.report_seq,
         };
-        let min_deadline = match item_kind {
-            ComputeKind::RunGruTrain => 7200.,
+        let (min_deadline, max_deadline) = match item_kind {
+            ComputeKind::RunGruTrain => (7200., 86400.),
             ComputeKind::RunCombine
             | ComputeKind::RunBacktest
             | ComputeKind::ExportFactorScores
-            | ComputeKind::MarketStats => 3600.,
-            _ => 300.,
+            | ComputeKind::MarketStats => (3600., 86400.),
+            ComputeKind::RankCorrelation => (
+                rank_correlation_min_deadline_secs(b, &chunk),
+                RANK_CORR_MAX_DEADLINE_SECS,
+            ),
+            _ => (300., 86400.),
         };
-        let deadline = now
-            + Duration::from_secs_f64(
-                (chunk.estimate * 10. / threads.max(1) as f64).clamp(min_deadline, 86400.),
-            );
+        let raw_deadline_secs = chunk.estimate * 10. / threads.max(1) as f64;
+        let bounded_deadline_secs = if raw_deadline_secs.is_finite() {
+            raw_deadline_secs.clamp(min_deadline, max_deadline)
+        } else {
+            min_deadline
+        };
+        let deadline = now + Duration::from_secs_f64(bounded_deadline_secs);
         let cost_bucket = b
             .input
             .with_request(chunk.range.start, |req| CostBucket::from(req))
             .unwrap_or_else(|| item_kind.into());
         let attempt = Attempt {
+            observed_grant: None,
             batch_id: b.batch_id,
             kind: item_kind,
             cost_bucket,
@@ -2954,12 +3073,19 @@ impl WorkerCluster {
         progress_tx: Option<mpsc::UnboundedSender<KernelProgress>>,
     ) -> Result<Option<(Attempt, oneshot::Receiver<Reply>)>, ProtoError> {
         let sec_hint = self.security_count_hint();
+        let locking = observe::enabled().then(Instant::now);
         let mut scheduler = self.scheduler.lock().unwrap();
         let mut nodes = self.nodes.lock().unwrap();
         let local = self.local_enabled();
         let now = Instant::now();
         scheduler.security_count_hint = sec_hint;
         scheduler.cloud_enabled = self.cloud_enabled.load(Ordering::Acquire);
+        if let Some(s) = scheduler.batches.get(&batch).and_then(|b| b.scan.as_ref()) {
+            if let Some(start) = locking {
+                let _ = s.locking.set(start);
+            }
+            let _ = s.call.set(now);
+        }
         let next = scheduler.next(&mut nodes, local, now)?;
         if let Some(err) = scheduler
             .batches
@@ -2975,12 +3101,18 @@ impl WorkerCluster {
             return Ok(None);
         }
         let n = nodes.get_mut(&c.worker).unwrap();
-        let a = scheduler.charge(c, n, self.next_id(), self.next_id(), now);
+        let mut a = scheduler.charge(c, n, self.next_id(), self.next_id(), now);
         let (reply, rx) = oneshot::channel();
         let workload = scheduler.batches[&batch].task_id;
+        if let Some(s) = &scheduler.batches[&batch].scan {
+            let granted = Instant::now();
+            let _ = s.grant.set(granted);
+            a.observed_grant = Some(granted);
+        }
         n.pending.insert(
             a.req_id,
             Pending {
+                sampled: false,
                 workload,
                 progress_tx,
                 reply,

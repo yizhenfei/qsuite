@@ -238,6 +238,8 @@ impl JobManager {
             let mut miner =
                 MineOrchestrator::new(&store, config, raw, control.stop.clone(), backend)
                     .with_mining_arena_id(job.mining_arena_id)
+                    .with_job_id(job.id)
+                    .with_preserve_legacy_ic_horizon(true)
                     .with_drain_flag(control.drain.clone())
                     .with_reset_parse_errors(control.reset_parse_errors)
                     .with_log(&logger);

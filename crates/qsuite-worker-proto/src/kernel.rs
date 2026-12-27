@@ -4,6 +4,8 @@ mod backtest;
 mod backtest_cache;
 mod combine;
 mod corr_pair;
+#[cfg(test)]
+mod observation_tests;
 pub use corr_pair::{EvalMemoryPlan, corr_pair_scratch_bytes};
 mod crypto;
 mod curation;
@@ -69,6 +71,7 @@ fn meter_external_segment(started: Instant, threads: usize) -> Instant {
 }
 
 struct BrokerState {
+    pressure: Option<bool>,
     effective_threads: usize,
     external_leased: usize,
     // Threads being drained for combine startup are not yet billable leases.
@@ -98,6 +101,7 @@ impl ExecutionBroker {
         let effective_threads = pool.num_threads().max(1);
         Self {
             state: Mutex::new(BrokerState {
+                pressure: None,
                 effective_threads,
                 external_leased: 0,
                 combine_draining: 0,
@@ -108,7 +112,11 @@ impl ExecutionBroker {
     }
 
     pub fn set_effective_threads(&self, threads: usize) {
+        self.set_budget(threads, None)
+    }
+    fn set_budget(&self, threads: usize, pressure: Option<bool>) {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.pressure = pressure;
         s.effective_threads = threads.clamp(1, self.pool.num_threads());
         self.refresh_budget(&s);
     }
@@ -130,6 +138,15 @@ impl ExecutionBroker {
         desired: usize,
         stop: &AtomicBool,
     ) -> Result<ExternalThreadLease, ProtoError> {
+        self.lease_observed(desired, stop, None)
+    }
+    fn lease_observed(
+        self: &Arc<Self>,
+        desired: usize,
+        stop: &AtomicBool,
+        probe: Option<&mut crate::observe::Probe>,
+    ) -> Result<ExternalThreadLease, ProtoError> {
+        let started = probe.as_ref().map(|_| Instant::now());
         let desired = desired.max(1);
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         loop {
@@ -140,11 +157,20 @@ impl ExecutionBroker {
             let granted = self.pool.set_execution_budget(available, desired);
             if granted > 0 {
                 s.external_leased += granted;
-                return Ok(ExternalThreadLease {
+                let lease = ExternalThreadLease {
                     broker: self.clone(),
                     threads: granted,
                     started: Instant::now(),
-                });
+                };
+                if let (Some(probe), Some(start)) = (probe, started) {
+                    let (effective, pressure) = (s.effective_threads, s.pressure);
+                    drop(s);
+                    probe.lease = Some(
+                        serde_json::json!({"desired":desired,"available":available,"effective":effective,
+                        "pressure":pressure,"granted":granted,"wait_us":crate::observe::us(lease.started.saturating_duration_since(start))}),
+                    );
+                }
+                return Ok(lease);
             }
             s = self
                 .wake
@@ -615,7 +641,8 @@ impl ComputeKernel {
         } else {
             self.num_threads()
         };
-        self.broker.set_effective_threads(t.effective_threads);
+        self.broker
+            .set_budget(t.effective_threads, Some(t.memory_pressure));
         let external = self.broker.external_leased();
         t.busy_threads = self
             .pool
@@ -770,6 +797,7 @@ impl ComputeKernel {
             stop,
             on_progress,
             self.engine.new_session().into(),
+            None,
             None,
         )
     }
@@ -945,6 +973,16 @@ impl ComputeKernel {
         on_progress: Option<&mut dyn FnMut(KernelProgress)>,
         stats: &mut ChunkExecStats,
     ) -> Result<ComputeResponse, ProtoError> {
+        self.execute_chunk_observed(request, context, on_progress, stats, None)
+    }
+    pub fn execute_chunk_observed(
+        &self,
+        request: ComputeRequest,
+        context: ChunkContext,
+        on_progress: Option<&mut dyn FnMut(KernelProgress)>,
+        stats: &mut ChunkExecStats,
+        probe: Option<&mut crate::observe::Probe>,
+    ) -> Result<ComputeResponse, ProtoError> {
         let ChunkContext {
             req_id,
             guard,
@@ -984,7 +1022,14 @@ impl ComputeKernel {
         ComputePool::take_batch_meter();
         take_external_meter();
         let input_units = request.estimated_units();
-        let result = self.run_session(request, &stop, on_progress, data, Some(admission.clone()));
+        let result = self.run_session(
+            request,
+            &stop,
+            on_progress,
+            data,
+            Some(admission.clone()),
+            probe,
+        );
         let pool = ComputePool::take_batch_meter();
         let ext = take_external_meter();
         let wait = *admission.wait.lock().unwrap();
@@ -1032,6 +1077,7 @@ impl ComputeKernel {
         on_progress: Option<&mut dyn FnMut(KernelProgress)>,
         mut data: DataEngine,
         admission: Option<Arc<ChunkAdmission>>,
+        probe: Option<&mut crate::observe::Probe>,
     ) -> Result<ComputeResponse, ProtoError> {
         let scratch = admission
             .as_ref()
@@ -1097,7 +1143,7 @@ impl ComputeKernel {
             ComputeRequest::ComputeMarketStats(req) => session.compute_market_stats(*req, stop),
             #[cfg(feature = "backtest")]
             ComputeRequest::RunCryptoBacktest(req) => session.run_crypto_backtest(*req, stop),
-            other => session.execute_with_progress(other, stop, on_progress),
+            other => session.execute_observed(other, stop, on_progress, probe),
         };
         if release || is_curate_inspect {
             self.release_after_session(admission.as_deref(), release, |pressure| {
@@ -1397,18 +1443,33 @@ impl KernelSession<'_> {
         stop: &AtomicBool,
         on_progress: Option<&mut dyn FnMut(KernelProgress)>,
     ) -> Result<ComputeResponse, ProtoError> {
+        self.execute_observed(request, stop, on_progress, None)
+    }
+    fn execute_observed(
+        &mut self,
+        request: ComputeRequest,
+        stop: &AtomicBool,
+        on_progress: Option<&mut dyn FnMut(KernelProgress)>,
+        probe: Option<&mut crate::observe::Probe>,
+    ) -> Result<ComputeResponse, ProtoError> {
         use ComputeResponse::*;
         if !matches!(request, ComputeRequest::FinalizeRound(_)) {
             check_stop(stop)?
         }
         Ok(match request {
             ComputeRequest::PrepareGru(req) => GruPrepared(self.prepare_gru(req, stop)?),
-            ComputeRequest::RunGruTrain(req) => {
-                RunGruTrain(Box::new(self.run_gru_train(req, stop, on_progress)?))
-            }
-            ComputeRequest::RunGruShard(req) => {
-                GruShardCompleted(Box::new(self.run_gru_shard(req, stop, on_progress)?))
-            }
+            ComputeRequest::RunGruTrain(req) => RunGruTrain(Box::new(self.run_gru_train(
+                req,
+                stop,
+                on_progress,
+                probe,
+            )?)),
+            ComputeRequest::RunGruShard(req) => GruShardCompleted(Box::new(self.run_gru_shard(
+                req,
+                stop,
+                on_progress,
+                probe,
+            )?)),
             ComputeRequest::FinalizeGru(req) => {
                 RunGruTrain(Box::new(self.finalize_gru(req, stop)?))
             }
@@ -1474,9 +1535,12 @@ impl KernelSession<'_> {
             ComputeRequest::EvalSeeds(req) => {
                 SeedsEvaluated(self.eval_seeds(req, stop, on_progress)?)
             }
-            ComputeRequest::ScreenTop5(req) => {
-                Top5Screened(self.screen_top5(req, stop, on_progress)?)
-            }
+            ComputeRequest::ScreenTop5(req) => Top5Screened(self.screen_top5(
+                req,
+                stop,
+                on_progress,
+                probe.and_then(|p| p.rank.clone()),
+            )?),
             ComputeRequest::ComputeFingerprints(req) => {
                 FingerprintsComputed(self.fingerprints(req, false, stop, on_progress)?)
             }
@@ -2627,6 +2691,11 @@ fn estimate_eval_gp_batch_private_bytes(
         .saturating_add(cse_bytes)
 }
 
+/// Cap concurrent per-source factor projections inside a single `CorrMatrix`
+/// request so wide worker pools do not multiply transient expression/model
+/// workspaces across every core while pairwise correlation still uses all cores.
+pub const MAX_CORR_PROJECTION_CONCURRENCY: usize = 8;
+
 pub fn estimate_eval_gru_private_bytes(
     req: &EvalGruRequest,
     days: u64,
@@ -2726,8 +2795,9 @@ impl EvalMemoryPlan {
                     }
                 }
                 source_peaks.sort_unstable_by(|a, b| b.cmp(a));
+                let proj_par = par.min(MAX_CORR_PROJECTION_CONCURRENCY as u64);
                 let mut concurrent = 0u64;
-                for p in source_peaks.into_iter().take(par as usize) {
+                for p in source_peaks.into_iter().take(proj_par as usize) {
                     concurrent = checked_add(concurrent, p, "corr_matrix_concurrent")?;
                 }
                 let all_panels = checked_mul(unique_count, rank_panel, "corr_matrix_panels")?;
@@ -2737,7 +2807,14 @@ impl EvalMemoryPlan {
                 } else {
                     n.saturating_mul(targets.len() as u64)
                 };
-                let corr_ws = checked_mul(par.min(pairs), rank_panel, "corr_matrix_ws")?;
+                // Pairwise rank correlation scans one cross-section day at a time
+                // (DenseRanks / Raw per-day vectors are O(securities), not O(days * securities)).
+                let pair_ws = checked_add(
+                    64 * 1024,
+                    checked_mul(securities, 128, "corr_pair_ws_sec")?,
+                    "corr_pair_ws",
+                )?;
+                let corr_ws = checked_mul(par.min(pairs), pair_ws, "corr_matrix_ws")?;
                 let evaluation = checked_add(
                     concurrent,
                     self.base_bytes(obs, securities)?,

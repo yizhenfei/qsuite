@@ -135,7 +135,9 @@ $$\text{gp.fitness.min\_rank\_autocorr}' = \max(\text{gp.fitness.min\_rank\_auto
 - `qsuite mining-arena create --name <NAME> --universe <U> --benchmark <B> --start-date <YYYY-MM-DD> --end-date <YYYY-MM-DD> [--market cn_a|crypto] [--neutralize <MODE>] [--exec-price open|vwap] [--bar-interval <IV>] [--min-list-days <N>] [--fee-bps <F>] [--description <D>] [--max-turnover <F>] [--min-margin-bps <F>] [--min-rank-autocorr <F>]`
 - `qsuite mining-arena update <TARGET> [--name ...] [--description ...] [--universe ...] [--benchmark ...] [--neutralize ...] [--exec-price ...] [--bar-interval ...] [--min-list-days ...] [--fee-bps ...] [--start-date ...] [--end-date ...] [--status active|archived] [--max-turnover <F> | --clear-max-turnover] [--min-margin-bps <F> | --clear-min-margin-bps] [--min-rank-autocorr <F> | --clear-min-rank-autocorr]`
 - `qsuite mining-arena archive <TARGET>`（发送 `PUT /api/mining-arenas/{target}` `{"status":"archived"}`）
-- `qsuite mining-arena factors <TARGET> [--kind expr|lgbm|linear|gru] [--status accepted|rejected] [--origin llm|gp|gru] [--q <TEXT>] [--sort <SORT>] [--order asc|desc] [--limit <1..=200>] [--offset <N>]`
+- `qsuite mining-arena factors <TARGET> [--kind expr|lgbm|linear|gru] [--status accepted|rejected] [--origin llm|gp|gru] [--proposal <ID>] [--job <ID>] [--q <TEXT>] [--sort <SORT>] [--order asc|desc] [--limit <1..=200>] [--offset <N>]`
+- `qsuite mining-arena rejections <TARGET> [--origin llm|gp] [--reason <REASON>] [--proposal <ID>] [--job <ID>] [--limit <1..=200>] [--offset <N>]`
+- 血缘归因（factor v38 / jobs v26）：`mining_arena_factors` 与 `mining_arena_rejections` 持久化可空 `job_id`（LLM / GP / GRU 全引擎写入透传，冲突更新均使用 `COALESCE(<tbl>.job_id, excluded.job_id)` 实现空值安全补填与原始血缘保留；v38 历史回填严格按真实接纳/拒收 `outcome` 匹配且排除 `hash_dup`，多任务歧义或证据不足时一律保持 `NULL`）；`GET /api/factors`（含全局无筛选与 `--arena`/`--proposal`/`--job` 筛选）、`GET /api/mining-arenas/{target}/factors` 与 `GET /api/mining-arenas/{target}/rejections` 同构返回只读 `job_id` / `proposal_id`（经 `LEFT JOIN llm_mining_proposals` 派生）并支持 `proposal_id`（alias `proposal`）与 `job_id`（alias `job`）过滤；`Research` 角色权限不盲信 `origin`/`source`，而是直接核验目标 `job_id` 在 `jobs` / `llm_mining_proposals` / `tasks` 中的真实任务类型与提交归属（凡真实归属他人 LLM 提案或管理员直提 LLM 任务者一律双 ID 脱敏为 `null`），且展示脱敏谓词与筛选谓词 100% 同源，彻底消除存在性 Oracle。
 
 ### 5.3 Web 控制台同步
 
@@ -143,3 +145,56 @@ $$\text{gp.fitness.min\_rank\_autocorr}' = \max(\text{gp.fitness.min\_rank\_auto
 - `web/src/components/MiningArenaModal.tsx`：`cn_a` 靶场创建/编辑弹窗提供 3 项可选入池门槛输入（锁定后仅只读展示）；
 - `web/src/components/MiningArenaDetailView.tsx`：概览页仅在靶场配置了任意门槛时展示对应约束卡片，未配置时保持界面极简；
 - `web/src/components/ConsoleUI.tsx`：补充共享 `qualityFailureLabels: Record<QualityFailure, string>`（含 `low_rank_autocorr: '1 日秩自相关过低'`）并入全局词典。
+
+---
+
+## 6. v38 演进：中低频靶场 5d 主准入门槛（0 `PROTOCOL_VERSION` 变更）
+
+### 6.1 背景与设计取舍
+
+面向中低频策略（如 5d 调仓、低换手高持仓周期）的挖掘靶场中，优质中低频因子的 1d RankIC 往往较弱（如 `0.008–0.010`），但在 5d 持有期具有显著且稳定的 RankIC 与年化 RankIC IR。若保持靶场以 `ic_horizon = 1` 与默认 `min_rank_ic_mean = 0.015` 门控，会在 probe 快筛、自动翻号、GP 演化适应度与最终准入环节提前误杀中低频有效因子。
+
+本演进通过**下沉驱动既有 `EvalConfig.ic_horizon`（`1 | 5`）**完成全链路闭环：
+
+1. **零 `PROTOCOL_VERSION` 变更（维持 `50`）**：`EvalConfig.ic_horizon`、`QualityGateConfig.{min_rank_ic_mean, min_rank_ic_ann_ir, min_ic_periods}` 与 `EvalGpBatchRequest.eval.ic_horizon` 均已是现成线缆字段，`ArenaAdmissionGate` 仅驻留控制面（`qsuited`）不经 Worker RPC 传输，无需升级 `qworker`。
+2. **全管线语义统一**：LLM（`submit_mining_job_with_window` / `llm_proposals` / `MineOrchestrator`）、GP（`build_eval_config` / `execute_gp_run`）、GRU（`range_eval_config` / `StartGruRun` / `gru::execute_run`）及单因子靶场评测（`POST /api/mining-arenas/{target}/factor-evals`）统一锁定 `eval.ic_horizon = arena.ic_horizon`，使 probe 快筛、自动翻号、`window_probe`、GP 演化 `train_icir` 与终评准入全部围绕同一主周期运作，同时 `ResearchMetrics` 仍免费完整产出 `1d/5d/10d/20d` 全周期指标。
+3. **5d 非重叠采样周期折算与显式存在性（Presence）语义**：
+   - `sim::prepare_ic` 对 `ic_horizon = 5` 采用 `.step_by(5)` 非重叠步进采样。提交阶段仅对**调用方真正省略（absent）**的 `min_ic_periods` 字段按周期折算默认基线（`200 / 5 = 40`、GP `120 / 5 = 24`）；`ic_horizon == 1` 保持 `200 / 120` 不变。
+   - **严禁以 `value == Default::default()` 判定省略**：所有提交入口（LLM 直接提交 `POST /api/jobs`、LLM 提案、GP `StartGpRun`、GRU `MineInput`）均在反序列化/解析原始输入阶段记录字段存在性标志；调用方显式传入的任何值（即使恰等于系统默认值 `200` / `0.015` / `1.0` / `120`）均按显式值严格参与准入与单调收紧，绝不被靶场更宽松基线覆盖或被 5d 自动折算放宽。
+   - 执行期钩子（`MineOrchestrator`、`gp::execute_gp_run`、`gru::execute_run`）仅执行纯单调底线检查（`enforce_quality_gate_floors` / `enforce_gp_floors`），不再对已落库快照重做默认值替换或周期折算。
+4. **基线替换 + 单调收紧（方案 B）**：当靶场配置 `min_rank_ic`（校验 `(0.0, 1.0]`，覆盖 `0.009` 等低频小值）或 `min_rank_ic_ann_ir`（校验 `> 0.0`，年化口径 `per_period_icir * sqrt(242 / ic_horizon)`，如 5d 单期 `0.22 ≈ 1.531`）时，仅对调用方省略该字段的任务以靶场值作为主准入基线；调用方显式传入时只许收紧（`max(caller, arena)`）、严禁放宽突破靶场基线；存量 `NULL` 靶场 100% 沿用默认 `0.015 / 1.00`。
+5. **契约锁定、统一 `400 / 409` 接口口径、旧任务恢复与跨周期隔离**：
+   - `ic_horizon` / `min_rank_ic` / `min_rank_ic_ann_ir` 纳入靶场锁定集合（锁定后 `PUT` 返回 `409 Conflict`）与 `check_mining_arena_contract` 校验；`crypto` 靶场强制 `ic_horizon = 1` 且显式拒绝 `ic_horizon = 5` / `min_rank_ic` / `min_rank_ic_ann_ir`（`400 InvalidInput`）。
+   - **全站统一 `ic_horizon` 覆写契约**：
+     - `POST /api/jobs`（LLM 直接提交）、`POST /api/mining-arenas/{target}/gru-runs`（GRU `mine`）、`POST /api/mining-arenas/{target}/factor-evals`（单因子靶场评测）：非法 `ic_horizon`（如 `0`、`99`、非 `{1, 5}` 或 `crypto` 传 `ic_horizon`）一律返回 **`400 Bad Request`**；显式传入合法但与目标 `arena.ic_horizon` 冲突的值（如 5d 靶场传 `1` 或 1d 靶场传 `5`）一律返回 **`409 Conflict`**；省略时自动继承 `arena.ic_horizon`。
+     - `POST /api/mining-arenas/{target}/llm-proposals` 与 `POST /api/mining-arenas/{target}/gp-runs`：`#[serde(deny_unknown_fields)]` 不接受独立 `ic_horizon` 参数（始终继承 `arena.ic_horizon`，误传未知字段返回 `422`）。
+   - **真实 `v37 → v38 → v39` 在途 5d 任务恢复与跨周期判重隔离**：升级前已在途的 5d 单因子评测（`factor_eval_tasks`）与 5d LLM 运行/任务（`mining_runs` / `jobs`）在恢复执行与归档时保留其原始 `ic_horizon`（不触发 `resume config hash mismatch` 或契约冲突）；同时 `check_candidates_for_horizon`、`list_arena_factor_hashes`、`list_accepted_expr_fp_meta_in_arena`、`list_accepted_expr_seeds_in_arena` 与 `accepted_factor_ids_in_arena` 均按 `(arena_id, factor_evals.ic_horizon)` 对齐，确保默认 1d 靶场绝不将历史遗留 5d 评测误判为同周期命中。
+   - PR #256 仅 `Accepted` 收紧全局 `discovery_end_date` 水印隔离与全部成本/换手/自相关硬护栏完整保留。
+
+### 6.2 Schema 演进（`factor` `v39`）
+
+- 迁移文件：`crates/qsuite-factor-service/src/schema_v39.sql`（`CURRENT_DB_VERSION = 39`，顺延于 PR #275 `factor` `v38` 血缘归因迁移之后）：
+
+```sql
+-- Migration v39: mining_arena_ic_horizon_and_rank_ic_gates
+ALTER TABLE mining_arenas ADD COLUMN ic_horizon INTEGER NOT NULL DEFAULT 1 CHECK (ic_horizon IN (1, 5));
+ALTER TABLE mining_arenas ADD COLUMN min_rank_ic REAL;
+ALTER TABLE mining_arenas ADD COLUMN min_rank_ic_ann_ir REAL;
+ALTER TABLE mining_arena_rejections ADD COLUMN ic_horizon INTEGER CHECK (ic_horizon IS NULL OR ic_horizon IN (1, 5));
+```
+
+- **贯穿 `run_ic_horizon` 隔离与恢复**：
+  - `mining_arena_rejections.ic_horizon` 对 v37/v38 历史无周期拒绝保持 `NULL`，新写入记录落库运行周期（`1 | 5`）并与 `v38` `job_id` 血缘列并存；LLM 候选判重、GP 种子/哈希/拒绝预加载、终态写事务 `hash_dup` 复核（`get_factor_in_arena_for_horizon_in` / `is_factor_accepted_in_arena_for_horizon`）与恢复态指纹库加载（`list_accepted_*_fingerprint_meta_page_in_arena_for_horizon`）一律按当前活跃 `run_ic_horizon`（默认回退 `ma.ic_horizon`）隔离，确保历史无周期/旧 5d 拒绝不遮蔽 1d 候选，且旧 5d 恢复任务读取 5d 指纹库而非 1d 指纹库。
+
+### 6.3 HTTP / Capabilities / CLI / Web 增量契约
+
+- `POST /api/mining-arenas` 与 `PUT /api/mining-arenas/{target}`：新增 `ic_horizon`（`1 | 5`，默认 `1`）、`min_rank_ic`、`min_rank_ic_ann_ir`（`PUT` 支持三态 `null` 清空；RBAC 维持 `POST` 为 `research/admin`、`PUT` 为 `admin`-only）。
+- **全站挖掘/评测 `ic_horizon` 统一契约**（`POST /api/jobs`、`POST /api/mining-arenas/{id}/gru-runs`、`POST /api/mining-arenas/{id}/factor-evals`）：
+  - 非法值（含 `0`、`99`、负数、字符串、小数、或 `crypto` 靶场显式传入 `ic_horizon`）统一返回 **`400 Bad Request`**；
+  - 合法但与目标靶场 `arena.ic_horizon` 冲突（如 5d 靶场传 `1` 或 1d 靶场传 `5`）统一返回 **`409 Conflict`**；
+  - 省略时自动继承 `arena.ic_horizon`（`crypto` 默认表单必须省略 `eval.ic_horizon`）。
+- `GET /api/capabilities`：新增 `mining_arenas` 块，暴露 `supported_ic_horizons: [1, 5]`、`default_ic_horizon: 1`、`admission_gate_fields` 与 `rank_ic_ir_definition: "annualized (per_period_icir * sqrt(242 / ic_horizon) for cn_a)"`。
+- CLI：
+  - `qsuite mining-arena create` 新增 `--ic-horizon <1d|5d>`（兼容 `1|5`）、`--min-rank-ic <NUM>`、`--min-rank-ic-ann-ir <NUM>`；
+  - `qsuite mining-arena update` 对称新增 `--ic-horizon`、`--min-rank-ic` / `--clear-min-rank-ic`、`--min-rank-ic-ann-ir` / `--clear-min-rank-ic-ann-ir`。
+- Web：`MiningArenaModal`、`miningArenaForm`、`MiningArenaDetailView` 对 `cn_a` 靶场同步提供主准入周期选择与主周期 RankIC / 年化 RankIC IR 门槛输入与只读展示；`NewJobModal` / `JobConfigForm` 跟踪 TOML↔Form 显式字段集合（严禁剥离用户在 TOML 中显式写入的 `200`/`0.015`/`1.0`），并在默认表单提交时省略 `eval.ic_horizon` 以保障 `crypto` 与 `cn_a` 5d/1d 靶场默认提交正确。

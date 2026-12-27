@@ -616,3 +616,22 @@ pub fn reconcile_security_industry(
     qsuite_store::validate_security_industry_against_refs(&rows, securities)?;
     Ok(rows)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::TAXONOMY;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn taxonomy_sectors_match_canonical_sw_l1_codes() {
+        assert_eq!(TAXONOMY.len(), 31);
+        let mut codes = BTreeSet::new();
+        for &(sector, _) in TAXONOMY {
+            let code = qsuite_core::sw_l1_sector_code(sector).unwrap_or_else(|| {
+                panic!("TAXONOMY sector {sector} missing from sw_l1_sector_code")
+            });
+            assert!(codes.insert(code), "duplicate code {code} for {sector}");
+        }
+        assert_eq!(codes.len(), 31);
+    }
+}

@@ -630,6 +630,25 @@ pub struct FactorRecord {
     pub parent_ids: Vec<i64>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum LineageVisibility {
+    /// Admin / ReadOnly / internal callers: full read-only lineage visibility.
+    #[default]
+    All,
+    /// Research principal: GP/GRU job_id visible; LLM job_id & proposal_id visible
+    /// only when linked to a proposal submitted by `principal_id`.
+    Research { principal_id: String },
+}
+
+impl LineageVisibility {
+    pub fn research_principal(&self) -> Option<&str> {
+        match self {
+            Self::All => None,
+            Self::Research { principal_id } => Some(principal_id.as_str()),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ListFactorsQuery {
     pub research: ResearchFilter,
@@ -638,6 +657,9 @@ pub struct ListFactorsQuery {
     pub segment_seq: Option<i32>,
     pub market: Option<String>,
     pub arena_id: Option<i64>,
+    pub job_id: Option<i64>,
+    pub proposal_id: Option<i64>,
+    pub lineage_visibility: LineageVisibility,
     pub verdict: Option<String>,
     pub kind: Option<FactorKind>,
     pub kinds: Vec<FactorKind>,
@@ -662,6 +684,9 @@ impl Default for ListFactorsQuery {
             segment_seq: None,
             market: None,
             arena_id: None,
+            job_id: None,
+            proposal_id: None,
+            lineage_visibility: LineageVisibility::All,
             verdict: None,
             kind: None,
             kinds: Vec::new(),
@@ -703,6 +728,10 @@ pub struct FactorListItem {
     pub market: String,
     #[serde(default)]
     pub arena_ids: Vec<i64>,
+    #[serde(default)]
+    pub job_id: Option<i64>,
+    #[serde(default)]
+    pub proposal_id: Option<i64>,
 }
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FactorStatusCounts {
@@ -2209,6 +2238,7 @@ pub struct CreateGruFactorInput<'a> {
     pub status: FactorStatus,
     pub source: FactorSource,
     pub mining_arena_id: Option<i64>,
+    pub job_id: Option<i64>,
     pub study_id: Option<i64>,
     pub segment_seq: Option<i32>,
     pub model_blob_sha256: &'a str,
@@ -2267,6 +2297,10 @@ controlled_enum!(MiningArenaStatus, "lowercase", Active => "active", Archived =>
 controlled_enum!(MiningArenaFactorStatus, "lowercase", Accepted => "accepted", Rejected => "rejected");
 controlled_enum!(MiningArenaFactorOrigin, "lowercase", Llm => "llm", Gru => "gru", Gp => "gp");
 
+fn default_arena_ic_horizon() -> u32 {
+    1
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct MiningArenaRecord {
     pub id: i64,
@@ -2282,12 +2316,18 @@ pub struct MiningArenaRecord {
     pub exec_price: String,
     pub start_date: String,
     pub end_date: String,
+    #[serde(default = "default_arena_ic_horizon")]
+    pub ic_horizon: u32,
     #[serde(default)]
     pub max_two_sided_turnover: Option<f64>,
     #[serde(default)]
     pub min_margin_bps: Option<f64>,
     #[serde(default)]
     pub min_rank_autocorr_1d: Option<f64>,
+    #[serde(default)]
+    pub min_rank_ic: Option<f64>,
+    #[serde(default)]
+    pub min_rank_ic_ann_ir: Option<f64>,
     pub status: MiningArenaStatus,
     pub created_at: String,
     pub updated_at: String,
@@ -2300,23 +2340,87 @@ impl MiningArenaRecord {
             max_two_sided_turnover: self.max_two_sided_turnover,
             min_margin_bps: self.min_margin_bps,
             min_rank_autocorr_1d: self.min_rank_autocorr_1d,
+            min_rank_ic: self.min_rank_ic,
+            min_rank_ic_ann_ir: self.min_rank_ic_ann_ir,
         };
         (!gate.is_empty()).then_some(gate)
     }
 
-    /// Tightens a cross-sectional quality gate with this arena's optional admission floors/caps.
-    /// Per-job/run settings may tighten further, but can never relax past the arena contract.
-    pub fn tighten_quality_gate(&self, gate: &mut qsuite_factor_types::gate::QualityGateConfig) {
+    /// Pure execution-time monotonic floor/cap enforcement.
+    /// Never scales down `min_ic_periods` and never replaces an already-resolved
+    /// threshold (even if it happens to equal `QualityGateConfig::default()`).
+    pub fn enforce_quality_gate_floors(
+        &self,
+        gate: &mut qsuite_factor_types::gate::QualityGateConfig,
+    ) {
         if let Some(arena_gate) = self.admission_gate() {
-            arena_gate.tighten_quality_gate(gate);
+            arena_gate.enforce_quality_gate_floors(gate);
         }
     }
 
-    /// Tightens a GP run's quality gate and evolution-stage `fitness.min_rank_autocorr`.
-    pub fn tighten_gp_config(&self, cfg: &mut qsuite_factor_types::gp::GpMineConfig) {
-        self.tighten_quality_gate(&mut cfg.quality_gate);
+    /// Execution-time monotonic floor enforcement for GP runs (never down-scales
+    /// explicit `min_ic_periods` or overwrites resolved RankIC thresholds).
+    pub fn enforce_gp_floors(&self, cfg: &mut qsuite_factor_types::gp::GpMineConfig) {
+        self.enforce_quality_gate_floors(&mut cfg.quality_gate);
         if let Some(floor) = self.min_rank_autocorr_1d {
             cfg.fitness.min_rank_autocorr = cfg.fitness.min_rank_autocorr.max(floor);
+        }
+    }
+
+    /// Tightens a cross-sectional quality gate with this arena's primary IC horizon
+    /// period scaling and optional admission floors/caps, assuming all fields were omitted.
+    pub fn tighten_quality_gate(&self, gate: &mut qsuite_factor_types::gate::QualityGateConfig) {
+        self.tighten_quality_gate_with_explicit(
+            gate,
+            qsuite_factor_types::gate::QualityGateExplicit::default(),
+        );
+    }
+
+    /// Submit-time baseline + monotonic tighten driven strictly by caller presence flags:
+    /// - Only absent (`!explicit.*`) fields receive 5d period scaling (`200 / 5 = 40`)
+    ///   or arena baseline replacement (`min_rank_ic`, `min_rank_ic_ann_ir`).
+    /// - Explicitly supplied fields are strictly preserved (and monotonically tightened
+    ///   against arena floors) even when their numeric value equals system defaults.
+    pub fn tighten_quality_gate_with_explicit(
+        &self,
+        gate: &mut qsuite_factor_types::gate::QualityGateConfig,
+        explicit: qsuite_factor_types::gate::QualityGateExplicit,
+    ) {
+        if self.ic_horizon > 1 && !explicit.min_ic_periods {
+            let default_periods =
+                qsuite_factor_types::gate::QualityGateConfig::default().min_ic_periods;
+            gate.min_ic_periods = default_periods / self.ic_horizon as usize;
+        }
+        if let Some(arena_gate) = self.admission_gate() {
+            arena_gate.tighten_quality_gate_with_explicit(gate, explicit);
+        }
+    }
+
+    /// Tightens a GP run's quality gate, evolution-stage `fitness.min_rank_autocorr`,
+    /// and non-overlapping `fitness.min_ic_periods` scaling, assuming all fields were omitted.
+    pub fn tighten_gp_config(&self, cfg: &mut qsuite_factor_types::gp::GpMineConfig) {
+        self.tighten_gp_config_with_explicit(
+            cfg,
+            qsuite_factor_types::gate::QualityGateExplicit::default(),
+            false,
+        );
+    }
+
+    /// Submit-time GP baseline + monotonic tighten driven strictly by caller presence flags.
+    pub fn tighten_gp_config_with_explicit(
+        &self,
+        cfg: &mut qsuite_factor_types::gp::GpMineConfig,
+        explicit_qg: qsuite_factor_types::gate::QualityGateExplicit,
+        explicit_fitness_min_ic_periods: bool,
+    ) {
+        self.tighten_quality_gate_with_explicit(&mut cfg.quality_gate, explicit_qg);
+        if let Some(floor) = self.min_rank_autocorr_1d {
+            cfg.fitness.min_rank_autocorr = cfg.fitness.min_rank_autocorr.max(floor);
+        }
+        if self.ic_horizon > 1 && !explicit_fitness_min_ic_periods {
+            let default_gp_periods =
+                qsuite_factor_types::gp::GpFitnessConfig::default().min_ic_periods;
+            cfg.fitness.min_ic_periods = default_gp_periods / self.ic_horizon as usize;
         }
     }
 }
@@ -2335,9 +2439,12 @@ pub struct CreateMiningArenaInput<'a> {
     pub exec_price: &'a str,
     pub start_date: &'a str,
     pub end_date: &'a str,
+    pub ic_horizon: Option<u32>,
     pub max_two_sided_turnover: Option<f64>,
     pub min_margin_bps: Option<f64>,
     pub min_rank_autocorr_1d: Option<f64>,
+    pub min_rank_ic: Option<f64>,
+    pub min_rank_ic_ann_ir: Option<f64>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -2353,9 +2460,12 @@ pub struct UpdateMiningArenaInput<'a> {
     pub exec_price: Option<&'a str>,
     pub start_date: Option<&'a str>,
     pub end_date: Option<&'a str>,
+    pub ic_horizon: Option<u32>,
     pub max_two_sided_turnover: Option<Option<f64>>,
     pub min_margin_bps: Option<Option<f64>>,
     pub min_rank_autocorr_1d: Option<Option<f64>>,
+    pub min_rank_ic: Option<Option<f64>>,
+    pub min_rank_ic_ann_ir: Option<Option<f64>>,
     pub status: Option<MiningArenaStatus>,
 }
 
@@ -2436,6 +2546,10 @@ pub struct MiningArenaFactorItem {
     pub status: MiningArenaFactorStatus,
     pub status_note: Option<String>,
     pub origin: MiningArenaFactorOrigin,
+    #[serde(default)]
+    pub job_id: Option<i64>,
+    #[serde(default)]
+    pub proposal_id: Option<i64>,
     pub eval: FactorEvalSummary,
     pub added_at: String,
     pub updated_at: String,
@@ -2446,6 +2560,9 @@ pub struct ListMiningArenaFactorsQuery {
     pub kind: Option<FactorKind>,
     pub status: Option<MiningArenaFactorStatus>,
     pub origin: Option<MiningArenaFactorOrigin>,
+    pub job_id: Option<i64>,
+    pub proposal_id: Option<i64>,
+    pub lineage_visibility: LineageVisibility,
     pub query: Option<String>,
     pub sort: FactorSortField,
     pub order: Option<FactorSortOrder>,
@@ -2459,6 +2576,9 @@ impl Default for ListMiningArenaFactorsQuery {
             kind: None,
             status: None,
             origin: None,
+            job_id: None,
+            proposal_id: None,
+            lineage_visibility: LineageVisibility::All,
             query: None,
             sort: FactorSortField::Id,
             order: None,
@@ -2495,6 +2615,7 @@ pub enum EvalReportPayload<'a> {
 
 pub struct SaveMinedFactorCmd<'a> {
     pub arena_id: i64,
+    pub job_id: Option<i64>,
     pub factor: CreateFactorCmd<'a>,
     pub eval: EvalReportPayload<'a>,
     pub fingerprint: Option<&'a crate::PreparedRawFingerprint<'a>>,
@@ -2527,6 +2648,7 @@ impl ArenaRejectionOrigin {
 
 pub struct SaveArenaRejectionCmd<'a> {
     pub arena_id: i64,
+    pub job_id: Option<i64>,
     pub checked: &'a qsuite_factor::CheckedFactor,
     pub origin: ArenaRejectionOrigin,
     pub source_model: Option<&'a str>,
@@ -2551,6 +2673,9 @@ pub enum ArenaCandidateMatch {
 pub struct ArenaRejectionQuery {
     pub origin: Option<ArenaRejectionOrigin>,
     pub reason: Option<ArenaRejectReason>,
+    pub job_id: Option<i64>,
+    pub proposal_id: Option<i64>,
+    pub lineage_visibility: LineageVisibility,
     pub limit: usize,
     pub offset: usize,
 }
@@ -2565,6 +2690,10 @@ pub struct ArenaRejectionItem {
     pub oriented_canonical_hash: String,
     pub origin: ArenaRejectionOrigin,
     pub reason: ArenaRejectReason,
+    #[serde(default)]
+    pub job_id: Option<i64>,
+    #[serde(default)]
+    pub proposal_id: Option<i64>,
     pub source_model: Option<String>,
     pub hypothesis: Option<String>,
     pub promoted_factor_id: Option<i64>,

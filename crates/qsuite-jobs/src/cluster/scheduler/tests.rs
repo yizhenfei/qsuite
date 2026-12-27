@@ -3,7 +3,9 @@ use super::*;
 mod adaptive;
 mod combine_demand;
 mod gru_occupancy;
+mod observation_tests;
 mod prefetch;
+mod timeout_retry;
 
 fn exact_sample(replace: bool) -> ExactDedupBatch {
     ExactDedupBatch {
@@ -478,6 +480,7 @@ fn seeds(len: usize) -> ComputeRequest {
 }
 fn batch(task: i64, id: u64, input: Arc<Input>) -> ComputeBatch {
     ComputeBatch {
+        scan: None,
         prefetch: false,
         streaming: false,
         backpressure_paused: false,
@@ -503,6 +506,9 @@ fn batch(task: i64, id: u64, input: Arc<Input>) -> ComputeBatch {
         explicit_demand: None,
         market: Default::default(),
         matrices: Default::default(),
+        timeout_failures: Default::default(),
+        transient_failures: Default::default(),
+        disconnect_failures: Default::default(),
         input,
     }
 }
@@ -521,7 +527,7 @@ fn cluster() -> (tempfile::TempDir, Arc<WorkerCluster>) {
     cluster.set_retry_backoff_base(Duration::from_millis(100));
     (dir, cluster)
 }
-fn node(id: u64, threads: usize) -> (Node, mpsc::UnboundedReceiver<(u64, WsMessage)>) {
+fn node(id: u64, threads: usize) -> (Node, mpsc::UnboundedReceiver<Outbound>) {
     let (tx, rx) = mpsc::unbounded_channel();
     let hello = WorkerHello {
         worker_id: id.to_string(),
@@ -568,7 +574,7 @@ fn node(id: u64, threads: usize) -> (Node, mpsc::UnboundedReceiver<(u64, WsMessa
         rx,
     )
 }
-fn attach(c: &WorkerCluster, id: u64) -> mpsc::UnboundedReceiver<(u64, WsMessage)> {
+fn attach(c: &WorkerCluster, id: u64) -> mpsc::UnboundedReceiver<Outbound> {
     let (n, rx) = node(id, 2);
     c.nodes.lock().unwrap().insert(id, n);
     rx
@@ -589,6 +595,7 @@ fn resource_update_waits_for_last_batch_and_cannot_be_resumed() {
         .insert(
             10,
             Pending {
+                sampled: false,
                 load: None,
                 progress_tx: None,
                 workload: WorkloadId::SegmentLgbmEval(1, 1, 1),
@@ -763,6 +770,7 @@ async fn logical_screen_stream_avoids_training_worker_and_fails_over_on_drain() 
         n2.pending.insert(
             99,
             Pending {
+                sampled: false,
                 workload: WorkloadId::CombineRun(42),
                 reply,
                 load: None,
@@ -882,6 +890,7 @@ fn screen_worker_rank_prefers_idle_multithread_remote_over_warm_busy_local() {
     local_busy.pending.insert(
         1,
         Pending {
+            sampled: false,
             workload: WorkloadId::BacktestTask(1),
             reply,
             load: None,
@@ -895,6 +904,7 @@ fn screen_worker_rank_prefers_idle_multithread_remote_over_warm_busy_local() {
     remote_headroom_16.pending.insert(
         2,
         Pending {
+            sampled: false,
             workload: WorkloadId::BacktestTask(2),
             reply: reply_r,
             load: Some(Load {
@@ -911,6 +921,7 @@ fn screen_worker_rank_prefers_idle_multithread_remote_over_warm_busy_local() {
     remote_sat_16.pending.insert(
         3,
         Pending {
+            sampled: false,
             workload: WorkloadId::MiningJob(1),
             reply: reply_s,
             load: Some(Load {
@@ -1046,6 +1057,7 @@ async fn logical_screen_spills_from_busy_warm_local_to_idle_remote_and_defers_sa
     local_node.pending.insert(
         99,
         Pending {
+            sampled: false,
             workload: WorkloadId::BacktestTask(787),
             reply,
             load: None,
@@ -1465,7 +1477,7 @@ async fn partial_batch_persists_completed_work_when_a_sibling_fails() {
     );
 }
 
-async fn request(rx: &mut mpsc::UnboundedReceiver<(u64, WsMessage)>) -> (u64, Vec<i64>) {
+async fn request(rx: &mut mpsc::UnboundedReceiver<Outbound>) -> (u64, Vec<i64>) {
     let Some((_, WsMessage::Binary(data))) =
         timeout(Duration::from_secs(2), rx.recv()).await.unwrap()
     else {
@@ -1753,6 +1765,7 @@ fn exact_waves_spread_before_reusing_a_warm_worker_with_overdue_requests() {
         warm.pending.insert(
             i,
             Pending {
+                sampled: false,
                 workload: WorkloadId::FactorSetBuild(9),
                 load: Some(Load {
                     estimate: 2.,
@@ -1783,6 +1796,7 @@ fn exact_work_avoids_training_even_when_the_trainer_has_a_free_slot() {
     nodes.get_mut(&1).unwrap().pending.insert(
         99,
         Pending {
+            sampled: false,
             workload: WorkloadId::CombineRun(2),
             load: Some(Load {
                 estimate: 0.001,
@@ -1932,6 +1946,7 @@ fn reserve_hysteresis_serial_capacity_and_monotonic_demand() {
     n.pending.insert(
         999,
         Pending {
+            sampled: false,
             load: Some(Load {
                 estimate: 100.,
                 threads: 1,
@@ -2164,7 +2179,6 @@ fn stream_watermark_allows_gap_retries() {
         chunk_id: 0,
         range: 0..2,
         estimate: 1.,
-        failures: 1,
         retry_at: now,
         memory_retry: false,
         min_memory_mb: 0,
@@ -2762,6 +2776,7 @@ fn active_task_ids_tracks_all_task_kinds_and_retire_waits_for_inflight() {
     c.nodes.lock().unwrap().get_mut(&2).unwrap().pending.insert(
         77,
         Pending {
+            sampled: false,
             load: Some(Load {
                 estimate: 100.,
                 threads: 1,
@@ -3103,7 +3118,7 @@ async fn ordered_gru_stream_runs_12_concurrent_trials_and_delivers_in_order_with
 
     let (_dir, c) = cluster();
     c.set_local_enabled(false);
-    let mut workers: Vec<(u64, mpsc::UnboundedReceiver<(u64, WsMessage)>)> =
+    let mut workers: Vec<(u64, mpsc::UnboundedReceiver<Outbound>)> =
         (2..=13).map(|id| (id, attach(&c, id))).collect();
     let (task_id, mut backend) = task_backend(&c);
     let run_epoch: i64 = c
@@ -4304,6 +4319,7 @@ fn unresolved_overrun_floor_caps_full_worker_at_two_attempts_and_keeps_serial_op
     n.pending.insert(
         10,
         Pending {
+            sampled: false,
             workload: WorkloadId::SeedRun(1),
             load: Some(mk(160., 16, false)),
             progress_tx: None,
@@ -4321,6 +4337,7 @@ fn unresolved_overrun_floor_caps_full_worker_at_two_attempts_and_keeps_serial_op
     n.pending.insert(
         11,
         Pending {
+            sampled: false,
             workload: WorkloadId::SeedRun(1),
             load: Some(mk(160., 16, false)),
             progress_tx: None,
@@ -4342,6 +4359,7 @@ fn unresolved_overrun_floor_caps_full_worker_at_two_attempts_and_keeps_serial_op
     n.pending.insert(
         12,
         Pending {
+            sampled: false,
             workload: WorkloadId::BacktestTask(1),
             load: Some(mk(100., 1, true)),
             progress_tx: None,
@@ -4582,6 +4600,7 @@ fn ordered_combine_shards_enforce_slot_expose_parallelism_and_use_fold_seed_cost
     }
 
     let b = ComputeBatch {
+        scan: None,
         prefetch: false,
         streaming: true,
         backpressure_paused: false,
@@ -4608,6 +4627,9 @@ fn ordered_combine_shards_enforce_slot_expose_parallelism_and_use_fold_seed_cost
         explicit_demand: None,
         market: Default::default(),
         matrices: Default::default(),
+        timeout_failures: Default::default(),
+        transient_failures: Default::default(),
+        disconnect_failures: Default::default(),
     };
     c.scheduler.lock().unwrap().submit(b, TaskPriority::Normal);
 
@@ -4770,6 +4792,7 @@ fn open_ended_gru_uses_latest_market_date_blocks_gap_and_sets_worker_wait() {
     nodes.get_mut(&1).unwrap().pending.insert(
         10,
         Pending {
+            sampled: false,
             workload: WorkloadId::SegmentLgbmEval(1, 1, 2),
             load: Some(a.load),
             progress_tx: None,
@@ -4807,6 +4830,7 @@ fn open_ended_gru_uses_latest_market_date_blocks_gap_and_sets_worker_wait() {
         n4.pending.insert(
             req_id,
             Pending {
+                sampled: false,
                 workload: WorkloadId::SegmentLgbmEval(1, 1, 2),
                 load: Some(Load {
                     estimate: 10.,
@@ -4828,6 +4852,7 @@ fn open_ended_gru_uses_latest_market_date_blocks_gap_and_sets_worker_wait() {
     n64.pending.insert(
         22,
         Pending {
+            sampled: false,
             workload: WorkloadId::SegmentLgbmEval(1, 1, 2),
             load: Some(Load {
                 estimate: 10.,
@@ -4848,6 +4873,7 @@ fn open_ended_gru_uses_latest_market_date_blocks_gap_and_sets_worker_wait() {
     n_shared.pending.insert(
         30,
         Pending {
+            sampled: false,
             workload: WorkloadId::SeedRun(1),
             load: Some(Load {
                 estimate: 400.,
@@ -4887,6 +4913,7 @@ async fn saturated_worker_projects_worker_wait_and_preserves_backoff_precedence(
     w.pending.insert(
         99,
         Pending {
+            sampled: false,
             workload: WorkloadId::SegmentLgbmEval(99, 1, 2),
             load: Some(Load {
                 estimate: 600.,
@@ -5156,6 +5183,7 @@ fn attach_pending(node: &mut Node, req_id: u64, workload: WorkloadId, load: Load
     node.pending.insert(
         req_id,
         Pending {
+            sampled: false,
             workload,
             load: Some(load),
             progress_tx: None,

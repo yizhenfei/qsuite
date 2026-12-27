@@ -34,6 +34,8 @@ pub struct LlmConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extra_prompt: Option<String>,
     pub exclude_market_specific_fields: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude_field_groups: Vec<String>,
     pub rejected_avoid_limit: usize,
     pub crowded_library_limit: usize,
     pub feedback_window_rounds: usize,
@@ -56,6 +58,7 @@ impl Default for LlmConfig {
             batch_size: 8,
             extra_prompt: None,
             exclude_market_specific_fields: true,
+            exclude_field_groups: Vec::new(),
             rejected_avoid_limit: 36,
             crowded_library_limit: 12,
             feedback_window_rounds: 3,
@@ -86,6 +89,13 @@ impl LlmConfig {
         }
         if self.batch_size == 0 {
             return Err(LlmError::Config("llm.batch_size".into()));
+        }
+        if self
+            .exclude_field_groups
+            .iter()
+            .any(|g| g.trim().is_empty())
+        {
+            return Err(LlmError::Config("llm.exclude_field_groups".into()));
         }
         if !(1..=64).contains(&self.feedback_window_rounds) {
             return Err(LlmError::Config("llm.feedback_window_rounds".into()));

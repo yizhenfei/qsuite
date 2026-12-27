@@ -50,7 +50,14 @@ REPO_ROOT = SCRIPT_DIR.parent.parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from state import KEEP_ROLLED_BACK_DIRS, gc_rolled_back_dirs  # noqa: E402
+from state import (  # noqa: E402
+    KEEP_ROLLED_BACK_DIRS,
+    build_current_release_payload,
+    gc_rolled_back_dirs,
+    update_remote_current_release,
+    utc_now_iso,
+    write_current_release,
+)
 
 DEFAULT_SSH_HOST = "qsuite-prod"
 DEFAULT_COMPOSE_DIR = "/data/qsuite"
@@ -1607,6 +1614,12 @@ def validate_entry_shas(entry, label):
     if not HEX_PREFIX_RE.fullmatch(short) or len(short) > len(tsha) or not tsha.startswith(short):
         return f"{label}: short_sha ({short!r}) is not a strict prefix of target_sha ({tsha!r})"
 
+    raw_action = entry.get("action")
+    if raw_action is not None and (
+        not isinstance(raw_action, str) or raw_action.strip() not in ("deploy", "rollback")
+    ):
+        return f"{label}: unrecognized action ({raw_action!r}); expected 'deploy' or 'rollback'"
+
     raw_bid = entry.get("build_id")
     if not isinstance(raw_bid, str) or not raw_bid.strip():
         return f"{label}: missing or empty build_id"
@@ -1797,23 +1810,47 @@ if not sha_conflict_error and latest_succeeded is not None:
                     )
                     if prev_matches and target_matches:
                         # 1. Check the immediately preceding succeeded entry before C!
+                        #    Same-SHA --force-redeploy creates consecutive target_sha==C, prev_sha==B entries;
+                        #    strictly validate each skipped same-SHA redeploy and verify prev_sha matches B.
                         prev_succeeded_idx = -1
                         for idx_prev in range(latest_succeeded_idx - 1, -1, -1):
-                            if entries[idx_prev].get("result") == "succeeded":
-                                prev_succeeded_idx = idx_prev
+                            if entries[idx_prev].get("result") != "succeeded":
+                                continue
+                            pe_cand = entries[idx_prev]
+                            err_cand = validate_entry_shas(pe_cand, f"prior_baseline[{idx_prev}]")
+                            if err_cand:
+                                sha_conflict_error = err_cand
                                 break
-                        if prev_succeeded_idx >= 0:
-                            pe_imm = entries[prev_succeeded_idx]
-                            err_imm = validate_entry_shas(pe_imm, f"prior_baseline[{prev_succeeded_idx}]")
-                            if err_imm:
-                                sha_conflict_error = err_imm
-                            else:
-                                pt_imm = str(pe_imm.get("target_sha") or "").strip()
-                                if pt_imm != ls_psha:
+                            pt_cand = str(pe_cand.get("target_sha") or "").strip()
+                            if pt_cand == ls_tsha:
+                                cand_action = (
+                                    "deploy"
+                                    if pe_cand.get("action") is None
+                                    else str(pe_cand.get("action")).strip()
+                                )
+                                if cand_action != "deploy":
                                     sha_conflict_error = (
-                                        f"immediately preceding succeeded entry target_sha ({pt_imm}) "
+                                        f"same-SHA entry[{idx_prev}] has non-deploy action ({cand_action!r})"
+                                    )
+                                    break
+                                cand_psha = str(pe_cand.get("prev_sha") or "").strip()
+                                if cand_psha != ls_psha:
+                                    sha_conflict_error = (
+                                        f"same-SHA redeploy entry[{idx_prev}] prev_sha ({cand_psha}) "
                                         f"does not match C prev_sha ({ls_psha})"
                                     )
+                                    break
+                                continue
+                            prev_succeeded_idx = idx_prev
+                            break
+                        if not sha_conflict_error and prev_succeeded_idx >= 0:
+                            pe_imm = entries[prev_succeeded_idx]
+                            pt_imm = str(pe_imm.get("target_sha") or "").strip()
+                            if pt_imm != ls_psha:
+                                sha_conflict_error = (
+                                    f"immediately preceding succeeded entry target_sha ({pt_imm}) "
+                                    f"does not match C prev_sha ({ls_psha})"
+                                )
 
                         # 2. Also scan ALL prior succeeded entries matching ls_psha, prev_prefix,
                         #    or sharing the 12-char prefix ls_psha[:12] to prevent tail collisions!
@@ -1843,18 +1880,31 @@ if not sha_conflict_error and latest_succeeded is not None:
                                 f"ledger prev_sha ({ls_psha}) does not match prior full SHA for {prev_prefix} ({sorted(prior_b_shas)})"
                             )
                         elif not sha_conflict_error:
-                            # Scan ALL contiguous B->C deploy entries since prior_b_idx for contradictions!
-                            group = [
-                                e for e in entries[prior_b_idx + 1 : latest_succeeded_idx + 1]
-                                if str(e.get("action") or "deploy").strip().lower() == "deploy"
-                                and str(e.get("target_sha") or "").strip() == ls_tsha
-                                and str(e.get("prev_sha") or "").strip() == ls_psha
-                            ]
-                            for idx_g, ge in enumerate(group):
-                                err_g = validate_entry_shas(ge, f"bc_group[{idx_g}]")
-                                if err_g:
-                                    sha_conflict_error = err_g
-                                    break
+                            # Scan ALL entries since prior_b_idx: NEVER silently skip succeeded entries with unknown actions!
+                            group = []
+                            for idx_g, ge in enumerate(entries[prior_b_idx + 1 : latest_succeeded_idx + 1]):
+                                is_succ = ge.get("result") == "succeeded"
+                                if is_succ:
+                                    err_g = validate_entry_shas(ge, f"bc_group[{idx_g}]")
+                                    if err_g:
+                                        sha_conflict_error = err_g
+                                        break
+                                g_act = (
+                                    "deploy"
+                                    if ge.get("action") is None
+                                    else (ge["action"].strip().lower() if isinstance(ge.get("action"), str) else "")
+                                )
+                                if (
+                                    g_act == "deploy"
+                                    and str(ge.get("target_sha") or "").strip() == ls_tsha
+                                    and str(ge.get("prev_sha") or "").strip() == ls_psha
+                                ):
+                                    if not is_succ:
+                                        err_g = validate_entry_shas(ge, f"bc_group[{idx_g}]")
+                                        if err_g:
+                                            sha_conflict_error = err_g
+                                            break
+                                    group.append(ge)
                             if not sha_conflict_error:
                                 contra = check_bc_group_contradictions(group)
                                 if contra:
@@ -2376,7 +2426,146 @@ def _halted(
     }
 
 
+def _emit_rollback_progress(
+    *,
+    stage: str,
+    host: str,
+    compose_dir: str,
+    update_remote_progress: bool,
+    progress_file: Path | None,
+    release_id: str | None,
+    target_sha: str | None,
+    target_short: str | None,
+    target_build_id: str | None,
+    from_sha: str | None,
+    from_short: str | None,
+    has_migration: bool,
+    started_at: str,
+    summary: str | None = None,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> None:
+    """Non-fatal best-effort update of ``current_release.json`` on rollback settle."""
+    if not update_remote_progress and progress_file is None:
+        return
+    try:
+        payload = build_current_release_payload(
+            stage=stage,
+            action="rollback",
+            release_id=release_id,
+            target_sha=target_sha,
+            target_short=target_short,
+            target_build_id=target_build_id,
+            from_sha=from_sha,
+            from_short=from_short,
+            has_migration=has_migration,
+            started_at=started_at,
+            summary=summary,
+        )
+    except ValueError:
+        return
+    if progress_file is not None:
+        try:
+            write_current_release(progress_file, payload)
+        except Exception:
+            pass
+    if update_remote_progress:
+        update_remote_current_release(
+            host=host,
+            compose_dir=compose_dir,
+            payload=payload,
+            ssh_runner=runner,
+        )
+
+
 def rollback_release(
+    *,
+    host: str = DEFAULT_SSH_HOST,
+    compose_dir: str = DEFAULT_COMPOSE_DIR,
+    db_path: str | None = None,
+    prev_short: str,
+    target_short: str = "",
+    prev_sha: str | None = None,
+    target_sha: str | None = None,
+    prev_build_id: str | None = None,
+    has_migration: bool = False,
+    release_id: str | None = None,
+    backup_path: str | None = None,
+    health_timeout: int = DEFAULT_HEALTH_TIMEOUT,
+    keep_rolled_back: int = KEEP_ROLLED_BACK_DIRS,
+    update_remote_progress: bool = False,
+    progress_file: Path | None = None,
+    started_at: str | None = None,
+    repo_root: Path = REPO_ROOT,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> dict[str, Any]:
+    """Execute deterministic Path A (no migration) or Path B (7-step migration) rollback.
+
+    Single state-machine invariant: ``service_stopped`` starts ``False`` and becomes
+    ``True`` ONLY once production service stop/cutover actually begins. Any failure
+    while ``service_stopped == False`` ALWAYS returns ``status="halted"``,
+    ``stopped_service=False``.
+    """
+    progress_started = started_at or utc_now_iso()
+    try:
+        result = _rollback_release_core(
+            host=host,
+            compose_dir=compose_dir,
+            db_path=db_path,
+            prev_short=prev_short,
+            target_short=target_short,
+            prev_sha=prev_sha,
+            target_sha=target_sha,
+            prev_build_id=prev_build_id,
+            has_migration=has_migration,
+            release_id=release_id,
+            backup_path=backup_path,
+            health_timeout=health_timeout,
+            keep_rolled_back=keep_rolled_back,
+            repo_root=repo_root,
+            runner=runner,
+        )
+    except Exception as exc:
+        _emit_rollback_progress(
+            stage="halted",
+            host=host,
+            compose_dir=compose_dir,
+            update_remote_progress=update_remote_progress,
+            progress_file=progress_file,
+            release_id=release_id,
+            target_sha=prev_sha,
+            target_short=prev_short or None,
+            target_build_id=prev_build_id,
+            from_sha=target_sha,
+            from_short=target_short or None,
+            has_migration=has_migration,
+            started_at=progress_started,
+            summary=f"rollback failed: {exc}",
+            runner=runner,
+        )
+        raise
+
+    settled_stage = "rolled_back" if result.get("status") == "rolled_back" else "halted"
+    _emit_rollback_progress(
+        stage=settled_stage,
+        host=host,
+        compose_dir=compose_dir,
+        update_remote_progress=update_remote_progress,
+        progress_file=progress_file,
+        release_id=release_id,
+        target_sha=result.get("prev_sha") or prev_sha,
+        target_short=result.get("prev_short") or (prev_short or None),
+        target_build_id=result.get("prev_build_id") or prev_build_id,
+        from_sha=target_sha,
+        from_short=target_short or None,
+        has_migration=has_migration,
+        started_at=progress_started,
+        summary=result.get("reason") if settled_stage == "halted" else None,
+        runner=runner,
+    )
+    return result
+
+
+def _rollback_release_core(
     *,
     host: str = DEFAULT_SSH_HOST,
     compose_dir: str = DEFAULT_COMPOSE_DIR,
@@ -2394,13 +2583,6 @@ def rollback_release(
     repo_root: Path = REPO_ROOT,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
 ) -> dict[str, Any]:
-    """Execute deterministic Path A (no migration) or Path B (7-step migration) rollback.
-
-    Single state-machine invariant: ``service_stopped`` starts ``False`` and becomes
-    ``True`` ONLY once production service stop/cutover actually begins. Any failure
-    while ``service_stopped == False`` ALWAYS returns ``status="halted"``,
-    ``stopped_service=False``.
-    """
     service_stopped = False
     current_step = 0
     path_label = (
@@ -3356,6 +3538,22 @@ def main(argv: list[str] | None = None) -> int:
         default=str(KEEP_ROLLED_BACK_DIRS),
         help="Number of rolled-back-* evidence dirs to retain (default: 2)",
     )
+    parser.add_argument(
+        "--update-remote-progress",
+        action="store_true",
+        help="Atomically update <compose-dir>/current_release.json on rollback completion (non-fatal)",
+    )
+    parser.add_argument(
+        "--progress-file",
+        type=Path,
+        default=None,
+        help="Optional local current_release.json path to update on rollback completion",
+    )
+    parser.add_argument(
+        "--started-at",
+        default=None,
+        help="Optional release start timestamp (UTC RFC3339) preserved in current_release.json",
+    )
     parser.add_argument("--json", action="store_true", help="Emit compact JSON output")
 
     try:
@@ -3387,6 +3585,9 @@ def main(argv: list[str] | None = None) -> int:
             backup_path=args.backup_path,
             health_timeout=health_timeout,
             keep_rolled_back=keep_rolled_back,
+            update_remote_progress=args.update_remote_progress,
+            progress_file=args.progress_file,
+            started_at=args.started_at,
         )
     except Exception as exc:
         err = {

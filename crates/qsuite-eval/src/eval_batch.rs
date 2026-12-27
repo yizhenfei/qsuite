@@ -252,6 +252,15 @@ impl EvalBatch {
         spec: &FactorSpec,
         horizon: usize,
     ) -> Result<HeadMetrics, EvalError> {
+        self.evaluate_top5_observed(spec, horizon, None)
+    }
+
+    pub fn evaluate_top5_observed(
+        &self,
+        spec: &FactorSpec,
+        horizon: usize,
+        probe: Option<&qsuite_factor::RankObservation>,
+    ) -> Result<HeadMetrics, EvalError> {
         if !research::HORIZONS.contains(&horizon) {
             return Err(EvalError::InvalidConfig(format!(
                 "invalid Top 5% horizon {horizon}, expected 1, 5, 10 or 20"
@@ -267,12 +276,13 @@ impl EvalBatch {
             rows[ctx.panel.eval_start_idx + o] = true;
         }
         let values = match &self.expressions {
-            Some(plan) => plan.evaluate_for_rows(&checked, &rows)?,
-            None => qsuite_factor::evaluate_on_panel_for_rows(
+            Some(plan) => plan.evaluate_rows_observed(&checked, &rows, probe)?,
+            None => qsuite_factor::evaluate_rows_observed(
                 &checked,
                 ctx.panel_view(),
                 ctx.mask(),
                 &rows,
+                probe,
             )?,
         };
         let values = ctx.observation_values(&values, checked.warmup_days)?;
@@ -459,6 +469,7 @@ impl EvalBatch {
 
 #[cfg(test)]
 mod tests {
+    mod observation;
     use super::*;
     use qsuite_factor::{ColumnBuffer, UniverseMask, check_factor, evaluate_on_panel};
 

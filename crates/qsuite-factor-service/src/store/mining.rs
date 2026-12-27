@@ -434,19 +434,25 @@ impl FactorService {
                         THEN 1 END) AS dup_count,
                     COALESCE(MAX(CASE WHEN ma.outcome IN ('quality_failed', 'too_correlated')
                                       THEN ma.outcome END), 'rejected') AS reason
-             FROM factors f JOIN mining_arena_factors rf ON rf.factor_id = f.id
+             FROM factors f
+             JOIN mining_arena_factors rf ON rf.factor_id = f.id
+             JOIN mining_arenas ar ON ar.id = rf.arena_id
+             JOIN factor_evals e ON e.id = rf.eval_id
              LEFT JOIN mining_attempts ma ON ma.factor_id = f.id AND ma.run_id IN (SELECT id FROM mining_runs WHERE mining_arena_id = ?1)
              LEFT JOIN duplicates d ON d.hash = f.canonical_hash
-             WHERE rf.arena_id = ?1 AND rf.origin = 'llm' AND rf.status = 'rejected' AND f.kind = 'expr'
+             WHERE rf.arena_id = ?1 AND e.ic_horizon = ar.ic_horizon AND rf.origin = 'llm' AND rf.status = 'rejected' AND f.kind = 'expr'
              GROUP BY f.id
              UNION ALL
              SELECT ec.id, ec.expr_toml, COALESCE(d.n, 0), mar.reason
              FROM mining_arena_rejections mar
+             JOIN mining_arenas ar ON ar.id = mar.arena_id
              JOIN expr_candidates ec ON ec.id = mar.candidate_id
              LEFT JOIN duplicates d ON d.hash = ec.canonical_hash
-             WHERE mar.arena_id = ?1 AND mar.origin = 'llm'
+             WHERE mar.arena_id = ?1 AND mar.ic_horizon = ar.ic_horizon AND mar.origin = 'llm'
                AND NOT EXISTS (
-                   SELECT 1 FROM factors f JOIN mining_arena_factors rf ON rf.factor_id = f.id AND rf.arena_id = ?1
+                   SELECT 1 FROM factors f
+                   JOIN mining_arena_factors rf ON rf.factor_id = f.id AND rf.arena_id = ?1
+                   JOIN factor_evals e ON e.id = rf.eval_id AND e.ic_horizon = ar.ic_horizon
                    WHERE f.oriented_canonical_hash = ec.oriented_canonical_hash
                )
              ORDER BY dup_count DESC, id DESC LIMIT ?2"

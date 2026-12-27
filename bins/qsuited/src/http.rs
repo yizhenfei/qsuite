@@ -9,6 +9,7 @@ mod gru;
 mod llm_proposals;
 mod mining;
 mod mining_arenas;
+mod releases;
 mod research;
 mod settings;
 mod strategies;
@@ -77,6 +78,7 @@ pub fn build_router_with_auth(manager: JobManager, web_dir: PathBuf, auth: AuthS
         .merge(mining::routes())
         .merge(mining_arenas::routes())
         .merge(llm_proposals::routes())
+        .merge(releases::routes())
         .merge(settings::routes())
         .route(
             "/studies/{target}/gru-combines",
@@ -369,6 +371,17 @@ impl IntoResponse for ApiError {
             err["suggestion"] = json!(suggestion);
         }
         (self.status, Json(json!({"error": err}))).into_response()
+    }
+}
+
+fn lineage_visibility(principal: &AuthPrincipal) -> qsuite_factor_service::LineageVisibility {
+    match principal.task_actor() {
+        qsuite_jobs::TaskActor::Research { principal_id } => {
+            qsuite_factor_service::LineageVisibility::Research { principal_id }
+        }
+        qsuite_jobs::TaskActor::Admin | qsuite_jobs::TaskActor::ReadOnly => {
+            qsuite_factor_service::LineageVisibility::All
+        }
     }
 }
 

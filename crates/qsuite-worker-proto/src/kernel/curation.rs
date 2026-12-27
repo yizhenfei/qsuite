@@ -80,7 +80,13 @@ fn anchor_view(
             {
                 return Ok(view);
             }
-            Err(e) if !e.to_string().contains("security_industry") => return Err(e.into()),
+            Err(e)
+                if !e
+                    .to_string()
+                    .contains("security_industry missing from manifest") =>
+            {
+                return Err(e.into());
+            }
             _ => cfg.neutralize = Some(NeutralizeMode::None),
         }
     }
@@ -294,6 +300,7 @@ impl KernelSession<'_> {
         r: ScreenTop5Batch,
         stop: &AtomicBool,
         on_progress: Option<&mut dyn FnMut(KernelProgress)>,
+        probe: Option<Arc<qsuite_factor::RankObservation>>,
     ) -> Result<ScreenTop5Output> {
         r.validate()?;
         let jobs = r
@@ -323,7 +330,7 @@ impl KernelSession<'_> {
             move |(factor_id, checked), stop| -> Result<_> {
                 check_stop(stop)?;
                 let (ann_excess, ir, one_sided_turnover) =
-                    batch.evaluate_top5(&checked.spec, horizon)?;
+                    batch.evaluate_top5_observed(&checked.spec, horizon, probe.as_deref())?;
                 Ok(qsuite_factor_types::eval::Top5Screen {
                     factor_id,
                     expr_hash: checked.expr_hash,

@@ -262,6 +262,8 @@ export interface FactorListItem {
   segment_history?: FactorSegmentEval[];
   factor: FactorRecord;
   eval: FactorEvalSummary | null;
+  job_id?: number | null;
+  proposal_id?: number | null;
 }
 
 export interface FactorPage {
@@ -783,8 +785,71 @@ export interface WorkerClusterSummary {
   eta_secs: number | null;
 }
 
+export type ReleaseStage =
+  | 'preflight'
+  | 'building'
+  | 'backing_up'
+  | 'cutting_over'
+  | 'observing'
+  | 'cli_updating'
+  | 'succeeded'
+  | 'rolled_back'
+  | 'halted';
+
+export type ReleaseAction = 'deploy' | 'rollback';
+export type ReleaseObservationVerdict = 'healthy' | 'needs_review' | 'hard_rollback';
+
+export interface LiveVersionInfo {
+  version: string;
+  build_id: string;
+  short_sha: string;
+  protocol_version: number;
+}
+
+export interface ReleaseObservation {
+  round: number;
+  total_rounds: number;
+  last_verdict: ReleaseObservationVerdict | null;
+}
+
+export interface CurrentReleaseInfo {
+  release_id: string;
+  action: ReleaseAction;
+  stage: ReleaseStage;
+  target_short: string | null;
+  target_build_id: string | null;
+  from_short: string | null;
+  has_migration: boolean;
+  started_at: string;
+  updated_at: string;
+  finished_at: string | null;
+  stale: boolean;
+  observation: ReleaseObservation | null;
+  summary: string | null;
+}
+
+export interface ReleaseHistoryItem {
+  deployed_at: string;
+  action: ReleaseAction;
+  short_sha: string;
+  build_id: string | null;
+  prev_short: string | null;
+  has_migration: boolean;
+  ci_verified: boolean;
+  protocol_version: number | null;
+  result: string;
+}
+
+export interface ReleasesResponse {
+  live: LiveVersionInfo;
+  current_release: CurrentReleaseInfo | null;
+  history: ReleaseHistoryItem[];
+}
+
 export interface ServiceStatus {
   version: string;
+  build_id?: string;
+  protocol_version?: number;
   uptime_secs: number;
   job_counts: Record<JobStatus, number>;
   local_enabled: boolean;
@@ -2373,10 +2438,14 @@ export interface LlmMiningProposalRecord {
   title: string | null;
   topic: string;
   preferred_field_groups: string[];
+  excluded_field_groups: string[];
   guidance_notes: string | null;
   max_two_sided_turnover: number | null;
   max_ast_nodes: number | null;
   max_ast_depth: number | null;
+  auto_flip_sign: boolean | null;
+  min_corr_vol: number | null;
+  min_corr_size: number | null;
   max_candidates: number;
   max_rounds: number | null;
   max_total_cost: string | null;
@@ -2397,6 +2466,9 @@ export interface LlmMiningProposalRecord {
   effective_max_two_sided_turnover: number | null;
   effective_max_ast_nodes: number | null;
   effective_max_ast_depth: number | null;
+  effective_auto_flip_sign: boolean;
+  effective_min_corr_vol: number | null;
+  effective_min_corr_size: number | null;
   model_available: boolean;
   model_unavailable_reason: string | null;
   effective_config_hash: string;
@@ -2434,9 +2506,12 @@ export interface MiningArenaRecord {
   exec_price: string;
   start_date: string;
   end_date: string;
+  ic_horizon?: number;
   max_two_sided_turnover?: number | null;
   min_margin_bps?: number | null;
   min_rank_autocorr_1d?: number | null;
+  min_rank_ic?: number | null;
+  min_rank_ic_ann_ir?: number | null;
   status: MiningArenaStatus;
   created_at: string;
   updated_at: string;
@@ -2455,9 +2530,12 @@ export interface CreateMiningArenaInput {
   exec_price: string;
   start_date: string;
   end_date: string;
+  ic_horizon?: number;
   max_two_sided_turnover?: number | null;
   min_margin_bps?: number | null;
   min_rank_autocorr_1d?: number | null;
+  min_rank_ic?: number | null;
+  min_rank_ic_ann_ir?: number | null;
 }
 
 export interface UpdateMiningArenaInput {
@@ -2472,9 +2550,12 @@ export interface UpdateMiningArenaInput {
   exec_price?: string;
   start_date?: string;
   end_date?: string;
+  ic_horizon?: number;
   max_two_sided_turnover?: number | null;
   min_margin_bps?: number | null;
   min_rank_autocorr_1d?: number | null;
+  min_rank_ic?: number | null;
+  min_rank_ic_ann_ir?: number | null;
   status?: MiningArenaStatus;
 }
 
@@ -2506,6 +2587,8 @@ export interface ArenaRejectionItem {
   oriented_canonical_hash: string;
   origin: ArenaRejectionOrigin;
   reason: ArenaRejectReason;
+  job_id?: number | null;
+  proposal_id?: number | null;
   source_model: string | null;
   hypothesis: string | null;
   promoted_factor_id: number | null;
@@ -2549,6 +2632,8 @@ export interface MiningArenaFactorItem {
   status: MiningArenaFactorStatus;
   status_note: string | null;
   origin: MiningArenaFactorOrigin;
+  job_id?: number | null;
+  proposal_id?: number | null;
   eval: FactorEvalSummary;
   added_at: string;
   updated_at: string;
@@ -2679,7 +2764,7 @@ export interface GpSplitConfig {
 export interface GpFitnessConfig {
   min_coverage_ratio: number;
   max_tie_ratio: number;
-  min_ic_periods: number;
+  min_ic_periods?: number;
   min_rank_autocorr: number;
   turnover_target: number;
   turnover_penalty: number;
@@ -2714,10 +2799,10 @@ export type QualityFailure =
 export interface QualityGateConfig {
   auto_flip_sign: boolean;
   min_coverage_ratio: number;
-  min_ic_periods: number;
+  min_ic_periods?: number;
   max_limit_up_blocked_ratio: number;
-  min_rank_ic_mean: number;
-  min_rank_ic_ann_ir: number;
+  min_rank_ic_mean?: number;
+  min_rank_ic_ann_ir?: number;
   min_rank_ic_t_stat: number;
   min_monotonicity_corr: number;
   min_ir: number;

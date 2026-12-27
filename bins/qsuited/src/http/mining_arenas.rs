@@ -147,11 +147,17 @@ struct CreateRangeBody {
     start_date: String,
     end_date: String,
     #[serde(default)]
+    ic_horizon: Option<u32>,
+    #[serde(default)]
     max_two_sided_turnover: Option<f64>,
     #[serde(default)]
     min_margin_bps: Option<f64>,
     #[serde(default)]
     min_rank_autocorr_1d: Option<f64>,
+    #[serde(default)]
+    min_rank_ic: Option<f64>,
+    #[serde(default)]
+    min_rank_ic_ann_ir: Option<f64>,
 }
 
 async fn create(
@@ -174,9 +180,12 @@ async fn create(
                 exec_price: &body.exec_price,
                 start_date: &body.start_date,
                 end_date: &body.end_date,
+                ic_horizon: body.ic_horizon,
                 max_two_sided_turnover: body.max_two_sided_turnover,
                 min_margin_bps: body.min_margin_bps,
                 min_rank_autocorr_1d: body.min_rank_autocorr_1d,
+                min_rank_ic: body.min_rank_ic,
+                min_rank_ic_ann_ir: body.min_rank_ic_ann_ir,
             })
     })
     .await?;
@@ -206,12 +215,17 @@ struct UpdateRangeBody {
     exec_price: Option<String>,
     start_date: Option<String>,
     end_date: Option<String>,
+    ic_horizon: Option<u32>,
     #[serde(default, deserialize_with = "deserialize_double_option_f64")]
     max_two_sided_turnover: Option<Option<f64>>,
     #[serde(default, deserialize_with = "deserialize_double_option_f64")]
     min_margin_bps: Option<Option<f64>>,
     #[serde(default, deserialize_with = "deserialize_double_option_f64")]
     min_rank_autocorr_1d: Option<Option<f64>>,
+    #[serde(default, deserialize_with = "deserialize_double_option_f64")]
+    min_rank_ic: Option<Option<f64>>,
+    #[serde(default, deserialize_with = "deserialize_double_option_f64")]
+    min_rank_ic_ann_ir: Option<Option<f64>>,
     status: Option<MiningArenaStatus>,
 }
 
@@ -236,9 +250,12 @@ async fn update(
                     exec_price: body.exec_price.as_deref(),
                     start_date: body.start_date.as_deref(),
                     end_date: body.end_date.as_deref(),
+                    ic_horizon: body.ic_horizon,
                     max_two_sided_turnover: body.max_two_sided_turnover,
                     min_margin_bps: body.min_margin_bps,
                     min_rank_autocorr_1d: body.min_rank_autocorr_1d,
+                    min_rank_ic: body.min_rank_ic,
+                    min_rank_ic_ann_ir: body.min_rank_ic_ann_ir,
                     status: body.status,
                 },
             )
@@ -252,6 +269,10 @@ struct ListRangeFactorsParams {
     kind: Option<FactorKind>,
     status: Option<MiningArenaFactorStatus>,
     origin: Option<MiningArenaFactorOrigin>,
+    #[serde(alias = "job")]
+    job_id: Option<i64>,
+    #[serde(alias = "proposal")]
+    proposal_id: Option<i64>,
     q: Option<String>,
     sort: Option<FactorSortField>,
     order: Option<FactorSortOrder>,
@@ -261,6 +282,7 @@ struct ListRangeFactorsParams {
 
 async fn list_factors(
     State(manager): State<JobManager>,
+    Extension(principal): Extension<AuthPrincipal>,
     ApiPath(target): ApiPath<String>,
     ApiQuery(params): ApiQuery<ListRangeFactorsParams>,
 ) -> Result<Json<MiningArenaFactorPage>, ApiError> {
@@ -269,6 +291,9 @@ async fn list_factors(
         kind: params.kind,
         status: params.status,
         origin: params.origin,
+        job_id: params.job_id,
+        proposal_id: params.proposal_id,
+        lineage_visibility: lineage_visibility(&principal),
         query: params.q.as_deref().and_then(non_blank).map(str::to_owned),
         sort: params.sort.unwrap_or(FactorSortField::UpdatedAt),
         order: params.order,
@@ -313,12 +338,17 @@ async fn update_factor_status(
 struct ListRejectionsParams {
     origin: Option<qsuite_factor_service::ArenaRejectionOrigin>,
     reason: Option<qsuite_factor_service::ArenaRejectReason>,
+    #[serde(alias = "job")]
+    job_id: Option<i64>,
+    #[serde(alias = "proposal")]
+    proposal_id: Option<i64>,
     limit: Option<usize>,
     offset: Option<usize>,
 }
 
 async fn list_rejections(
     State(manager): State<JobManager>,
+    Extension(principal): Extension<AuthPrincipal>,
     ApiPath(target): ApiPath<String>,
     ApiQuery(params): ApiQuery<ListRejectionsParams>,
 ) -> Result<Json<qsuite_factor_service::ArenaRejectionPage>, ApiError> {
@@ -326,6 +356,9 @@ async fn list_rejections(
     let query = qsuite_factor_service::ArenaRejectionQuery {
         origin: params.origin,
         reason: params.reason,
+        job_id: params.job_id,
+        proposal_id: params.proposal_id,
+        lineage_visibility: lineage_visibility(&principal),
         limit,
         offset: params.offset.unwrap_or_default(),
     };

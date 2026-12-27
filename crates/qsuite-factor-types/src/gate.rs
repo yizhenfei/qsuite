@@ -88,6 +88,13 @@ fn nonnegative(value: f64) -> bool {
     value.is_finite() && value >= 0.0
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct QualityGateExplicit {
+    pub min_rank_ic_mean: bool,
+    pub min_rank_ic_ann_ir: bool,
+    pub min_ic_periods: bool,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ArenaAdmissionGate {
@@ -97,6 +104,10 @@ pub struct ArenaAdmissionGate {
     pub min_margin_bps: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_rank_autocorr_1d: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_rank_ic: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_rank_ic_ann_ir: Option<f64>,
 }
 
 impl ArenaAdmissionGate {
@@ -104,6 +115,8 @@ impl ArenaAdmissionGate {
         self.max_two_sided_turnover.is_none()
             && self.min_margin_bps.is_none()
             && self.min_rank_autocorr_1d.is_none()
+            && self.min_rank_ic.is_none()
+            && self.min_rank_ic_ann_ir.is_none()
     }
 
     pub fn validate(&self) -> Result<(), &'static str> {
@@ -121,6 +134,16 @@ impl ArenaAdmissionGate {
             && (!v.is_finite() || !(-1.0..=1.0).contains(&v))
         {
             return Err("arena_admission_gate.min_rank_autocorr_1d");
+        }
+        if let Some(v) = self.min_rank_ic
+            && (!v.is_finite() || v <= 0.0 || v > 1.0)
+        {
+            return Err("arena_admission_gate.min_rank_ic");
+        }
+        if let Some(v) = self.min_rank_ic_ann_ir
+            && (!v.is_finite() || v <= 0.0)
+        {
+            return Err("arena_admission_gate.min_rank_ic_ann_ir");
         }
         Ok(())
     }
@@ -144,9 +167,23 @@ impl ArenaAdmissionGate {
                 None => floor,
             });
         }
+        if let Some(floor) = other.min_rank_ic {
+            self.min_rank_ic = Some(match self.min_rank_ic {
+                Some(cur) => cur.max(floor),
+                None => floor,
+            });
+        }
+        if let Some(floor) = other.min_rank_ic_ann_ir {
+            self.min_rank_ic_ann_ir = Some(match self.min_rank_ic_ann_ir {
+                Some(cur) => cur.max(floor),
+                None => floor,
+            });
+        }
     }
 
-    pub fn tighten_quality_gate(&self, gate: &mut QualityGateConfig) {
+    /// Pure monotonic floor/cap enforcement for execution-time safety.
+    /// Never relaxes an already-resolved threshold and never compares against `Default`.
+    pub fn enforce_quality_gate_floors(&self, gate: &mut QualityGateConfig) {
         if let Some(cap) = self.max_two_sided_turnover {
             gate.max_two_sided_turnover = Some(match gate.max_two_sided_turnover {
                 Some(cur) => cur.min(cap),
@@ -161,6 +198,56 @@ impl ArenaAdmissionGate {
                 Some(cur) => cur.max(floor),
                 None => floor,
             });
+        }
+        if let Some(floor) = self.min_rank_ic {
+            gate.min_rank_ic_mean = gate.min_rank_ic_mean.max(floor);
+        }
+        if let Some(floor) = self.min_rank_ic_ann_ir {
+            gate.min_rank_ic_ann_ir = gate.min_rank_ic_ann_ir.max(floor);
+        }
+    }
+
+    pub fn tighten_quality_gate(&self, gate: &mut QualityGateConfig) {
+        self.tighten_quality_gate_with_explicit(gate, QualityGateExplicit::default());
+    }
+
+    /// Submit-time baseline + monotonic tighten driven strictly by caller presence flags.
+    /// Absent fields inherit the arena baseline (even when lower than system default);
+    /// explicitly supplied fields are monotonically tightened against the arena floor
+    /// and never overwritten by a looser arena baseline.
+    pub fn tighten_quality_gate_with_explicit(
+        &self,
+        gate: &mut QualityGateConfig,
+        explicit: QualityGateExplicit,
+    ) {
+        if let Some(cap) = self.max_two_sided_turnover {
+            gate.max_two_sided_turnover = Some(match gate.max_two_sided_turnover {
+                Some(cur) => cur.min(cap),
+                None => cap,
+            });
+        }
+        if let Some(floor) = self.min_margin_bps {
+            gate.min_margin_bps = gate.min_margin_bps.max(floor);
+        }
+        if let Some(floor) = self.min_rank_autocorr_1d {
+            gate.min_rank_autocorr_1d = Some(match gate.min_rank_autocorr_1d {
+                Some(cur) => cur.max(floor),
+                None => floor,
+            });
+        }
+        if let Some(floor) = self.min_rank_ic {
+            if !explicit.min_rank_ic_mean {
+                gate.min_rank_ic_mean = floor;
+            } else {
+                gate.min_rank_ic_mean = gate.min_rank_ic_mean.max(floor);
+            }
+        }
+        if let Some(floor) = self.min_rank_ic_ann_ir {
+            if !explicit.min_rank_ic_ann_ir {
+                gate.min_rank_ic_ann_ir = floor;
+            } else {
+                gate.min_rank_ic_ann_ir = gate.min_rank_ic_ann_ir.max(floor);
+            }
         }
     }
 }

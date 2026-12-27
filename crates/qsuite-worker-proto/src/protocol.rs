@@ -613,7 +613,13 @@ impl ComputeRequest {
                         let n = queries.len();
                         (n.saturating_mul(n.saturating_add(1)) / 2).max(1)
                     } else {
-                        queries.len().saturating_mul(targets.len()).max(1)
+                        queries
+                            .iter()
+                            .flat_map(|(q_id, _)| {
+                                targets.iter().filter(move |(t_id, _)| q_id != t_id)
+                            })
+                            .count()
+                            .max(1)
                     }
                 }
             },

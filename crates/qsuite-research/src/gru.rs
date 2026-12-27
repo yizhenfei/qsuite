@@ -5,6 +5,7 @@ use qsuite_factor_types::gru::{
     DevicePreference, GruMineCandidate, GruMineConfig, GruSearchStrategy, GruTrainConfig,
     GruTypeError, inspect_gru_models_header,
 };
+use qsuite_worker_proto::observe;
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 
@@ -263,6 +264,7 @@ struct Run<'a> {
     store: &'a FactorService,
     run_id: i64,
     scope: GruScope,
+    enforce_arena_ic_horizon: bool,
     blobs_dir: &'a Path,
     stop: &'a AtomicBool,
     cfg: RunConfig,
@@ -426,6 +428,11 @@ struct GruTrialSource<'a> {
 }
 
 impl OrderedRequestSource for GruTrialSource<'_> {
+    fn model_index(&self, index: usize) -> Option<usize> {
+        self.trials
+            .get(*self.non_dup_indices.get(index)?)
+            .map(|t| t.candidate.trial_index)
+    }
     fn len(&self) -> usize {
         self.non_dup_indices.len()
     }
@@ -467,7 +474,7 @@ fn run_trials(
     stop: &AtomicBool,
     on_progress: Option<&mut dyn FnMut(GruProgressEvent)>,
 ) -> Result<Status> {
-    let scope = match (run.mining_arena_id, run.study_id) {
+    let (scope, enforce_arena_ic_horizon) = match (run.mining_arena_id, run.study_id) {
         (Some(arena_id), None) => {
             let range = store.get_mining_arena(&arena_id.to_string())?.arena;
             if range.status != MiningArenaStatus::Active {
@@ -479,9 +486,17 @@ fn run_trials(
             if cfg.factor_set_id.is_some() {
                 return Err(invalid("global range GRU run cannot specify factor_set_id"));
             }
+            if !(1..=60).contains(&cfg.eval.ic_horizon) {
+                return Err(invalid(format!(
+                    "invalid eval.ic_horizon {}",
+                    cfg.eval.ic_horizon
+                )));
+            }
+            let enforce_arena_ic_horizon = cfg.eval.ic_horizon == range.ic_horizon as usize;
             if let Some(mine) = &mut cfg.mine {
+                mine.eval.ic_horizon = cfg.eval.ic_horizon;
                 mine.quality_gate.validate().map_err(invalid)?;
-                range.tighten_quality_gate(&mut mine.quality_gate);
+                range.enforce_quality_gate_floors(&mut mine.quality_gate);
             } else {
                 if let Some(existing) = &cfg.arena_admission_gate {
                     existing.validate().map_err(invalid)?;
@@ -493,7 +508,7 @@ fn run_trials(
                     }
                 }
             }
-            GruScope::Arena(range.id)
+            (GruScope::Arena(range.id), enforce_arena_ic_horizon)
         }
         (None, Some(study_id)) => {
             let study = store.resolve_study(Some(&study_id.to_string()))?;
@@ -509,10 +524,13 @@ fn run_trials(
             if cfg.factor_set_id.is_none() {
                 return Err(invalid("study GRU combine requires factor_set_id"));
             }
-            GruScope::Study {
-                study_id: study.id,
-                segment_seq: study.current_segment_seq,
-            }
+            (
+                GruScope::Study {
+                    study_id: study.id,
+                    segment_seq: study.current_segment_seq,
+                },
+                true,
+            )
         }
         _ => {
             return Err(invalid(
@@ -607,7 +625,11 @@ fn run_trials(
     }
     let hashes = trials.iter().map(|t| t.hash.as_str()).collect::<Vec<_>>();
     let existing = match scope {
-        GruScope::Arena(arena_id) => store.lookup_factor_hashes_in_arena(arena_id, &hashes)?,
+        GruScope::Arena(arena_id) => store.lookup_factor_hashes_in_arena_for_horizon(
+            arena_id,
+            &hashes,
+            Some(cfg.eval.ic_horizon as u32),
+        )?,
         GruScope::Study { study_id, .. } => {
             store.lookup_factor_hashes_in_study(study_id, &hashes)?
         }
@@ -619,6 +641,7 @@ fn run_trials(
         store,
         run_id: run.id,
         scope,
+        enforce_arena_ic_horizon,
         blobs_dir,
         stop,
         cfg,
@@ -693,7 +716,14 @@ fn run_trials(
         let estimated_folds = gru_training_units(&eval, &trial.candidate.train_config) / seeds;
         if estimated_folds >= MIN_GRU_SHARD_FOLDS {
             let prep_req = ComputeRequest::PrepareGru(ctx.request(trial));
+            let previous_scope = backend.observation();
+            let model_scope = observe::Scope {
+                model: Some(trial.candidate.trial_index),
+                ..previous_scope
+            };
+            backend.set_observation(model_scope);
             let prep_res = backend.execute_request(prep_req, stop);
+            backend.set_observation(previous_scope);
             let prep_opt = match prep_res {
                 Ok(ComputeResponse::GruPrepared(prep)) => Some(prep),
                 Ok(_) => {
@@ -765,6 +795,12 @@ fn run_trials(
                         .filter(|idx| !shard_ckpt.completed.contains_key(idx))
                         .collect();
                     let restored_shards = shard_ckpt.completed.len();
+                    observe::event("gru_plan", || {
+                        json!({
+                            "scope":model_scope,"total_folds":prep.total_folds,"seeds":seeds,
+                            "shards":shard_count,"restored":restored_shards,"pending":pending_indices.len()
+                        })
+                    });
                     let mut per_shard_done = vec![0usize; shard_count];
                     for &idx in shard_ckpt.completed.keys() {
                         per_shard_done[idx] = shard_ranges[idx].len().saturating_mul(seeds);
@@ -802,6 +838,7 @@ fn run_trials(
                     }
                     let mut shard_err: Option<ProtoError> = None;
                     if !pending_indices.is_empty() {
+                        backend.set_observation(model_scope);
                         let mut source = GruShardSource {
                             eval: eval.clone(),
                             gru_config: trial.candidate.train_config.clone(),
@@ -878,6 +915,7 @@ fn run_trials(
                                         Some(ProtoError::Invalid("GRU shard range mismatch"));
                                     return Ok(StreamDecision::Stop);
                                 }
+                                let mut save = model_scope.span("gru_shard_save");
                                 let model_bytes = out.model_blob.bytes(&out.blobs)?;
                                 let signal_bytes = out.signal_blob.bytes(&out.blobs)?;
                                 if model_bytes.len().saturating_add(signal_bytes.len())
@@ -923,9 +961,15 @@ fn run_trials(
                                         }
                                     }
                                 }
+                                save.status = if run_epoch.is_some() {
+                                    "committed"
+                                } else {
+                                    "blobs_only"
+                                };
                                 Ok(StreamDecision::Continue)
                             },
                         );
+                        backend.set_observation(previous_scope);
                         if let Err(err) = stream_res {
                             if matches!(err, ProtoError::Cancelled) {
                                 return Err(proto_error(err));
@@ -949,6 +993,7 @@ fn run_trials(
                                 fraction: Some(1.0),
                             });
                         }
+                        let mut pack = model_scope.span("gru_pack");
                         let mut ordered_shards = Vec::with_capacity(shard_count);
                         for idx in 0..shard_count {
                             let s = shard_ckpt
@@ -999,7 +1044,12 @@ fn run_trials(
                                 fold_index_offset: 0,
                                 blobs: finalize_blobs,
                             });
-                        backend.execute_request(fin_req, stop).map_err(|err| {
+                        pack.status = "ready";
+                        drop(pack);
+                        backend.set_observation(model_scope);
+                        let result = backend.execute_request(fin_req, stop);
+                        backend.set_observation(previous_scope);
+                        result.map_err(|err| {
                             if is_transient_proto_error(&err)
                                 || matches!(err, ProtoError::Cancelled)
                             {
@@ -1230,6 +1280,10 @@ impl Run<'_> {
         started: Instant,
         output: RunGruTrainResponse,
     ) -> Result<bool> {
+        let model_scope = observe::Scope {
+            model: Some(trial.candidate.trial_index),
+            ..backend.observation()
+        };
         let report = &output.report;
         let c = &report.config;
         let eval = &self.cfg.eval;
@@ -1246,6 +1300,10 @@ impl Run<'_> {
             || c.min_list_days != eval.min_list_days
             || c.neutralize != eval.validate_mode().map_err(invalid)?
             || c.exec_price != eval.exec_price
+            || !c.fee_bps.is_finite()
+            || c.fee_bps < 0.0
+            || !eval.fee_bps.is_finite()
+            || eval.fee_bps < 0.0
             || normalize_fee_bps(c.fee_bps).to_bits() != normalize_fee_bps(eval.fee_bps).to_bits()
             || c.decay != eval.decay
             || c.ic_horizon != eval.ic_horizon
@@ -1302,6 +1360,7 @@ impl Run<'_> {
                 }
             }
             self.running()?;
+            let mut save = model_scope.span("gru_save");
             put_blob(self.blobs_dir, bytes)?;
             let prepared_fp_sha = self.store.prepare_verified_zlib_blob(
                 &fingerprint.blob_bytes,
@@ -1311,7 +1370,12 @@ impl Run<'_> {
                 if self.cfg.mine.is_some() {
                     let unchanged = match self.scope {
                         GruScope::Arena(rid) => {
-                            FactorService::accepted_factor_ids_match_in_arena(tx, rid, &history)?
+                            FactorService::accepted_factor_ids_match_in_arena_for_horizon(
+                                tx,
+                                rid,
+                                &history,
+                                Some(self.cfg.eval.ic_horizon as u32),
+                            )?
                         }
                         GruScope::Study { study_id, .. } => {
                             FactorService::accepted_factor_ids_match_in(tx, study_id, &history)?
@@ -1342,7 +1406,9 @@ impl Run<'_> {
                             self.cfg.factor_set_id,
                         ),
                     };
-                let (factor, _) = FactorService::create_gru_factor_with_prepared_fp_in(
+                let candidate_json = serde_json::to_string(&trial.candidate)?;
+                let diagnostic_json = diagnostic.to_string();
+                FactorService::persist_accepted_gru_mining_trial_in(
                     tx,
                     CreateGruFactorInput {
                         name: generated.as_deref().or(self.cfg.name.as_deref()),
@@ -1354,6 +1420,7 @@ impl Run<'_> {
                         },
                         source,
                         mining_arena_id,
+                        job_id: mining_arena_id.map(|_| self.run_id),
                         study_id,
                         segment_seq,
                         model_blob_sha256: &sha,
@@ -1365,22 +1432,16 @@ impl Run<'_> {
                         report,
                         fingerprint: None,
                     },
-                    None,
-                )?;
-                FactorService::write_compressed_fingerprints_in(
-                    tx,
-                    &[(factor.id, &fingerprint, &prepared_fp_sha)],
-                )?;
-                FactorService::record_gru_mining_attempt_in(
-                    tx,
+                    self.enforce_arena_ic_horizon,
+                    Some((&fingerprint, &prepared_fp_sha)),
                     CreateGruMiningAttemptInput {
                         run_id: self.run_id,
                         trial_index: trial.candidate.trial_index,
-                        factor_id: Some(factor.id),
+                        factor_id: None,
                         spec_hash: &trial.hash,
-                        candidate_json: &serde_json::to_string(&trial.candidate)?,
+                        candidate_json: &candidate_json,
                         outcome: Outcome::Accepted,
-                        diagnostic_json: &diagnostic.to_string(),
+                        diagnostic_json: &diagnostic_json,
                         elapsed_ms: started.elapsed().as_millis() as u64,
                     },
                 )?;
@@ -1399,6 +1460,13 @@ impl Run<'_> {
                 )?;
                 Ok(Some(()))
             });
+            save.status = match &result {
+                Ok(None) => "retry",
+                Ok(Some(())) => "committed",
+                Err(FactorServiceError::DuplicateExprHash { .. }) => "duplicate",
+                Err(_) => "failed",
+            };
+            drop(save);
             match result {
                 Ok(None) => continue,
                 Ok(Some(())) => return Ok(true),
@@ -1418,7 +1486,10 @@ impl Run<'_> {
 
     fn accepted_ids(&self) -> Result<Vec<i64>> {
         match self.scope {
-            GruScope::Arena(rid) => self.store.accepted_factor_ids_in_arena(rid),
+            GruScope::Arena(rid) => self.store.accepted_factor_ids_in_arena_for_horizon(
+                rid,
+                Some(self.cfg.eval.ic_horizon as u32),
+            ),
             GruScope::Study { study_id, .. } => self.store.accepted_factor_ids_in_study(study_id),
         }
     }
@@ -1461,15 +1532,16 @@ impl Run<'_> {
         let mut after_id = i64::MIN;
         loop {
             let page = match self.scope {
-                GruScope::Arena(arena_id) => {
-                    self.store.list_accepted_fingerprint_meta_page_in_arena(
+                GruScope::Arena(arena_id) => self
+                    .store
+                    .list_accepted_fingerprint_meta_page_in_arena_for_horizon(
                         arena_id,
                         fp.fp_config_hash.as_str(),
                         self.meta.expected_dims,
                         after_id,
                         256,
-                    )?
-                }
+                        Some(self.cfg.eval.ic_horizon as u32),
+                    )?,
                 GruScope::Study { study_id, .. } => {
                     self.store.list_accepted_fingerprint_meta_page(
                         study_id,
@@ -1970,6 +2042,8 @@ fn validate_models(trial: &Trial, out: &RunGruTrainResponse, bytes: &[u8]) -> Re
     Ok(())
 }
 
+#[cfg(test)]
+mod observation_tests;
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -51,12 +51,16 @@ async fn status(State(manager): State<JobManager>) -> Result<impl IntoResponse, 
     struct StatusResponse {
         #[serde(flatten)]
         service: ServiceStatus,
+        build_id: &'static str,
+        protocol_version: u32,
         storage: Value,
     }
     Ok(Json(
         blocking(move || -> qsuite_jobs::Result<_> {
             Ok(StatusResponse {
                 service: manager.status()?,
+                build_id: qsuite_worker_proto::QSUITE_BUILD_ID,
+                protocol_version: qsuite_worker_proto::PROTOCOL_VERSION,
                 storage: storage_status(&manager)?,
             })
         })

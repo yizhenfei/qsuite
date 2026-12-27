@@ -3038,6 +3038,7 @@ fn suppressed_history_is_local_even_when_another_range_persisted_the_formula() {
     let cand_id = s
         .save_rejected_candidate(SaveArenaRejectionCmd {
             arena_id: b,
+            job_id: None,
             checked: &checked,
             origin: ArenaRejectionOrigin::Llm,
             source_model: Some("m1"),
@@ -4302,6 +4303,7 @@ fn gru_mining_archives_atomically_in_shared_pool() {
                     status: FactorStatus::Accepted,
                     source: FactorSource::Gru,
                     mining_arena_id: run.mining_arena_id,
+                    job_id: None,
                     study_id: None,
                     segment_seq: None,
                     model_blob_sha256: &sha,
@@ -11425,6 +11427,7 @@ fn save_rejected_candidate_and_check_candidates_decoupled_from_mining_attempts()
     let cid = s
         .save_rejected_candidate(SaveArenaRejectionCmd {
             arena_id: arena.id,
+            job_id: None,
             checked: &c_a,
             origin: ArenaRejectionOrigin::Llm,
             source_model: Some("m1"),
@@ -11437,6 +11440,7 @@ fn save_rejected_candidate_and_check_candidates_decoupled_from_mining_attempts()
     let cid2 = s
         .save_rejected_candidate(SaveArenaRejectionCmd {
             arena_id: arena.id,
+            job_id: None,
             checked: &c_a,
             origin: ArenaRejectionOrigin::Gp,
             source_model: Some("stgp"),
@@ -11490,6 +11494,7 @@ fn save_rejected_candidate_and_check_candidates_decoupled_from_mining_attempts()
                 reason: Some(ArenaRejectReason::QualityFailed),
                 limit: 10,
                 offset: 0,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -11522,6 +11527,7 @@ fn save_mined_factor_atomic_and_rejects_manual_origin() {
     let cid = s
         .save_rejected_candidate(SaveArenaRejectionCmd {
             arena_id: other_arena.id,
+            job_id: None,
             checked: &checked,
             origin: ArenaRejectionOrigin::Llm,
             source_model: Some("m1"),
@@ -11561,6 +11567,7 @@ fn save_mined_factor_atomic_and_rejects_manual_origin() {
     assert!(
         s.save_mined_factor(SaveMinedFactorCmd {
             arena_id: arena.id,
+            job_id: None,
             factor: CreateFactorCmd {
                 market: m,
                 name: None,
@@ -11583,6 +11590,7 @@ fn save_mined_factor_atomic_and_rejects_manual_origin() {
     assert!(
         s.save_mined_factor(SaveMinedFactorCmd {
             arena_id: arena.id,
+            job_id: None,
             factor: CreateFactorCmd {
                 market: m,
                 name: None,
@@ -11609,6 +11617,7 @@ fn save_mined_factor_atomic_and_rejects_manual_origin() {
     let saved = s
         .save_mined_factor(SaveMinedFactorCmd {
             arena_id: arena.id,
+            job_id: None,
             factor: CreateFactorCmd {
                 market: m,
                 name: None,
@@ -11762,6 +11771,7 @@ fn six_facade_handles_cover_all_domain_boundaries() {
     let rej_cid = arenas
         .save_rejected_candidate(SaveArenaRejectionCmd {
             arena_id: arena.id,
+            job_id: None,
             checked: &rej_checked,
             origin: ArenaRejectionOrigin::Llm,
             source_model: Some("m1"),
@@ -11808,6 +11818,7 @@ fn six_facade_handles_cover_all_domain_boundaries() {
     let mined = arenas
         .save_mined_factor(SaveMinedFactorCmd {
             arena_id: arena.id,
+            job_id: None,
             factor: CreateFactorCmd {
                 market,
                 name: None,
@@ -12133,6 +12144,7 @@ fn facade_arenas_and_evals_contract() {
                 tx,
                 SaveMinedFactorCmd {
                     arena_id: arena.id,
+                    job_id: None,
                     factor: CreateFactorCmd {
                         market,
                         name: Some("mined_fac"),
@@ -12158,6 +12170,7 @@ fn facade_arenas_and_evals_contract() {
                 tx,
                 SaveArenaRejectionCmd {
                     arena_id: arena.id,
+                    job_id: None,
                     checked: &rej_checked,
                     origin: ArenaRejectionOrigin::Gp,
                     source_model: None,
@@ -12707,6 +12720,7 @@ fn register_and_arena_validation_error_paths() {
     assert!(matches!(
         svc.save_rejected_candidate(SaveArenaRejectionCmd {
             arena_id: cn_arena.id,
+            job_id: None,
             checked: &checked_crypto,
             origin: ArenaRejectionOrigin::Llm,
             source_model: None,
@@ -12896,6 +12910,7 @@ fn lgbm_runs_gru_and_gp_seed_error_paths() {
     svc.arenas()
         .save_mined_factor(SaveMinedFactorCmd {
             arena_id: arena.id,
+            job_id: None,
             factor: CreateFactorCmd {
                 market,
                 name: None,
@@ -13019,6 +13034,7 @@ fn time_series_arena_eval_and_standalone_gru_paths() {
         .arenas()
         .save_mined_factor(SaveMinedFactorCmd {
             arena_id: crypto_arena.id,
+            job_id: None,
             factor: CreateFactorCmd {
                 market: qsuite_core::MarketDomain::Crypto,
                 name: Some("ts_arena_f"),
@@ -13126,6 +13142,7 @@ fn time_series_arena_eval_and_standalone_gru_paths() {
     let save_cs = |arena_id: i64, ev: &FactorEvalReport| {
         svc.arenas().save_mined_factor(SaveMinedFactorCmd {
             arena_id,
+            job_id: None,
             factor: CreateFactorCmd {
                 market: qsuite_core::MarketDomain::CnA,
                 name: None,
@@ -13488,9 +13505,17 @@ mod top5_screen {
              ALTER TABLE mining_arenas DROP COLUMN max_two_sided_turnover;
              ALTER TABLE mining_arenas DROP COLUMN min_margin_bps;
              ALTER TABLE mining_arenas DROP COLUMN min_rank_autocorr_1d;
+             ALTER TABLE mining_arenas DROP COLUMN ic_horizon;
+             ALTER TABLE mining_arenas DROP COLUMN min_rank_ic;
+             ALTER TABLE mining_arenas DROP COLUMN min_rank_ic_ann_ir;
+             ALTER TABLE mining_arena_rejections DROP COLUMN ic_horizon;
              ALTER TABLE factors DROP COLUMN field_groups_json;
              ALTER TABLE study_factor_sets DROP COLUMN quota_shortfalls_json;
              ALTER TABLE study_factor_set_slices DROP COLUMN quota_shortfalls_json;
+             DROP INDEX IF EXISTS idx_mining_arena_factors_arena_job;
+             DROP INDEX IF EXISTS idx_mining_arena_rejections_arena_job;
+             ALTER TABLE mining_arena_factors DROP COLUMN job_id;
+             ALTER TABLE mining_arena_rejections DROP COLUMN job_id;
              DELETE FROM schema_migrations WHERE namespace='factor' AND version>=32;",
         )
         .unwrap();
@@ -14673,9 +14698,17 @@ fn migration_v35_allows_linear_target_kind_preserving_rows_indexes_and_fks() {
          ALTER TABLE mining_arenas DROP COLUMN max_two_sided_turnover;
          ALTER TABLE mining_arenas DROP COLUMN min_margin_bps;
          ALTER TABLE mining_arenas DROP COLUMN min_rank_autocorr_1d;
+         ALTER TABLE mining_arenas DROP COLUMN ic_horizon;
+         ALTER TABLE mining_arenas DROP COLUMN min_rank_ic;
+         ALTER TABLE mining_arenas DROP COLUMN min_rank_ic_ann_ir;
+         ALTER TABLE mining_arena_rejections DROP COLUMN ic_horizon;
          ALTER TABLE factors DROP COLUMN field_groups_json;
          ALTER TABLE study_factor_sets DROP COLUMN quota_shortfalls_json;
          ALTER TABLE study_factor_set_slices DROP COLUMN quota_shortfalls_json;
+         DROP INDEX IF EXISTS idx_mining_arena_factors_arena_job;
+         DROP INDEX IF EXISTS idx_mining_arena_rejections_arena_job;
+         ALTER TABLE mining_arena_factors DROP COLUMN job_id;
+         ALTER TABLE mining_arena_rejections DROP COLUMN job_id;
          DELETE FROM schema_migrations WHERE namespace='factor' AND version>=35;
          PRAGMA foreign_keys = ON;
          INSERT INTO mining_arenas(id,market,bar_interval,fee_bps,name,description,universe,benchmark,min_list_days,neutralize,exec_price,start_date,end_date,status,created_at,updated_at)
@@ -15632,6 +15665,7 @@ fn v36_mining_arena_admission_gates_validation_locking_and_tightening() {
             max_two_sided_turnover: Some(0.60),
             min_margin_bps: Some(15.0),
             min_rank_autocorr_1d: Some(0.50),
+            ..Default::default()
         })
         .unwrap();
     assert_eq!(arena.neutralize, "sector_size");
@@ -15667,6 +15701,7 @@ fn v36_mining_arena_admission_gates_validation_locking_and_tightening() {
                 max_two_sided_turnover: max_to,
                 min_margin_bps: min_mb,
                 min_rank_autocorr_1d: min_ac,
+                ..Default::default()
             })
             .unwrap_err();
         assert!(matches!(err, FactorServiceError::InvalidInput(_)), "{err}");
@@ -15691,6 +15726,7 @@ fn v36_mining_arena_admission_gates_validation_locking_and_tightening() {
             max_two_sided_turnover: Some(0.8),
             min_margin_bps: Some(5.0),
             min_rank_autocorr_1d: Some(0.3),
+            ..Default::default()
         })
         .unwrap_err();
     assert!(matches!(crypto_err, FactorServiceError::InvalidInput(_)));
@@ -17712,6 +17748,7 @@ fn save_mined_factor_only_tightens_watermark_when_accepted() {
     let f1 = s
         .save_mined_factor(SaveMinedFactorCmd {
             arena_id: arena_late.id,
+            job_id: None,
             factor: CreateFactorCmd {
                 market: m,
                 name: Some("f1_late"),
@@ -17741,6 +17778,7 @@ fn save_mined_factor_only_tightens_watermark_when_accepted() {
     let f1_rej = s
         .save_mined_factor(SaveMinedFactorCmd {
             arena_id: arena_early.id,
+            job_id: None,
             factor: CreateFactorCmd {
                 market: m,
                 name: None,
@@ -17818,6 +17856,7 @@ fn save_mined_factor_only_tightens_watermark_when_accepted() {
     let f1_acc = s
         .save_mined_factor(SaveMinedFactorCmd {
             arena_id: arena_early.id,
+            job_id: None,
             factor: CreateFactorCmd {
                 market: m,
                 name: None,
@@ -17879,6 +17918,7 @@ fn save_mined_factor_only_tightens_watermark_when_accepted() {
         let out = s
             .save_mined_factor(SaveMinedFactorCmd {
                 arena_id: arena_early.id,
+                job_id: None,
                 factor: CreateFactorCmd {
                     market: m,
                     name: None,
@@ -17911,6 +17951,7 @@ fn save_mined_factor_only_tightens_watermark_when_accepted() {
     let f_new = s
         .save_mined_factor(SaveMinedFactorCmd {
             arena_id: arena_early.id,
+            job_id: None,
             factor: CreateFactorCmd {
                 market: m,
                 name: None,
