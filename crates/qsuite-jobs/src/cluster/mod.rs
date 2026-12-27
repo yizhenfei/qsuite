@@ -7,6 +7,7 @@ pub(crate) struct Observations {
 }
 mod batch;
 mod correlation;
+pub(crate) mod market_lock;
 mod observation;
 mod scheduler;
 mod server;

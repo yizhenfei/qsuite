@@ -767,6 +767,7 @@ pub(super) struct ComputeScheduler {
     flows: HashMap<FlowKey, Flow>,
     costs: HashMap<String, ComputeCostStat>,
     forecasts: HashMap<(i64, String, ComputeDemandSpecKey), SupplyForecast>,
+    pub(super) market_waits: HashMap<(i64, i64), usize>,
     stats: SchedulerDemandSnapshot,
     surplus: HashSet<u64>,
     cold_fetch_secs: f64,
@@ -783,6 +784,7 @@ impl Default for ComputeScheduler {
             flows: HashMap::new(),
             costs: HashMap::new(),
             forecasts: HashMap::new(),
+            market_waits: HashMap::new(),
             stats: SchedulerDemandSnapshot::default(),
             surplus: HashSet::new(),
             cold_fetch_secs: 0.0,
@@ -3412,11 +3414,12 @@ impl ComputeScheduler {
                 }
             }
         }
-        for f in self
-            .forecasts
-            .values()
-            .filter(|f| f.expires_at > now && f.units > 0 && f.max_parallelism > 0)
-        {
+        for f in self.forecasts.values().filter(|f| {
+            f.expires_at > now
+                && f.units > 0
+                && f.max_parallelism > 0
+                && !self.market_waits.contains_key(&(f.task_id, f.run_epoch))
+        }) {
             let w = f.units as f64 * self.unit(f.spec.kind);
             s.work.push(DemandSlice {
                 task_id: Some(f.task_id),

@@ -2641,7 +2641,10 @@ impl Store {
             .collect()
     }
 
-    pub(crate) fn cancel_arena_jobs(&self, mining_arena_id: i64) -> Result<Vec<Job>> {
+    pub(crate) fn cancel_arena_jobs(
+        &self,
+        mining_arena_id: i64,
+    ) -> Result<Vec<qsuite_storage::tasks::TaskRecord>> {
         self.pool
             .write_tx(|tx| Self::cancel_arena_jobs_in(tx, mining_arena_id))
     }
@@ -2649,7 +2652,7 @@ impl Store {
     pub(crate) fn cancel_arena_jobs_in(
         tx: &Transaction<'_>,
         mining_arena_id: i64,
-    ) -> Result<Vec<Job>> {
+    ) -> Result<Vec<qsuite_storage::tasks::TaskRecord>> {
         use qsuite_storage::tasks::TaskStore;
         let ids: Vec<i64> = tx
             .prepare(
@@ -2660,12 +2663,18 @@ impl Store {
             .query_map([mining_arena_id], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
         let stamp = now();
-        let mut jobs = Vec::with_capacity(ids.len());
+        let mut tasks = Vec::with_capacity(ids.len());
         for tid in ids {
-            TaskStore::cancel_task_in(tx, tid, None, None, Some("arena_archived"), &stamp)?;
-            jobs.push(find_job(tx, tid)?);
+            let task =
+                TaskStore::cancel_task_in(tx, tid, None, None, Some("arena_archived"), &stamp)?;
+            qsuite_factor_service::FactorService::stop_cancelled_mining_run_in(
+                tx,
+                tid,
+                task.run_epoch,
+            )?;
+            tasks.push(task);
         }
-        Ok(jobs)
+        Ok(tasks)
     }
 
     pub(crate) fn request_retry(&self, id: i64) -> Result<Job> {
@@ -2728,6 +2737,25 @@ impl Store {
             updated.window = window_snapshot(tx, &updated)?;
             fill_gate_totals(tx, &mut updated)?;
             Ok(updated)
+        })
+    }
+
+    /// Register the run and advance any existing checkpoint before the
+    /// executor can emit run_started, request a model reply or be cancelled.
+    pub fn create_mining_run_for_job(
+        &self,
+        task: &qsuite_storage::tasks::TaskRecord,
+        job: &Job,
+        input: qsuite_factor_service::CreateMiningRunInput<'_>,
+    ) -> Result<qsuite_factor_service::MiningRunRecord> {
+        self.pool.write_tx(|tx| {
+            let run = qsuite_factor_service::FactorService::create_mining_run_in_arena_in(
+                tx,
+                job.mining_arena_id,
+                input,
+            )?;
+            Self::set_run_in(tx, task, job, run.id, false)?;
+            Ok(run)
         })
     }
 
@@ -3058,6 +3086,7 @@ impl Store {
             let stamp = now();
             match task.status {
                 TaskStatus::Cancelling => {
+                    qsuite_factor_service::FactorService::stop_cancelled_mining_run_in(tx, id, task.run_epoch)?;
                     TaskStore::transition_task_state_in(
                         tx,
                         id,
@@ -3088,6 +3117,7 @@ impl Store {
                         )?;
                     }
                     if updated.status == TaskStatus::Cancelling {
+                        qsuite_factor_service::FactorService::stop_cancelled_mining_run_in(tx, id, task.run_epoch)?;
                         TaskStore::transition_task_state_in(
                             tx,
                             id,

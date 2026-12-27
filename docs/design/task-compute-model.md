@@ -97,7 +97,7 @@ stateDiagram-v2
 ```
 
 状态与并发不变量：
-1. **原子提交与领取**：业务入口在单次 `write_tx` 内同步创建 `tasks` 与共享同一 `task_id` 主键的业务扩展表记录。`TaskManager` 按 `(priority DESC, enqueued_at ASC, task_id ASC)` 挑选 `Queued` 任务，在单次事务内校验 `active_count < max_active_tasks`，将状态置为 `Running` 并递增 `run_epoch` 与 `state_version`。集群无在线 Worker 时仍允许领取启动。
+1. **原子提交与领取**：业务入口在单次 `write_tx` 内同步创建 `tasks` 与共享同一 `task_id` 主键的业务扩展表记录。`TaskManager` 按 `(priority DESC, enqueued_at ASC, task_id ASC)` 挑选 `Queued` 任务，在单次事务内校验 `active_count < max_active_tasks`，将状态置为 `Running` 并递增 `run_epoch` 与 `state_version`。集群无在线 Worker 时仍允许领取启动。首次行情绑定遇到排他锁时，调度器跳过未绑定的回测与因子评测，保留原队位，详见[快照等待与恢复](market-snapshot-lifecycle.md#首次绑定遇到排他锁)。
 2. **活跃名额核算**：`Running`（含等待 LLM、数据或算力）、`Pausing`、`Cancelling` 占用全局活跃名额；`Queued`、`Paused` 及终态不占名额。运行时调低全局上限不抢占或中断已在途任务。
 3. **暂停、取消与重试语义**：
    - `Pausing` / `Cancelling` 均立即停止提交新 `ComputeBatch` 并撤回未派发部分。`Pausing` 完成当前可安全提交的结果、丢弃可重建未提交计算、写入最新检查点后进入 `Paused`；`Cancelling` 下发取消指令并拒收失效响应。各业务显式声明是否支持暂停/恢复。
@@ -548,7 +548,7 @@ $$M_{\text{proj}} = M_{\text{rss}} + M_{\text{reserved}} + \Delta M_{\text{missi
 ### 6.2 需求计量与工作量归属不变量
 
 四类核心时间指标严格区分：
-- **Task 排队时间**：入队至领取全局名额（反映全局并发上限）；
+- **Task 排队时间**：入队至领取全局名额，含等待前置任务、行情锁和并发名额的时间；
 - **就绪工作等待时间**：满足计算依赖至开始执行（拆分为控制面排队、节点等待、数据准备三段）；
 - **算力缺口持续时间**：首次出现持续缺口至缺口消失（单调时钟，供扩容防抖使用）；
 - **实际计算时间**：工作项开始至完成（用于更新单位核秒与吞吐量）。
