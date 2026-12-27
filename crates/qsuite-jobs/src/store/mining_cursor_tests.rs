@@ -276,3 +276,40 @@ fn run_started_requires_an_unclaimed_fresh_run_in_the_same_arena() {
     assert_eq!(s.get_job(job.id).unwrap().current_run_id, None);
     assert_eq!(f.checkpoint(job.id), None);
 }
+
+#[test]
+fn outer_transaction_can_publish_or_roll_back_the_run_and_cursor_together() {
+    let f = Fixture::new();
+    let (s, task, job) = f.claim();
+    let a = f.new_run();
+    s.set_run(&task, &job, a, false).unwrap();
+    settle(&s, &job, a).unwrap();
+    s.complete_wave(&s.get_job(job.id).unwrap(), None).unwrap();
+    let next = s.get_job(job.id).unwrap();
+    let prior = f.checkpoint(job.id).unwrap();
+    let b = f.new_run();
+    let aborted: Result<()> = f.store.pool().write_tx(|tx| {
+        Store::set_run_in(tx, &task, &next, b, false)?;
+        let pair: (i64, i64) = tx.query_row(
+            "SELECT current_run_id,json_extract(cursor_json,'$.run')
+             FROM jobs JOIN task_checkpoints USING(task_id) WHERE task_id=?",
+            [job.id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!(pair, (b, b));
+        Err(JobsError::Invalid("abort outer write".into()))
+    });
+    assert!(matches!(aborted, Err(JobsError::Invalid(ref msg)) if msg == "abort outer write"));
+    assert_eq!(s.get_job(job.id).unwrap().current_run_id, None);
+    assert_eq!(f.checkpoint(job.id).unwrap(), prior);
+    f.store
+        .pool()
+        .write_tx(|tx| Store::set_run_in(tx, &task, &next, b, false))
+        .unwrap();
+    s.set_run(&task, &next, b, false).unwrap();
+    assert_eq!(s.get_job(job.id).unwrap().current_run_id, Some(b));
+    assert_eq!(
+        f.checkpoint(job.id).unwrap().commit_seq,
+        prior.commit_seq + 1
+    );
+}
