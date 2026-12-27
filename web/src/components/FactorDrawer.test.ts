@@ -44,7 +44,8 @@ test('factor history and lists render stored evaluation reports', async (context
   });
   context.after(() => vite.close());
   const { default: Drawer } = await vite.ssrLoadModule('/src/components/FactorDrawer.tsx');
-  const { default: List } = await vite.ssrLoadModule('/src/components/FactorsView.tsx');
+  const { default: List, SegmentComparisonCells } = await vite.ssrLoadModule('/src/components/FactorsView.tsx');
+  const { default: Arena } = await vite.ssrLoadModule('/src/components/MiningArenaDetailView.tsx');
   const { api } = await vite.ssrLoadModule('/src/api/client.ts');
   const factor = { id: 7, name: 'momentum', kind: 'expr', status: 'evaluated', source: 'manual' };
   api.miningArenas = () => ({ items: [] });
@@ -53,10 +54,13 @@ test('factor history and lists render stored evaluation reports', async (context
     api.factor = () => ({ factor, evals });
     return renderToStaticMarkup(createElement(Drawer, { id: factor.id, initialTab: 'evals' }));
   }
-  function list(evaluation: object, market: string, inStudy: boolean) {
-    api.factors = () => ({ items: [{ factor, eval: evaluation }], total: 1 });
+  function list(evaluation: object, market: string, inStudy: boolean, initialRangeId?: number) {
+    api.factors = (query: { mining_arena_id?: number }) => {
+      assert.equal(query.mining_arena_id, initialRangeId);
+      return { items: [{ factor, eval: evaluation }], total: 1 };
+    };
     const study = inStudy ? { market, id: 1, segments: [{ seq: 1 }], current_segment_seq: 1, phases: [] } : undefined;
-    return rows(renderToStaticMarkup(createElement(List, { market, study })))[1];
+    return rows(renderToStaticMarkup(createElement(List, { market, study, initialRangeId })))[1];
   }
   function crypto(subperiods: object[], net_sharpe?: number | null) {
     return { ...summary, ts_metrics_json: JSON.stringify({ metrics: { ...metrics, net_sharpe }, subperiods, daily_curve: [] }) };
@@ -102,6 +106,47 @@ test('factor history and lists render stored evaluation reports', async (context
     const missing = drawer([{ ...summary, market: 'crypto', ts_metrics_json: null }, { ...crypto([], null), id: 9 }]);
     assert.match(missing, /净夏普 1\.25　回撤.*净夏普 —　回撤/);
     assert.doesNotMatch(missing, /5d IC/);
+  });
+
+  await context.test('comparison matches each segment by sequence and uses its own Sharpe and return', () => {
+    const first = { ...crypto([], null), ir: 4.56, ann_excess_return: 0.02 };
+    const next = { ...crypto([], 0), ir: -7.89, ann_excess_return: -0.03 };
+    function compare(market: string, a: object, b?: object) {
+      const segments = [{ seq: 1 }, { seq: 2 }];
+      const history = [{ segment_seq: 1, eval: a }];
+      if (b) history.unshift({ segment_seq: 2, eval: b });
+      const cells = createElement(SegmentComparisonCells, { market, segments, history });
+      return renderToStaticMarkup(createElement('tr', null, cells));
+    }
+    const html = compare('crypto', first, next);
+    assert.deepEqual(rows(html)[0], ['—', '2.00%', '0.00', '-3.00%']);
+    assert.match(html, /class="numeric mono muted">—<\/td>/);
+    assert.deepEqual(rows(compare('crypto', next, first))[0], ['0.00', '-3.00%', '—', '2.00%']);
+    assert.deepEqual(rows(compare('crypto', first))[0], ['—', '2.00%', '—', '—']);
+    assert.deepEqual(rows(compare('crypto', crypto([]), { ir: -2 }))[0], ['1.25', '—', '-2.00', '—']);
+    assert.deepEqual(rows(compare('cn_a', first, next))[0], ['4.56', '2.00%', '-7.89', '-3.00%']);
+  });
+
+  await context.test('arena, filtered global list and history agree even when the summary IR differs', () => {
+    const data = [
+      { ...crypto([], null), ir: 4.56 }, { ...crypto([], 0), ir: -7.89 },
+      { ...crypto([], -2), ir: 3 }, crypto([]), { ...summary, ts_metrics_json: null, ir: -1 },
+    ];
+    function arena(market: string) {
+      api.miningArena = () => ({ arena: { market, id: 1, status: 'active' } });
+      api.miningArenaFactors = () => ({
+        items: data.map((ev, i) => ({ ...factor, factor_id: i + 1, origin: 'gp', eval: ev })),
+        accepted_count: data.length, rejected_count: 0, total: data.length,
+      });
+      const route = { arenaId: 1, subview: 'factors' };
+      return rows(renderToStaticMarkup(createElement(Arena, { route }))).map((row) => row[5]);
+    }
+    const expected = ['—', '0.00', '-2.00', '1.25', '-1.00'];
+    assert.deepEqual(arena('crypto'), ['扣费净夏普', ...expected]);
+    assert.deepEqual(arena('cn_a'), ['IR', '4.56', '-7.89', '3.00', '1.25', '-1.00']);
+    const history = drawer(data.map((ev, id) => ({ ...ev, id, market: 'crypto' })));
+    assert.deepEqual([...history.matchAll(/净夏普 (\S+)　回撤/g)].map((match) => match[1]), expected);
+    assert.deepEqual(data.map((ev) => list(ev, 'crypto', false, 1)[5]), expected);
   });
 
   await context.test('A-share history retains its horizon, yearly rows and IR columns', () => {

@@ -50,6 +50,10 @@ export function cryptoNetSharpe(metrics: TimeSeriesEvalMetrics | undefined, lega
   return metrics?.net_sharpe === undefined ? legacyIr : metrics.net_sharpe;
 }
 
+export function factorSharpeOrIr(market: MarketDomain, evaluation?: FactorEvalSummary | null) {
+  return market === 'crypto' ? cryptoNetSharpe(parseTsEval(evaluation)?.metrics, evaluation?.ir) : evaluation?.ir;
+}
+
 export function formatUtcMs(ms: number | null | undefined): string {
   if (ms == null) return '—';
   return new Date(ms).toISOString().slice(0, 16).replace('T', ' ') + ' UTC';

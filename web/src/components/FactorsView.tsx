@@ -4,6 +4,7 @@ import { api } from '../api/client';
 import type {
   FactorPage,
   FactorQuery,
+  FactorSegmentEval,
   FactorSort,
   FactorSortOrder,
   FactorStatus,
@@ -24,7 +25,7 @@ import FactorDrawer, {
 import { Dialog, Empty, ErrorText, Pagination, dateLabel, errorMessage, useQuery } from './ui';
 import type { Notify } from './ui';
 import { phaseSeq } from './study';
-import { cryptoNetSharpe, marketLabels, parseTsEval } from './crypto';
+import { cryptoNetSharpe, factorSharpeOrIr, marketLabels, parseTsEval } from './crypto';
 
 const pageSize = 50;
 const statusFilters: (FactorStatus | 'total')[] = ['total', 'accepted', 'evaluated', 'draft', 'rejected'];
@@ -143,6 +144,23 @@ function NewGlobalFactorModal({
       </form>
     </Dialog>
   );
+}
+
+export function SegmentComparisonCells({ market, segments, history }: {
+  market: MarketDomain;
+  segments: StudyRecord['segments'];
+  history?: FactorSegmentEval[];
+}) {
+  return segments.flatMap(({ seq }) => {
+    const result = history?.find((entry) => entry.segment_seq === seq)?.eval;
+    const score = factorSharpeOrIr(market, result);
+    return [
+      <td key={seq + '-ir'} className={'numeric mono ' + irTone(score)}>{metric(score)}</td>,
+      <td key={seq + '-return'} className={'numeric mono ' + returnTone(result?.ann_excess_return)}>
+        {percent(result?.ann_excess_return)}
+      </td>,
+    ];
+  });
 }
 
 export default function FactorsView({
@@ -455,15 +473,9 @@ export default function FactorsView({
                   <>
                     <td><FactorState status={factor.status} /></td>
                     <td className="mono muted nowrap">{factor.discovery_end_date || '免检'}</td>
-                    {compare ? unlocked.flatMap((s) => {
-                      const result = segment_history?.find((entry) => entry.segment_seq === s.seq)?.eval;
-                      return [
-                        <td key={s.seq + '-ir'} className={'numeric mono ' + irTone(result?.ir)}>{metric(result?.ir)}</td>,
-                        <td key={s.seq + '-return'} className={'numeric mono ' + returnTone(result?.ann_excess_return)}>
-                          {percent(result?.ann_excess_return)}
-                        </td>,
-                      ];
-                    }) : isCrypto ? (() => {
+                    {compare ? (
+                      <SegmentComparisonCells market={effectiveMarket} segments={unlocked} history={segment_history} />
+                    ) : isCrypto ? (() => {
                       const ts = parseTsEval(evaluation)?.metrics;
                       const sharpe = cryptoNetSharpe(ts, evaluation?.ir);
                       return <>
