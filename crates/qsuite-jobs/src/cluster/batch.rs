@@ -2,6 +2,8 @@ use super::*;
 use std::ops::Range;
 mod exact;
 use exact::ExactPlan;
+#[cfg(test)]
+mod score_export_units_tests;
 
 #[derive(Default)]
 struct Size(usize);
@@ -233,13 +235,7 @@ impl Input {
                 max_parallelism = b.estimated_parallelism();
                 Vec::new()
             }
-            ExportFactorScores(b) => {
-                work_units = (((b.export_end.as_naive_date() - b.export_start.as_naive_date())
-                    .num_days()
-                    + 1)
-                    * 5
-                    / 7)
-                .max(1) as usize;
+            ExportFactorScores(_) => {
                 max_parallelism = 1;
                 Vec::new()
             }
