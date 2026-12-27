@@ -256,6 +256,9 @@ impl SanitizedOutcome {
                 qsuite_worker_proto::TimeSeriesQualityFailure::ExcessiveDrawdown => {
                     QualityFailure::HighExecutionFriction
                 }
+                qsuite_worker_proto::TimeSeriesQualityFailure::HighTurnover => {
+                    QualityFailure::HighTurnover
+                }
             };
             if !failed_checks.contains(&mapped) {
                 failed_checks.push(mapped);

@@ -75,6 +75,8 @@ section! { TimeSeriesQualityGateConfig, "ts_quality_gate",
     min_active_exposure_ratio: f64 = 0.10 => |v| (0.0..=1.0).contains(v),
     min_valid_coverage_ratio: f64 = 0.25 => |v| (0.0..=1.0).contains(v),
     max_drawdown: Option<f64> = None => |v| v.is_none_or(|d| (0.0..=1.0).contains(&d)),
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_daily_turnover: Option<f64> = None => |v| v.is_none_or(nonnegative),
 }
 
 section! { TimeSeriesDedupGateConfig, "ts_dedup_gate",

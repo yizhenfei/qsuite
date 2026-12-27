@@ -3772,6 +3772,24 @@ async fn qa_abrupt_crash_after_summary_reconciles_tokens_cost_and_max_candidates
             "case={} must not issue any new LLM request after reconciling round 1",
             case.label
         );
+        let run_after = cluster2
+            .manager
+            .factor_service()
+            .get_mining_run(run.id)
+            .unwrap();
+        let expected_run_status = if case.expected_stop == "max_candidates_reached" {
+            MiningRunStatus::Completed
+        } else {
+            MiningRunStatus::Stopped
+        };
+        assert_eq!(
+            run_after.status, expected_run_status,
+            "case={} must finalize mining_runs status instead of leaving it running",
+            case.label
+        );
+        assert_eq!(run_after.total_generated, 8, "case={}", case.label);
+        assert_eq!(run_after.prompt_tokens, 80, "case={}", case.label);
+        assert_eq!(run_after.completion_tokens, 10, "case={}", case.label);
         cluster2.finish().await;
     }
 }

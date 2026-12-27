@@ -4937,6 +4937,10 @@ async fn saturated_worker_projects_worker_wait_and_preserves_backoff_precedence(
             panic!("expected Request");
         };
         let day: qsuite_core::TradeDate = "2025-01-02".parse().unwrap();
+        let req_eval_cfg = qsuite_eval::EvalConfig::new(day);
+        let checked_close =
+            qsuite_factor::compile_expr(qsuite_core::MarketDomain::CnA, "[steps]\noutput='close'")
+                .unwrap();
         let ic = qsuite_eval::IcSummary {
             periods: 1,
             mean: None,
@@ -4948,7 +4952,7 @@ async fn saturated_worker_projects_worker_wait_and_preserves_backoff_precedence(
         };
         let report = qsuite_eval::FactorEvalReport {
             research: None,
-            expr_hash: "0".repeat(64),
+            expr_hash: checked_close.expr_hash,
             eval_config_hash: "0".repeat(64),
             param_overrides_json: "{}".into(),
             config: qsuite_eval::EvalSummaryConfig {
@@ -4957,11 +4961,11 @@ async fn saturated_worker_projects_worker_wait_and_preserves_backoff_precedence(
                 data_latest_date: day,
                 trading_days: 1,
                 warmup_days: 0,
-                universe: "all-stock".into(),
-                benchmark: "000300.SH".into(),
-                min_list_days: 0,
-                neutralize: qsuite_eval::NeutralizeMode::None,
-                exec_price: qsuite_eval::ExecPriceMode::Open,
+                universe: req_eval_cfg.universe.to_string(),
+                benchmark: req_eval_cfg.resolved_benchmark().to_string(),
+                min_list_days: req_eval_cfg.min_list_days,
+                neutralize: qsuite_eval::NeutralizeMode::default_for(&req_eval_cfg.universe),
+                exec_price: req_eval_cfg.exec_price,
                 truncation: 0.08,
                 decay: 0,
                 booksize: 10_000_000.0,

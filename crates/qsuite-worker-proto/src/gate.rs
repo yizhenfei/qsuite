@@ -331,6 +331,7 @@ pub enum TimeSeriesQualityFailure {
     LowNetBpsPerTurnover,
     UnstableSubperiods,
     ExcessiveDrawdown,
+    HighTurnover,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -376,10 +377,149 @@ pub fn evaluate_time_series_quality_gate(
     {
         failures.push(TimeSeriesQualityFailure::ExcessiveDrawdown);
     }
+    if let Some(max_to) = cfg.max_daily_turnover
+        && (!m.daily_turnover.is_finite() || m.daily_turnover > max_to)
+    {
+        failures.push(TimeSeriesQualityFailure::HighTurnover);
+    }
     TimeSeriesQualityVerdict {
         passed: failures.is_empty(),
         failures,
     }
+}
+
+pub fn validate_time_series_eval_contract(
+    instruments: &[String],
+    eval_config: &qsuite_eval::TimeSeriesEvalConfig,
+    report: &qsuite_eval::TimeSeriesEvalReport,
+) -> Result<(), ProtoError> {
+    if report.instruments != instruments {
+        return Err(ProtoError::Invalid(
+            "time-series eval response instruments mismatch",
+        ));
+    }
+    if report.interval != eval_config.interval.as_str() {
+        return Err(ProtoError::Invalid(
+            "time-series eval response interval mismatch",
+        ));
+    }
+    if report.position_mode != eval_config.position_mode {
+        return Err(ProtoError::Invalid(
+            "time-series eval response position_mode mismatch",
+        ));
+    }
+    if !report.fee_bps.is_finite() || report.fee_bps.to_bits() != eval_config.fee_bps.to_bits() {
+        return Err(ProtoError::Invalid(
+            "time-series eval response fee_bps mismatch",
+        ));
+    }
+    if report.start_time_ms > report.end_time_ms
+        || report.start_time_ms < eval_config.start_time_ms
+        || eval_config
+            .end_time_ms
+            .is_some_and(|end| report.end_time_ms > end)
+    {
+        return Err(ProtoError::Invalid(
+            "time-series eval response time window mismatch",
+        ));
+    }
+    Ok(())
+}
+
+pub fn validate_crypto_eval_report(
+    req: &crate::EvalCryptoFactorRequest,
+    report: &qsuite_eval::TimeSeriesEvalReport,
+) -> Result<(), ProtoError> {
+    validate_time_series_eval_contract(&req.instruments, &req.eval_config, report)?;
+    let spec = FactorSpec::parse_toml(&req.spec_toml)
+        .map_err(|_| ProtoError::Invalid("crypto eval request spec_toml invalid"))?;
+    let overrides: Vec<(String, String)> = req
+        .params
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let effective = spec
+        .with_param_overrides(&overrides)
+        .map_err(|_| ProtoError::Invalid("crypto eval request params invalid"))?;
+    let checked =
+        qsuite_factor::check_factor_for_market(&effective, qsuite_core::MarketDomain::Crypto)
+            .map_err(|_| ProtoError::Invalid("crypto eval request factor check failed"))?;
+    if report.expr_hash != checked.expr_hash {
+        return Err(ProtoError::Invalid(
+            "crypto eval response expr_hash mismatch",
+        ));
+    }
+    Ok(())
+}
+
+pub fn validate_cross_sectional_eval_report(
+    expected_expr_hash: &str,
+    expected: &qsuite_eval::EvalConfig,
+    report: &FactorEvalReport,
+) -> Result<(), ProtoError> {
+    if report.expr_hash != expected_expr_hash {
+        return Err(ProtoError::Invalid(
+            "cross-sectional eval response expr_hash mismatch",
+        ));
+    }
+    let expected_neutralize = expected
+        .neutralize
+        .unwrap_or_else(|| qsuite_eval::NeutralizeMode::default_for(&expected.universe));
+    if report.config.universe != expected.universe.to_string()
+        || report.config.benchmark != expected.resolved_benchmark().to_string()
+        || report.config.min_list_days != expected.min_list_days
+        || report.config.neutralize != expected_neutralize
+        || report.config.exec_price != expected.exec_price
+    {
+        return Err(ProtoError::Invalid(
+            "cross-sectional eval response contract mismatch",
+        ));
+    }
+    if report.config.start_date > report.config.end_date
+        || report.config.start_date < expected.start
+        || expected.end.is_some_and(|end| report.config.end_date > end)
+    {
+        return Err(ProtoError::Invalid(
+            "cross-sectional eval response date window mismatch",
+        ));
+    }
+    Ok(())
+}
+
+pub fn validate_candidate_eval_report(
+    expr_toml: &str,
+    expected: &qsuite_eval::EvalConfig,
+    report: &FactorEvalReport,
+) -> Result<(), ProtoError> {
+    let spec = FactorSpec::parse_toml(expr_toml)
+        .map_err(|_| ProtoError::Invalid("candidate eval expr_toml invalid"))?;
+    let effective = spec
+        .with_param_overrides(&expected.param_overrides)
+        .map_err(|_| ProtoError::Invalid("candidate eval param_overrides invalid"))?;
+    let checked =
+        qsuite_factor::check_factor_for_market(&effective, qsuite_core::MarketDomain::CnA)
+            .map_err(|_| ProtoError::Invalid("candidate eval factor check failed"))?;
+    validate_cross_sectional_eval_report(&checked.expr_hash, expected, report)
+}
+
+pub fn validate_single_factor_eval_report(
+    req: &crate::EvalSingleFactorRequest,
+    report: &FactorEvalReport,
+) -> Result<(), ProtoError> {
+    let spec = FactorSpec::parse_toml(&req.spec_toml)
+        .map_err(|_| ProtoError::Invalid("single factor eval request spec_toml invalid"))?;
+    let overrides: Vec<(String, String)> = req
+        .params
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let effective = spec
+        .with_param_overrides(&overrides)
+        .map_err(|_| ProtoError::Invalid("single factor eval request params invalid"))?;
+    let checked =
+        qsuite_factor::check_factor_for_market(&effective, qsuite_core::MarketDomain::CnA)
+            .map_err(|_| ProtoError::Invalid("single factor eval request factor check failed"))?;
+    validate_cross_sectional_eval_report(&checked.expr_hash, &req.eval_config, report)
 }
 
 pub fn should_flip_time_series_sign(
@@ -482,5 +622,130 @@ mod ts_gate_tests {
         assert!(passes_time_series_dedup(0.4, 0.75, &dcfg));
         assert!(!passes_time_series_dedup(0.8, 0.2, &dcfg));
         assert!(!passes_time_series_dedup(0.1, 0.76, &dcfg));
+
+        let mut capped = cfg.clone();
+        capped.max_daily_turnover = Some(0.30);
+        let to_verdict = evaluate_time_series_quality_gate(&sample_report(Some(1.4)), &capped);
+        assert!(!to_verdict.passed);
+        assert!(
+            to_verdict
+                .failures
+                .contains(&TimeSeriesQualityFailure::HighTurnover)
+        );
+    }
+
+    #[test]
+    fn crypto_and_cross_sectional_eval_contract_validators_enforce_all_fields() {
+        let expr = "[steps]\noutput = 'to_raw_number(volume)'";
+        let checked_crypto =
+            qsuite_factor::compile_expr(qsuite_core::MarketDomain::Crypto, expr).unwrap();
+        let ts_cfg = qsuite_eval::TimeSeriesEvalConfig {
+            interval: qsuite_core::BarInterval::H1,
+            start_time_ms: 0,
+            end_time_ms: Some(3_600_000),
+            fee_bps: 5.0,
+            ..qsuite_eval::TimeSeriesEvalConfig::new(qsuite_core::BarInterval::H1, 0)
+        };
+        let req = crate::EvalCryptoFactorRequest {
+            spec_toml: expr.into(),
+            params: Default::default(),
+            instruments: vec!["BTCUSDT-PERP.BINANCE".into()],
+            eval_config: ts_cfg,
+            include_series: false,
+        };
+        let mut rep = sample_report(Some(1.5));
+        rep.expr_hash = checked_crypto.expr_hash.clone();
+        validate_crypto_eval_report(&req, &rep).unwrap();
+
+        let mut bad_hash = rep.clone();
+        bad_hash.expr_hash = "wrong".into();
+        assert!(validate_crypto_eval_report(&req, &bad_hash).is_err());
+
+        let mut bad_inst = rep.clone();
+        bad_inst.instruments = vec!["ETHUSDT-PERP.BINANCE".into()];
+        assert!(validate_crypto_eval_report(&req, &bad_inst).is_err());
+
+        let mut bad_interval = rep.clone();
+        bad_interval.interval = "4h".into();
+        assert!(validate_crypto_eval_report(&req, &bad_interval).is_err());
+
+        let mut bad_fee = rep.clone();
+        bad_fee.fee_bps = 10.0;
+        assert!(validate_crypto_eval_report(&req, &bad_fee).is_err());
+
+        let mut bad_time = rep.clone();
+        bad_time.end_time_ms = 3_600_001;
+        assert!(validate_crypto_eval_report(&req, &bad_time).is_err());
+
+        // Cross-sectional single factor & candidate contract checks.
+        let cs_expr = "[steps]\noutput = 'close'";
+        let checked_cs =
+            qsuite_factor::compile_expr(qsuite_core::MarketDomain::CnA, cs_expr).unwrap();
+        let mut cs_cfg = qsuite_eval::EvalConfig::new("2024-01-01".parse().unwrap());
+        cs_cfg.end = Some("2024-12-31".parse().unwrap());
+        let cs_req = crate::EvalSingleFactorRequest {
+            spec_toml: cs_expr.into(),
+            params: Default::default(),
+            eval_config: cs_cfg.clone(),
+            include_series: false,
+        };
+        let mut cs_rep: FactorEvalReport = serde_json::from_value(serde_json::json!({
+            "expr_hash": checked_cs.expr_hash,
+            "eval_config_hash": "cfg",
+            "param_overrides_json": "{}",
+            "config": {
+                "start_date": "2024-01-02",
+                "end_date": "2024-12-30",
+                "data_latest_date": "2024-12-30",
+                "trading_days": 240,
+                "warmup_days": 0,
+                "universe": cs_cfg.universe.to_string(),
+                "benchmark": cs_cfg.resolved_benchmark().to_string(),
+                "min_list_days": cs_cfg.min_list_days,
+                "neutralize": "sector",
+                "exec_price": "open",
+                "truncation": 0.08,
+                "decay": 0,
+                "booksize": 10000000.0,
+                "ic_horizon": 1,
+                "quantiles": true
+            },
+            "ic": {"periods": 0, "mean": null, "std": null, "ir": null, "ann_ir": null, "t_stat": null, "win_rate": null},
+            "rank_ic": {"periods": 0, "mean": null, "std": null, "ir": null, "ann_ir": null, "t_stat": null, "win_rate": null},
+            "portfolio": {
+                "total_excess_return": 0.0, "ann_excess_return": 0.0, "ann_raw_return": 0.0,
+                "ann_excess_vol": 0.0, "ir": 0.0, "max_drawdown": 0.0, "max_dd_days": 0,
+                "calmar": 0.0, "win_days_ratio": 0.0, "fitness": 0.0,
+                "avg_long_count": 0.0, "avg_pool_count": 0.0,
+                "one_sided_turnover": 0.0, "two_sided_turnover": 0.0, "margin_bps": 0.0,
+                "excess_pnl": 0.0, "rank_autocorr_1d": null
+            },
+            "constraints": {
+                "limit_up_blocked_count": 0,
+                "limit_down_blocked_count": 0,
+                "suspended_blocked_count": 0,
+                "blocked_buy_amt": 0.0,
+                "intended_buy_amt": 0.0,
+                "limit_up_blocked_ratio": 0.0
+            },
+            "yearly_breakdown": [],
+            "quantiles": null,
+            "daily": [],
+            "ic_series": []
+        }))
+        .unwrap();
+        validate_single_factor_eval_report(&cs_req, &cs_rep).unwrap();
+        validate_candidate_eval_report(cs_expr, &cs_cfg, &cs_rep).unwrap();
+
+        cs_rep.config.universe = "000905.SH".into();
+        assert!(validate_single_factor_eval_report(&cs_req, &cs_rep).is_err());
+        cs_rep.config.universe = cs_cfg.universe.to_string();
+
+        cs_rep.config.end_date = "2025-01-02".parse().unwrap();
+        assert!(validate_candidate_eval_report(cs_expr, &cs_cfg, &cs_rep).is_err());
+        cs_rep.config.end_date = "2024-12-30".parse().unwrap();
+
+        cs_rep.expr_hash = "wrong".into();
+        assert!(validate_candidate_eval_report(cs_expr, &cs_cfg, &cs_rep).is_err());
     }
 }

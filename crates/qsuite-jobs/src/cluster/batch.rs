@@ -583,12 +583,29 @@ fn validate_pair(
             let items = &b.items[range];
             items.len() == o.items.len()
                 && items.iter().zip(&o.items).all(|(i, r)| {
-                    i.key_id == r.key_id
-                        && ((r.expr_toml == i.expr_toml && r.unflipped_toml == i.unflipped_toml)
-                            || (b.quality_gate.auto_flip_sign
-                                && r.unflipped_toml.as_deref() == Some(i.expr_toml.as_str())
-                                && qsuite_worker_proto::gate::negate_factor_toml(&i.expr_toml)
-                                    .is_ok_and(|flipped| flipped == r.expr_toml)))
+                    if i.key_id != r.key_id {
+                        return false;
+                    }
+                    let expr_matches = (r.expr_toml == i.expr_toml
+                        && r.unflipped_toml == i.unflipped_toml)
+                        || (b.quality_gate.auto_flip_sign
+                            && r.unflipped_toml.as_deref() == Some(i.expr_toml.as_str())
+                            && qsuite_worker_proto::gate::negate_factor_toml(&i.expr_toml)
+                                .is_ok_and(|flipped| flipped == r.expr_toml));
+                    if !expr_matches {
+                        return false;
+                    }
+                    if let Ok(Some(q)) = &r.evaluation
+                        && qsuite_worker_proto::validate_candidate_eval_report(
+                            &r.expr_toml,
+                            &b.eval,
+                            &q.report,
+                        )
+                        .is_err()
+                    {
+                        return false;
+                    }
+                    true
                 })
         }
         (ComputeFingerprints(b), FingerprintsComputed(o))
@@ -700,11 +717,29 @@ fn validate_pair(
         | (PrepareCuration(_), CurationPrepared(_))
         | (RunBacktest(_), BacktestCompleted(_))
         | (RunCryptoBacktest(_), BacktestCompleted(_))
-        | (EvalSingleFactor(_), SingleFactorEvaluated(_))
-        | (EvalCryptoFactor(_), CryptoFactorEvaluated(_))
-        | (RunCryptoCombine(_), CryptoCombineCompleted(_))
-        | (RunCryptoGru(_), CryptoGruCompleted(_))
         | (EvalCombine(_), CombineEvaluated(_)) => true,
+        (EvalSingleFactor(req), SingleFactorEvaluated(out)) => {
+            qsuite_worker_proto::validate_single_factor_eval_report(req, &out.report).is_ok()
+        }
+        (EvalCryptoFactor(req), CryptoFactorEvaluated(report)) => {
+            qsuite_worker_proto::validate_crypto_eval_report(req, report).is_ok()
+        }
+        (RunCryptoCombine(req), CryptoCombineCompleted(report)) => {
+            qsuite_worker_proto::validate_time_series_eval_contract(
+                &req.instruments,
+                &req.eval_config,
+                &report.eval,
+            )
+            .is_ok()
+        }
+        (RunCryptoGru(req), CryptoGruCompleted(out)) => {
+            qsuite_worker_proto::validate_time_series_eval_contract(
+                &req.instruments,
+                &req.eval_config,
+                &out.eval,
+            )
+            .is_ok()
+        }
         (CompileStrategy(req), StrategyCompiled(out)) => {
             out.request_id == req.request_id
                 && out.target_abi == req.target_abi
@@ -809,5 +844,224 @@ mod tests {
         let mut bad_dims = wire.clone();
         bad_dims.security_count = usize::MAX;
         assert!(check_blobs(&meta, &blobs, std::iter::once(&bad_dims)).is_err());
+    }
+
+    #[test]
+    fn validate_chunk_rejects_crypto_and_cs_contract_mismatches() {
+        use qsuite_eval::{
+            TimeSeriesEvalConfig, TimeSeriesEvalMetrics, TimeSeriesEvalReport,
+            TimeSeriesPositionMode,
+        };
+
+        let expr_toml = "[steps]\noutput = 'to_raw_number(volume)'";
+        let start_ms = 1_704_067_200_000_i64; // 2024-01-01T00:00:00Z
+        let end_ms = 1_706_659_199_999_i64; // 2024-01-30T23:59:59.999Z
+        let eval_cfg = TimeSeriesEvalConfig {
+            interval: qsuite_core::BarInterval::H1,
+            start_time_ms: start_ms,
+            end_time_ms: Some(end_ms),
+            fee_bps: 5.0,
+            ..TimeSeriesEvalConfig::new(qsuite_core::BarInterval::H1, start_ms)
+        };
+        let req = EvalCryptoFactorRequest {
+            spec_toml: expr_toml.into(),
+            params: Default::default(),
+            instruments: vec!["BTCUSDT-PERP.BINANCE".into()],
+            eval_config: eval_cfg.clone(),
+            include_series: false,
+        };
+        let report = TimeSeriesEvalReport {
+            expr_hash: qsuite_worker_proto::validate_crypto_eval_report(
+                &req,
+                &TimeSeriesEvalReport {
+                    expr_hash: String::new(),
+                    eval_config_hash: "h".into(),
+                    interval: "1h".into(),
+                    instruments: vec!["BTCUSDT-PERP.BINANCE".into()],
+                    position_mode: TimeSeriesPositionMode::LongShort,
+                    fee_bps: 5.0,
+                    start_time_ms: start_ms,
+                    end_time_ms: end_ms,
+                    data_cutoff_time_ms: end_ms,
+                    metrics: TimeSeriesEvalMetrics {
+                        bars: 100,
+                        days: 4.0,
+                        total_net_return: 0.1,
+                        total_gross_return: 0.12,
+                        total_funding_drag: 0.01,
+                        total_fee_drag: 0.01,
+                        ann_net_return: 0.5,
+                        net_sharpe: Some(1.5),
+                        gross_sharpe: Some(1.6),
+                        net_sortino: Some(1.8),
+                        net_calmar: Some(2.0),
+                        max_drawdown: 0.05,
+                        max_dd_duration_days: 2.0,
+                        profit_factor: Some(1.5),
+                        net_bps_per_turnover: Some(4.0),
+                        daily_turnover: 0.3,
+                        long_net_sharpe: Some(1.5),
+                        long_net_return: 0.05,
+                        short_net_sharpe: Some(1.5),
+                        short_net_return: 0.05,
+                        benchmark_net_return: 0.02,
+                        excess_vs_hodl: 0.08,
+                        positive_subperiod_ratio: 0.8,
+                        worst_subperiod_sharpe: Some(0.4),
+                        active_exposure_ratio: 0.8,
+                        valid_coverage_ratio: 0.9,
+                        first_valid_time_ms: Some(start_ms),
+                        signal_half_life_bars: Some(6.0),
+                        bankrupted: false,
+                        bankruptcy_time_ms: None,
+                    },
+                    subperiods: vec![],
+                    daily_curve: vec![],
+                },
+            )
+            .unwrap_err()
+            .to_string(),
+            eval_config_hash: "h".into(),
+            interval: "1h".into(),
+            instruments: vec!["BTCUSDT-PERP.BINANCE".into()],
+            position_mode: TimeSeriesPositionMode::LongShort,
+            fee_bps: 5.0,
+            start_time_ms: start_ms,
+            end_time_ms: end_ms,
+            data_cutoff_time_ms: end_ms,
+            metrics: TimeSeriesEvalMetrics {
+                bars: 100,
+                days: 4.0,
+                total_net_return: 0.1,
+                total_gross_return: 0.12,
+                total_funding_drag: 0.01,
+                total_fee_drag: 0.01,
+                ann_net_return: 0.5,
+                net_sharpe: Some(1.5),
+                gross_sharpe: Some(1.6),
+                net_sortino: Some(1.8),
+                net_calmar: Some(2.0),
+                max_drawdown: 0.05,
+                max_dd_duration_days: 2.0,
+                profit_factor: Some(1.5),
+                net_bps_per_turnover: Some(4.0),
+                daily_turnover: 0.3,
+                long_net_sharpe: Some(1.5),
+                long_net_return: 0.05,
+                short_net_sharpe: Some(1.5),
+                short_net_return: 0.05,
+                benchmark_net_return: 0.02,
+                excess_vs_hodl: 0.08,
+                positive_subperiod_ratio: 0.8,
+                worst_subperiod_sharpe: Some(0.4),
+                active_exposure_ratio: 0.8,
+                valid_coverage_ratio: 0.9,
+                first_valid_time_ms: Some(start_ms),
+                signal_half_life_bars: Some(6.0),
+                bankrupted: false,
+                bankruptcy_time_ms: None,
+            },
+            subperiods: vec![],
+            daily_curve: vec![],
+        };
+        let crypto_req = ComputeRequest::EvalCryptoFactor(Box::new(req.clone()));
+        assert!(
+            validate_pair(
+                None,
+                &crypto_req,
+                0..1,
+                &ComputeResponse::CryptoFactorEvaluated(Box::new(report.clone())),
+            )
+            .is_err(),
+            "mismatched expr_hash must be rejected"
+        );
+
+        let mut wrong_sym = report.clone();
+        wrong_sym.instruments = vec!["ETHUSDT-PERP.BINANCE".into()];
+        assert!(
+            validate_pair(
+                None,
+                &crypto_req,
+                0..1,
+                &ComputeResponse::CryptoFactorEvaluated(Box::new(wrong_sym)),
+            )
+            .is_err()
+        );
+        let mut wrong_interval = report.clone();
+        wrong_interval.interval = "4h".into();
+        assert!(
+            validate_pair(
+                None,
+                &crypto_req,
+                0..1,
+                &ComputeResponse::CryptoFactorEvaluated(Box::new(wrong_interval)),
+            )
+            .is_err()
+        );
+        let mut wrong_fee = report.clone();
+        wrong_fee.fee_bps = 10.0;
+        assert!(
+            validate_pair(
+                None,
+                &crypto_req,
+                0..1,
+                &ComputeResponse::CryptoFactorEvaluated(Box::new(wrong_fee)),
+            )
+            .is_err()
+        );
+        let mut wrong_end = report.clone();
+        wrong_end.end_time_ms = end_ms + 1;
+        assert!(
+            validate_pair(
+                None,
+                &crypto_req,
+                0..1,
+                &ComputeResponse::CryptoFactorEvaluated(Box::new(wrong_end)),
+            )
+            .is_err()
+        );
+        let mut wrong_start = report.clone();
+        wrong_start.start_time_ms = start_ms - 1;
+        assert!(
+            validate_pair(
+                None,
+                &crypto_req,
+                0..1,
+                &ComputeResponse::CryptoFactorEvaluated(Box::new(wrong_start)),
+            )
+            .is_err()
+        );
+        let mut wrong_mode = report.clone();
+        wrong_mode.position_mode = TimeSeriesPositionMode::LongOnly;
+        assert!(
+            validate_pair(
+                None,
+                &crypto_req,
+                0..1,
+                &ComputeResponse::CryptoFactorEvaluated(Box::new(wrong_mode)),
+            )
+            .is_err()
+        );
+        let checked =
+            qsuite_factor::compile_expr(qsuite_core::MarketDomain::Crypto, expr_toml).unwrap();
+        let mut valid_report = report.clone();
+        valid_report.expr_hash = checked.expr_hash;
+        assert!(
+            validate_pair(
+                None,
+                &crypto_req,
+                0..1,
+                &ComputeResponse::CryptoFactorEvaluated(Box::new(valid_report)),
+            )
+            .is_ok()
+        );
+        assert!(
+            qsuite_worker_proto::validate_time_series_eval_contract(
+                &req.instruments,
+                &eval_cfg,
+                &report
+            )
+            .is_ok()
+        );
     }
 }

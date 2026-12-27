@@ -459,6 +459,21 @@ impl RejectedCandidate {
             feedback: SanitizedOutcome::SyntaxOrTypeError { error },
         }
     }
+
+    fn too_complex(checked: &CheckedFactor, failures: Vec<ComplexityFailure>) -> Self {
+        let reasons: Vec<_> = failures
+            .iter()
+            .map(|failure| format!("{failure:?}"))
+            .collect();
+        Self {
+            outcome: MiningOutcome::ComplexityExceeded,
+            factor_id: None,
+            expr_hash: Some(checked.expr_hash.clone()),
+            canonical_hash: Some(checked.canonical_hash.clone()),
+            detail: json!(reasons),
+            feedback: SanitizedOutcome::TooComplex { reasons },
+        }
+    }
 }
 
 struct QualityEvaluation {
@@ -959,6 +974,8 @@ impl<'a> MineOrchestrator<'a> {
         if let Some(callback) = on_start {
             callback(run.id);
         }
+        let resuming_after_failure =
+            resume_run_id.is_some() && run.status == MiningRunStatus::Failed;
         run.status = MiningRunStatus::Running;
         let mut usage = TokenUsage {
             prompt_tokens: run.prompt_tokens,
@@ -1144,7 +1161,6 @@ impl<'a> MineOrchestrator<'a> {
             };
             let mut pending_assistant_by_round: HashMap<usize, PendingAssistantRound> =
                 HashMap::new();
-            let mut trailing_parse_errors_by_round: BTreeMap<usize, bool> = BTreeMap::new();
             if resume_run_id.is_some() {
                 let mut user_followup_by_round: HashMap<usize, String> = HashMap::new();
                 for msg in &persisted_messages {
@@ -1153,13 +1169,6 @@ impl<'a> MineOrchestrator<'a> {
                     }
                 }
                 for msg in &persisted_messages {
-                    if msg.round_no > 0
-                        && msg.round_no <= run.rounds_completed
-                        && msg.role == MiningMessageRole::Assistant
-                    {
-                        trailing_parse_errors_by_round
-                            .insert(msg.round_no, msg.parse_error.is_some());
-                    }
                     if msg.round_no > run.rounds_completed
                         && msg.role == MiningMessageRole::Assistant
                     {
@@ -1223,14 +1232,25 @@ impl<'a> MineOrchestrator<'a> {
                 usage.prompt_tokens = usage.prompt_tokens.max(persisted_prompt_tokens);
                 usage.completion_tokens = usage.completion_tokens.max(persisted_completion_tokens);
             }
-            let mut consecutive_parse_errors = trailing_parse_errors_by_round
-                .into_iter()
-                .rev()
-                .take_while(|(_, is_err)| *is_err)
-                .count();
+            let mut consecutive_parse_errors = if resume_run_id.is_some() {
+                let trailing =
+                    store.count_trailing_parse_error_rounds(run.id, run.rounds_completed)?;
+                if resuming_after_failure && pending_assistant_by_round.is_empty() {
+                    0
+                } else {
+                    trailing
+                }
+            } else {
+                0
+            };
             loop {
                 let next_round = run.rounds_completed + 1;
                 let has_pending_round = pending_assistant_by_round.contains_key(&next_round);
+                if !has_pending_round && consecutive_parse_errors >= MAX_CONSECUTIVE_PARSE_ERRORS {
+                    return Err(LlmError::Parse(
+                        "max consecutive parse errors reached".into(),
+                    ));
+                }
                 let reason = match () {
                     _ if self.stop_flag.load(Ordering::Relaxed) => "stop_requested",
                     _ if self.drain_flag.load(Ordering::Relaxed) => "drain_requested",
@@ -1291,16 +1311,13 @@ impl<'a> MineOrchestrator<'a> {
                                 std::mem::take(&mut session.perf)
                                     .finish(&mut round.timing, session.backend.telemetry());
                                 run_timing.add_assign(&round.timing);
-                                if consecutive_parse_errors >= MAX_CONSECUTIVE_PARSE_ERRORS {
-                                    if let Some(callback) = on_round.as_deref_mut() {
-                                        callback(&round);
-                                    }
-                                    return Err(LlmError::Parse(err_msg));
-                                }
                                 run.rounds_completed = round.round_no;
                                 save_run(store, &run, usage)?;
                                 if let Some(callback) = on_round.as_deref_mut() {
                                     callback(&round);
+                                }
+                                if consecutive_parse_errors >= MAX_CONSECUTIVE_PARSE_ERRORS {
+                                    return Err(LlmError::Parse(err_msg));
                                 }
                                 continue;
                             }
@@ -1377,16 +1394,13 @@ impl<'a> MineOrchestrator<'a> {
                                 std::mem::take(&mut session.perf)
                                     .finish(&mut round.timing, session.backend.telemetry());
                                 run_timing.add_assign(&round.timing);
-                                if consecutive_parse_errors >= MAX_CONSECUTIVE_PARSE_ERRORS {
-                                    if let Some(callback) = on_round.as_deref_mut() {
-                                        callback(&round);
-                                    }
-                                    return Err(error);
-                                }
                                 run.rounds_completed = round.round_no;
                                 save_run(store, &run, usage)?;
                                 if let Some(callback) = on_round.as_deref_mut() {
                                     callback(&round);
+                                }
+                                if consecutive_parse_errors >= MAX_CONSECUTIVE_PARSE_ERRORS {
+                                    return Err(error);
                                 }
                                 continue;
                             }
@@ -1561,6 +1575,27 @@ impl<'a> MineOrchestrator<'a> {
                                 &self.config.quality_gate,
                             )
                         })?;
+                        // Re-validate final AST complexity after sign-flip / window-probe /
+                        // stored-equivalent rewrites before dedup or persistence.
+                        for (_, _, stage) in &mut staged {
+                            if let Ok(Precheck::Ready(p)) = stage
+                                && let Err(failures) =
+                                    check_complexity_gate(&p.spec, &self.config.complexity_gate)
+                            {
+                                *stage = Ok(Precheck::Rejected(RejectedCandidate::too_complex(
+                                    &p.checked, failures,
+                                )));
+                            }
+                        }
+                        let pending: Vec<_> = staged
+                            .iter_mut()
+                            .filter_map(|(index, _, stage)| match stage {
+                                Ok(Precheck::Ready(pending)) => {
+                                    Some((*index + offset, pending.as_mut()))
+                                }
+                                _ => None,
+                            })
+                            .collect();
                         timed(&mut round.timing.dedup_ms, || {
                             session.prepare_dedup_gate(store, &self.config.dedup_gate, pending)
                         })?;
@@ -1754,6 +1789,7 @@ impl<'a> MineOrchestrator<'a> {
             )
         };
         let PendingCandidate {
+            mut spec,
             mut checked,
             mut expr_toml,
             ..
@@ -1775,19 +1811,32 @@ impl<'a> MineOrchestrator<'a> {
             .ok_or_else(|| LlmError::Config("missing crypto time-series eval config".into()))?;
         let ts_gate = qsuite_worker_proto::TimeSeriesQualityGateConfig {
             auto_flip_sign: auto_flip,
+            max_daily_turnover: self.config.quality_gate.max_two_sided_turnover,
             ..Default::default()
         };
         let mut report = session.eval_crypto_factor(&expr_toml, &instruments, &ts_cfg, timing)?;
         if qsuite_worker_proto::should_flip_time_series_sign(&report, &ts_gate)
             && let Ok(flipped_toml) = qsuite_worker_proto::negate_factor_toml(&expr_toml)
-            && let Ok(flipped_checked) =
-                qsuite_factor::compile_expr(qsuite_core::MarketDomain::Crypto, &flipped_toml)
-            && let Ok(flipped_report) =
-                session.eval_crypto_factor(&flipped_toml, &instruments, &ts_cfg, timing)
+            && let Ok(flipped_spec) = FactorSpec::parse_toml(&flipped_toml)
+            && let Ok(flipped_checked) = qsuite_factor::check_factor_for_market(
+                &flipped_spec,
+                qsuite_core::MarketDomain::Crypto,
+            )
         {
+            if let Err(failures) =
+                check_complexity_gate(&flipped_spec, &self.config.complexity_gate)
+            {
+                return audit_rejection(RejectedCandidate::too_complex(&flipped_checked, failures));
+            }
+            let flipped_report =
+                session.eval_crypto_factor(&flipped_toml, &instruments, &ts_cfg, timing)?;
             expr_toml = flipped_toml;
+            spec = flipped_spec;
             checked = flipped_checked;
             report = flipped_report;
+        }
+        if let Err(failures) = check_complexity_gate(&spec, &self.config.complexity_gate) {
+            return audit_rejection(RejectedCandidate::too_complex(&checked, failures));
         }
         let verdict = qsuite_worker_proto::evaluate_time_series_quality_gate(&report, &ts_gate);
         let description =
@@ -2027,6 +2076,7 @@ impl<'a> MineOrchestrator<'a> {
             )
         };
         let PendingCandidate {
+            spec,
             checked,
             expr_toml,
             evaluation,
@@ -2047,6 +2097,9 @@ impl<'a> MineOrchestrator<'a> {
         }
         if let Some(error) = context_error.take() {
             return Err(error);
+        }
+        if let Err(failures) = check_complexity_gate(&spec, &self.config.complexity_gate) {
+            return audit_rejection(RejectedCandidate::too_complex(&checked, failures));
         }
         let QualityEvaluation {
             report,
@@ -2710,7 +2763,10 @@ impl MineOrchestrator<'_> {
             }
         }
         let promoted = self.evaluate_probe_batch(session, &mut groups)?;
-        for group in groups {
+        for mut group in groups {
+            group.variants.retain(|(_, p)| {
+                check_complexity_gate(&p.spec, &self.config.complexity_gate).is_ok()
+            });
             let original = &mut *pending[group.index].1;
             let from = group.param.default_value;
             let mut samples: Vec<_> = group
@@ -2832,21 +2888,24 @@ impl MiningSession<'_> {
         eval_config: &qsuite_eval::TimeSeriesEvalConfig,
         timing: &mut RoundTiming,
     ) -> Result<qsuite_eval::TimeSeriesEvalReport, LlmError> {
-        let req = qsuite_worker_proto::ComputeRequest::EvalCryptoFactor(Box::new(
-            qsuite_worker_proto::EvalCryptoFactorRequest {
-                spec_toml: expr_toml.to_owned(),
-                params: BTreeMap::new(),
-                instruments: instruments.to_vec(),
-                eval_config: eval_config.clone(),
-                include_series: false,
-            },
-        ));
+        let eval_req = qsuite_worker_proto::EvalCryptoFactorRequest {
+            spec_toml: expr_toml.to_owned(),
+            params: BTreeMap::new(),
+            instruments: instruments.to_vec(),
+            eval_config: eval_config.clone(),
+            include_series: false,
+        };
+        let req = qsuite_worker_proto::ComputeRequest::EvalCryptoFactor(Box::new(eval_req.clone()));
         let resp = timed(&mut timing.eval_ms, || {
             let mut supply = SupplyGuard::new(self.backend, ComputeKind::EvalCryptoFactor, 1, 1);
             supply.backend().execute(req, self.stop)
         })?;
         match resp {
-            qsuite_worker_proto::ComputeResponse::CryptoFactorEvaluated(report) => Ok(*report),
+            qsuite_worker_proto::ComputeResponse::CryptoFactorEvaluated(report) => {
+                qsuite_worker_proto::validate_crypto_eval_report(&eval_req, &report)
+                    .map_err(|e| LlmError::Parse(e.to_string()))?;
+                Ok(*report)
+            }
             _ => Err(LlmError::Parse(
                 "unexpected compute response for EvalCryptoFactor".into(),
             )),
@@ -3097,11 +3156,16 @@ impl MiningSession<'_> {
                         .fingerprint
                         .map(|wire| RawCandidateFingerprint::from_wire(wire, &out.blobs))
                         .transpose()?;
-                    if q.verdict.passed != fingerprint.is_some()
-                        || q.report.expr_hash != p.checked.expr_hash
-                    {
+                    if q.verdict.passed != fingerprint.is_some() {
                         return Err(LlmError::Parse("inconsistent candidate response".into()));
                     }
+                    let expected_eval = self.eval_config()?;
+                    qsuite_worker_proto::validate_cross_sectional_eval_report(
+                        &p.checked.expr_hash,
+                        expected_eval,
+                        &q.report,
+                    )
+                    .map_err(|e| LlmError::Parse(e.to_string()))?;
                     if fingerprint.is_some() {
                         self.cleanup
                             .entry((out.meta.panel_scope.clone(), warmup_days))

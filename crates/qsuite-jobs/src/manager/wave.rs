@@ -511,7 +511,27 @@ impl JobManager {
                 should_stop = true;
             }
         }
-        Ok(should_stop)
+        let stop_now = should_stop || self.store().get_job(job.id)?.stop_reason.is_some();
+        if stop_now {
+            let fs = self.factor_service();
+            if let Ok(run) = fs.get_mining_run(run_id)
+                && run.status == qsuite_factor_service::MiningRunStatus::Running
+            {
+                let (persisted_attempts, persisted_accepted) = fs.count_mining_attempts(run_id)?;
+                let (persisted_prompt_tokens, persisted_completion_tokens) =
+                    fs.sum_mining_message_tokens(run_id)?;
+                fs.update_mining_run(qsuite_factor_service::UpdateMiningRunInput {
+                    run_id,
+                    status: qsuite_factor_service::MiningRunStatus::Stopped,
+                    rounds_completed: run.rounds_completed,
+                    total_generated: persisted_attempts,
+                    total_accepted: persisted_accepted,
+                    prompt_tokens: run.prompt_tokens.max(persisted_prompt_tokens),
+                    completion_tokens: run.completion_tokens.max(persisted_completion_tokens),
+                })?;
+            }
+        }
+        Ok(stop_now)
     }
 
     fn on_progress(
