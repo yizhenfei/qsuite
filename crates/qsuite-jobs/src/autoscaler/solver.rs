@@ -211,11 +211,13 @@ pub(super) fn simulate_work(
                 if free_threads[j] == 0 {
                     continue;
                 }
-                if mem_need > 0 && free_mem[j] < mem_need {
-                    continue;
-                }
-                if pool[j].memory_mb > 0 && free_mem[j] == 0 && !active_work[i].in_flight {
-                    continue;
+                if !active_work[i].in_flight {
+                    if mem_need > 0 && free_mem[j] < mem_need {
+                        continue;
+                    }
+                    if pool[j].memory_mb > 0 && free_mem[j] == 0 {
+                        continue;
+                    }
                 }
                 let take = free_threads[j].min(limit);
                 free_threads[j] -= take;
@@ -403,6 +405,7 @@ impl ScalingPolicy {
         disabled_specs: Vec<DisabledInstanceSpec>,
         managed: usize,
     ) -> (AutoscalerDecisionSnapshot, Vec<SpecLaunchPlan>) {
+        let active_cloud_instances = managed.min(pool.len());
         self.decide_with_specs(
             now,
             settings,
@@ -412,6 +415,35 @@ impl ScalingPolicy {
             disabled_specs,
             None,
             managed,
+            active_cloud_instances,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Cluster tick distinguishes total quota from active/booting pool capacity"
+    )]
+    pub(super) fn decide_multi_slice_for_cluster(
+        &mut self,
+        now: Instant,
+        settings: &AutoscalerRuntimeSettings,
+        demand: SchedulerDemandSnapshot,
+        pool: &[Capacity],
+        specs: &[VerifiedInstanceSpec],
+        disabled_specs: Vec<DisabledInstanceSpec>,
+        managed: usize,
+        active_cloud_instances: usize,
+    ) -> (AutoscalerDecisionSnapshot, Vec<SpecLaunchPlan>) {
+        self.decide_with_specs(
+            now,
+            settings,
+            demand,
+            pool,
+            specs,
+            disabled_specs,
+            None,
+            managed,
+            active_cloud_instances,
         )
     }
 
@@ -431,6 +463,7 @@ impl ScalingPolicy {
             capabilities: candidate.capabilities.clone(),
         });
         let specs = single_spec.as_slice();
+        let active_cloud_instances = managed.min(pool.len());
         self.decide_with_specs(
             now,
             settings,
@@ -440,6 +473,7 @@ impl ScalingPolicy {
             Vec::new(),
             Some(candidate.ready_secs),
             managed,
+            active_cloud_instances,
         )
         .0
     }
@@ -458,6 +492,7 @@ impl ScalingPolicy {
         disabled_specs: Vec<DisabledInstanceSpec>,
         boot_secs_override: Option<f64>,
         managed: usize,
+        active_cloud_instances: usize,
     ) -> (AutoscalerDecisionSnapshot, Vec<SpecLaunchPlan>) {
         let work = &demand.work;
         let target = settings.target_backlog_secs.max(1) as f64;
@@ -480,10 +515,18 @@ impl ScalingPolicy {
             settings,
             boot_secs_override,
             managed,
+            active_cloud_instances,
         );
 
         let no_demand = w <= 0. && work_core_secs <= 0.;
-        let within_target = !no_demand && !overall.any_overdue;
+        // Once active or booting cloud capacity already finishes all remaining work
+        // within target_backlog_secs (forward_gap == 0 and ETA <= target), sunk past
+        // queue_wait_secs must not trigger additional cross-tick scale-up.
+        let forward_covered_by_cloud = active_cloud_instances > 0
+            && overall.forward_gap_core_secs <= 1e-8
+            && overall.eta_secs <= target + 1e-8
+            && outcome.cold_instances == 0;
+        let within_target = !no_demand && (!overall.any_overdue || forward_covered_by_cloud);
         let (reason, elapsed, selected_launches, projected) = if no_demand {
             self.gap_since = None;
             self.non_scalable_since = None;

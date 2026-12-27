@@ -175,6 +175,10 @@ fn build_launch_plans(
     (plans, total)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Multi-slice planner receives pool, specs, settings, and active cloud count"
+)]
 pub(super) fn plan_active(
     demand: &SchedulerDemandSnapshot,
     base_pool: &[Capacity],
@@ -183,6 +187,7 @@ pub(super) fn plan_active(
     settings: &AutoscalerRuntimeSettings,
     boot_secs_override: Option<f64>,
     current_instances: usize,
+    active_cloud_instances: usize,
 ) -> ActiveMultiSliceOutcome {
     let horizon = settings.target_backlog_secs.max(1) as f64;
     let boot_secs = boot_secs_override.unwrap_or(settings.boot_estimate_secs as f64);
@@ -267,13 +272,11 @@ pub(super) fn plan_active(
                 && g.slices.iter().any(|s| !s.in_flight)
                 && !sim_pool.iter().any(|c| c.supports(&g.representative))
         });
-        if uncovered_idx.is_none()
-            && !chosen_indices.is_empty()
-            && current.forward_gap_core_secs <= 1e-8
-        {
+        let has_cloud_capacity = active_cloud_instances > 0 || !chosen_indices.is_empty();
+        if uncovered_idx.is_none() && has_cloud_capacity && current.forward_gap_core_secs <= 1e-8 {
             break;
         }
-        let allow_tardiness_only = chosen_indices.is_empty();
+        let allow_tardiness_only = !has_cloud_capacity;
         let (picked, is_cold_step, picked_gap_reduction) = if let Some(g_idx) = uncovered_idx {
             let g = &solvable[g_idx];
             let si = g.compatible_spec_indices.iter().copied().min_by_key(|&si| {
@@ -426,6 +429,7 @@ pub fn plan_shadow(
     current_instances: usize,
     active_requested_instances: usize,
 ) -> ShadowMultiSlicePlan {
+    let active_cloud_instances = current_instances.min(base_pool.len());
     let outcome = plan_active(
         demand,
         base_pool,
@@ -434,6 +438,7 @@ pub fn plan_shadow(
         settings,
         None,
         current_instances,
+        active_cloud_instances,
     );
     let diff_from_active_launches =
         outcome.total_instances as i64 - active_requested_instances as i64;

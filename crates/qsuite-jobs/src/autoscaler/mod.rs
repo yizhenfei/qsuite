@@ -676,6 +676,11 @@ impl CloudAutoscaler {
     pub fn error(&self, error: JobsError) {
         self.state.lock().unwrap().snapshot.last_error = Some(error.to_string());
     }
+
+    #[cfg(test)]
+    pub(crate) fn set_gap_since_for_test(&self, since: Option<Instant>) {
+        self.state.lock().unwrap().policy.gap_since = since;
+    }
 }
 
 struct Node<'a> {
@@ -1059,7 +1064,7 @@ impl State {
             }
         }
         cluster.concentrate(surplus);
-        let (mut decision, mut launch_plans) = self.policy.decide_multi_slice(
+        let (mut decision, mut launch_plans) = self.policy.decide_multi_slice_for_cluster(
             now,
             settings,
             demand,
@@ -1067,6 +1072,7 @@ impl State {
             &verified_specs,
             disabled_specs,
             nodes.len(),
+            available.len(),
         );
         decision.scale_down_candidates = candidates;
         decision.pending_operations = pending_ops.len();

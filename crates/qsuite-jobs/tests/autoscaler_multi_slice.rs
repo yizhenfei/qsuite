@@ -727,3 +727,95 @@ async fn autoscaler_active_multi_slice_launches_cpu_spot_despite_unsolvable_slic
         .unwrap()
         .unwrap();
 }
+
+#[test]
+fn autoscaler_booting_cloud_capacity_stops_cross_tick_tardiness_overscale() {
+    let settings = prod_settings();
+    let specs = prod_spot_specs();
+    let mut policy = ScalingPolicy::default();
+    let start = Instant::now();
+
+    let make_35_overdue = || {
+        let mut work = vec![slice(
+            1,
+            ComputeKind::RankCorrelation,
+            1_000.,
+            4,
+            11_849,
+            0.,
+            true,
+        )];
+        for idx in 0..35i64 {
+            work.push(slice(
+                100 + idx,
+                ComputeKind::CurateScreen,
+                64.,
+                4,
+                512,
+                311. + idx as f64,
+                false,
+            ));
+        }
+        SchedulerDemandSnapshot {
+            in_flight_remaining: 1_000.,
+            unassigned: 35. * 64.,
+            work,
+            ..Default::default()
+        }
+    };
+
+    let local_only = [prod_local_worker()];
+    let (d0, _) = policy.decide_multi_slice(
+        start,
+        &settings,
+        make_35_overdue(),
+        &local_only,
+        &specs,
+        vec![],
+        0,
+    );
+    assert_eq!(d0.reason, "debouncing");
+
+    // t=60s: launches strictly 1 x 64C Spot.
+    let (d60, l60) = policy.decide_multi_slice(
+        start + Duration::from_secs(60),
+        &settings,
+        make_35_overdue(),
+        &local_only,
+        &specs,
+        vec![],
+        0,
+    );
+    assert_eq!(d60.reason, "scale_up");
+    assert_eq!(d60.requested_instances, 1);
+    assert_eq!(l60.len(), 1);
+    assert!((d60.projected_eta_secs.unwrap() - 250.).abs() < 1e-6);
+
+    // t=61s and t=65s: 1 x 64C Spot is booting (ready_secs=119s / 115s, managed=1).
+    // Forward gap is 0 and ETA=250s <= 300s => within_target, 0 extra launches.
+    for (elapsed, ready) in [(61u64, 119.), (65u64, 115.)] {
+        let with_booting = [
+            prod_local_worker(),
+            Capacity {
+                threads: 64,
+                ready_secs: ready,
+                memory_mb: 209_715,
+                capabilities: WorkerCapabilities::new(true),
+            },
+        ];
+        let (d, l) = policy.decide_multi_slice(
+            start + Duration::from_secs(elapsed),
+            &settings,
+            make_35_overdue(),
+            &with_booting,
+            &specs,
+            vec![],
+            1,
+        );
+        assert_eq!(d.reason, "within_target", "t={elapsed}s");
+        assert_eq!(d.requested_instances, 0, "t={elapsed}s");
+        assert_eq!(d.gap_duration_secs, 0, "t={elapsed}s");
+        assert!(l.is_empty(), "t={elapsed}s");
+        assert!((d.eta_secs.unwrap() - 250.).abs() < 1e-6);
+    }
+}

@@ -2829,7 +2829,7 @@ impl ComputeScheduler {
                 let secs = now.saturating_duration_since(since).as_secs_f64();
                 if secs >= 1. { secs } else { 0. }
             };
-            let batch_wait_secs = b.wait_started_at.map(&wait_secs).unwrap_or_else(|| {
+            let batch_wait_secs = b.wait_started_at.map(wait_secs).unwrap_or_else(|| {
                 if b.active.is_empty() {
                     wait_secs(b.submitted_at)
                 } else {
@@ -2929,11 +2929,17 @@ impl ComputeScheduler {
                     continue;
                 }
                 let (remaining, running, waiting) = a.load.remaining(n, a.req_id);
-                let running_on_node = n
-                    .telemetry
-                    .request_running_ms
-                    .keys()
-                    .filter(|id| !n.telemetry.memory_waiters.contains(id))
+                let running_shared_on_node = n
+                    .pending
+                    .iter()
+                    .filter(|(req, p)| {
+                        p.load.is_some_and(|load| {
+                            load.occupancy == Occupancy::Shared && {
+                                let (_, is_running, is_waiting) = load.remaining(n, **req);
+                                is_running && !is_waiting
+                            }
+                        })
+                    })
                     .count()
                     .max(1) as u64;
                 let safe_mb = if n.telemetry.memory_safe_limit_mb > 0 {
@@ -2947,12 +2953,16 @@ impl ComputeScheduler {
                 let pressured = n.telemetry.memory_pressure
                     || n.telemetry.wait_reason.as_deref() == Some("memory");
                 let live_mem_mb = if running && !waiting {
-                    let share = n.telemetry.memory_reserved_mb.div_ceil(running_on_node);
-                    let mem = if pressured {
-                        share.max(idle_mem_mb)
+                    let share = n
+                        .telemetry
+                        .memory_reserved_mb
+                        .div_ceil(running_shared_on_node);
+                    let pressure_share = if pressured {
+                        idle_mem_mb.div_ceil(running_shared_on_node)
                     } else {
-                        share
+                        0
                     };
+                    let mem = share.max(pressure_share);
                     if idle_mem_mb > 0 {
                         mem.min(idle_mem_mb)
                     } else {
