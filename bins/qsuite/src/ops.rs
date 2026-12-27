@@ -270,6 +270,23 @@ fn parse_finite_json_number(raw: &str) -> std::result::Result<serde_json::Number
     Ok(n)
 }
 
+fn parse_explicit_field_groups(
+    flag: &str,
+    raw: Option<Vec<String>>,
+) -> Result<Option<Vec<String>>> {
+    let Some(items) = raw else {
+        return Ok(None);
+    };
+    let parsed: Vec<String> = items.into_iter().map(|s| s.trim().to_owned()).collect();
+    if parsed.is_empty() || parsed.iter().any(String::is_empty) {
+        return Err(CliError::invalid_argument(format!(
+            "{flag} must specify at least one non-empty comma-separated field group name"
+        ))
+        .into());
+    }
+    Ok(Some(parsed))
+}
+
 /// Arguments for submitting a new targeted LLM mining proposal.
 #[derive(clap::Args)]
 pub struct LlmMineProposeArgs {
@@ -287,10 +304,10 @@ pub struct LlmMineProposeArgs {
     title: Option<String>,
     /// Preferred factor field groups (comma-separated snake_case names).
     #[arg(long, value_delimiter = ',')]
-    prefer_groups: Vec<String>,
+    prefer_groups: Option<Vec<String>>,
     /// Hard-excluded factor field groups (comma-separated snake_case names).
     #[arg(long, value_delimiter = ',')]
-    exclude_groups: Vec<String>,
+    exclude_groups: Option<Vec<String>>,
     /// Disable automatic sign flipping of negative-IC candidates.
     #[arg(long)]
     no_auto_flip: bool,
@@ -426,21 +443,13 @@ impl LlmMine {
                     max_total_cost,
                     max_output_tokens,
                 } = *args;
-                let groups: Vec<String> = prefer_groups
-                    .into_iter()
-                    .map(|s| s.trim().to_owned())
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                let excluded: Vec<String> = exclude_groups
-                    .into_iter()
-                    .map(|s| s.trim().to_owned())
-                    .filter(|s| !s.is_empty())
-                    .collect();
+                let groups = parse_explicit_field_groups("--prefer-groups", prefer_groups)?;
+                let excluded = parse_explicit_field_groups("--exclude-groups", exclude_groups)?;
                 let body = compact(json!({
                     "title": title,
                     "topic": topic,
-                    "preferred_field_groups": if groups.is_empty() { Value::Null } else { json!(groups) },
-                    "excluded_field_groups": if excluded.is_empty() { Value::Null } else { json!(excluded) },
+                    "preferred_field_groups": groups,
+                    "excluded_field_groups": excluded,
                     "auto_flip_sign": if no_auto_flip { json!(false) } else { Value::Null },
                     "min_corr_vol": min_corr_vol,
                     "min_corr_size": min_corr_size,

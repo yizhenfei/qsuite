@@ -274,4 +274,69 @@ async fn http_llm_proposals_guards_capabilities_rbac_and_approval_roundtrip() {
     assert_eq!(st, StatusCode::CREATED, "{raw}");
     assert_eq!(etf_created["effective_min_corr_vol"], -0.1);
     assert!(etf_created["effective_min_corr_size"].is_null());
+
+    // 7. HTTP rejects blank entries in excluded_field_groups / preferred_field_groups with 400
+    //    and writes zero proposals.
+    let before_count = manager
+        .list_llm_mining_proposals(&qsuite_jobs::TaskActor::Admin, Default::default())
+        .unwrap()
+        .len();
+    for bad_payload in [
+        json!({
+            "topic": "blank exclude entry",
+            "requested_model_id": model_id,
+            "excluded_field_groups": [" "]
+        }),
+        json!({
+            "topic": "empty string exclude entry",
+            "requested_model_id": model_id,
+            "excluded_field_groups": ["fundamental", ""]
+        }),
+        json!({
+            "topic": "blank prefer entry",
+            "requested_model_id": model_id,
+            "preferred_field_groups": ["  "]
+        }),
+    ] {
+        let (st, raw, _) = send(
+            &router,
+            Method::POST,
+            "/api/mining-arenas/cn_stock/llm-proposals",
+            "research-token",
+            Some(bad_payload),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{raw}");
+        assert!(raw.contains("blank"), "{raw}");
+    }
+
+    // 8. When site MiningDefaults carries a style_gate incompatible with all-etf or crypto,
+    //    manual-approval POST fails immediately with 400 and persists ZERO proposals.
+    let mut defaults = manager.store().mining_defaults().unwrap();
+    defaults
+        .config_toml
+        .push_str("\n[style_gate]\nmin_corr_vol = -0.1\nmin_corr_size = -0.2\n");
+    manager.update_mining_defaults(defaults).unwrap();
+    for arena in ["cn_etf", "btc_perp"] {
+        let (st, raw, _) = send(
+            &router,
+            Method::POST,
+            &format!("/api/mining-arenas/{arena}/llm-proposals"),
+            "research-token",
+            Some(json!({
+                "topic": "manual proposal with incompatible site style_gate",
+                "requested_model_id": model_id
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{arena}: {raw}");
+    }
+    let after_count = manager
+        .list_llm_mining_proposals(&qsuite_jobs::TaskActor::Admin, Default::default())
+        .unwrap()
+        .len();
+    assert_eq!(
+        before_count, after_count,
+        "400 rejections must persist zero proposals"
+    );
 }

@@ -894,13 +894,14 @@ impl<'a> MineOrchestrator<'a> {
                 coverage.record_expr_toml(&expr_toml);
             }
         }
-        Ok(build_opening_user_prompt_for_market(
+        Ok(build_opening_user_prompt_for_market_with_exclusions(
             market,
             llm.batch_size,
             llm.extra_prompt.as_deref(),
             &coverage,
             &self.crowded_list(mining_arena_id)?,
             &self.avoid_list(mining_arena_id)?,
+            &llm.exclude_field_groups,
         ))
     }
 

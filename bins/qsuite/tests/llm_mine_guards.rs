@@ -151,4 +151,45 @@ fn llm_mine_propose_serializes_hard_guard_flags_including_negative_corr_floors()
         .output()
         .unwrap();
     assert!(!bad.status.success());
+
+    // Explicit blank / delimiter-only / trailing-empty --exclude-groups and --prefer-groups MUST
+    // fail locally with non-zero exit before sending any HTTP request (never silently omitted).
+    for (flag, value) in [
+        ("--exclude-groups", " "),
+        ("--exclude-groups", ",,"),
+        ("--exclude-groups", ""),
+        ("--exclude-groups", "fundamental,"),
+        ("--exclude-groups", "fundamental, ,ownership"),
+        ("--prefer-groups", " "),
+        ("--prefer-groups", ",,"),
+        ("--prefer-groups", ""),
+    ] {
+        let out = cli_cmd(&dir, "http://127.0.0.1:1")
+            .args([
+                "llm-mine",
+                "propose",
+                "--arena",
+                "stock_arena",
+                "--topic",
+                "explicit blank groups",
+                "--model-id",
+                "2",
+                flag,
+                value,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "expected non-zero exit for {flag} {value:?}, stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stdout.contains(flag) || stderr.contains(flag),
+            "expected error output to mention {flag} for {value:?}, stdout={stdout} stderr={stderr}"
+        );
+    }
 }

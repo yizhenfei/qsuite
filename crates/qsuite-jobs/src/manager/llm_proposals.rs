@@ -1788,6 +1788,33 @@ impl JobManager {
                     .saturating_add(2)
             });
 
+            // Validate the full synthesized execution config BEFORE inserting any row so manual-
+            // approval proposals fail closed with 400 + zero writes identically to auto-approved
+            // ones (e.g. when site MiningDefaults carry style_gate thresholds incompatible with
+            // crypto or all-etf arenas).
+            synthesize_targeted_mine_config(
+                &defaults,
+                &arena,
+                &model,
+                &ProposalSynthesisInput {
+                    topic: &topic,
+                    preferred_field_groups: &preferred_groups,
+                    excluded_field_groups: &excluded_groups,
+                    guidance_notes: guidance_notes.as_deref(),
+                    max_two_sided_turnover,
+                    max_ast_nodes: input.max_ast_nodes,
+                    max_ast_depth: input.max_ast_depth,
+                    auto_flip_sign,
+                    min_corr_vol,
+                    min_corr_size,
+                    max_candidates,
+                    max_rounds: Some(frozen_max_rounds),
+                    reasoning_effort: frozen_effort.as_deref(),
+                    temperature: frozen_temp,
+                    batch_size: Some(frozen_batch_size),
+                },
+            )?;
+
             let stamp = timestamp(Utc::now());
             tx.execute(
                 "INSERT INTO llm_mining_proposals(

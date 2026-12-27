@@ -344,6 +344,123 @@ fn proposal_guards_validation_synthesis_monotonicity_and_cross_market_rules() {
     let extra = parsed.llm.extra_prompt.as_deref().unwrap();
     assert!(extra.contains("Excluded field groups"));
     assert!(extra.contains("auto_flip_sign = false"));
-    assert!(extra.contains("corr_vol >= -0.150"));
-    assert!(extra.contains("corr_size >= -0.250"));
+    assert!(extra.contains("corr_vol >= -0.15"));
+    assert!(extra.contains("corr_size >= -0.25"));
+}
+
+#[test]
+fn manual_proposal_validates_synthesized_site_default_style_gate_before_insert() {
+    let dir = tempdir().unwrap();
+    let layout = StorageLayout::new(dir.path().join("home"), PathSource::Cli);
+    layout.ensure_dirs().unwrap();
+    let mut cfg = JobsConfig::new(layout);
+    cfg.llm_api_keys
+        .insert("deepseek".into(), "test-key".into());
+    let manager = JobManager::new(cfg).unwrap();
+
+    for (name, market, universe, neut, bar_interval) in [
+        ("stock_site", "cn_a", "all-stock", "industry", "1d"),
+        ("etf_site", "cn_a", "all-etf", "none", "1d"),
+        ("crypto_site", "crypto", "BTCUSDT.BINANCE", "none", "1h"),
+    ] {
+        let (benchmark, min_list_days) = if market == "crypto" {
+            ("BTCUSDT.BINANCE", 0)
+        } else {
+            ("000300.SH", 60)
+        };
+        manager
+            .factor_service()
+            .create_mining_arena(CreateMiningArenaInput {
+                market,
+                bar_interval,
+                fee_bps: 0.0,
+                name,
+                description: "",
+                universe,
+                benchmark,
+                min_list_days,
+                neutralize: neut,
+                exec_price: "open",
+                start_date: "2022-01-01",
+                end_date: "2023-12-31",
+                ..Default::default()
+            })
+            .unwrap();
+    }
+
+    // Configure site MiningDefaults with a style_gate containing min_corr_vol + min_corr_size.
+    let mut defaults = manager.store().mining_defaults().unwrap();
+    defaults
+        .config_toml
+        .push_str("\n[style_gate]\nmin_corr_vol = 0.1234\nmin_corr_size = -0.0567\n");
+    manager.update_mining_defaults(defaults).unwrap();
+
+    let model_id = manager
+        .list_available_llm_models()
+        .unwrap()
+        .into_iter()
+        .find(|m| m.provider_id == "deepseek" && m.requires_approval)
+        .unwrap()
+        .id;
+    let research = TaskActor::Research {
+        principal_id: "r-site".into(),
+    };
+
+    // Plain proposal (no proposal-level style fields) on all-etf and crypto MUST fail BEFORE
+    // insert with Invalid (400) and leave ZERO persisted rows in llm_mining_proposals!
+    for arena_name in ["etf_site", "crypto_site"] {
+        let plain = CreateLlmMiningProposalInput {
+            excluded_field_groups: vec![],
+            auto_flip_sign: None,
+            min_corr_vol: None,
+            min_corr_size: None,
+            ..guarded_input("inherit site style_gate", model_id)
+        };
+        let err = manager
+            .create_llm_mining_proposal(&research, "r-site", arena_name, plain)
+            .unwrap_err();
+        assert!(
+            matches!(err, qsuite_jobs::JobsError::Invalid(_)),
+            "{arena_name} expected Invalid, got: {err:?}"
+        );
+    }
+    let persisted = manager
+        .list_llm_mining_proposals(&TaskActor::Admin, Default::default())
+        .unwrap();
+    assert!(
+        persisted.is_empty(),
+        "rejected manual proposals must persist zero rows: {persisted:?}"
+    );
+
+    // Same plain proposal on CnA all-stock succeeds, inherits site style_gate monotonically,
+    // and formats exact 4-decimal thresholds in the synthesized prompt.
+    let plain_stock = CreateLlmMiningProposalInput {
+        excluded_field_groups: vec![],
+        auto_flip_sign: None,
+        min_corr_vol: None,
+        min_corr_size: None,
+        ..guarded_input("inherit site style_gate on stock", model_id)
+    };
+    let rec = manager
+        .create_llm_mining_proposal(&research, "r-site", "stock_site", plain_stock)
+        .unwrap();
+    assert_eq!(rec.status, LlmMiningProposalStatus::Pending);
+    assert_eq!(rec.effective_min_corr_vol, Some(0.1234));
+    assert_eq!(rec.effective_min_corr_size, Some(-0.0567));
+    let approved = manager
+        .approve_llm_mining_proposal(
+            &TaskActor::Admin,
+            "admin",
+            rec.id,
+            ApproveLlmMiningProposalInput {
+                review_note: None,
+                expected_config_hash: Some(rec.effective_config_hash.clone()),
+            },
+        )
+        .unwrap();
+    let job = manager.store().get_job(approved.job_id.unwrap()).unwrap();
+    let parsed = qsuite_mining::MineConfig::deserialize_toml(&job.config_toml).unwrap();
+    let extra = parsed.llm.extra_prompt.as_deref().unwrap();
+    assert!(extra.contains("corr_vol >= 0.1234"), "{extra}");
+    assert!(extra.contains("corr_size >= -0.0567"), "{extra}");
 }

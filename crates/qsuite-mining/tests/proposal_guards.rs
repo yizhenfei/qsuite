@@ -332,8 +332,8 @@ fn prompt_and_coverage_respect_exclude_groups_and_no_auto_flip() {
     assert!(brief.contains("Excluded field groups (hard ban"));
     assert!(brief.contains("fundamental, industry"));
     assert!(brief.contains("auto_flip_sign = false"));
-    assert!(brief.contains("corr_vol >= -0.150"));
-    assert!(brief.contains("corr_size >= -0.250"));
+    assert!(brief.contains("corr_vol >= -0.15"));
+    assert!(brief.contains("corr_size >= -0.25"));
 
     let llm = LlmConfig {
         exclude_field_groups: vec![
@@ -398,6 +398,221 @@ fn prompt_and_coverage_respect_exclude_groups_and_no_auto_flip() {
     assert!(!cov.operator_usage.contains_key("cs_ind_neutralize_sector"));
     assert!(!cov.field_usage.contains_key("pe_ttm"));
     assert!(cov.field_usage.contains_key("close"));
+}
+
+#[test]
+fn prompt_examples_baseline_and_style_precision_follow_effective_config() {
+    // 1. CnA excluding cap_valuation + industry: brief baseline, typing rules, pitfalls,
+    //    refine advice, and opening prompt MUST NOT mention excluded cap/industry/dv_ttm/neutralize.
+    let brief_cna = format_targeted_research_brief_full(&TargetedResearchBrief {
+        market: MarketDomain::CnA,
+        topic: "纯量价精确风格护栏",
+        preferred_field_groups: &["ohlcv".into()],
+        excluded_field_groups: &["cap_valuation".into(), "industry".into()],
+        guidance_notes: None,
+        max_two_sided_turnover: None,
+        max_ast_nodes: None,
+        max_ast_depth: None,
+        auto_flip_sign: Some(false),
+        min_corr_vol: Some(0.1234),
+        min_corr_size: Some(-0.0567),
+    });
+    assert!(
+        brief_cna.contains("baseline price/volume fields"),
+        "{brief_cna}"
+    );
+    assert!(
+        !brief_cna.contains("cap/industry") && !brief_cna.contains("/cap"),
+        "brief must not claim cap/industry allowed: {brief_cna}"
+    );
+    assert!(
+        brief_cna.contains("corr_vol >= 0.1234"),
+        "min_corr_vol must keep exact precision: {brief_cna}"
+    );
+    assert!(
+        brief_cna.contains("corr_size >= -0.0567"),
+        "min_corr_size must keep exact precision: {brief_cna}"
+    );
+
+    let llm_cna = LlmConfig {
+        exclude_field_groups: vec![
+            "cap_valuation".into(),
+            "industry".into(),
+            "fundamental".into(),
+            "flow_margin".into(),
+            "event".into(),
+        ],
+        ..Default::default()
+    };
+    let sys_cna = build_system_prompt_with_auto_flip(
+        &llm_cna,
+        &ComplexityGateConfig::default(),
+        &WindowProbeConfig::default(),
+        "all-stock",
+        false,
+    );
+    for forbidden in [
+        "cs_ind_neutralize",
+        "dv_ttm",
+        "fin_*",
+        "margin_*",
+        "evt_*",
+        "neutralization",
+    ] {
+        assert!(
+            !sys_cna.contains(forbidden),
+            "CnA system prompt leaked excluded reference {forbidden:?}"
+        );
+    }
+
+    // Excluding ohlcv on CnA replaces the `close` TOML example with an allowed Panel field
+    // and removes the AdjPrice/RawPrice close-specific typing rule.
+    let llm_no_ohlcv = LlmConfig {
+        exclude_field_groups: vec!["ohlcv".into(), "cap_valuation".into(), "industry".into()],
+        ..Default::default()
+    };
+    let sys_no_ohlcv = build_system_prompt_with_auto_flip(
+        &llm_no_ohlcv,
+        &ComplexityGateConfig::default(),
+        &WindowProbeConfig {
+            enabled: false,
+            ..Default::default()
+        },
+        "all-stock",
+        true,
+    );
+    assert!(!sys_no_ohlcv.contains("ts_ret(close, lookback)"));
+    assert!(!sys_no_ohlcv.contains("ts_delay(close, 1)"));
+
+    let opening_cna = build_opening_user_prompt_for_market_with_exclusions(
+        MarketDomain::CnA,
+        8,
+        Some(&brief_cna),
+        &LibraryCoverageStats::empty_for_market_with_exclusions(
+            MarketDomain::CnA,
+            true,
+            "all-stock",
+            &["cap_valuation".into(), "industry".into()],
+        ),
+        &[],
+        &[],
+        &["cap_valuation".into(), "industry".into()],
+    );
+    assert!(!opening_cna.contains("neutralizations"));
+
+    // 2. Crypto excluding crypto_perp + crypto_sentiment: example, rules, brief, and opening prompt
+    //    MUST NOT reference funding_rate, perpetual basis, or open_interest/top_ls_*.
+    let crypto_excluded = vec!["crypto_perp".into(), "crypto_sentiment".into()];
+    let brief_crypto = format_targeted_research_brief_full(&TargetedResearchBrief {
+        market: MarketDomain::Crypto,
+        topic: "纯现货量价与订单流",
+        preferred_field_groups: &["crypto_orderflow".into()],
+        excluded_field_groups: &crypto_excluded,
+        guidance_notes: None,
+        max_two_sided_turnover: None,
+        max_ast_nodes: None,
+        max_ast_depth: None,
+        auto_flip_sign: None,
+        min_corr_vol: None,
+        min_corr_size: None,
+    });
+    assert!(
+        brief_crypto.contains("baseline OHLCV, orderflow fields"),
+        "{brief_crypto}"
+    );
+    assert!(!brief_crypto.contains("funding_rate"));
+
+    let sys_crypto = build_system_prompt_for_market_with_auto_flip(
+        &LlmConfig {
+            exclude_field_groups: crypto_excluded.clone(),
+            ..Default::default()
+        },
+        &ComplexityGateConfig::default(),
+        &WindowProbeConfig::default(),
+        MarketDomain::Crypto,
+        "BTCUSDT.BINANCE",
+        Some(BarInterval::H1),
+        true,
+    );
+    assert!(
+        !sys_crypto.contains("funding_rate"),
+        "crypto system prompt example must not reference excluded funding_rate"
+    );
+    assert!(
+        !sys_crypto.contains("open_interest"),
+        "crypto system prompt must not reference excluded crypto_sentiment"
+    );
+    assert!(sys_crypto.contains("ts_mean(close, fast)"));
+
+    let opening_crypto = build_opening_user_prompt_for_market_with_exclusions(
+        MarketDomain::Crypto,
+        8,
+        Some(&brief_crypto),
+        &LibraryCoverageStats::empty_for_market_with_exclusions(
+            MarketDomain::Crypto,
+            false,
+            "BTCUSDT.BINANCE",
+            &crypto_excluded,
+        ),
+        &[],
+        &[],
+        &crypto_excluded,
+    );
+    assert!(!opening_crypto.contains("funding_rate"));
+    assert!(!opening_crypto.contains("perpetual basis"));
+    assert!(opening_crypto.contains("orderflow"));
+
+    // Crypto excluding ohlcv + crypto_perp falls back to crypto_orderflow example.
+    let sys_crypto_of = build_system_prompt_for_market_with_auto_flip(
+        &LlmConfig {
+            exclude_field_groups: vec!["ohlcv".into(), "crypto_perp".into()],
+            ..Default::default()
+        },
+        &ComplexityGateConfig::default(),
+        &WindowProbeConfig::default(),
+        MarketDomain::Crypto,
+        "BTCUSDT.BINANCE",
+        Some(BarInterval::H1),
+        true,
+    );
+    assert!(!sys_crypto_of.contains("ts_mean(close"));
+    assert!(!sys_crypto_of.contains("funding_rate"));
+    assert!(sys_crypto_of.contains("taker_buy_ratio"));
+
+    // Crypto excluding ohlcv + crypto_perp + crypto_orderflow falls back to crypto_sentiment example.
+    let sys_crypto_sent = build_system_prompt_for_market_with_auto_flip(
+        &LlmConfig {
+            exclude_field_groups: vec![
+                "ohlcv".into(),
+                "crypto_perp".into(),
+                "crypto_orderflow".into(),
+            ],
+            ..Default::default()
+        },
+        &ComplexityGateConfig::default(),
+        &WindowProbeConfig::default(),
+        MarketDomain::Crypto,
+        "BTCUSDT.BINANCE",
+        Some(BarInterval::H1),
+        true,
+    );
+    assert!(sys_crypto_sent.contains("fill_nan(open_interest, 0)"));
+
+    // Crypto excluding only ohlcv uses crypto_perp example.
+    let sys_crypto_perp = build_system_prompt_for_market_with_auto_flip(
+        &LlmConfig {
+            exclude_field_groups: vec!["ohlcv".into()],
+            ..Default::default()
+        },
+        &ComplexityGateConfig::default(),
+        &WindowProbeConfig::default(),
+        MarketDomain::Crypto,
+        "BTCUSDT.BINANCE",
+        Some(BarInterval::H1),
+        true,
+    );
+    assert!(!sys_crypto_perp.contains("ts_mean(close"));
+    assert!(sys_crypto_perp.contains("fill_nan(funding_rate, 0)"));
 }
 
 #[test]
