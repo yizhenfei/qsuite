@@ -1766,7 +1766,7 @@ pub(super) fn archive_arena_eval(
     let eval_id = archive!(tx, factor.id, report.eval_config_hash,
         market => "cn_a",
         bar_interval => "1d",
-        fee_bps => 0.0f64,
+        fee_bps => qsuite_factor_types::eval::normalize_fee_bps(c.fee_bps),
         ts_metrics_json => Option::<String>::None,
         data_latest_date => c.data_latest_date.to_string(),
         start_date => c.start_date.to_string(),
@@ -1924,6 +1924,12 @@ fn check_holdout_eval_contract(
             study.exec_price.clone(),
             c.exec_price.to_string(),
         ),
+        (
+            f64_bits(c.fee_bps) != f64_bits(study.fee_bps),
+            "fee_bps",
+            study.fee_bps.to_string(),
+            c.fee_bps.to_string(),
+        ),
     ] {
         if mismatch {
             return Err(FactorServiceError::StudyBoundaryViolation(format!(
@@ -1995,7 +2001,7 @@ pub(super) fn upsert_eval_report(
     let eval_id = archive!(tx, id, report.eval_config_hash,
         market => "cn_a",
         bar_interval => "1d",
-        fee_bps => 0.0f64,
+        fee_bps => qsuite_factor_types::eval::normalize_fee_bps(c.fee_bps),
         ts_metrics_json => Option::<String>::None,
         data_latest_date => c.data_latest_date.to_string(),
         start_date => c.start_date.to_string(),

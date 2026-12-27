@@ -597,6 +597,7 @@ impl JobManager {
                 .exec_price
                 .parse()
                 .map_err(|e| JobsError::Invalid(format!("invalid range exec_price: {e}")))?;
+            cfg.fee_bps = qsuite_eval::normalize_fee_bps(range.fee_bps);
             cfg.min_list_days = range.min_list_days;
             if let Some(d) = opts.decay {
                 cfg.decay = d;
@@ -867,9 +868,10 @@ impl JobManager {
                 defaults.end = Some(source.end_date.parse().map_err(|_| invalid())?);
                 if defaults.universe.to_string() != source.universe
                     || source.benchmark != study.benchmark
+                    || f64_bits(defaults.fee_bps) != f64_bits(source.fee_bps)
                 {
                     return Err(JobsError::Conflict(
-                        "archived universe or benchmark differs from study".into(),
+                        "archived universe, benchmark, or fee_bps differs from study".into(),
                     ));
                 }
                 input.params = locked_param_map(&source.param_overrides_json)?;
@@ -909,6 +911,9 @@ impl JobManager {
                     || opts
                         .exec_price
                         .is_some_and(|m| m.to_string() != study.exec_price)
+                    || opts
+                        .fee_bps
+                        .is_some_and(|f| f64_bits(f) != f64_bits(study.fee_bps))
                     || opts.min_list_days.is_some_and(|d| d != study.min_list_days)
                     || opts.decay.is_some_and(|d| d != locked.decay)
                     || opts
@@ -1148,6 +1153,7 @@ impl JobManager {
                 let eval_config = spec
                     .eval_config
                     .ok_or_else(|| JobsError::Invalid("missing factor eval config".into()))?;
+                let expected_fee_bps = eval_config.fee_bps;
                 let request = build_factor_eval_request(
                     &store,
                     &m.layout().blobs_dir(),
@@ -1182,19 +1188,29 @@ impl JobManager {
                         backend.report_supply_spec("factor_eval", fe_spec.clone(), fe_units, 1);
                         let fe_res = backend.execute_request(request, &stop);
                         backend.report_supply_spec("factor_eval", fe_spec, 0, 0);
-                        match fe_res.map_err(|e| JobsError::External(e.to_string()))? {
-                            ComputeResponse::SingleFactorEvaluated(out) => Ok(out.report),
-                            ComputeResponse::CombineEvaluated(out) => Ok(out.report),
+                        let report = match fe_res.map_err(|e| JobsError::External(e.to_string()))? {
+                            ComputeResponse::SingleFactorEvaluated(out) => out.report,
+                            ComputeResponse::CombineEvaluated(out) => out.report,
                             ComputeResponse::EvalGru(out) => match *out {
-                                EvalGruResponse::Evaluated(report) => Ok(*report),
-                                _ => Err(JobsError::External(
-                                    "unexpected GRU evaluation response".into(),
-                                )),
+                                EvalGruResponse::Evaluated(report) => *report,
+                                _ => {
+                                    return Err(JobsError::External(
+                                        "unexpected GRU evaluation response".into(),
+                                    ));
+                                }
                             },
-                            _ => Err(JobsError::External(
-                                "unexpected factor evaluation response".into(),
-                            )),
-                        }
+                            _ => {
+                                return Err(JobsError::External(
+                                    "unexpected factor evaluation response".into(),
+                                ));
+                            }
+                        };
+                        qsuite_worker_proto::gate::verify_eval_report_fee_bps(
+                            &report,
+                            expected_fee_bps,
+                        )
+                        .map_err(|e| JobsError::External(e.to_string()))?;
+                        Ok(report)
                     },
                 )?;
                 if !spec.include_series {
@@ -1727,5 +1743,140 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(e_req, ComputeRequest::EvalSingleFactor(_)));
+    }
+
+    #[test]
+    fn cn_a_arena_factor_eval_inherits_fee_bps_and_backfill_rejects_fee_mismatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = StorageLayout::new(dir.path().to_path_buf(), qsuite_storage::PathSource::Cli);
+        let manager = TaskManager::new(crate::JobsConfig::new(layout)).unwrap();
+        let fstore = manager.factor_service();
+        let arena = fstore
+            .create_mining_arena(qsuite_factor_service::CreateMiningArenaInput {
+                market: "cn_a",
+                bar_interval: "1d",
+                fee_bps: 12.0,
+                name: "fe-arena-fee",
+                description: "",
+                start_date: "2024-01-02",
+                end_date: "2024-06-28",
+                universe: "all-stock",
+                benchmark: "000300.SH",
+                neutralize: "market",
+                exec_price: "open",
+                min_list_days: 0,
+                ..Default::default()
+            })
+            .unwrap();
+        let checked = qsuite_factor::check_factor(
+            &qsuite_factor::FactorSpec::parse_toml("[steps]\noutput='close'").unwrap(),
+        )
+        .unwrap();
+        let factor = match fstore
+            .create_factor(qsuite_factor_service::CreateFactorCmd {
+                market: qsuite_core::MarketDomain::CnA,
+                name: Some("fe_arena_expr"),
+                description: None,
+                definition: qsuite_factor_service::FactorDefinition::Expr {
+                    checked: &checked,
+                    parents: &[],
+                },
+                origin: qsuite_factor_service::FactorCreateOrigin::Manual { watermark: None },
+                on_duplicate: qsuite_factor_service::DuplicatePolicy::RejectExisting,
+            })
+            .unwrap()
+        {
+            qsuite_factor_service::CreateFactorOutcome::Created { factor }
+            | qsuite_factor_service::CreateFactorOutcome::ReusedExisting { factor, .. } => factor,
+        };
+        let job = manager
+            .submit_range_factor_eval(
+                &arena.id.to_string(),
+                SubmitFactorEval {
+                    factor: factor.id.to_string(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let req_json: String = manager
+            .db_pool()
+            .read()
+            .query_row(
+                "SELECT request_json FROM factor_eval_tasks WHERE task_id = ?1",
+                [job.task_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let spec: FactorEvalTaskSpec = serde_json::from_str(&req_json).unwrap();
+        assert_eq!(spec.eval_config.unwrap().fee_bps, 12.0);
+
+        let study = fstore
+            .create_study(qsuite_factor_service::CreateStudyInput {
+                market: "cn_a",
+                bar_interval: "1d",
+                fee_bps: 15.0,
+                name: "fe-backfill-fee-study",
+                description: "",
+                universe: "all-stock",
+                benchmark: "000300.SH",
+                min_list_days: 0,
+                neutralize: "market",
+                exec_price: "open",
+                segments: &[qsuite_factor_service::StudySegmentInput {
+                    name: "Train".into(),
+                    start_date: "2024-01-02".into(),
+                    end_date: Some("2024-06-28".into()),
+                }],
+                phases: &[qsuite_factor_service::StudyPhaseBinding {
+                    phase_kind: PhaseKind::FactorScreening,
+                    segment_seq: 1,
+                }],
+                ignore_discovery_watermark: true,
+                holdout_policy: qsuite_factor_service::HoldoutCombinePolicy::default(),
+                set_default: false,
+            })
+            .unwrap();
+        fstore
+            .attach_factor_to_study(
+                study.id,
+                factor.id,
+                qsuite_factor_service::StudyFactorOrigin::Manual,
+            )
+            .unwrap();
+        let eval_id: i64 = manager
+            .db_pool()
+            .write_tx(|tx| -> Result<i64> {
+                tx.execute(
+                    "INSERT INTO factor_evals(factor_id,eval_config_hash,market,bar_interval,fee_bps,data_latest_date,start_date,end_date,trading_days,universe,benchmark,min_list_days,neutralize,exec_price,truncation,decay,booksize,ic_horizon,param_overrides_json,ic_periods,excess_pnl,total_excess_return,ann_excess_return,ann_raw_return,max_drawdown,max_dd_days,win_days_ratio,avg_long_count,avg_pool_count,limit_up_blocked_count,limit_up_blocked_ratio,limit_down_blocked_count,suspended_blocked_count,detail_json,evaluated_at)
+                     VALUES(?1,'legacy_zero_fee_h','cn_a','1d',0.0,'2024-06-28','2024-01-02','2024-06-28',10,'all-stock','000300.SH',0,'market','open',0.08,0,10000000.0,1,'{}',10,0.0,0.0,0.0,0.0,0.0,0,0.5,10.0,20.0,0,0.0,0,0,'{\"yearly_breakdown\":[]}','2024-06-29T00:00:00Z')",
+                    [factor.id],
+                )?;
+                let eid = tx.last_insert_rowid();
+                tx.execute(
+                    "INSERT INTO study_segment_evals(study_id,factor_id,segment_seq,eval_id) VALUES(?1,?2,1,?3)",
+                    rusqlite::params![study.id, factor.id, eid],
+                )?;
+                Ok(eid)
+            })
+            .unwrap();
+        let err = manager
+            .submit_factor_eval(
+                &study.id.to_string(),
+                SubmitFactorEval {
+                    factor: factor.id.to_string(),
+                    segment_seq: Some(1),
+                    backfill: Some(BackfillTarget {
+                        eval_id,
+                        evaluated_at: "2024-06-29T00:00:00Z".into(),
+                        eval_config_hash: "legacy_zero_fee_h".into(),
+                    }),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, JobsError::Conflict(ref msg) if msg.contains("fee_bps")),
+            "expected fee_bps backfill conflict, got {err:?}"
+        );
     }
 }

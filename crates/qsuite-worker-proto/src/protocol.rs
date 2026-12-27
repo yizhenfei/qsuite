@@ -1706,6 +1706,8 @@ pub struct PrepareSeedEvalRequest {
     pub min_list_days: usize,
     pub neutralize: NeutralizeMode,
     pub exec_price: ExecPriceMode,
+    #[serde(default)]
+    pub fee_bps: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_head: Option<qsuite_factor_types::eval::HeadEvalSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

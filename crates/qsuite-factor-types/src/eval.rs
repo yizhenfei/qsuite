@@ -123,6 +123,21 @@ pub fn annualization_periods(
     }
 }
 
+/// Normalizes `-0.0` to `+0.0` so fee comparisons and bit-level hashing are canonical.
+pub fn normalize_fee_bps(fee_bps: f64) -> f64 {
+    if fee_bps == 0.0 { 0.0 } else { fee_bps }
+}
+
+/// Validates a one-sided transaction fee in basis points (`0.0..=500.0`) and returns its normalized value.
+pub fn validate_fee_bps(fee_bps: f64) -> Result<f64, EvalTypeError> {
+    if !fee_bps.is_finite() || !(0.0..=500.0).contains(&fee_bps) {
+        return Err(EvalTypeError::InvalidConfig(
+            "fee_bps must be finite and within 0..=500".into(),
+        ));
+    }
+    Ok(normalize_fee_bps(fee_bps))
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct EvalConfig {
     pub start: TradeDate,
@@ -134,6 +149,8 @@ pub struct EvalConfig {
     pub min_list_days: i32,
     pub neutralize: Option<NeutralizeMode>,
     pub exec_price: ExecPriceMode,
+    #[serde(default)]
+    pub fee_bps: f64,
     pub truncation: f64,
     pub decay: usize,
     pub booksize: f64,
@@ -155,6 +172,7 @@ impl EvalConfig {
             min_list_days: 60,
             neutralize: None,
             exec_price: ExecPriceMode::Open,
+            fee_bps: 0.0,
             truncation: 0.08,
             decay: 0,
             booksize: 10_000_000.0,
@@ -198,6 +216,7 @@ impl EvalConfig {
                 return Err(EvalTypeError::InvalidConfig(format!("invalid {field}")));
             }
         }
+        validate_fee_bps(self.fee_bps)?;
         if let Some(ch) = self.custom_head
             && (!(1..=60).contains(&ch.horizon)
                 || !ch.head_quantile.is_finite()
@@ -496,6 +515,8 @@ pub struct EvalSummaryConfig {
     pub min_list_days: i32,
     pub neutralize: NeutralizeMode,
     pub exec_price: ExecPriceMode,
+    #[serde(default)]
+    pub fee_bps: f64,
     pub truncation: f64,
     pub decay: usize,
     pub booksize: f64,
@@ -711,11 +732,7 @@ impl TimeSeriesEvalConfig {
                 "end_time_ms must be after start_time_ms".into(),
             ));
         }
-        if !self.fee_bps.is_finite() || !(0.0..=500.0).contains(&self.fee_bps) {
-            return Err(EvalTypeError::InvalidConfig(
-                "fee_bps must be finite and within 0..=500".into(),
-            ));
-        }
+        validate_fee_bps(self.fee_bps)?;
         if !self.z_max.is_finite() || self.z_max <= 0.0 || self.z_max > 10.0 {
             return Err(EvalTypeError::InvalidConfig(
                 "z_max must be finite and within (0, 10]".into(),
@@ -980,5 +997,44 @@ mod tests {
                 assert_eq!(serde_json::from_str::<NeutralizeMode>(alias).unwrap(), mode);
             }
         }
+    }
+
+    #[test]
+    fn eval_config_fee_bps_normalization_validation_and_legacy_serde() {
+        assert_eq!(normalize_fee_bps(-0.0).to_bits(), 0.0_f64.to_bits());
+        assert_eq!(normalize_fee_bps(0.0).to_bits(), 0.0_f64.to_bits());
+        assert_eq!(normalize_fee_bps(15.0).to_bits(), 15.0_f64.to_bits());
+        assert_eq!(validate_fee_bps(-0.0).unwrap().to_bits(), 0.0_f64.to_bits());
+        assert_eq!(validate_fee_bps(500.0).unwrap(), 500.0);
+
+        let mut cfg = EvalConfig::new("2024-01-02".parse().unwrap());
+        assert_eq!(cfg.fee_bps, 0.0);
+        for ok_fee in [0.0, -0.0, 7.5, 15.0, 500.0] {
+            cfg.fee_bps = ok_fee;
+            assert!(cfg.validate_mode().is_ok(), "fee_bps={ok_fee}");
+        }
+        for bad_fee in [
+            -1.0,
+            -0.001,
+            500.001,
+            500.1,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ] {
+            cfg.fee_bps = bad_fee;
+            assert!(
+                cfg.validate_mode().is_err(),
+                "expected fee_bps={bad_fee} to fail"
+            );
+            assert!(validate_fee_bps(bad_fee).is_err());
+        }
+
+        // Legacy EvalConfig JSON without `fee_bps` defaults cleanly to 0.0.
+        cfg.fee_bps = 15.0;
+        let mut raw = serde_json::to_value(&cfg).unwrap();
+        raw.as_object_mut().unwrap().remove("fee_bps");
+        let legacy: EvalConfig = serde_json::from_value(raw).unwrap();
+        assert_eq!(legacy.fee_bps, 0.0);
     }
 }

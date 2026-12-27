@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../api/client';
 import type { MarketDomain, PhaseKind, ServiceStatus, StudyDetail, StudySegment, TaskKind } from '../api/types';
 import { barIntervalLabel, cryptoInstrumentLabel } from './crypto';
+import { STUDY_FEE_INPUT_ATTRS, defaultStudyFeeBps, formatStudyFeeBps, parseStudyFeeBps } from './studyFee';
 import { taskKinds } from './taskLabels';
 import type { FactorTab, JobTab, StudyRoute, StudySubview } from '../routes';
 import { Dialog, Empty, ErrorText, errorMessage, useQuery } from './ui';
@@ -33,24 +34,61 @@ function range(segment: StudySegment) {
   return `${segment.start_date} ~ ${segment.end_date ?? '最新'}`;
 }
 
-function Overview({ detail, canSync, syncBusy, hasActiveSync, onSync, onVoid }: {
+function Overview({ detail, canSync, syncBusy, hasActiveSync, onSync, onVoid, onUpdated, notify }: {
   detail: StudyDetail;
   canSync: boolean;
   syncBusy: boolean;
   hasActiveSync: boolean;
   onSync: () => void;
   onVoid: () => void;
+  onUpdated: (detail: StudyDetail) => void;
+  notify: Notify;
 }) {
   const { study } = detail;
   const labels = useStudyLabels();
+  const canEditFee = detail.is_draft && study.status === 'active';
+  const [editingFee, setEditingFee] = useState(false);
+  const [feeInput, setFeeInput] = useState(String(study.fee_bps ?? defaultStudyFeeBps(study.market)));
+  const [feeBusy, setFeeBusy] = useState(false);
+  const [feeError, setFeeError] = useState<string>();
+
+  useEffect(() => {
+    setEditingFee(false);
+    setFeeInput(String(study.fee_bps ?? defaultStudyFeeBps(study.market)));
+    setFeeError(undefined);
+  }, [study.id, study.fee_bps, study.market, detail.is_draft]);
+
+  async function saveFee() {
+    const parsed = parseStudyFeeBps(feeInput);
+    if (!parsed.ok) {
+      setFeeError(parsed.error);
+      return;
+    }
+    setFeeBusy(true);
+    setFeeError(undefined);
+    try {
+      const updated = await api.updateStudy(study.id, { fee_bps: parsed.value });
+      setEditingFee(false);
+      onUpdated(updated);
+      notify(`已更新单边手续费率为 ${parsed.value} bps`, 'green');
+    } catch (cause) {
+      setFeeError(errorMessage(cause));
+    } finally {
+      setFeeBusy(false);
+    }
+  }
+
   const fields = study.market === 'crypto' ? [
     ['交易标的', cryptoInstrumentLabel(study.universe)],
     ['K 线周期', barIntervalLabel(study.bar_interval)],
     ['基准标的', cryptoInstrumentLabel(study.benchmark)],
-    ['单边手续费率', `${study.fee_bps ?? 5} bps`],
     ['成交价口径', labels.exec_price(study.exec_price)],
-  ] : [['股票池', labels.universe(study.universe)], ['基准指数', labels.benchmark(study.benchmark)],
-    ['中性化方式', labels.neutralize(study.neutralize)], ['成交价口径', labels.exec_price(study.exec_price)]];
+  ] : [
+    ['股票池', labels.universe(study.universe)],
+    ['基准指数', labels.benchmark(study.benchmark)],
+    ['中性化方式', labels.neutralize(study.neutralize)],
+    ['成交价口径', labels.exec_price(study.exec_price)],
+  ];
   return <section className="view" aria-label="概览">
     {canSync && (
       <div className="toolbar">
@@ -69,6 +107,44 @@ function Overview({ detail, canSync, syncBusy, hasActiveSync, onSync, onVoid }: 
       {fields.map(([label, value]) => <dl className="surface factor-card" key={label}>
         <dt className="muted">{label}</dt><dd className="mono">{value}</dd>
       </dl>)}
+      <dl className="surface factor-card">
+        <dt className="muted">单边手续费率</dt>
+        <dd className="mono">
+          {canEditFee && editingFee ? (
+            <div className="form-stack">
+              <input
+                aria-label="单边手续费率 (bps)"
+                className="mono"
+                disabled={feeBusy}
+                {...STUDY_FEE_INPUT_ATTRS}
+                value={feeInput}
+                onChange={(e) => setFeeInput(e.target.value)}
+              />
+              <div className="toolbar">
+                <button type="button" className="button primary" disabled={feeBusy} onClick={() => void saveFee()}>
+                  {feeBusy ? '保存中…' : '保存'}
+                </button>
+                <button type="button" className="button muted" disabled={feeBusy} onClick={() => {
+                  setEditingFee(false);
+                  setFeeInput(String(study.fee_bps ?? defaultStudyFeeBps(study.market)));
+                  setFeeError(undefined);
+                }}>取消</button>
+              </div>
+              <ErrorText message={feeError} />
+            </div>
+          ) : (
+            <>
+              {formatStudyFeeBps(study.fee_bps, study.market)}
+              {canEditFee && (
+                <>
+                  {' '}
+                  <button type="button" className="text-button muted" onClick={() => setEditingFee(true)}>修改</button>
+                </>
+              )}
+            </>
+          )}
+        </dd>
+      </dl>
     </div>
     <div className="surface table-scroll">
       <table className="data-table">
@@ -334,7 +410,8 @@ export default function StudyWorkspaceView({ route, onStudyLoaded, onSubviewChan
     <div className="study-canvas view">
       <ErrorText message={query.error} retry={query.retry} />
       {view === 'overview' ? <Overview detail={detail} canSync={canSync} syncBusy={syncBusy}
-        hasActiveSync={Boolean(activeSyncRun)} onSync={() => void startSync(true)} onVoid={() => setAction('voided')} />
+        hasActiveSync={Boolean(activeSyncRun)} onSync={() => void startSync(true)} onVoid={() => setAction('voided')}
+        onUpdated={(updated) => { query.update(() => updated); query.retry(); }} notify={notify} />
         : view === 'backtest-runs' ? <StudyBacktestsView key={current.seq} study={study} openLibrary={openLibrary} onCompare={onCompare} />
         : view === 'backtest-compare' ? <StudyBacktestCompareView study={study} compareIds={route.compareIds} />
         : view === 'screening-seeds' ? <StudySeedsView

@@ -1062,6 +1062,7 @@ impl SeedExecution<'_> {
             current.min_list_days,
             &current.neutralize,
             &current.exec_price,
+            qsuite_factor_types::eval::normalize_fee_bps(current.fee_bps).to_bits(),
             &current.segments,
             &current.phases,
         ) != (
@@ -1072,6 +1073,7 @@ impl SeedExecution<'_> {
             study.min_list_days,
             &study.neutralize,
             &study.exec_price,
+            qsuite_factor_types::eval::normalize_fee_bps(study.fee_bps).to_bits(),
             &study.segments,
             &study.phases,
         ) {

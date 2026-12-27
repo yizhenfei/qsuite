@@ -41,17 +41,36 @@ struct Head {
 }
 
 impl Head {
-    fn rebalance(&mut self, selected: &[usize], returns: &[f64], benchmark: f64, drift: bool) {
+    fn rebalance(
+        &mut self,
+        selected: &[usize],
+        returns: &[f64],
+        benchmark: f64,
+        drift: bool,
+        fee_rate: f64,
+    ) {
         let target = 1.0 / selected.len() as f64;
         let mean = selected.iter().map(|&i| returns[i]).sum::<f64>() * target;
-        self.returns.push(mean - benchmark);
-        if !self.previous.is_empty() {
+        let one_sided = if !self.previous.is_empty() {
             // Half the L1 distance of two fully invested portfolios is 1 - overlap.
             let common = selected
                 .iter()
                 .map(|&i| target.min(self.previous[i]))
                 .sum::<f64>();
-            self.turnover.push((1.0 - common).clamp(0., 1.));
+            let u = (1.0 - common).clamp(0., 1.);
+            self.turnover.push(u);
+            Some(u)
+        } else {
+            None
+        };
+        if fee_rate > 0.0 {
+            let cost = match one_sided {
+                None => fee_rate,
+                Some(u) => 2.0 * u * fee_rate,
+            };
+            self.returns.push((mean - benchmark) - cost);
+        } else {
+            self.returns.push(mean - benchmark);
         }
         self.previous.resize(returns.len(), 0.);
         self.previous.fill(0.);
@@ -127,6 +146,7 @@ impl HeadWorkspace {
         obs: &Observation<'_>,
         t: usize,
         h: usize,
+        fee_rate: f64,
         heads: impl IntoIterator<Item = (&'a mut Head, HeadSize)>,
     ) {
         let n = obs.members.len();
@@ -146,7 +166,13 @@ impl HeadWorkspace {
         let benchmark = sum / n as f64;
         for (head, size) in heads {
             let count = size.count(n);
-            head.rebalance(&self.sorted[..count], &self.returns, benchmark, h > 1);
+            head.rebalance(
+                &self.sorted[..count],
+                &self.returns,
+                benchmark,
+                h > 1,
+                fee_rate,
+            );
         }
     }
 }
@@ -178,10 +204,14 @@ pub(crate) fn top5(
     let mut workspace = HeadWorkspace::new(sample.prices[0].len());
     let mut head = Head::default();
     let mut members = Vec::new();
+    let fee_rate = {
+        let bps = crate::normalize_fee_bps(config.fee_bps);
+        if bps > 0.0 { bps / 10_000.0 } else { 0.0 }
+    };
     for (t, o) in top5_observations(ctx, h) {
         let obs = ctx.observation_at(values, o, members);
         workspace.rank(&obs, ctx.mode(), HeadSize::Top5.count(obs.members.len()));
-        workspace.rebalance(&sample, &obs, t, h, [(&mut head, HeadSize::Top5)]);
+        workspace.rebalance(&sample, &obs, t, h, fee_rate, [(&mut head, HeadSize::Top5)]);
         members = obs.members;
     }
     head.finish(h, config.periods_per_year.unwrap_or(metrics::ANN))
@@ -296,6 +326,10 @@ pub(crate) fn summarize(
     let mut heads: [[Head; 2]; 4] = Default::default();
     let mut custom_head: Option<(qsuite_factor_types::eval::HeadEvalSpec, Head)> =
         config.custom_head.map(|spec| (spec, Head::default()));
+    let fee_rate = {
+        let bps = crate::normalize_fee_bps(config.fee_bps);
+        if bps > 0.0 { bps / 10_000.0 } else { 0.0 }
+    };
     let mut pool = Average::default();
     for (t, obs) in days.iter().enumerate() {
         pool.push(obs.members.len() as f64);
@@ -308,6 +342,7 @@ pub(crate) fn summarize(
                     obs,
                     t,
                     h,
+                    fee_rate,
                     [(top5, HeadSize::Top5), (top10, HeadSize::Top10)],
                 );
             }
@@ -320,6 +355,7 @@ pub(crate) fn summarize(
                 obs,
                 t,
                 spec.horizon,
+                fee_rate,
                 [(head, HeadSize::Custom(spec.head_quantile))],
             );
         }
@@ -455,9 +491,9 @@ mod tests {
     fn custom_head_eval_populates_ann_excess_ir_and_turnover() {
         let mut head = Head::default();
         let returns = [0.02, 0.01, -0.01, 0.0];
-        head.rebalance(&[0, 1], &returns, 0.0, true);
-        head.rebalance(&[0, 2], &returns, 0.0, true);
-        head.rebalance(&[0, 1], &returns, 0.0, true);
+        head.rebalance(&[0, 1], &returns, 0.0, true, 0.0);
+        head.rebalance(&[0, 2], &returns, 0.0, true, 0.0);
+        head.rebalance(&[0, 1], &returns, 0.0, true, 0.0);
         let (ann_excess, ir, turnover) = head.finish(5, 365.0);
         assert!(ann_excess.is_some_and(|v| v > 0.0 && v.is_finite()));
         assert!(ir.is_some_and(f64::is_finite));
@@ -467,5 +503,46 @@ mod tests {
             head_quantile: 0.1,
         };
         assert_eq!(spec.horizon, 5);
+    }
+
+    #[test]
+    fn head_rebalance_fee_matches_analytical_build_and_turnover_costs() {
+        let returns = [0.02, 0.01, -0.01, 0.0];
+        let bench = 0.005;
+        let r = 15.0 / 10_000.0;
+
+        let mut gross = Head::default();
+        let mut net = Head::default();
+        let mut neg_zero = Head::default();
+
+        // Period 0 (initial build {0,1}): single-sided fee = 1 * r.
+        // Period 1 (50% overlap {0,2}, drift=false): one-sided u = 0.5 -> fee = 2 * 0.5 * r = r.
+        // Period 2 (100% swap {1,3}, drift=false): one-sided u = 1.0 -> fee = 2 * 1.0 * r = 2 * r.
+        // Period 3 (0% turnover {1,3}, drift=false): one-sided u = 0.0 -> fee = 0.0.
+        let steps: [&[usize]; 4] = [&[0, 1], &[0, 2], &[1, 3], &[1, 3]];
+        for sel in steps {
+            gross.rebalance(sel, &returns, bench, false, 0.0);
+            neg_zero.rebalance(sel, &returns, bench, false, 0.0);
+            net.rebalance(sel, &returns, bench, false, r);
+        }
+        assert!(
+            gross
+                .returns
+                .iter()
+                .map(|v| v.to_bits())
+                .eq(neg_zero.returns.iter().map(|v| v.to_bits()))
+        );
+        let expected_drags = [r, r, 2.0 * r, 0.0];
+        for ((g, n), drag) in gross.returns.iter().zip(&net.returns).zip(expected_drags) {
+            assert!(
+                ((g - drag) - n).abs() < 1e-12,
+                "gross={g} net={n} drag={drag}"
+            );
+        }
+        let (g_ann, g_ir, g_to) = gross.finish(1, 242.0);
+        let (n_ann, n_ir, n_to) = net.finish(1, 242.0);
+        assert_eq!(g_to.unwrap().to_bits(), n_to.unwrap().to_bits());
+        assert!(n_ann.unwrap() < g_ann.unwrap());
+        assert!(n_ir.unwrap() < g_ir.unwrap());
     }
 }

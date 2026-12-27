@@ -262,6 +262,7 @@ impl Quintiles {
         limits: &[Restrictions],
         excess: &[f64],
         book: f64,
+        fee_rate: f64,
     ) {
         let n = obs.members.len();
         let mut weights = [0.; 5];
@@ -272,6 +273,7 @@ impl Quintiles {
             }
         }
         let mut pnl = [0.0; 5];
+        let mut traded = [0.0; 5];
         let mut unused = ConstraintStats::default();
         for (i, positions) in self.positions.iter_mut().enumerate() {
             let mut target = [0.0; 5];
@@ -283,6 +285,7 @@ impl Quintiles {
                     target[q] = weights[q];
                 }
             }
+            let prev = *positions;
             let limit = limits[i];
             if limit.delisted() || limit.suspended() || limit.up() || limit.down() {
                 for q in 0..5 {
@@ -291,12 +294,21 @@ impl Quintiles {
             } else {
                 *positions = target;
             }
+            if fee_rate > 0.0 {
+                for q in 0..5 {
+                    traded[q] += (positions[q] - prev[q]).abs();
+                }
+            }
             for q in 0..5 {
                 pnl[q] += positions[q] * excess[i];
             }
         }
-        for (returns, value) in series.iter_mut().zip(pnl) {
-            returns.push(value / book);
+        for (q, (returns, value)) in series.iter_mut().zip(pnl).enumerate() {
+            if fee_rate > 0.0 {
+                returns.push((value - traded[q] * fee_rate) / book);
+            } else {
+                returns.push(value / book);
+            }
         }
     }
 }
@@ -461,6 +473,10 @@ pub(crate) fn simulate_with_timing(
     let mut evaluator = IcEvaluator::new(c.ic_horizon, forward);
     let mut portfolio_exec = Duration::ZERO;
     let mut quantiles = Duration::ZERO;
+    let fee_rate = {
+        let bps = crate::normalize_fee_bps(c.fee_bps);
+        if bps > 0.0 { bps / 10_000.0 } else { 0.0 }
+    };
     let n = sample.prices[0].len();
     let mut prev = vec![0.0; n];
     let mut quintiles = c.quantiles.then(|| Quintiles::new(n));
@@ -596,6 +612,11 @@ pub(crate) fn simulate_with_timing(
             pnl += actual * excess[i];
             long_count += usize::from(actual > 1e-9);
         }
+        if fee_rate > 0.0 {
+            let fee = traded * fee_rate;
+            raw -= fee;
+            pnl -= fee;
+        }
         cum += pnl;
         result.daily.push(DailyEvalRow {
             date: sample.dates[t],
@@ -619,6 +640,7 @@ pub(crate) fn simulate_with_timing(
                 &sample.limits[t],
                 &excess,
                 c.booksize,
+                fee_rate,
             );
             quantiles += stage.elapsed();
         }

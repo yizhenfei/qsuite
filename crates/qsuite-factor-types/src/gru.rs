@@ -757,6 +757,8 @@ pub struct GruMineEvalConfig {
     pub min_list_days: i32,
     pub neutralize: Option<NeutralizeMode>,
     pub exec_price: ExecPriceMode,
+    #[serde(default)]
+    pub fee_bps: f64,
     pub truncation: f64,
     pub decay: usize,
     pub booksize: f64,
@@ -802,6 +804,7 @@ impl GruMineEvalConfig {
                 "eval.neutralize for all-etf",
             ),
         ])?;
+        let fee_bps = crate::eval::validate_fee_bps(self.fee_bps)?;
         Ok(EvalConfig {
             start,
             end: Some(end),
@@ -810,6 +813,7 @@ impl GruMineEvalConfig {
             min_list_days: self.min_list_days,
             neutralize: self.neutralize,
             exec_price: self.exec_price,
+            fee_bps,
             truncation: self.truncation,
             decay: self.decay,
             booksize: self.booksize,

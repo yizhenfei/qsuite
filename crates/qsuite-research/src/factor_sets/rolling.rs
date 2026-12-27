@@ -338,6 +338,7 @@ impl Plan<'_> {
             spec: self.spec,
             rolling: self.rolling,
             ann,
+            study_fee_bps: self.study.fee_bps,
             previous,
             ranked: &ranked,
         };

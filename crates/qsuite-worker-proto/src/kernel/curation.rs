@@ -271,6 +271,8 @@ impl KernelSession<'_> {
             .map_err(|_| ProtoError::Config("invalid min_list_days".into()))?;
         eval.neutralize = Some(r.neutralize);
         eval.exec_price = r.exec_price;
+        eval.fee_bps = qsuite_eval::validate_fee_bps(r.fee_bps)
+            .map_err(|e| ProtoError::Config(e.to_string()))?;
         eval.custom_head = r.custom_head;
         eval.periods_per_year = r.periods_per_year;
         let view = self
@@ -1264,6 +1266,7 @@ fn index_universe_keeps_panel_scope_consistent_across_warmup_turnover() {
                 min_list_days: 0,
                 neutralize: NeutralizeMode::Sector,
                 exec_price: qsuite_eval::ExecPriceMode::Open,
+                fee_bps: 0.0,
                 custom_head: None,
                 periods_per_year: Some(242.0),
             })
@@ -1425,6 +1428,7 @@ fn top5_matches_prepared_seed_metrics_and_omission_preserves_fingerprints() {
                 min_list_days: 0,
                 neutralize: NeutralizeMode::None,
                 exec_price: qsuite_eval::ExecPriceMode::Open,
+                fee_bps: 0.0,
                 custom_head: None,
                 periods_per_year: Some(242.0),
             })

@@ -952,6 +952,7 @@ impl<'a> MineOrchestrator<'a> {
         self.config.eval.min_list_days = range.min_list_days;
         self.config.eval.neutralize = Some(range.neutralize.clone());
         self.config.eval.exec_price = range.exec_price.clone();
+        self.config.eval.fee_bps = qsuite_factor_types::eval::normalize_fee_bps(range.fee_bps);
         let arena_market = range
             .market
             .parse::<qsuite_core::MarketDomain>()

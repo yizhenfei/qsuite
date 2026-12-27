@@ -3094,6 +3094,7 @@ async fn ordered_gru_stream_runs_12_concurrent_trials_and_delivers_in_order_with
                 min_list_days: index,
                 neutralize: qsuite_eval::NeutralizeMode::None,
                 exec_price: qsuite_eval::ExecPriceMode::Open,
+                fee_bps: 0.0,
                 custom_head: None,
                 periods_per_year: None,
             }))
@@ -3301,6 +3302,7 @@ async fn ordered_gru_stream_uses_effective_threads_for_multi_thread_workers() {
                 min_list_days: index,
                 neutralize: qsuite_eval::NeutralizeMode::None,
                 exec_price: qsuite_eval::ExecPriceMode::Open,
+                fee_bps: 0.0,
                 custom_head: None,
                 periods_per_year: None,
             }))
@@ -4968,6 +4970,7 @@ async fn saturated_worker_projects_worker_wait_and_preserves_backoff_precedence(
             min_list_days: req_eval_cfg.min_list_days,
             neutralize: qsuite_eval::NeutralizeMode::default_for(&req_eval_cfg.universe),
             exec_price: req_eval_cfg.exec_price,
+            fee_bps: 0.0,
             truncation: 0.08,
             decay: 0,
             booksize: 10_000_000.0,

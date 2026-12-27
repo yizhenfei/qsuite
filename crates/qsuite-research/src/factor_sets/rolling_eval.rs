@@ -130,7 +130,7 @@ struct Gate {
 }
 
 impl Gate {
-    fn for_spec(spec: &FactorSetFilterSpec, ann: f64) -> Option<Self> {
+    fn for_spec(spec: &FactorSetFilterSpec, ann: f64, study_fee_bps: f64) -> Option<Self> {
         let r = &spec.research;
         let options = [
             (5, r.min_top5_ir_5d, spec.min_net_top5_excess_5d),
@@ -146,7 +146,7 @@ impl Gate {
             horizon,
             min_ir,
             min_net,
-            cost_bps: spec.resolved_round_trip_cost_bps(),
+            cost_bps: spec.effective_round_trip_cost_bps(study_fee_bps),
             ann,
         })
     }
@@ -187,7 +187,7 @@ fn gate_uses_only_configured_thresholds_and_defers_rounding_boundaries() {
         ann_excess: Some(0.25),
         one_sided_turnover: Some(0.4),
     };
-    assert!(Gate::for_spec(&FactorSetFilterSpec::default(), 242.).is_none());
+    assert!(Gate::for_spec(&FactorSetFilterSpec::default(), 242., 0.0).is_none());
     for (field, horizon) in [
         ("min_top5_ir", 1),
         ("min_top5_ir_5d", 5),
@@ -195,7 +195,7 @@ fn gate_uses_only_configured_thresholds_and_defers_rounding_boundaries() {
         ("min_top5_ir_20d", 20),
     ] {
         let spec = serde_json::from_value(serde_json::json!({ (field): 2.8 })).unwrap();
-        let gate = Gate::for_spec(&spec, 242.).unwrap();
+        let gate = Gate::for_spec(&spec, 242., 0.0).unwrap();
         assert_eq!(gate.horizon, horizon);
         for (ir, reject) in [
             (Some(2.8), false),
@@ -216,7 +216,7 @@ fn gate_uses_only_configured_thresholds_and_defers_rounding_boundaries() {
             (field):bound, "round_trip_cost_bps":30.
         }))
         .unwrap();
-        let gate = Gate::for_spec(&spec, 365.).unwrap();
+        let gate = Gate::for_spec(&spec, 365., 0.0).unwrap();
         assert_eq!(gate.horizon, horizon);
         assert!(gate.min_ir.is_none());
         for (turnover, reject) in [
@@ -394,6 +394,11 @@ impl WindowEvaluation<'_> {
                     {
                         return Err(invalid("rolling factor or evaluation hash mismatch"));
                     }
+                    qsuite_worker_proto::gate::verify_eval_report_fee_bps(
+                        report,
+                        prep.eval.fee_bps,
+                    )
+                    .map_err(proto_error)?;
                     reports.push((item.factor_id, report));
                 }
                 check_stop(self.stop)?;
@@ -418,7 +423,7 @@ impl WindowEvaluation<'_> {
     /// Fill only independent caches. The foreground always re-reads the
     /// window and backfills incumbents and final-window detail rows.
     pub(super) fn prefetch(&self, backend: &mut dyn KernelBackend) -> Result<()> {
-        let gate = Gate::for_spec(self.spec, self.ann);
+        let gate = Gate::for_spec(self.spec, self.ann, self.prepared.eval.fee_bps);
         let Some(_fill) = self.key(gate.as_ref()).try_start() else {
             return Ok(());
         };
@@ -478,7 +483,8 @@ impl WindowEvaluation<'_> {
         };
         let ids: Vec<_> = self.compiled.iter().map(|c| c.id).collect();
         let hash = &self.prepared.eval_config_hash;
-        let gate = Gate::for_spec(self.spec, self.ann);
+        let study_fee_bps = self.prepared.eval.fee_bps;
+        let gate = Gate::for_spec(self.spec, self.ann, study_fee_bps);
         let key = self.key(gate.as_ref());
         // Claim before reading so the uncontended path needs a single lookup.
         // A concurrent reader can still finish on a warm cache without waiting.
@@ -548,18 +554,27 @@ impl WindowEvaluation<'_> {
             .filter(|item| {
                 !spec.exclude_ids.contains(&item.factor_id)
                     && (included.contains(&item.factor_id)
-                        || rolling_select::passes_challenger_gate(item, spec, self.ann)
+                        || rolling_select::passes_challenger_gate(
+                            item,
+                            spec,
+                            self.ann,
+                            study_fee_bps,
+                        )
                         || (allow_soft_retain
                             && prev_set.contains(&item.factor_id)
                             && rolling_select::passes_incumbent_retain_gate(
-                                item, spec, rolling, self.ann,
+                                item,
+                                spec,
+                                rolling,
+                                self.ann,
+                                study_fee_bps,
                             )))
             })
             .collect();
         sort_factor_set_items_with_ann(
             &mut items,
             spec.sort_by,
-            spec.resolved_round_trip_cost_bps(),
+            spec.effective_round_trip_cost_bps(study_fee_bps),
             self.ann,
             rolling.eval_horizon,
         );

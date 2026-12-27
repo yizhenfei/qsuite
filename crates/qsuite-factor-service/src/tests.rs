@@ -204,6 +204,7 @@ fn report(factor: &FactorRecord, universe: &str) -> FactorEvalReport {
             min_list_days: 60,
             neutralize: NeutralizeMode::Market,
             exec_price: ExecPriceMode::Open,
+            fee_bps: 0.0,
             truncation: 0.08,
             decay: 0,
             booksize: 10000.0,
@@ -16109,4 +16110,224 @@ fn list_factors_server_filters_global_and_study_parity() {
             .to_string()
             .contains("source and exclude_sources cannot overlap")
     );
+}
+
+#[test]
+fn effective_round_trip_cost_bps_prevents_double_counting_and_enforces_holdout_fee_contract() {
+    assert_eq!(
+        effective_round_trip_cost_bps(0.0, None).to_bits(),
+        DEFAULT_ROUND_TRIP_COST_BPS.to_bits()
+    );
+    assert_eq!(
+        effective_round_trip_cost_bps(-0.0, None).to_bits(),
+        DEFAULT_ROUND_TRIP_COST_BPS.to_bits()
+    );
+    assert_eq!(
+        effective_round_trip_cost_bps(0.0, Some(20.0)).to_bits(),
+        20.0_f64.to_bits()
+    );
+    assert_eq!(
+        effective_round_trip_cost_bps(15.0, None).to_bits(),
+        0.0_f64.to_bits()
+    );
+    assert_eq!(
+        effective_round_trip_cost_bps(15.0, Some(10.0)).to_bits(),
+        10.0_f64.to_bits()
+    );
+
+    let f = Fixture::new();
+    let s = &f.store;
+    let arena = s
+        .create_mining_arena(CreateMiningArenaInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 12.5,
+            name: "fee-arena",
+            description: "",
+            start_date: "2025-01-02",
+            end_date: "2025-01-02",
+            universe: "all-stock",
+            benchmark: "000300.SH",
+            neutralize: "market",
+            exec_price: "open",
+            min_list_days: 60,
+            ..Default::default()
+        })
+        .unwrap();
+    let study_fee = s
+        .create_study(CreateStudyInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 15.0,
+            name: "fee-15-study",
+            description: "",
+            universe: "all-stock",
+            benchmark: "000300.SH",
+            min_list_days: 60,
+            neutralize: "market",
+            exec_price: "open",
+            segments: &[
+                StudySegmentInput {
+                    name: "Train".into(),
+                    start_date: "2025-01-02".into(),
+                    end_date: Some("2025-01-02".into()),
+                },
+                StudySegmentInput {
+                    name: "Holdout".into(),
+                    start_date: "2025-01-03".into(),
+                    end_date: Some("2025-01-03".into()),
+                },
+            ],
+            phases: &[
+                StudyPhaseBinding {
+                    phase_kind: PhaseKind::FactorScreening,
+                    segment_seq: 1,
+                },
+                StudyPhaseBinding {
+                    phase_kind: PhaseKind::HoldoutAudit,
+                    segment_seq: 2,
+                },
+            ],
+            ignore_discovery_watermark: true,
+            holdout_policy: HoldoutCombinePolicy::default(),
+            set_default: false,
+        })
+        .unwrap();
+    let study_zero = s
+        .create_study(CreateStudyInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 0.0,
+            name: "fee-0-study",
+            description: "",
+            universe: "all-stock",
+            benchmark: "000300.SH",
+            min_list_days: 60,
+            neutralize: "market",
+            exec_price: "open",
+            segments: &[StudySegmentInput {
+                name: "Train".into(),
+                start_date: "2025-01-02".into(),
+                end_date: Some("2025-01-02".into()),
+            }],
+            phases: &[StudyPhaseBinding {
+                phase_kind: PhaseKind::FactorScreening,
+                segment_seq: 1,
+            }],
+            ignore_discovery_watermark: true,
+            holdout_policy: HoldoutCombinePolicy::default(),
+            set_default: false,
+        })
+        .unwrap();
+
+    let factor = s
+        .test_create_factor(CreateFactorInput {
+            name: Some("fee_alpha"),
+            expr_toml: "[steps]\noutput='close'",
+            description: None,
+            parents: &[],
+            source: FactorSource::Manual,
+            source_model: None,
+        })
+        .unwrap();
+    let db = Connection::open(s.path()).unwrap();
+    let mut rep_arena = report(&factor, "all-stock");
+    rep_arena.eval_config_hash = "hash_arena_12_5".into();
+    rep_arena.config.fee_bps = 12.5;
+    let (_, arena_eval_id) = s
+        .save_factor_eval_in_arena(arena.id, &factor.id.to_string(), &rep_arena)
+        .unwrap();
+    let stored_arena_fee: f64 = db
+        .query_row(
+            "SELECT fee_bps FROM factor_evals WHERE id=?",
+            [arena_eval_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored_arena_fee, 12.5);
+    assert_eq!(
+        FactorEvalSummary::from_report(arena_eval_id, &rep_arena, "2025-01-02T00:00:00Z".into())
+            .fee_bps,
+        12.5
+    );
+
+    // Save net-of-fee report (top5_ann_excess_5d = 0.08, turnover = 0.5):
+    // Under 0 bps study (default 35 bps round-trip), 5d net = 0.08 - 0.5*(242/5)*0.0035 = -0.0047 < 0.05 (rejected).
+    // Under 15 bps study (effective default 0 bps), 5d net = 0.08 >= 0.05 (accepted, no double counting).
+    // With explicit round_trip_cost_bps = 15.0 on 15 bps study: 0.08 - 0.5*(242/5)*0.0015 = 0.0437 < 0.05 (rejected).
+    let mut rep15 = report(&factor, "all-stock");
+    rep15.eval_config_hash = "hash_study_15".into();
+    rep15.config.fee_bps = 15.0;
+    rep15.research = Some(ResearchMetrics {
+        top5_ann_excess_5d: Some(0.08),
+        top5_one_sided_turnover_5d: Some(0.5),
+        ..Default::default()
+    });
+    let (_, eval15_id) = s
+        .save_factor_eval_in_study(study_fee.id, Some(1), &factor.id.to_string(), &rep15)
+        .unwrap();
+    let stored_15: f64 = db
+        .query_row(
+            "SELECT fee_bps FROM factor_evals WHERE id=?",
+            [eval15_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored_15, 15.0);
+
+    let mut rep0 = rep15.clone();
+    rep0.eval_config_hash = "hash_study_0".into();
+    rep0.config.fee_bps = 0.0;
+    s.save_factor_eval_in_study(study_zero.id, Some(1), &factor.id.to_string(), &rep0)
+        .unwrap();
+
+    let spec_default = FactorSetFilterSpec {
+        min_net_top5_excess_5d: Some(0.05),
+        ..Default::default()
+    };
+    let preview_zero = s
+        .preview_study_factor_set(Some(&study_zero.id.to_string()), &spec_default)
+        .unwrap();
+    assert_eq!(preview_zero.selected_count, 0);
+    let preview_15 = s
+        .preview_study_factor_set(Some(&study_fee.id.to_string()), &spec_default)
+        .unwrap();
+    assert_eq!(preview_15.selected_count, 1);
+
+    let spec_extra_stress = FactorSetFilterSpec {
+        min_net_top5_excess_5d: Some(0.05),
+        round_trip_cost_bps: Some(15.0),
+        ..Default::default()
+    };
+    let preview_15_stress = s
+        .preview_study_factor_set(Some(&study_fee.id.to_string()), &spec_extra_stress)
+        .unwrap();
+    assert_eq!(preview_15_stress.selected_count, 0);
+
+    // Advance study_fee to holdout segment and verify check_holdout_eval_contract rejects fee_bps drift.
+    s.advance_study(&study_fee.id.to_string()).unwrap();
+    let mut holdout_bad = rep15.clone();
+    holdout_bad.eval_config_hash = "hash_holdout_bad".into();
+    holdout_bad.config.start_date = "2025-01-03".parse().unwrap();
+    holdout_bad.config.end_date = "2025-01-03".parse().unwrap();
+    holdout_bad.config.fee_bps = 0.0;
+    let err = s
+        .save_factor_eval_in_study(study_fee.id, Some(2), &factor.id.to_string(), &holdout_bad)
+        .unwrap_err();
+    assert!(
+        matches!(err, FactorServiceError::StudyBoundaryViolation(ref msg) if msg.contains("fee_bps")),
+        "expected holdout fee_bps boundary violation, got {err:?}"
+    );
+    let mut holdout_ok = holdout_bad;
+    holdout_ok.eval_config_hash = "hash_holdout_ok".into();
+    holdout_ok.config.fee_bps = 15.0;
+    let (_, hid) = s
+        .save_factor_eval_in_study(study_fee.id, Some(2), &factor.id.to_string(), &holdout_ok)
+        .unwrap();
+    let stored_holdout_fee: f64 = db
+        .query_row("SELECT fee_bps FROM factor_evals WHERE id=?", [hid], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(stored_holdout_fee, 15.0);
 }

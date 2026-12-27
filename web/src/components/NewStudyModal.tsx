@@ -6,6 +6,7 @@ import { Dialog, ErrorText, errorMessage, useQuery } from './ui';
 import { UniverseSelect, universeCoverageText } from './UniverseSelect';
 import { phases } from './study';
 import { cryptoInstrumentOptions, cryptoIntervalOptions } from './crypto';
+import { STUDY_FEE_INPUT_ATTRS, defaultStudyFeeBps, parseStudyFeeBps } from './studyFee';
 import { execPriceLabel, isStockOnlyNeutralize, neutralizeLabel, neutralizeOptions } from './studyLabels';
 
 const holdout = ['2025-01-02', null];
@@ -48,7 +49,7 @@ export default function NewStudyModal({ market = 'cn_a', onClose, onCreated }: {
   const [segments, setSegments] = useState<StudySegmentInput[]>([]);
   const [universe, setUniverse] = useState(isCrypto ? 'BTCUSDT-PERP.BINANCE' : 'all-stock');
   const [barInterval, setBarInterval] = useState('1h');
-  const [feeBps, setFeeBps] = useState('5');
+  const [feeBps, setFeeBps] = useState(String(defaultStudyFeeBps(market)));
   const [benchmark, setBenchmark] = useState('000300.SH');
   const [neutralize, setNeutralize] = useState('sector');
   const [busy, setBusy] = useState(false);
@@ -87,6 +88,8 @@ export default function NewStudyModal({ market = 'cn_a', onClose, onCreated }: {
     const name = String(form.get('name')).trim();
     const description = String(form.get('description') ?? '').trim();
     if (!name) return setError('请填写课题名称');
+    const parsedFee = parseStudyFeeBps(feeBps);
+    if (!parsedFee.ok) return setError(parsedFee.error);
     for (const [i, segment] of segments.entries()) {
       if (segment.end_date && segment.start_date > segment.end_date) return setError(`「${segment.name}」结束日期早于起始日期`);
       if (i && segment.start_date <= segments[i - 1].end_date!) return setError(`「${segment.name}」须在上一段结束后开始`);
@@ -97,7 +100,7 @@ export default function NewStudyModal({ market = 'cn_a', onClose, onCreated }: {
       const study = await api.createStudy(isCrypto ? {
         market: 'crypto',
         bar_interval: barInterval,
-        fee_bps: Number(feeBps),
+        fee_bps: parsedFee.value,
         name,
         ...(description ? { description } : {}),
         universe,
@@ -109,6 +112,7 @@ export default function NewStudyModal({ market = 'cn_a', onClose, onCreated }: {
         phases: template.phases,
       } : {
         market: 'cn_a',
+        fee_bps: parsedFee.value,
         name,
         ...(description ? { description } : {}),
         universe, benchmark: benchmark.trim(), neutralize, exec_price: String(form.get('price')),
@@ -138,7 +142,7 @@ export default function NewStudyModal({ market = 'cn_a', onClose, onCreated }: {
             <label htmlFor="new-study-price">成交价口径<select id="new-study-price" name="price">
               {(['open', 'vwap'] as const).map((v) => <option key={v} value={v}>{execPriceLabel(v)}</option>)}
             </select></label>
-            <label htmlFor="new-study-fee">单边手续费率 (bps)<input id="new-study-fee" name="fee_bps" className="mono" required type="number" step="0.5" min={0} max={500}
+            <label htmlFor="new-study-fee">单边手续费率 (bps)<input id="new-study-fee" name="fee_bps" className="mono" required {...STUDY_FEE_INPUT_ATTRS}
               value={feeBps} onChange={(e) => setFeeBps(e.target.value)} /></label>
           </div>
         ) : (
@@ -158,7 +162,7 @@ export default function NewStudyModal({ market = 'cn_a', onClose, onCreated }: {
               </select></label>
             </div>
             {selectedUniverseHint && <span className="muted study-field-hint">{selectedUniverseHint}</span>}
-            <div className="field-grid three">
+            <div className="field-grid two">
               <label htmlFor="new-study-neutralize">中性化方式<select id="new-study-neutralize" name="neutralize" value={neutralize} onChange={(e) => setNeutralize(e.target.value)}>
                 {neutralizeOptions.map((v) => (
                   <option key={v} value={v} disabled={universe === 'all-etf' && isStockOnlyNeutralize(v)}>
@@ -169,7 +173,11 @@ export default function NewStudyModal({ market = 'cn_a', onClose, onCreated }: {
               <label htmlFor="new-study-price">成交价口径<select id="new-study-price" name="price">
                 {(['open', 'vwap'] as const).map((v) => <option key={v} value={v}>{execPriceLabel(v)}</option>)}
               </select></label>
+            </div>
+            <div className="field-grid two">
               <label htmlFor="new-study-days">最少上市天数<input id="new-study-days" name="days" className="mono" required type="number" min={0} defaultValue={60} /></label>
+              <label htmlFor="new-study-fee">单边手续费率 (bps)<input id="new-study-fee" name="fee_bps" className="mono" required {...STUDY_FEE_INPUT_ATTRS}
+                value={feeBps} onChange={(e) => setFeeBps(e.target.value)} /></label>
             </div>
           </div>
         )}

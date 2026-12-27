@@ -49,7 +49,9 @@ pub use timing::{
 };
 pub use universe::EvalContext;
 
-pub use qsuite_factor_types::eval::{EvalSummaryConfig, FactorEvalReport};
+pub use qsuite_factor_types::eval::{
+    EvalSummaryConfig, FactorEvalReport, normalize_fee_bps, validate_fee_bps,
+};
 fn fingerprint(
     c: &EvalSummaryConfig,
     params: &BTreeMap<String, serde_json::Value>,
@@ -92,13 +94,25 @@ fn config_hash(
         c.quantiles,
         params,
     );
-    let bytes = match extra {
-        Some((ch, ann)) if ch.is_some() || ann.is_some() => serde_json::to_vec(&(
+    let fee_bps = normalize_fee_bps(c.fee_bps);
+    let bytes = if fee_bps > 0.0 {
+        let (ch, ann) = extra.unwrap_or((None, None));
+        serde_json::to_vec(&(
+            "eval_v4_fee",
             base,
             ch.map(|s| (s.horizon, s.head_quantile.to_bits())),
             ann.map(f64::to_bits),
-        ))?,
-        _ => serde_json::to_vec(&base)?,
+            fee_bps.to_bits(),
+        ))?
+    } else {
+        match extra {
+            Some((ch, ann)) if ch.is_some() || ann.is_some() => serde_json::to_vec(&(
+                base,
+                ch.map(|s| (s.horizon, s.head_quantile.to_bits())),
+                ann.map(f64::to_bits),
+            ))?,
+            _ => serde_json::to_vec(&base)?,
+        }
     };
     Ok(format!("{:x}", Sha256::digest(bytes)))
 }
@@ -118,6 +132,7 @@ pub fn seed_config_hash(
         min_list_days: c.min_list_days,
         neutralize: c.neutralize.unwrap(),
         exec_price: c.exec_price,
+        fee_bps: normalize_fee_bps(c.fee_bps),
         truncation: c.truncation,
         decay: c.decay,
         booksize: c.booksize,
@@ -456,6 +471,7 @@ fn summary_config(
         min_list_days: config.min_list_days,
         neutralize: context.mode(),
         exec_price: config.exec_price,
+        fee_bps: normalize_fee_bps(config.fee_bps),
         truncation: config.truncation,
         decay: config.decay,
         booksize: config.booksize,

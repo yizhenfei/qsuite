@@ -4487,6 +4487,454 @@ fn rolling_continuation_inherits_post_neutralize_and_preserves_segment1() {
     );
 }
 
+#[test]
+fn cn_a_study_fee_bps_flows_through_seed_factor_sets_combine_continuation_and_isolates_cache() {
+    use qsuite_core::*;
+    use qsuite_factor_types::combine::{CombineConfig, LinearMethod, LinearTrainParams};
+
+    let f = Fixture::empty();
+    let market = qsuite_store::DataStore::new(f.dir.join("market"));
+    let blobs_dir = f.dir.join("blobs");
+    let mut dates = Vec::new();
+    for year in 2022..=2024 {
+        for month in 1..=12u8 {
+            for d in 1..=12u8 {
+                if let Ok(td) = TradeDate::from_ymd(year, month, d) {
+                    dates.push(td);
+                }
+            }
+        }
+    }
+    let listed = "2010-01-01".parse().unwrap();
+    let mut securities =
+        vec![SecurityInfo::index("000300.SH".parse().unwrap(), "Index", listed, None).unwrap()];
+    let mut bars_by_year: std::collections::BTreeMap<i32, Vec<DailyBar>> =
+        std::collections::BTreeMap::new();
+    let mut industries = Vec::new();
+    let mut capitals = Vec::new();
+    let sector_names = ["银行", "电子", "医药", "化工"];
+    for i in 0..24u32 {
+        let id = format!("6000{i:02}.SH").parse().unwrap();
+        securities.push(SecurityInfo::stock(id, Board::Main, "Stock", listed, None).unwrap());
+        let sec = sector_names[(i % 4) as usize];
+        industries.push(SecurityIndustry {
+            security_id: id,
+            in_date: listed,
+            out_date: None,
+            sector: sec.into(),
+            industry: format!("{sec}细分"),
+            subindustry: format!("{sec}三级"),
+        });
+        capitals.push(ShareCapital {
+            security_id: id,
+            change_date: listed,
+            total_shares: 1_000_000_000 + i64::from(24 - i) * 30_000_000,
+            circulating_shares: 800_000_000 + i64::from(24 - i) * 20_000_000,
+        });
+        let mut px = 20.0_f64 + f64::from(i % 5);
+        for (t, &td) in dates.iter().enumerate() {
+            let sign = if (t + i as usize).is_multiple_of(2) {
+                1.0
+            } else {
+                -1.0
+            };
+            let ret = sign * (0.008 + 0.0008 * f64::from(i));
+            px = (px * (1.0 + ret)).max(1.0);
+            let close_dec = Decimal::new((px * 100.0).round() as i64, 2);
+            let open_dec = Decimal::new(((px * 0.999) * 100.0).round() as i64, 2);
+            let vol = 5000_i64 + i64::from(24 - i) * 200 + (t as i64 * 13 % 100);
+            bars_by_year.entry(td.year()).or_default().push(DailyBar {
+                security_id: id,
+                trade_date: td,
+                open: open_dec,
+                high: close_dec.max(open_dec),
+                low: close_dec.min(open_dec),
+                close: close_dec,
+                pre_close: open_dec,
+                volume: vol,
+                amount: Decimal::from(vol * 100),
+                has_price_limit: false,
+                limit_up: Decimal::ZERO,
+                limit_down: Decimal::ZERO,
+                trade_status: TradeStatus::Trading,
+                risk_status: RiskStatus::Normal,
+            });
+        }
+    }
+    market
+        .publish_trading_calendar(
+            &TradingCalendar::new(
+                std::iter::once(CALENDAR_START_DATE)
+                    .chain(dates.iter().copied())
+                    .collect(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    securities.sort_by_key(|s| s.security_id);
+    market.publish_security_info(&securities).unwrap();
+    market.publish_security_industry(&industries).unwrap();
+    market.publish_share_capital(&capitals).unwrap();
+    market
+        .publish_market_tables(&[], &bars_by_year, true)
+        .unwrap();
+
+    let seg1_start = dates[80];
+    let seg1_end = dates[dates.len() - 45];
+    let seg2_start = dates[dates.len() - 44];
+    let seg2_end = *dates.last().unwrap();
+
+    // Global 0 bps arena vs Study with fee_bps = 15.0 (same segment window on seg1).
+    let arena = f
+        .store
+        .create_mining_arena(CreateMiningArenaInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 0.0,
+            name: "global-zero-fee",
+            description: "",
+            start_date: &seg1_start.to_string(),
+            end_date: &seg1_end.to_string(),
+            universe: "all-stock",
+            benchmark: "000300.SH",
+            neutralize: "sector",
+            exec_price: "open",
+            min_list_days: 0,
+            ..Default::default()
+        })
+        .unwrap();
+
+    let study = f
+        .store
+        .create_study(CreateStudyInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 15.0,
+            name: "study-fee-15",
+            description: "",
+            universe: "all-stock",
+            benchmark: "000300.SH",
+            min_list_days: 0,
+            neutralize: "sector",
+            exec_price: "open",
+            segments: &[
+                StudySegmentInput {
+                    name: "Train".into(),
+                    start_date: seg1_start.to_string(),
+                    end_date: Some(seg1_end.to_string()),
+                },
+                StudySegmentInput {
+                    name: "Holdout".into(),
+                    start_date: seg2_start.to_string(),
+                    end_date: Some(seg2_end.to_string()),
+                },
+            ],
+            phases: &[
+                StudyPhaseBinding {
+                    phase_kind: PhaseKind::FactorScreening,
+                    segment_seq: 1,
+                },
+                StudyPhaseBinding {
+                    phase_kind: PhaseKind::FactorCombine,
+                    segment_seq: 1,
+                },
+                StudyPhaseBinding {
+                    phase_kind: PhaseKind::HoldoutAudit,
+                    segment_seq: 2,
+                },
+            ],
+            ignore_discovery_watermark: true,
+            holdout_policy: HoldoutCombinePolicy::RollingContinuation,
+            set_default: true,
+        })
+        .unwrap();
+
+    let f1_toml = "[steps]\noutput = 'ts_rank(close, 5)'";
+    let f2_toml = "[steps]\noutput = '-ts_delta(close, 3)'";
+    let f3_toml = "[steps]\noutput = 'ts_mean(volume, 5) / ts_mean(volume, 15)'";
+    let mk_global = |name: &str, toml: &str| {
+        let checked =
+            qsuite_factor::check_factor(&qsuite_factor::FactorSpec::parse_toml(toml).unwrap())
+                .unwrap();
+        match f
+            .store
+            .create_factor(CreateFactorCmd {
+                market: MarketDomain::CnA,
+                name: Some(name),
+                description: None,
+                definition: FactorDefinition::Expr {
+                    checked: &checked,
+                    parents: &[],
+                },
+                origin: FactorCreateOrigin::Manual { watermark: None },
+                on_duplicate: DuplicatePolicy::RejectExisting,
+            })
+            .unwrap()
+        {
+            CreateFactorOutcome::Created { factor }
+            | CreateFactorOutcome::ReusedExisting { factor, .. } => factor,
+        }
+    };
+    let f1 = mk_global("f_fee_1", f1_toml);
+    let _f2 = mk_global("f_fee_2", f2_toml);
+    let _f3 = mk_global("f_fee_3", f3_toml);
+    let db = Connection::open(f.store.path()).unwrap();
+
+    let mut data = qsuite_data_engine::DataEngine::new(market);
+    let pool = ComputePool::new(2);
+
+    // 1. Evaluate f1 in 0 bps global arena first and archive it (fee_bps = 0.0).
+    let mut arena_cfg = EvalConfig::new(seg1_start);
+    arena_cfg.end = Some(seg1_end);
+    arena_cfg.universe = UniverseSpec::AllStock;
+    arena_cfg.benchmark = Some("000300.SH".parse().unwrap());
+    arena_cfg.min_list_days = 0;
+    arena_cfg.neutralize = Some(NeutralizeMode::Sector);
+    arena_cfg.fee_bps = 0.0;
+    let spec1 = qsuite_factor::FactorSpec::parse_toml(f1_toml).unwrap();
+    let arena_rep = qsuite_eval::evaluate_factor_report(&mut data, &spec1, &arena_cfg).unwrap();
+    assert_eq!(arena_rep.config.fee_bps, 0.0);
+    let (_, arena_eval_id) = f
+        .store
+        .save_factor_eval_in_arena(arena.id, &f1.id.to_string(), &arena_rep)
+        .unwrap();
+
+    // 2. Run study seed on the 15 bps study: must NOT hit the 0 bps cache for f1, and must persist fee_bps=15.0.
+    let seed_report = f
+        .store
+        .seed_study(
+            Some(&study.id.to_string()),
+            &mut data,
+            Some(&pool),
+            &StudySeedOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(seed_report.eval_cache_hits, 0);
+    assert_eq!(seed_report.synced_count, 3);
+    let f1_detail = f
+        .store
+        .get_factor_detail_in_study(Some(study.id), &f1.id.to_string())
+        .unwrap();
+    let f1_seg1_eval = f1_detail
+        .segment_history
+        .iter()
+        .find(|s| s.segment_seq == 1)
+        .unwrap();
+    assert_eq!(f1_seg1_eval.eval.fee_bps, 15.0);
+    assert_ne!(f1_seg1_eval.eval.id, arena_eval_id);
+    assert_ne!(
+        f1_seg1_eval.eval.eval_config_hash,
+        arena_rep.eval_config_hash
+    );
+    assert!(f1_seg1_eval.eval.ann_excess_return < arena_rep.portfolio.ann_excess_return);
+    // Both 0.0 and 15.0 rows coexist cleanly in factor_evals without overwriting each other.
+    let f1_fees: Vec<f64> = {
+        let mut stmt = db
+            .prepare("SELECT fee_bps FROM factor_evals WHERE factor_id=?1 ORDER BY fee_bps ASC")
+            .unwrap();
+        stmt.query_map([f1.id], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<f64>>>()
+            .unwrap()
+    };
+    assert_eq!(f1_fees, vec![0.0, 15.0]);
+
+    // 3. PIT factor set build on 15 bps study persists window evals with fee_bps = 15.0.
+    let pit_spec = FactorSetFilterSpec {
+        eval_start: Some(dates[90]),
+        eval_end: Some(dates[200]),
+        ..Default::default()
+    };
+    let pit_created = f
+        .store
+        .create_study_factor_set(
+            Some(&study.id.to_string()),
+            &CreateStudyFactorSetInput {
+                name: "pit-fee-15".into(),
+                description: None,
+                tags: vec![],
+                source_kind: FactorSetSourceKind::Derived,
+                source_model_id: None,
+                spec: pit_spec,
+                factor_ids: None,
+            },
+        )
+        .unwrap();
+    let pit_task_id = pit_created.set.build_task_id.unwrap();
+    db.execute(
+        "UPDATE tasks SET status='running' WHERE task_id=?1",
+        [pit_task_id],
+    )
+    .unwrap();
+    let pit_detail = f
+        .store
+        .execute_study_factor_set_build(pit_task_id, &mut data, Some(&pool), None)
+        .unwrap()
+        .unwrap();
+    let pit_hash: String = db
+        .query_row(
+            "SELECT eval_config_hash FROM study_factor_sets WHERE id=?1",
+            [pit_detail.set.id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let pit_fees: Vec<f64> = {
+        let mut stmt = db
+            .prepare("SELECT fee_bps FROM factor_evals WHERE eval_config_hash=?1")
+            .unwrap();
+        stmt.query_map([pit_hash], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<f64>>>()
+            .unwrap()
+    };
+    assert!(!pit_fees.is_empty());
+    assert!(pit_fees.iter().all(|&v| v == 15.0));
+
+    // 4. Rolling factor set build with auto_import_global=true + ScreenTop5 gate:
+    // persists rolling window evals at fee_bps=15.0 and isolates factor_top5_screens under 15 bps hash.
+    let mut rolling_spec = FactorSetFilterSpec {
+        rolling: Some(FactorSetRollingSpec {
+            step_bars: 30,
+            window_bars: 40,
+            eval_horizon: 5,
+            head_quantile: 0.2,
+            max_replacements: Some(2),
+            auto_import_global: true,
+            watermark_mode: None,
+        }),
+        ..Default::default()
+    };
+    rolling_spec.research.min_top5_ir_5d = Some(-100.0);
+    let roll_created = f
+        .store
+        .create_study_factor_set(
+            Some(&study.id.to_string()),
+            &CreateStudyFactorSetInput {
+                name: "rolling-fee-15".into(),
+                description: None,
+                tags: vec![],
+                source_kind: FactorSetSourceKind::Derived,
+                source_model_id: None,
+                spec: rolling_spec,
+                factor_ids: None,
+            },
+        )
+        .unwrap();
+    let roll_task_id = roll_created.set.build_task_id.unwrap();
+    db.execute(
+        "UPDATE tasks SET status='running' WHERE task_id=?1",
+        [roll_task_id],
+    )
+    .unwrap();
+    let roll_detail = f
+        .store
+        .execute_study_factor_set_build(roll_task_id, &mut data, Some(&pool), None)
+        .unwrap()
+        .unwrap();
+    db.execute(
+        "UPDATE tasks SET status='completed' WHERE task_id=?1",
+        [roll_task_id],
+    )
+    .unwrap();
+    let slices = f.store.load_factor_set_slices(roll_detail.set.id).unwrap();
+    assert!(!slices.is_empty());
+    for (idx, slice) in slices.iter().enumerate() {
+        let slice_fees: Vec<f64> = {
+            let mut stmt = db
+                .prepare("SELECT fee_bps FROM factor_evals WHERE eval_config_hash=?1")
+                .unwrap();
+            stmt.query_map([&slice.eval_config_hash], |r| r.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<f64>>>()
+                .unwrap()
+        };
+        assert!(!slice_fees.is_empty());
+        assert!(slice_fees.iter().all(|&v| v == 15.0));
+        if idx == 0 {
+            let screen_count: i64 = db
+                .query_row(
+                    "SELECT COUNT(*) FROM factor_top5_screens WHERE eval_config_hash=?1 AND horizon=5",
+                    [&slice.eval_config_hash],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(
+                screen_count >= 3,
+                "expected ScreenTop5 rows under 15 bps hash on initial rolling window"
+            );
+        }
+    }
+
+    // 5. Linear combine run (sharded path: retrain_every=5) persists eval.fee_bps = 15.0.
+    let combine_cfg = CombineConfig {
+        window_mode: qsuite_combine::WindowMode::Rolling,
+        train_window: 15,
+        valid_window: 5,
+        retrain_every: 5,
+        embargo_days: None,
+        linear: Some(LinearTrainParams {
+            method: LinearMethod::Regularized,
+            alpha: 1.0,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let run = f
+        .store
+        .create_study_combine_run(
+            Some(&study.id.to_string()),
+            &CreateStudyCombineRunInput {
+                target_name: Some("linear_fee_15".into()),
+                description: None,
+                factor_set_id: Some(roll_detail.set.id),
+                input_factor_ids: None,
+                combine_config: combine_cfg,
+                base_factor_id: None,
+                tags: vec![],
+            },
+        )
+        .unwrap();
+    let done = f
+        .store
+        .execute_study_combine_run(run.id, &mut data, &blobs_dir, None, Some(2), None)
+        .unwrap();
+    assert_eq!(done.status, StudyCombineRunStatus::Completed);
+    let combo_id = done.result_factor_id.unwrap();
+    let combo_detail = f
+        .store
+        .get_factor_detail_in_study(Some(study.id), &combo_id.to_string())
+        .unwrap();
+    let combo_seg1 = combo_detail
+        .segment_history
+        .iter()
+        .find(|s| s.segment_seq == 1)
+        .unwrap();
+    assert_eq!(combo_seg1.eval.fee_bps, 15.0);
+
+    // Accept combo factor, advance to segment 2 (holdout_audit), and run rolling_continuation evaluation.
+    db.execute(
+        "UPDATE study_factors SET status='accepted' WHERE study_id=?1 AND factor_id=?2",
+        [study.id, combo_id],
+    )
+    .unwrap();
+    f.store.advance_study(&study.id.to_string()).unwrap();
+    let evaluated_holdout = f
+        .store
+        .evaluate_accepted_lgbm_on_segment(study.id, 2, &mut data, &blobs_dir, None, None)
+        .unwrap();
+    assert_eq!(evaluated_holdout, 1);
+    let combo_after = f
+        .store
+        .get_factor_detail_in_study(Some(study.id), &combo_id.to_string())
+        .unwrap();
+    let combo_seg2 = combo_after
+        .segment_history
+        .iter()
+        .find(|s| s.segment_seq == 2)
+        .unwrap();
+    assert_eq!(combo_seg2.eval.fee_bps, 15.0);
+}
+
 mod gp;
 mod gru;
 mod shard_checkpoint;

@@ -961,7 +961,7 @@ impl FactorEvalSummary {
             benchmark: c.benchmark.clone(),
             market: default_market_cn_a(),
             bar_interval: default_bar_interval_1d(),
-            fee_bps: 0.0,
+            fee_bps: qsuite_factor_types::eval::normalize_fee_bps(c.fee_bps),
             ts_metrics_json: None,
             id,
             eval_config_hash: report.eval_config_hash.clone(),
@@ -1618,6 +1618,25 @@ pub struct FactorSetSliceRecord {
     pub created_at: String,
 }
 
+/// Resolves the additional post-hoc round-trip cost (bps) for factor-set screening/ranking.
+///
+/// - When `study_fee_bps == 0.0`, head excess returns are gross, so omitting `spec_round_trip_cost_bps`
+///   preserves the legacy `DEFAULT_ROUND_TRIP_COST_BPS` (35.0 bps) default.
+/// - When `study_fee_bps > 0.0`, the evaluation engine already deducts `study_fee_bps` natively from
+///   head excess returns; omitting `spec_round_trip_cost_bps` therefore yields `0.0` to prevent double
+///   counting, while an explicit positive override applies incremental stress/impact cost on top.
+pub fn effective_round_trip_cost_bps(
+    study_fee_bps: f64,
+    spec_round_trip_cost_bps: Option<f64>,
+) -> f64 {
+    let study_fee = qsuite_factor_types::eval::normalize_fee_bps(study_fee_bps);
+    if study_fee > 0.0 {
+        spec_round_trip_cost_bps.unwrap_or(0.0)
+    } else {
+        spec_round_trip_cost_bps.unwrap_or(DEFAULT_ROUND_TRIP_COST_BPS)
+    }
+}
+
 #[expect(
     clippy::float_arithmetic,
     reason = "research screening metric for annualized net-of-cost head excess return"
@@ -1862,8 +1881,11 @@ impl FactorSetFilterSpec {
     }
 
     pub fn resolved_round_trip_cost_bps(&self) -> f64 {
-        self.round_trip_cost_bps
-            .unwrap_or(DEFAULT_ROUND_TRIP_COST_BPS)
+        effective_round_trip_cost_bps(0.0, self.round_trip_cost_bps)
+    }
+
+    pub fn effective_round_trip_cost_bps(&self, study_fee_bps: f64) -> f64 {
+        effective_round_trip_cost_bps(study_fee_bps, self.round_trip_cost_bps)
     }
 
     pub fn allows_source(&self, source: FactorSource) -> bool {

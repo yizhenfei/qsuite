@@ -18,8 +18,9 @@ pub(super) fn passes_challenger_gate(
     item: &FactorSetItemSummary,
     spec: &FactorSetFilterSpec,
     ann: f64,
+    study_fee_bps: f64,
 ) -> bool {
-    passes_factor_set_scalar_with_ann(item, spec, ann)
+    passes_factor_set_scalar_for_study(item, spec, ann, study_fee_bps)
         && spec
             .min_positive_year_ratio
             .is_none_or(|min| item.positive_year_ratio.is_some_and(|r| r >= min))
@@ -30,13 +31,14 @@ pub(super) fn passes_incumbent_retain_gate(
     spec: &FactorSetFilterSpec,
     rolling: &FactorSetRollingSpec,
     ann: f64,
+    study_fee_bps: f64,
 ) -> bool {
     passes_factor_set_incumbent_hygiene(item, spec)
         && net_head_excess(
             item.research.custom_head_ann_excess,
             item.research.custom_head_one_sided_turnover,
             rolling.eval_horizon,
-            spec.resolved_round_trip_cost_bps(),
+            spec.effective_round_trip_cost_bps(study_fee_bps),
             ann,
         )
         .is_some_and(|v| v > 0.0)
@@ -52,6 +54,7 @@ pub(super) struct Selection<'a> {
     pub spec: &'a FactorSetFilterSpec,
     pub rolling: &'a FactorSetRollingSpec,
     pub ann: f64,
+    pub study_fee_bps: f64,
     pub previous: &'a [i64],
     pub ranked: &'a [FactorSetItemSummary],
 }
@@ -97,8 +100,15 @@ impl Selection<'_> {
             let not_excluded = !excluded.contains(&id);
             let retain = not_excluded
                 && prev.contains(&id)
-                && passes_incumbent_retain_gate(item, self.spec, self.rolling, self.ann);
-            let fill = not_excluded && passes_challenger_gate(item, self.spec, self.ann);
+                && passes_incumbent_retain_gate(
+                    item,
+                    self.spec,
+                    self.rolling,
+                    self.ann,
+                    self.study_fee_bps,
+                );
+            let fill = not_excluded
+                && passes_challenger_gate(item, self.spec, self.ann, self.study_fee_bps);
             eligible.insert(id, Eligibility { retain, fill });
             groups_by_id.insert(id, item.field_groups.as_slice());
             digest.update(id.to_le_bytes());

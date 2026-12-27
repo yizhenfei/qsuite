@@ -89,6 +89,7 @@ fn build_eval_config(
         min_list_days: range.min_list_days,
         neutralize: Some(neutralize),
         exec_price,
+        fee_bps: normalize_fee_bps(range.fee_bps),
         truncation: 0.08,
         decay: 0,
         booksize: 10_000_000.0,

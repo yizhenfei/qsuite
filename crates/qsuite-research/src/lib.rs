@@ -968,6 +968,7 @@ fn prepare_seed_eval_with_overrides(
             .map_err(|_| invalid("invalid min_list_days"))?,
         neutralize,
         exec_price: parse_stored(study.exec_price.clone())?,
+        fee_bps: normalize_fee_bps(study.fee_bps),
         custom_head,
         periods_per_year,
     };
@@ -1148,6 +1149,13 @@ fn execute_seed_inner(
                             .is_some_and(|fp| fp.fp_config_hash != prepared.fp_config_hash)
                     {
                         return Err(invalid("sync result mismatch"));
+                    }
+                    if let Some(ref rep) = item.report {
+                        qsuite_worker_proto::gate::verify_eval_report_fee_bps(
+                            rep,
+                            prepared.eval.fee_bps,
+                        )
+                        .map_err(proto_error)?;
                     }
                     checkpoint.report = item.report;
                     checkpoint.fingerprint = item

@@ -153,6 +153,7 @@ pub fn segment_template(study: &StudyRecord, seq: i32) -> Result<EvalConfig> {
         parse_stored(study.neutralize.clone())?
     });
     cfg.exec_price = parse_stored(study.exec_price.clone())?;
+    cfg.fee_bps = qsuite_eval::normalize_fee_bps(study.fee_bps);
     Ok(cfg)
 }
 
@@ -664,6 +665,8 @@ pub(super) fn execute_study_combine_run_with_backend(
         *output
     };
     let report = output.report;
+    qsuite_worker_proto::gate::verify_eval_report_fee_bps(&report.eval, eval_template.fee_bps)
+        .map_err(combine_error)?;
     let model_bytes = output
         .model_blob
         .bytes(&output.blobs)
@@ -1480,6 +1483,7 @@ pub(super) fn evaluate_frozen_lgbm_on_segment_with_backend(
             cfg.booksize = locked.booksize;
             cfg.ic_horizon = locked.ic_horizon;
         }
+        let expected_fee_bps = cfg.fee_bps;
         let train_seg = store
             .factor_combine_train_segment_seq(study_id, factor.id)?
             .unwrap_or(1);
@@ -1521,6 +1525,8 @@ pub(super) fn evaluate_frozen_lgbm_on_segment_with_backend(
         let ComputeResponse::CombineEvaluated(output) = result.map_err(combine_error)? else {
             return Err(invalid("expected CombineEvaluated"));
         };
+        qsuite_worker_proto::gate::verify_eval_report_fee_bps(&output.report, expected_fee_bps)
+            .map_err(combine_error)?;
         if !on_model(factor.id, already_done + idx + 1, total, &output.report)? {
             break;
         }
@@ -1573,6 +1579,7 @@ pub(super) fn evaluate_frozen_lgbm_on_segment_with_backend(
             crate::gru::archived_source(spec, factor.expr_hash, blobs_dir, &mut blobs)
                 .map_err(|e| invalid(e.to_string()))?
         };
+        let expected_fee_bps = cfg.fee_bps;
         let req = ComputeRequest::EvalGru(qsuite_worker_proto::EvalGruRequest {
             eval: cfg,
             fp: Default::default(),
@@ -1589,6 +1596,8 @@ pub(super) fn evaluate_frozen_lgbm_on_segment_with_backend(
         let qsuite_worker_proto::EvalGruResponse::Evaluated(report) = *out else {
             return Err(invalid("expected EvalGru Evaluated report"));
         };
+        qsuite_worker_proto::gate::verify_eval_report_fee_bps(&report, expected_fee_bps)
+            .map_err(combine_error)?;
         if !on_model(factor.id, already_done + idx + 1, total, &report)? {
             break;
         }
