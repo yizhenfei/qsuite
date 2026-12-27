@@ -1680,6 +1680,7 @@ pub fn extend_rolling_factor_set_slices(
 
 #[cfg(test)]
 mod rolling_tests {
+    mod accepted_only_tests;
     mod recovery_tests;
     mod screen_tests;
     mod selection_tests;

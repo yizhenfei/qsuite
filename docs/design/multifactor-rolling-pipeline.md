@@ -140,6 +140,11 @@ CREATE INDEX idx_factor_combine_seg_models_blob
   - `watermark_mode = segment_end` 在初建段取建集段 `end_date`（开放末段取 `resolved_segment_end`），在 Holdout 续滚段（`segment_seq > build_segment_seq`）自动取 `max(build_segment.end_date, window_end)`，既解除历史切片“归零”问题又阻断后置段内未来水印泄露；
   - `max_discovery_end_date` 与 `watermark_mode` 正交取 `min(auto_cutoff, max_discovery_end_date)`，且全路径（静态 / 预览 / PIT / 滚动）生效；严格课题下禁止 `max_discovery_end_date > current_segment.end_date`；任何启用水印截断的路径对 `discovery_end_date IS NULL` 一律 fail-closed 拦截。
 - **表达式来源过滤（`sources` / `exclude_sources`）**：仅接受 `expr` 合法来源（`manual | llm | gp`），禁止白名单与黑名单重叠、禁止黑名单清空全部来源，且 `include_ids` 不得与来源或水印截断冲突；全路径（静态 / 预览 / PIT / 滚动）生效。
+- **准入状态过滤（`accepted_only` × `auto_import_global`）**：
+  - 滚动建集每片候选扫描、相邻切片预取（`prefetch`）与样本外续滚共用唯一入口 `rolling_slice_candidates`；
+  - `auto_import_global = false` 且 `accepted_only = true` 时（含指定 `parent_set_id` 派生父集、无父集以及显式 `include_ids`），严格仅纳入当前课题 `study_factors.status = 'accepted'` 的表达式因子（与静态/预览/PIT 全路径 `accepted_only` 一致，父集与 `include_ids` 均不豁免未采纳因子）；
+  - `auto_import_global = true` 且 `accepted_only = true` 时，严禁纳入全局 `draft`（无靶场准入记录）、仅在靶场 `rejected`（无任一同市场 `mining_arena_factors.status = 'accepted'` 准入记录）以及已在当前课题 `study_factors` 中标记为 `draft` / `rejected` 或无靶场 `accepted` 的 `evaluated` 因子；仅允许当前课题 `sf.status = 'accepted'`，或未被当前课题标记为 `draft` / `rejected` 且通过全局治理并存在同市场靶场 `mining_arena_factors.status = 'accepted'` 准入记录的因子进入滚动候选与自动导入（确保初建片 1..N 自动导入落库 `evaluated` 后，样本外续滚仍可延续在位成员）；
+  - `accepted_only = false` 时保持原有全量候选口径不变；不附加任何全局全周期 IR 预筛。
 - 滚动切片因果边界：`i_win_end = i_eff - (eval_horizon + 1)`，`i_win_start = i_win_end - window_bars + 1`。跨样本段续算沿同一相位步进。
 - 滚动建集复用窗口评测结果，按批保存正交筛选进度。初筛条件、相关性分块与输入变化后的恢复规则见[滚动因子集的评测、正交筛选与恢复](rolling-factor-set-performance.md)。
 - **在位留存迟滞与风格硬约束（`max_replacements = Some(R)`）**：先锁定非排除的 `include_ids`；阶段 A（`Retain`）中上一期在位因子不受收益/IR 类挑战者高准入门槛限制，仅需满足数据卫生与可交易硬约束（`min_coverage`、`max_tie_ratio`、`min/max_two_sided_turnover`、`min/max_autocorr`）、已配置的风格暴露硬约束（`corr_size` / `corr_liq` / `corr_vol` 的 `min / max / max_abs`，缺失或 `NaN` 一律 fail-closed）、扣费头部净超额 `net_head_excess > 0` 与正交约束，最多优先保护 `goal = cap.saturating_sub(R)`（未设 `max_factors` 时退化为 `|I_prev|.saturating_sub(R)`）个席位；阶段 B（`Fill`）中所有剩余候选（含未获保护名额的在位因子与新挑战者）均须完整通过 `passes_factor_set_scalar_with_ann`（及 `min_positive_year_ratio`）与正交约束，继续回填至 `max_factors`（含自然淘汰腾出的空缺席位，不再以 `added < R` 拦截回填）。

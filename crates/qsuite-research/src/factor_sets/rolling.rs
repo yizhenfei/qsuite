@@ -481,7 +481,7 @@ pub(super) fn build_rolling_slices_with_backend(
     let total = schedule.len();
     let mut digest = Sha256::new();
     digest.update(serde_json::to_vec(&(
-        "rolling_v2",
+        "rolling_v3",
         study.id,
         set_id,
         segment_seq,

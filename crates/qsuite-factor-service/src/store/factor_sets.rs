@@ -45,7 +45,8 @@ fn passes_max_watermark(discovery_end_date: Option<&str>, max_wm: Option<&str>) 
 }
 
 fn entry_passes_filters(e: &PoolEntry, s: &FactorSetFilterSpec, max_wm: Option<&str>) -> bool {
-    s.allows_source(e.source)
+    (!s.accepted_only || e.accepted)
+        && s.allows_source(e.source)
         && s.allows_field_groups(&e.item.field_groups)
         && passes_max_watermark(e.discovery_end_date.as_deref(), max_wm)
 }
@@ -915,13 +916,16 @@ fn static_candidate_ids(
                 Subtract => ids.retain(|id| !b.contains(id)),
             }
         }
-        ids.retain(|id| eligible.contains_key(id));
+        ids.retain(|id| eligible.get(id).is_some_and(|&acc| !s.accepted_only || acc));
         ids
     };
     let excluded: HashSet<_> = s.exclude_ids.iter().copied().collect();
     ids.retain(|id| !excluded.contains(id));
     for &id in &s.include_ids {
-        if eligible.contains_key(&id) {
+        if eligible
+            .get(&id)
+            .is_some_and(|&acc| !s.accepted_only || acc)
+        {
             ids.insert(id);
         }
     }
@@ -1274,9 +1278,7 @@ fn scalar_items(
     let max_wm = s.max_discovery_end_date.map(|d| d.to_string());
     let mut items: Vec<_> = if s.parent_set_id.is_none() && s.secondary_set_id.is_none() {
         all.values()
-            .filter(|e| {
-                (!s.accepted_only || e.accepted) && entry_passes_filters(e, s, max_wm.as_deref())
-            })
+            .filter(|e| entry_passes_filters(e, s, max_wm.as_deref()))
             .map(|e| e.item.clone())
             .collect()
     } else {
@@ -2522,7 +2524,11 @@ impl FactorService {
             let eligible = static_eligible_pool(&tx, &study, end_bound.as_deref(), &spec, None)?;
             for (rank, factor_id) in frozen_ids.into_iter().enumerate() {
                 final_rank.insert(factor_id, rank);
-                if included.contains(&factor_id) && eligible.contains_key(&factor_id) {
+                if included.contains(&factor_id)
+                    && eligible
+                        .get(&factor_id)
+                        .is_some_and(|&acc| !spec.accepted_only || acc)
+                {
                     valid_include_ids.push(factor_id);
                 }
                 candidates.push(load_cand(factor_id)?);
@@ -2533,7 +2539,11 @@ impl FactorService {
                 if spec.exact_orthogonal {
                     for (rank, factor_id) in frozen_ids.into_iter().enumerate() {
                         final_rank.insert(factor_id, rank);
-                        if included.contains(&factor_id) {
+                        if included.contains(&factor_id)
+                            && all
+                                .get(&factor_id)
+                                .is_some_and(|e| !spec.accepted_only || e.accepted)
+                        {
                             valid_include_ids.push(factor_id);
                         }
                         candidates.push(load_cand(factor_id)?);
@@ -2890,20 +2900,77 @@ impl FactorService {
         let auto_import = spec.rolling.as_ref().is_some_and(|r| r.auto_import_global);
         let scope_val = scope(&study);
         let candidates = if let Some(parent_id) = spec.parent_set_id {
+            if spec.accepted_only {
+                let mut stmt = db.prepare(
+                    "SELECT f.id, f.expr_toml, f.source, f.discovery_end_date, f.created_at, f.field_groups_json
+                     FROM study_factor_set_items i
+                     JOIN study_factors sf ON sf.study_id = ?1 AND sf.factor_id = i.factor_id
+                     JOIN factors f ON f.id = i.factor_id
+                     WHERE i.set_id = ?2
+                       AND f.market = ?3
+                       AND f.kind = 'expr'
+                       AND sf.status = 'accepted'
+                     ORDER BY f.id ASC",
+                )?;
+                let rows = stmt.query(params![study.id, parent_id, study.market])?;
+                collect_rolling_candidates(
+                    rows,
+                    &excluded,
+                    spec,
+                    effective_cutoff.as_deref(),
+                    scope_ctx.holdout_unlocked_at,
+                )?
+            } else {
+                let mut stmt = db.prepare(
+                    "SELECT f.id, f.expr_toml, f.source, f.discovery_end_date, f.created_at, f.field_groups_json
+                     FROM study_factor_set_items i
+                     JOIN factors f ON f.id = i.factor_id
+                     LEFT JOIN factor_curations c ON c.factor_id = f.id
+                     WHERE i.set_id = ?1
+                       AND f.market = ?2
+                       AND f.kind = 'expr'
+                       AND (c.factor_id IS NULL OR c.asset_scope IN ('universal', ?3))
+                       AND COALESCE(c.manual_override, '') != 'force_skip'
+                       AND (c.factor_id IS NULL OR c.manual_override = 'force_keep' OR c.verdict = 'keep')
+                     ORDER BY f.id ASC",
+                )?;
+                let rows = stmt.query(params![parent_id, study.market, scope_val])?;
+                collect_rolling_candidates(
+                    rows,
+                    &excluded,
+                    spec,
+                    effective_cutoff.as_deref(),
+                    scope_ctx.holdout_unlocked_at,
+                )?
+            }
+        } else if auto_import && spec.accepted_only {
             let mut stmt = db.prepare(
                 "SELECT f.id, f.expr_toml, f.source, f.discovery_end_date, f.created_at, f.field_groups_json
-                 FROM study_factor_set_items i
-                 JOIN factors f ON f.id = i.factor_id
+                 FROM factors f
+                 LEFT JOIN study_factors sf ON sf.study_id = ?1 AND sf.factor_id = f.id
                  LEFT JOIN factor_curations c ON c.factor_id = f.id
-                 WHERE i.set_id = ?1
-                   AND f.market = ?2
+                 WHERE f.market = ?2
                    AND f.kind = 'expr'
-                   AND (c.factor_id IS NULL OR c.asset_scope IN ('universal', ?3))
-                   AND COALESCE(c.manual_override, '') != 'force_skip'
-                   AND (c.factor_id IS NULL OR c.manual_override = 'force_keep' OR c.verdict = 'keep')
+                   AND (
+                     sf.status = 'accepted'
+                     OR (
+                       COALESCE(sf.status, '') NOT IN ('draft', 'rejected')
+                       AND (c.factor_id IS NULL OR c.asset_scope IN ('universal', ?3))
+                       AND COALESCE(c.manual_override, '') != 'force_skip'
+                       AND (c.factor_id IS NULL OR c.manual_override = 'force_keep' OR c.verdict = 'keep')
+                       AND EXISTS (
+                         SELECT 1
+                         FROM mining_arena_factors rf
+                         JOIN mining_arenas ma ON ma.id = rf.arena_id
+                         WHERE rf.factor_id = f.id
+                           AND rf.status = 'accepted'
+                           AND ma.market = f.market
+                       )
+                     )
+                   )
                  ORDER BY f.id ASC",
             )?;
-            let rows = stmt.query(params![parent_id, study.market, scope_val])?;
+            let rows = stmt.query(params![study.id, study.market, scope_val])?;
             collect_rolling_candidates(
                 rows,
                 &excluded,
@@ -2932,6 +2999,11 @@ impl FactorService {
                 scope_ctx.holdout_unlocked_at,
             )?
         } else {
+            let accepted_clause = if spec.accepted_only {
+                "AND sf.status = 'accepted'"
+            } else {
+                ""
+            };
             let mut stmt = db.prepare(&format!(
                 "SELECT f.id, f.expr_toml, f.source, f.discovery_end_date, f.created_at, f.field_groups_json
                  FROM study_factors sf
@@ -2939,6 +3011,7 @@ impl FactorService {
                  LEFT JOIN factor_curations c ON c.factor_id = f.id
                  WHERE sf.study_id = ?1
                    AND {ELIGIBLE}
+                   {accepted_clause}
                  ORDER BY f.id ASC"
             ))?;
             let rows = stmt.query(params![study.id, win_end_str, scope_val])?;
