@@ -1,4 +1,5 @@
 use super::*;
+use crate::cluster::market_lock::{self, MarketGate};
 use TaskStatus::*;
 use qsuite_storage::{
     StorageError,
@@ -1278,13 +1279,25 @@ impl TaskManager {
             Ok(paths)
         })
     }
-    fn claim(&self) -> Result<Option<ClaimedTask>> {
+    fn claim(&self, gate: &mut MarketGate) -> Result<Option<ClaimedTask>> {
+        // No market I/O under the registration guard, runtime lock or writer.
+        let record_waits = gate.probe(&self.inner.cluster);
         let claim_start = observe::now();
         let claim_guard = self.inner.claim_guard.lock().unwrap();
         let runtime = self.inner.runtime.read().unwrap();
         let claimed = self.db_pool().write_tx(|tx| {
             reconcile_seed_curation_prereqs_in(tx)?;
-            let task = TaskStore::claim_next_task_in(tx, runtime.max_active_tasks, &now())?;
+            let stamp = now();
+            if record_waits && !TaskStore::record_market_waits_in(tx, &stamp)? {
+                // A standalone scheduler has no market work left to wake for.
+                *gate = MarketGate::default();
+            }
+            let task = TaskStore::claim_ready_task_in(
+                tx,
+                runtime.max_active_tasks,
+                &stamp,
+                gate.cutoff().as_deref(),
+            )?;
             if let Some(task) = &task {
                 resume_resource_waits(tx, task.task_id, task.run_epoch)?;
             }
@@ -1351,11 +1364,14 @@ impl TaskManager {
         standalone: bool,
     ) -> Result<()> {
         let mut tasks = JoinSet::new();
+        let mut gate = MarketGate::default();
         let result: Result<()> = 'scheduler: loop {
             while !shutting_down(&shutdown) {
-                let ClaimedTask { task, send, rx } = match self.blocking(|m| m.claim()).await {
-                    Ok(Some(claimed)) => claimed,
-                    Ok(None) => break,
+                let (claimed, updated) = match self
+                    .blocking(move |m| Ok((m.claim(&mut gate)?, gate)))
+                    .await
+                {
+                    Ok(result) => result,
                     Err(e) => {
                         tracing::error!(%e,"failed to claim task");
                         tokio::select! {
@@ -1364,6 +1380,12 @@ impl TaskManager {
                         }
                     }
                 };
+                gate = updated;
+                let Some(ClaimedTask { task, send, rx }) = claimed else {
+                    break;
+                };
+                let check_expiry = gate.retry_at.is_some()
+                    && matches!(task.kind, TaskKind::Backtest | TaskKind::FactorEval);
                 let id = task.task_id;
                 // Re-read status after registering signal to close claim-to-register race.
                 let post_claim_status = self
@@ -1398,7 +1420,7 @@ impl TaskManager {
                         if let Some(s) = scope {
                             s.mark("execute");
                         }
-                        let outcome = ctx.execute().await;
+                        let outcome = ctx.execute(check_expiry).await;
                         if let Some(s) = scope {
                             s.mark("execute_return");
                         }
@@ -1426,7 +1448,7 @@ impl TaskManager {
             if shutting_down(&shutdown) {
                 break Ok(());
             }
-            if standalone && tasks.is_empty() {
+            if standalone && tasks.is_empty() && gate.retry_at.is_none() {
                 break Ok(());
             }
             let poll = if tasks.is_empty() {
@@ -1438,6 +1460,7 @@ impl TaskManager {
                 _=shutdown_requested(&mut shutdown)=>break Ok(()),
                 _=self.inner.wake.notified()=>{},
                 Some(result)=tasks.join_next()=>report_task(result),
+                _=wait_deadline(gate.retry_at), if gate.retry_at.is_some()=>{},
                 _=sleep(poll)=>{
                     if !tasks.is_empty() {
                         let _ = self.blocking(|m| m.sync_active_control_signals()).await;
@@ -1557,7 +1580,7 @@ impl TaskManager {
     }
 }
 impl TaskContext {
-    async fn execute(self) -> TaskOutcome {
+    async fn execute(self, check_expiry: bool) -> TaskOutcome {
         let id = self.task.task_id;
         let cp=self.manager.blocking(move|m|{
             let state=m.task(id)?;
@@ -1570,6 +1593,14 @@ impl TaskContext {
             }
             if state.kind==TaskKind::Mining && db.prepare("SELECT 1 FROM mining_requests WHERE task_id=? AND response_json IS NULL AND reconcile_status='pending'")?.exists([id])?{
                 return Err(JobsError::Conflict("unconfirmed LLM request requires manual reconciliation".into()))
+            }
+            drop(db);
+            // Only an existing pin or an expired wait can pass the busy gate.
+            // Verify contention once more before any compilation or dispatch.
+            if check_expiry && cp.as_ref().is_none_or(|c| c.snapshot_ref.is_none())
+                && market_lock::busy(&m.inner.cluster)
+            {
+                return Err(JobsError::External(market_lock::timeout_message()));
             }
             Ok(cp)
         }).await;

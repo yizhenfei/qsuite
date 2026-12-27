@@ -54,7 +54,17 @@ impl WorkerCluster {
 
     pub(super) fn project_wait(&self, task: (i64, i64), id: u64, reason: Option<WaitReason>) {
         let next = reason.map(|r| (r, self.wait_detail(id, r)));
+        self.project_wait_detail(task, id, next);
+    }
+
+    pub(super) fn project_wait_detail(
+        &self,
+        task: (i64, i64),
+        id: u64,
+        next: Option<(WaitReason, String)>,
+    ) {
         let (task_id, run_epoch) = task;
+        let reason = next.as_ref().map(|(reason, _)| *reason);
         if let Err(error) = self.pool.write_tx(|tx| -> qsuite_storage::Result<()> {
             let mut all = self.waiters.0.lock().unwrap();
             let group = all.entry(task).or_default();
