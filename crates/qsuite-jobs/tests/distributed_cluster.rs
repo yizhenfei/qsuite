@@ -1,5 +1,7 @@
 #![cfg(unix)]
 mod common;
+#[path = "distributed_cluster/curation.rs"]
+mod curation;
 #[path = "common/expressions.rs"]
 mod expressions;
 #[path = "common/long_tail.rs"]
@@ -143,12 +145,16 @@ impl Cluster {
         }
     }
     async fn finish(self) {
+        self.finish_with(std::future::ready(())).await
+    }
+    async fn finish_with(self, drained: impl Future<Output = ()>) {
         self.stop.send_replace(true);
-        timeout(Duration::from_secs(8), self.task)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap()
+        timeout(Duration::from_secs(8), async {
+            self.task.await.unwrap().unwrap();
+            drained.await;
+        })
+        .await
+        .unwrap()
     }
     async fn remote(&self, name: &str, threads: usize) -> Child {
         self.remote_with_limits(name, threads, None, None).await
@@ -792,24 +798,33 @@ use qsuite_factor_service::{
     CurateOptions, CurationRunMode, CurationRunStatus, StudySeedOptions, StudySeedRunStatus,
 };
 use qsuite_jobs::BackgroundTaskStatus as BgStatus;
+async fn poll_background<T>(
+    mut check: impl FnMut() -> Option<T>,
+) -> Result<T, tokio::time::error::Elapsed> {
+    timeout(Duration::from_secs(30), async {
+        loop {
+            if let Some(result) = check() {
+                break result;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+}
+
 async fn wait_background(
     m: &JobManager,
     id: i64,
     condition: impl Fn(&qsuite_jobs::TaskViewDto) -> bool,
 ) -> qsuite_jobs::TaskViewDto {
-    timeout(Duration::from_secs(30), async {
-        loop {
-            let task = m.task_view(id).unwrap();
-            assert_ne!(
-                task.status,
-                qsuite_storage::tasks::TaskStatus::Failed,
-                "{task:?}"
-            );
-            if condition(&task) {
-                break task;
-            }
-            sleep(Duration::from_millis(5)).await;
-        }
+    poll_background(|| {
+        let task = m.task_view(id).unwrap();
+        assert_ne!(
+            task.status,
+            qsuite_storage::tasks::TaskStatus::Failed,
+            "{task:?}"
+        );
+        condition(&task).then_some(task)
     })
     .await
     .unwrap()
@@ -954,6 +969,9 @@ async fn two_workers_run_curation_with_forecast_and_core_accounting() {
 
 #[tokio::test]
 async fn distributed_background_curation_wait_pause_drain_and_resume() {
+    use curation::wait_for;
+    use qsuite_storage::tasks::TaskStatus;
+
     const TOTAL: usize = 64;
     let server = Server::new(0).await;
     let cluster = Cluster::start(&server, 0).await;
@@ -965,17 +983,21 @@ async fn distributed_background_curation_wait_pause_drain_and_resume() {
         .await
         .unwrap()
         .task_id;
-    wait_background(&m, id, waiting).await;
+    let initial = wait_for(&m, id, "initial running worker wait", waiting).await;
     let ver = m.task(id).unwrap().state_version;
     let paused = m.pause(id, ver).unwrap();
     assert!(matches!(
         paused.status,
-        qsuite_storage::tasks::TaskStatus::Pausing | qsuite_storage::tasks::TaskStatus::Paused
+        TaskStatus::Pausing | TaskStatus::Paused
     ));
-    wait_background(&m, id, |t| {
-        t.status == qsuite_storage::tasks::TaskStatus::Paused
+    wait_for(&m, id, "paused before resume", |t| {
+        t.status == TaskStatus::Paused
     })
     .await;
+    let paused_run = &store.list_curation_runs(1).unwrap()[0];
+    assert_eq!(paused_run.status, CurationRunStatus::Failed);
+    assert_eq!(paused_run.error_message.as_deref(), Some("paused"));
+    assert_eq!(paused_run.scanned_count, 0);
     let checkpoint = |id| {
         m.db_pool()
             .read()
@@ -987,28 +1009,16 @@ async fn distributed_background_curation_wait_pause_drain_and_resume() {
             .unwrap()
     };
     let before = checkpoint(id);
-    assert_eq!(
-        m.task(id).unwrap().status,
-        qsuite_storage::tasks::TaskStatus::Paused
-    );
+    assert_eq!(m.task(id).unwrap().status, TaskStatus::Paused);
     let ver = m.task(id).unwrap().state_version;
     assert_eq!(m.resume(id, ver).unwrap().task_id, id);
-    wait_background(&m, id, waiting).await;
+    let resumed = wait_for(&m, id, "running worker wait after resume", waiting).await;
+    assert!(resumed.run_epoch > initial.run_epoch);
     assert!(checkpoint(id) > before);
-    let (mut a, mut b) = tokio::join!(cluster.remote("bg-a", 2), cluster.remote("bg-b", 2));
-    wait_background(&m, id, |t| {
-        t.progress.done > 0 && t.stage.as_deref() == Some("评估股票域因子")
-    })
-    .await;
-    assert!(
-        m.cluster_status()
-            .workers
-            .iter()
-            .all(|w| w.active_jobs.is_empty())
-    );
-    cluster.finish().await;
+    let (mut a, mut b) = curation::drain(cluster, id, TOTAL).await;
     let drained = m.task_view(id).unwrap();
-    assert_eq!(drained.status, qsuite_storage::tasks::TaskStatus::Queued);
+    assert_eq!(drained.status, TaskStatus::Queued);
+    assert_eq!(drained.run_epoch, resumed.run_epoch);
     assert_eq!(drained.stage.as_deref(), Some("服务重启待自动续跑"));
     let drained_done = drained.progress.done as usize;
     assert!((1..TOTAL).contains(&drained_done));
@@ -1021,13 +1031,12 @@ async fn distributed_background_curation_wait_pause_drain_and_resume() {
     drop(m);
     let cluster = Cluster::start(&server, 0).await;
     let m = &cluster.manager;
-    assert_eq!(
-        wait_background(m, id, waiting).await.progress.done as usize,
-        drained_done
-    );
-    let (_a, _b) = tokio::join!(cluster.remote("resume-a", 2), cluster.remote("resume-b", 2));
-    let completed = wait_background(m, id, |t| {
-        t.status == qsuite_storage::tasks::TaskStatus::Completed
+    let restarted = wait_for(m, id, "running worker wait after restart", waiting).await;
+    assert!(restarted.run_epoch > drained.run_epoch);
+    assert_eq!(restarted.progress.done as usize, drained_done);
+    let (mut a, mut b) = tokio::join!(cluster.remote("resume-a", 2), cluster.remote("resume-b", 2));
+    let completed = wait_for(m, id, "completed after restart", |t| {
+        t.status == TaskStatus::Completed
     })
     .await;
     assert_eq!(
@@ -1038,10 +1047,10 @@ async fn distributed_background_curation_wait_pause_drain_and_resume() {
         (TOTAL, TOTAL)
     );
     assert_eq!(store.curation_stats().unwrap().pending_factors, 0);
-    assert_eq!(
-        store.list_curation_runs(1).unwrap()[0].scanned_count,
-        TOTAL - drained_done
-    );
+    assert_eq!(completed.run_epoch, restarted.run_epoch);
+    let final_run = &store.list_curation_runs(1).unwrap()[0];
+    assert_eq!(final_run.status, CurationRunStatus::Completed);
+    assert_eq!(final_run.scanned_count, TOTAL - drained_done);
     check_cache(m, ["resume-a", "resume-b"]);
     let reference = FactorService::open_pool_default(server.dir.path().join("single.db")).unwrap();
     seed_study(&reference, "default");
@@ -1073,6 +1082,8 @@ async fn distributed_background_curation_wait_pause_drain_and_resume() {
         assert_eq!(actual.fp_config_hash, expected.fp_config_hash);
     }
     cluster.finish().await;
+    a.kill().await.unwrap();
+    b.kill().await.unwrap();
 }
 
 #[tokio::test]
