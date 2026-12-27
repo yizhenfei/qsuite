@@ -937,6 +937,7 @@ export interface JobConversations {
 
 export interface LlmProviderInput {
   max_concurrent_requests?: number;
+  requires_approval?: boolean;
   sort_order: number;
   id: string;
   name: string;

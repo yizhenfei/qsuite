@@ -20,8 +20,8 @@ HTTP 各域注册路由时同步指定操作标识。认证中间件解析身份
 
 - 现有 token 的显示名称可复用。认证层为每个有效令牌生成稳定的内部主体标识，使用独立域分隔的令牌校验值摘要，不在 API、日志、工单、事件中暴露。轮换凭据不继承旧任务写权限。数据库仅为 tasks 增加可空的提交主体标识，已有任务保持空值，管理员可管理。无权按令牌名、任务标题或课题名推断归属。
 - 新建任务时由服务端传入主体，在创建业务记录和 tasks 的同一 SqlitePool::write_tx 内登记。自动任务、管理员任务和历史未标识任务禁止 Research 取消。重复请求返回已存在的任务时保留原归属。研究侧领域重试先校验原归属，成功新建的任务登记当前主体。对既有系统自动派生任务不扩大授权。
-- 允许 Research 取消自己的 Seed、FactorSet、FactorEval、Combine、Gru、Backtest、Curation。统一 POST /api/tasks/{id}/cancel 要求 expected_state_version。旧领域入口在事务内从业务 ID 解析真实 task_id 并核对所属课题，调用同一取消原语。校验归属、类型、状态版本和状态迁移在一个写事务内完成，提交后再发中断通知。禁止先查归属再独立写库。版本冲突返回 409 和允许查看的当前摘要，无权时不返回目标详情。
-- 任务列表、计数和事件共用读取范围。研究令牌沿用已有研究数据可读范围，不引入按课题划分的新用户体系。对不可读任务先过滤再分页，详情与事件采取同样过滤。统一取消只开放 cancel，禁止用通用后台接口间接操作挖掘任务。
+- 允许 Research 取消自己的 Seed、FactorSet、FactorEval、Combine、Gru、Gp、Backtest、Curation，以及由本人提交、绑定 `llm_providers.requires_approval = 0`（免审批）供应商且关联 `llm_mining_proposals` 的定向 LLM 挖掘任务。统一 POST /api/tasks/{id}/cancel 要求 expected_state_version。旧领域入口在事务内从业务 ID 解析真实 task_id 并核对所属课题，调用同一取消原语。校验归属、类型、状态版本和状态迁移在一个写事务内完成，提交后再发中断通知。禁止先查归属再独立写库。版本冲突返回 409 和允许查看的当前摘要，无权时不返回目标详情。
+- 任务列表、计数和事件共用读取范围。研究令牌沿用已有研究数据可读范围，不引入按课题划分的新用户体系。对于 `kind=mining` 任务，仅向提交者本人展示并允许通过 `/api/tasks/{id}/cancel` 取消绑定免审批供应商的定向挖掘任务（同时继续隐藏 LLM token/成本字段）；管理员挖掘任务、他人任务、绑定需审批供应商（`requires_approval = 1`）的挖掘任务与 `/api/jobs/*` 路由继续严格拦截。对不可读任务先过滤再分页，详情与事件采取同样过滤。统一取消只开放 cancel，禁止对挖掘任务开放 pause/resume/retry/priority。
 
 ## CLI 契约
 

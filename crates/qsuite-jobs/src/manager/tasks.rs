@@ -855,6 +855,43 @@ impl TaskExecutor for SegmentEvalExecutor {
     }
 }
 
+pub(super) fn is_research_owned_auto_approved_mining_task_in(
+    conn: &rusqlite::Connection,
+    actor: &crate::TaskActor,
+    task_id: i64,
+    kind: TaskKind,
+    submitted_by: Option<&str>,
+) -> Result<bool> {
+    if kind != TaskKind::Mining {
+        return Ok(false);
+    }
+    let crate::TaskActor::Research { principal_id } = actor else {
+        return Ok(false);
+    };
+    if submitted_by != Some(principal_id.as_str()) {
+        return Ok(false);
+    }
+    let allowed: bool = conn.query_row(
+        "SELECT EXISTS(
+             SELECT 1
+             FROM jobs j
+             JOIN llm_models m ON m.id = j.model_id
+             JOIN llm_providers p ON p.id = m.provider_id
+             WHERE j.task_id = ?1
+               AND p.requires_approval = 0
+               AND EXISTS (
+                   SELECT 1
+                   FROM llm_mining_proposals lp
+                   WHERE lp.job_id = j.task_id
+                     AND lp.submitted_by = ?2
+               )
+         )",
+        params![task_id, principal_id],
+        |row| row.get(0),
+    )?;
+    Ok(allowed)
+}
+
 impl TaskManager {
     pub fn task(&self, id: i64) -> Result<TaskRecord> {
         self.db_pool()
@@ -919,14 +956,21 @@ impl TaskManager {
             resolve,
             expected,
             Cancelling,
-            |task, expected_study| {
+            |tx, task, expected_study| {
+                let auto_mining = is_research_owned_auto_approved_mining_task_in(
+                    tx,
+                    actor,
+                    task.task_id,
+                    task.kind,
+                    task.submitted_by.as_deref(),
+                )?;
                 if expected_kind.is_some_and(|k| task.kind != k)
                     || expected_study.is_some_and(|s| task.study_id != Some(s))
-                    || !actor.can_read_task_kind(task.kind)
+                    || (!actor.can_read_task_kind(task.kind) && !auto_mining)
                 {
                     return Err(JobsError::NotFound("task"));
                 }
-                if !actor.can_cancel_task(task.kind, task.submitted_by.as_deref()) {
+                if !actor.can_cancel_task(task.kind, task.submitted_by.as_deref()) && !auto_mining {
                     return Err(JobsError::Forbidden(
                         "not authorized to cancel this task".into(),
                     ));
@@ -953,14 +997,21 @@ impl TaskManager {
             id,
             expected,
             Cancelling,
-            |task| {
+            |tx, task| {
+                let auto_mining = is_research_owned_auto_approved_mining_task_in(
+                    tx,
+                    actor,
+                    task.task_id,
+                    task.kind,
+                    task.submitted_by.as_deref(),
+                )?;
                 if expected_kind.is_some_and(|k| task.kind != k)
                     || expected_study.is_some_and(|s| task.study_id != Some(s))
-                    || !actor.can_read_task_kind(task.kind)
+                    || (!actor.can_read_task_kind(task.kind) && !auto_mining)
                 {
                     return Err(JobsError::NotFound("task"));
                 }
-                if !actor.can_cancel_task(task.kind, task.submitted_by.as_deref()) {
+                if !actor.can_cancel_task(task.kind, task.submitted_by.as_deref()) && !auto_mining {
                     return Err(JobsError::Forbidden(
                         "not authorized to cancel this task".into(),
                     ));
@@ -983,6 +1034,22 @@ impl TaskManager {
         }
         self.inner.cluster.changed();
     }
+    pub(super) fn signal_cancel_and_finalize_inactive(&self, task: &TaskRecord) -> Result<bool> {
+        self.signal(task.task_id, ControlSignal::Cancel);
+        if task.status == Cancelling
+            && !self
+                .inner
+                .active
+                .lock()
+                .unwrap()
+                .contains_key(&task.task_id)
+            && let Ok(_guard) = self.inner.scheduler.try_lock()
+        {
+            self.finish(task, TaskOutcome::Interrupted, 0)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
     pub(super) fn cancel_current(&self, id: i64) -> Result<TaskRecord> {
         self.change(id, None, Cancelling)
     }
@@ -1000,7 +1067,7 @@ impl TaskManager {
     where
         F: FnMut(&rusqlite::Connection, &TaskRecord) -> Result<T>,
     {
-        self.change_checked_with_snapshot(id, expected, action, |_| Ok(()), read)
+        self.change_checked_with_snapshot(id, expected, action, |_, _| Ok(()), read)
     }
     fn change_checked_with_snapshot<T, C, F>(
         &self,
@@ -1011,14 +1078,14 @@ impl TaskManager {
         read: F,
     ) -> Result<(TaskRecord, T)>
     where
-        C: FnOnce(&TaskRecord) -> Result<()>,
+        C: FnOnce(&rusqlite::Connection, &TaskRecord) -> Result<()>,
         F: FnMut(&rusqlite::Connection, &TaskRecord) -> Result<T>,
     {
         self.change_resolved_with_snapshot(
             |_| Ok((id, None)),
             expected,
             action,
-            |task, _| authorize_task(task),
+            |tx, task, _| authorize_task(tx, task),
             read,
         )
     }
@@ -1032,13 +1099,13 @@ impl TaskManager {
     ) -> Result<(TaskRecord, T)>
     where
         R: FnOnce(&rusqlite::Connection) -> Result<(i64, Option<i64>)>,
-        C: FnOnce(&TaskRecord, Option<i64>) -> Result<()>,
+        C: FnOnce(&rusqlite::Connection, &TaskRecord, Option<i64>) -> Result<()>,
         F: FnMut(&rusqlite::Connection, &TaskRecord) -> Result<T>,
     {
         let (task, snap) = self.db_pool().write_tx(|tx| {
             let (id, study) = resolve(tx)?;
             let task = current(tx, id)?;
-            authorize_task(&task, study)?;
+            authorize_task(tx, &task, study)?;
             let version = task.state_version;
             if expected.is_some_and(|v| v != version) {
                 return Err(conflict(id));
@@ -1111,11 +1178,7 @@ impl TaskManager {
                 }
             }
             Cancelling => {
-                self.signal(id, ControlSignal::Cancel);
-                if !self.inner.active.lock().unwrap().contains_key(&id)
-                    && let Ok(_guard) = self.inner.scheduler.try_lock()
-                {
-                    self.finish(&task, TaskOutcome::Interrupted, 0)?;
+                if self.signal_cancel_and_finalize_inactive(&task)? {
                     let updated = self.task(id)?;
                     let snap = read(&self.db_pool().read(), &updated)?;
                     (updated, snap)

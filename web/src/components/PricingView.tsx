@@ -33,6 +33,7 @@ function ProviderEditor({ initial, onClose, onSaved }: {
   const [sortOrder, setSortOrder] = useState(String(initial?.sort_order ?? 0));
   const [protocol, setProtocol] = useState(initial?.protocol ?? 'openai_compat');
   const [endpoint, setEndpoint] = useState(initial?.endpoint ?? '');
+  const [requiresApproval, setRequiresApproval] = useState(initial?.requires_approval ?? true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
   const isCodexCli = protocol === 'codex_cli';
@@ -52,6 +53,7 @@ function ProviderEditor({ initial, onClose, onSaved }: {
     if (!validSortOrder(sortOrder)) return setError('排序值须为 32 位有符号整数');
     const input: LlmProviderInput = {
       max_concurrent_requests: Number(new FormData(event.currentTarget).get('concurrency')),
+      requires_approval: requiresApproval,
       sort_order: Number(sortOrder), id: id.trim(), name: name.trim(), endpoint: trimmedEndpoint, protocol,
     };
     if (!input.id || !input.name) return setError('请填写供应商 ID 和名称');
@@ -92,6 +94,11 @@ function ProviderEditor({ initial, onClose, onSaved }: {
               <input className="mono" type="url" required placeholder="https://api.example.com/v1" value={endpoint} onChange={(event) => setEndpoint(event.target.value)} />
             </label>
           )}
+          <label className="check-label">
+            <input type="checkbox" checked={requiresApproval} onChange={(event) => setRequiresApproval(event.target.checked)} />
+            定向挖掘需要管理员审批
+          </label>
+          <p className="muted">关闭后，研究角色提交该供应商模型的定向挖掘提案将自动启动，并可直接查看和取消对应任务。</p>
           <ErrorText message={error} />
         </div>
         <footer className="dialog-footer">
@@ -350,14 +357,15 @@ export default function PricingView({ notify, refreshStatus }: { notify: Notify;
         <div className="table-scroll">
           <table className="data-table">
             <thead><tr>
-              <th>名称</th><th>ID</th><th>协议</th><th>Endpoint / CLI</th><th>凭据状态</th><th className="numeric">操作</th>
+              <th>名称</th><th>ID</th><th>协议</th><th>Endpoint / CLI</th><th>审批策略</th><th>凭据状态</th><th className="numeric">操作</th>
             </tr></thead>
             <tbody>
-              {!providers.data?.length && <tr><td colSpan={6}><Empty>
+              {!providers.data?.length && <tr><td colSpan={7}><Empty>
                 {providers.loading ? '正在加载供应商…' : providers.error ? '供应商暂不可用' : '请先添加供应商，再配置模型和抓取源'}
               </Empty></td></tr>}
               {providers.data?.map((provider) => {
                 const isCodex = provider.protocol === 'codex_cli';
+                const requiresApprovalPolicy = provider.requires_approval ?? true;
                 const statusLabel = isCodex
                   ? (provider.api_key_configured
                     ? `CLI 已登录${provider.api_key_masked ? ` · ${provider.api_key_masked}` : ''}`
@@ -369,6 +377,9 @@ export default function PricingView({ notify, refreshStatus }: { notify: Notify;
                   <td className="mono">{provider.id}</td>
                   <td className="mono muted">{provider.protocol}</td>
                   <td className="mono">{provider.endpoint}</td>
+                  <td><span className={`llm-badge ${requiresApprovalPolicy ? '' : 'green'}`}>
+                    {requiresApprovalPolicy ? '需审批' : '免审批'}
+                  </span></td>
                   <td><span className={`llm-badge ${provider.api_key_configured ? 'green' : 'amber'}`}>
                     {statusLabel}
                   </span></td>

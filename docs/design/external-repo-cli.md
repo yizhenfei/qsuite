@@ -145,7 +145,8 @@ pub struct AuthPrincipal {
 | Study 创建、基础信息修改与单向收口（`completed` / `voided`）、Seed、Factor Set 创建/预览/更新/取消/重试（不含删除）、Combine 启动/取消 | 拒绝 (`403`) | 允许（`status=active` 仍为 `403`） | 允许 |
 | 策略创建、更新、触发在线编译（`POST /strategies`、`PUT /strategies/{t}`、`POST /strategies/{t}/compile`） | 拒绝 (`403`) | 允许 | 允许 |
 | 课题回测提交与取消（`POST /studies/{t}/backtest-tasks`、`POST .../cancel`） | 拒绝 (`403`) | 允许 | 允许 |
-| **LLM 自动挖掘任务写操作**（`POST /jobs`、`/jobs/{id}/cancel`、`/jobs/{id}/retry`、`/jobs/{id}/cost-policy`） | 拒绝 (`403`) | **拒绝 (`403`)** | 允许 |
+| 定向 LLM 挖掘提案与免审批任务停止（`POST /mining-arenas/{t}/llm-proposals`、`GET/POST /llm-proposals/{id}/cancel`；免审批供应商对应任务的 `GET /tasks*`、`POST /tasks/{id}/cancel`） | 提案只读 / 写操作拒绝 (`403`) | 仅本人提交（`requires_approval=0` 供应商自动审批直启并开放本人任务查看与取消） | 允许 |
+| **LLM 自动挖掘任务管理写操作**（`POST /jobs`、`/jobs/{id}/cancel`、`/jobs/{id}/retry`、`/jobs/{id}/cost-policy`、`POST /llm-proposals/{id}/approve\|reject`） | 拒绝 (`403`) | **拒绝 (`403`)** | 允许 |
 | **样本外推进**（`POST /studies/{t}/advance`） | 拒绝 (`403`) | **拒绝 (`403`)** | 允许 |
 | **危险删除**（`DELETE /strategies/{t}`、`DELETE /studies/{t}/backtests/{id}`、`DELETE /studies/{t}/factor-sets/{id}`） | 拒绝 (`403`) | **拒绝 (`403`)** | 允许 |
 | **全站运维、算力操控、LLM 密钥与定价管理**（`/settings/*`、`/llm/*`、`/pricing/*`、`/workers/*`、`/autoscaler/*`、`/maintenance/*`、`/background-tasks*` 写操作） | 拒绝 (`403`) | **拒绝 (`403`)** | 允许 |

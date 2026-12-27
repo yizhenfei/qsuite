@@ -653,6 +653,99 @@ fn synthesize_targeted_mine_config(
     Ok((snapshot, effort, effective_max_candidates))
 }
 
+struct LaunchProposalCtx<'a> {
+    fallback_usd_to_cny: Decimal,
+    arena: &'a qsuite_factor_service::MiningArenaRecord,
+    model: &'a crate::LlmModelRecord,
+    row: &'a StoredProposalRow,
+    approve: &'a ApproveLlmMiningProposalInput,
+    reviewer_subject: &'a str,
+    review_note: Option<&'a str>,
+}
+
+fn launch_proposal_in(
+    tx: &rusqlite::Transaction<'_>,
+    ctx: LaunchProposalCtx<'_>,
+) -> Result<LlmMiningProposalRecord> {
+    let defaults = Store::mining_defaults_in(tx)?;
+    let usd_to_cny = Store::effective_usd_to_cny_in(tx, ctx.fallback_usd_to_cny);
+    let (snapshot, effort, effective_max_candidates) = synthesize_targeted_mine_config(
+        &defaults,
+        ctx.arena,
+        ctx.model,
+        &ctx.row.record,
+        ctx.approve,
+    )?;
+    let effective_cost_usd = ctx.approve.max_total_cost.or(ctx.row.record.max_total_cost);
+    let job_max_total_cost = effective_cost_usd
+        .map(|usd| cost_usd_to_currency(usd, &ctx.model.schedule.currency, usd_to_cny))
+        .transpose()?;
+    let effective_tokens = ctx
+        .approve
+        .max_total_output_tokens
+        .or(ctx.row.record.max_total_output_tokens);
+    let effective_rounds = ctx.approve.max_rounds.or(ctx.row.record.max_rounds);
+    let title = ctx
+        .row
+        .record
+        .title
+        .clone()
+        .unwrap_or_else(|| format!("定向挖掘: {}", ctx.row.record.topic));
+    let submit_req = SubmitMiningJobRequest {
+        mining_arena_id: ctx.arena.id,
+        model_id: ctx.model.id,
+        title: Some(title),
+        config_toml: None,
+        config_path: None,
+        extra_prompt: None,
+        cost_policy: CostPolicy {
+            max_cost_per_factor: None,
+            window_secs: defaults.window_secs,
+            max_total_cost: job_max_total_cost,
+            max_total_output_tokens: effective_tokens,
+        },
+    };
+    let job = Store::submit_in(
+        tx,
+        &submit_req,
+        &snapshot,
+        effort.as_deref(),
+        ctx.row.submitted_by.as_deref(),
+        Some(1),
+    )?;
+    let stamp = timestamp(Utc::now());
+    tx.execute(
+        "UPDATE llm_mining_proposals
+         SET status = 'approved',
+             approved_model_id = ?2,
+             max_candidates = ?3,
+             max_rounds = ?4,
+             max_total_cost = ?5,
+             max_total_output_tokens = ?6,
+             job_id = ?7,
+             task_id = ?8,
+             reviewer_subject = ?9,
+             review_note = ?10,
+             reviewed_at = ?11,
+             updated_at = ?11
+         WHERE id = ?1",
+        params![
+            ctx.row.record.id,
+            ctx.model.id,
+            effective_max_candidates as i64,
+            effective_rounds.map(|v| v as i64),
+            effective_cost_usd.map(|d| d.to_string()),
+            effective_tokens,
+            job.id,
+            job.id.to_string(),
+            ctx.reviewer_subject,
+            ctx.review_note,
+            &stamp,
+        ],
+    )?;
+    Ok(load_proposal_in(tx, ctx.row.record.id)?.record)
+}
+
 impl JobManager {
     pub fn create_llm_mining_proposal(
         &self,
@@ -701,10 +794,11 @@ impl JobManager {
         } else {
             Some(serde_json::to_string(&preferred_groups)?)
         };
+        let fallback_usd_to_cny = self.inner.cfg.usd_to_cny;
         let submitted_by = actor.submitted_by().map(str::to_owned);
         let subject = subject.trim().to_owned();
         let arena_target = arena_target.to_owned();
-        self.db_pool().write_tx(move |tx| {
+        let (record, auto_launched) = self.db_pool().write_tx(move |tx| {
             let arena = FactorService::resolve_mining_arena_in(tx, &arena_target)?;
             if arena.status != MiningArenaStatus::Active {
                 return Err(JobsError::Conflict(format!(
@@ -712,9 +806,21 @@ impl JobManager {
                     arena.name
                 )));
             }
-            if let Some(model_id) = input.requested_model_id {
-                Store::find_model_in(tx, model_id)?;
-            }
+            let resolved_model = match input.requested_model_id {
+                Some(model_id) => Some(Store::find_model_in(tx, model_id)?),
+                None => Store::find_default_model_in(tx).ok(),
+            };
+            let auto_approve_provider = match &resolved_model {
+                Some(model) => {
+                    let provider = Store::find_provider_in(tx, &model.provider_id)?;
+                    if provider.requires_approval == Some(false) {
+                        Some(provider.id.clone())
+                    } else {
+                        None
+                    }
+                }
+                None => None,
+            };
             let stamp = timestamp(Utc::now());
             tx.execute(
                 "INSERT INTO llm_mining_proposals(
@@ -744,8 +850,34 @@ impl JobManager {
                 ],
             )?;
             let id = tx.last_insert_rowid();
-            Ok(load_proposal_in(tx, id)?.record)
-        })
+            let row = load_proposal_in(tx, id)?;
+            if let (Some(model), Some(provider_id)) =
+                (resolved_model.as_ref(), auto_approve_provider.as_deref())
+            {
+                let note =
+                    format!("auto-approved (provider {provider_id} requires_approval=false)");
+                let approved = launch_proposal_in(
+                    tx,
+                    LaunchProposalCtx {
+                        fallback_usd_to_cny,
+                        arena: &arena,
+                        model,
+                        row: &row,
+                        approve: &ApproveLlmMiningProposalInput::default(),
+                        reviewer_subject: "auto",
+                        review_note: Some(&note),
+                    },
+                )?;
+                Ok((approved, true))
+            } else {
+                Ok((row.record, false))
+            }
+        })?;
+        if auto_launched {
+            self.inner.wake.notify_one();
+            self.inner.autoscaler.wake.notify_one();
+        }
+        Ok(record)
     }
 
     pub fn list_llm_mining_proposals(
@@ -818,10 +950,10 @@ impl JobManager {
                 "readonly token cannot cancel llm mining proposals".into(),
             ));
         }
-        let actor = actor.clone();
-        let (record, signal_job_id) = self.db_pool().write_tx(move |tx| {
+        let actor_tx = actor.clone();
+        let (record, signal_task) = self.db_pool().write_tx(move |tx| {
             let row = load_proposal_in(tx, proposal_id)?;
-            check_proposal_visibility(&actor, &row)?;
+            check_proposal_visibility(&actor_tx, &row)?;
             let stamp = timestamp(Utc::now());
             let mut to_signal = None;
             match row.record.status {
@@ -849,7 +981,7 @@ impl JobManager {
                             ));
                         }
                     };
-                    if let Some(next_status) = next {
+                    let updated_task = if let Some(next_status) = next {
                         tx.execute(
                             "UPDATE tasks SET stop_reason = 'user_stopped', updated_at = ?1 WHERE task_id = ?2",
                             params![&stamp, job_id],
@@ -860,13 +992,15 @@ impl JobManager {
                             task.state_version,
                             next_status,
                             &stamp,
-                        )?;
-                    }
+                        )?
+                    } else {
+                        task
+                    };
                     tx.execute(
                         "UPDATE llm_mining_proposals SET status = 'cancelled', updated_at = ?2 WHERE id = ?1",
                         params![proposal_id, &stamp],
                     )?;
-                    to_signal = Some(job_id);
+                    to_signal = Some(updated_task);
                 }
                 LlmMiningProposalStatus::Rejected | LlmMiningProposalStatus::Cancelled => {
                     return Err(JobsError::Conflict(format!(
@@ -877,8 +1011,12 @@ impl JobManager {
             }
             Ok((load_proposal_in(tx, proposal_id)?.record, to_signal))
         })?;
-        if let Some(job_id) = signal_job_id {
-            self.signal(job_id, ControlSignal::Cancel);
+        if let Some(task) = signal_task {
+            let finalized = self.signal_cancel_and_finalize_inactive(&task)?;
+            self.inner.wake.notify_one();
+            if finalized {
+                return self.get_llm_mining_proposal(actor, proposal_id);
+            }
         }
         Ok(record)
     }
@@ -951,8 +1089,6 @@ impl JobManager {
         let reviewer = reviewer_subject.trim().to_owned();
         let review_note = clean_opt_text(input.review_note.as_deref());
         let record = self.db_pool().write_tx(move |tx| {
-            let defaults = Store::mining_defaults_in(tx)?;
-            let usd_to_cny = Store::effective_usd_to_cny_in(tx, fallback_usd_to_cny);
             let row = load_proposal_in(tx, proposal_id)?;
             if row.record.status != LlmMiningProposalStatus::Pending {
                 return Err(JobsError::Conflict(format!(
@@ -974,74 +1110,18 @@ impl JobManager {
                 Some(model_id) => Store::find_model_in(tx, model_id)?,
                 None => Store::find_default_model_in(tx)?,
             };
-            let (snapshot, effort, effective_max_candidates) =
-                synthesize_targeted_mine_config(&defaults, &arena, &model, &row.record, &input)?;
-            let effective_cost_usd = input.max_total_cost.or(row.record.max_total_cost);
-            let job_max_total_cost = effective_cost_usd
-                .map(|usd| cost_usd_to_currency(usd, &model.schedule.currency, usd_to_cny))
-                .transpose()?;
-            let effective_tokens = input
-                .max_total_output_tokens
-                .or(row.record.max_total_output_tokens);
-            let effective_rounds = input.max_rounds.or(row.record.max_rounds);
-            let title = row
-                .record
-                .title
-                .clone()
-                .unwrap_or_else(|| format!("定向挖掘: {}", row.record.topic));
-            let submit_req = SubmitMiningJobRequest {
-                mining_arena_id: arena.id,
-                model_id: model.id,
-                title: Some(title),
-                config_toml: None,
-                config_path: None,
-                extra_prompt: None,
-                cost_policy: CostPolicy {
-                    max_cost_per_factor: None,
-                    window_secs: defaults.window_secs,
-                    max_total_cost: job_max_total_cost,
-                    max_total_output_tokens: effective_tokens,
-                },
-            };
-            let job = Store::submit_in(
+            launch_proposal_in(
                 tx,
-                &submit_req,
-                &snapshot,
-                effort.as_deref(),
-                row.submitted_by.as_deref(),
-                Some(1),
-            )?;
-            let stamp = timestamp(Utc::now());
-            tx.execute(
-                "UPDATE llm_mining_proposals
-                 SET status = 'approved',
-                     approved_model_id = ?2,
-                     max_candidates = ?3,
-                     max_rounds = ?4,
-                     max_total_cost = ?5,
-                     max_total_output_tokens = ?6,
-                     job_id = ?7,
-                     task_id = ?8,
-                     reviewer_subject = ?9,
-                     review_note = ?10,
-                     reviewed_at = ?11,
-                     updated_at = ?11
-                 WHERE id = ?1",
-                params![
-                    proposal_id,
-                    model.id,
-                    effective_max_candidates as i64,
-                    effective_rounds.map(|v| v as i64),
-                    effective_cost_usd.map(|d| d.to_string()),
-                    effective_tokens,
-                    job.id,
-                    job.id.to_string(),
-                    reviewer,
-                    review_note,
-                    &stamp,
-                ],
-            )?;
-            Ok(load_proposal_in(tx, proposal_id)?.record)
+                LaunchProposalCtx {
+                    fallback_usd_to_cny,
+                    arena: &arena,
+                    model: &model,
+                    row: &row,
+                    approve: &input,
+                    reviewer_subject: &reviewer,
+                    review_note: review_note.as_deref(),
+                },
+            )
         })?;
         self.inner.wake.notify_one();
         self.inner.autoscaler.wake.notify_one();
