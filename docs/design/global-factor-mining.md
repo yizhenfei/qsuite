@@ -487,8 +487,8 @@ WHERE kind = 'mining'
    - **靶场路径（`mining_range_id`）**：校验 `MiningRange.status == 'active'`、`feature_set != 'none'` 且禁止传 `factor_set_id`；去重基准取本靶场 `mining_range_factors(status='accepted')`；产物写入 `factors(kind='gru', source='gru', discovery_end_date=range.end_date)`、`factor_gru_specs(factor_set_id=NULL)` 与 `mining_range_factors(origin='gru')`。
    - **课题合成路径（`study_id` + `segment_seq`）**：校验 `study.is_phase_active(PhaseKind::FactorCombine)` 且 **`factor_set_id` 必填且属于该课题**；允许 `feature_set = 'none'` 或叠加内置行情特征；产物写入 `factors(kind='gru', source='manual', discovery_end_date=NULL)`、`factor_gru_specs(factor_set_id=Some(id))`、`study_factors(origin='combined', status='evaluated')` 与 `study_segment_evals`；推进后自动纳入新样本段补评。
 2. **单因子评测执行器（`factor_eval_tasks`）**：
-   - **靶场评测路径（`mining_range_id`）**：供全局「因子库 → 因子研究」与 `qsuite factor eval --range <R>` 调用；校验 `MiningRange.status == 'active'`，在靶场闭合区间与口径上派发 `qworker` 求值，归档 `factor_evals` 并按可选参数登记入 `mining_range_factors(origin='manual')`；
-   - **课题补评路径（`study_id` + `segment_seq`）**：供课题内已同步候选因子在已解锁样本段执行评测/跨段对照，严格受 `current_segment_seq` 防火墙拦截。
+   - **靶场评测路径（`mining_arena_id`）** 供全局「因子库 → 因子研究」与 `qsuite factor eval <factor> --arena <target>` 调用。靶场必须处于 `active` 状态，`qworker` 使用靶场配置的区间评测，结果归档至 `factor_evals`。
+   - **课题评测路径（`study_id` + `segment_seq`）** 只允许向课题当前段提交评测。历史段可查看已有结果。区间来源、补评与取消规则见[单因子异步评测](external-repo-cli.md#45-单因子异步评测走-qworker-算力)。
 
 ### 4.3 `TaskManager` 与 `TaskCenter` 统一归属投影
 
@@ -520,7 +520,7 @@ WHERE kind = 'mining'
 | `GET /api/mining-arenas/{target}/factors` | 分页查询靶场排斥圈因子（支持 `kind=expr\|gru`、`status=accepted\|rejected`、`origin`） | 新增 |
 | `PUT /api/mining-arenas/{target}/factors/{factor}` | 更新靶场内因子排斥圈状态（`admin`-only；`accepted` ↔ `rejected`）与 `status_note` | 新增 |
 | `GET /api/mining-arenas/{target}/model-stats` | 靶场同口径下按模型聚合效率统计（任务数、生成/有效、通过率、单因子成本、Fitness 成本） | 新增 |
-| `POST /api/mining-arenas/{target}/factor-evals` / `GET .../{eval_id}` | 全局「因子研究」：在目标靶场闭合窗内异步评测单因子（`qworker`） | 新增 |
+| `POST /api/mining-arenas/{target}/factor-evals` / `GET .../{eval_id}` / `POST .../{eval_id}/cancel` | 提交、查询或取消靶场单因子评测。提交时不能覆盖起止日期 | 新增 |
 | `GET /api/mining-arenas/{target}/gru-runs` / `POST` / `GET .../{run_id}` / `POST .../cancel` | 靶场纯行情 GRU 挖掘/训练（强制无 `factor_set_id` 且 `feature_set != 'none'`） | 新增 |
 | `GET /api/factors?range_id=&kind=&source=&verdict=&q=&...` | 全局单因子库查询（支持无 `study_id` 全局检索、按治理结论/来源/靶场筛选） | 扩展 |
 | `POST /api/factors` | 支持可选 `mining_range_id` 与 `stamp_watermark`（默认 `source='manual'` 水印为空） | 扩展 |
@@ -546,12 +546,12 @@ WHERE kind = 'mining'
 
 ```bash
 # 1. 只读查询挖掘靶场（含闭合时间水位与排斥圈规模）
-qsuite range list [--status <active|archived|all>] [--json]
-qsuite range show <RANGE> [--json]
+qsuite mining-arena list --status active --json
+qsuite mining-arena show "全A量价_2016_2022" --json
 
-# 2. 全局单因子研发（脱离课题；默认免打水印，批量探索可显式加 --stamp-watermark）
-qsuite factor create my_alpha.toml --range "全A量价_2016_2022" [--stamp-watermark]
-qsuite factor eval my_alpha --range "全A量价_2016_2022" --wait --json
+# 2. 注册因子并在指定靶场的区间内评测
+qsuite factor create my_alpha.toml --name my_alpha --market cn_a
+qsuite factor eval my_alpha --arena "全A量价_2016_2022" --wait --json
 
 # 3. 课题因子筛选与同步（保留 --study 做跨段补评，输出新增 firewall_blocked_count）
 qsuite study create "沪深300增强" \
@@ -631,7 +631,7 @@ qsuite study sync --wait --json
 | `crates/qsuite-research` | `gru` 与单因子评测编排器按 `mining_range_id` 与 `study_id` 双轨分流；课题推进后新样本段自动评测涵盖已采纳 `gru` 合成模型。 |
 | `crates/qsuite-jobs` | 新增 `jobs` v19 迁移（`jobs.study_id → mining_range_id`、重建 `accepted_attempt_fitness` 视图、清理 `tasks.study_id`）；`JobManager` 接入 `MiningRange` 归档取消逻辑、课题 `gru-combines` 调度、任务归属投影（`scope_kind`/`scope_id`/`scope_name`/`detail_route`）。 |
 | `bins/qsuited` | 新增 `/api/mining-arenas*`（含 `model-stats`、`factor-evals`、`gru-runs`）与 `/api/studies/{t}/gru-combines*`；扩展 `/api/factors` 全局筛选与可选水印；调整 `/api/jobs` 与 RBAC 策略；移除 `/factor-sets/{set_id}/accept`。 |
-| `bins/qsuite` | 新增只读 `qsuite range list / show`；支持 `qsuite factor create/eval --range <R> [--stamp-watermark]`；适配 `factor_screening` 阶段枚举与 `firewall_blocked_count` 输出。 |
+| `bins/qsuite` | 通过 `qsuite mining-arena list / show` 查询靶场，用 `qsuite factor eval <factor> --arena <target>` 提交评测。适配 `factor_screening` 阶段枚举与 `firewall_blocked_count` 输出。 |
 | `web` | 顶栏 `研究 ▾` 新增 `因子库`（顶部横向 Tab 4 项：`因子研究 / 挖掘任务 / 挖掘靶场 / 因子治理` + 全宽画布），并从 `维护任务 ▾` 迁出 `因子治理`；单靶场详情为左侧 3 项边栏工作区（`靶场概览 / 排斥圈因子 / 模型效率对比`）；重构 `StudyWorkspaceView`（`因子筛选` 为 `因子同步 / 候选因子 / 因子集`，`因子合成` 接入 `GRU` 合成）；更新 `TaskCenter` 归属跳转。 |
 
 ### 7.2 分期实施与验收基线
