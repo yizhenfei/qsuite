@@ -21,8 +21,10 @@ impl Dispatch {
         sender: mpsc::UnboundedSender<Outbound>,
         mut message: Outbound,
         preparing: bool,
+        mut enqueued: Option<&mut Option<Instant>>,
     ) -> Result<bool, ProtoError> {
         let pool = &self.cluster.pool;
+        let receipt = message.0.study_receipt();
         loop {
             let outcome = pool.with_writer(|db| {
                 if !guard.allowed_in(db, preparing).map_err(dispatch_error)? {
@@ -31,10 +33,16 @@ impl Dispatch {
                 if self.drain.load(Ordering::Acquire) {
                     return Err(ProtoError::Cancelled);
                 }
-                Ok(Ok(sender.send(message).is_ok()))
+                Ok(Ok(Self::enqueue(&sender, message, enqueued.take())))
             })?;
             match outcome {
-                Ok(sent) => return Ok(sent),
+                Ok(sent) => {
+                    if let (Some(receipt), true) = (receipt, sent) {
+                        // Nonblocking, after the policy lock and before tracing.
+                        let _ = receipt.send(());
+                    }
+                    return Ok(sent);
+                }
                 Err(pending) => message = pending,
             }
             let mut reader = pool.read();

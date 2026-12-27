@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use std::sync::atomic::AtomicBool;
 
 mod dimensions;
+mod elapsed;
 mod publication;
 mod seed_checkpoint;
 

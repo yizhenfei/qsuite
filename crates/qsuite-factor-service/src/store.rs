@@ -48,6 +48,7 @@ pub struct FactorService {
     pool: SqlitePool,
     blobs_dir: Option<PathBuf>,
     combine_calendar: Option<std::sync::Arc<dyn CombineCalendarSource>>,
+    factor_set_clock: Option<factor_sets::BuildClock>,
 }
 
 type Result<T> = std::result::Result<T, FactorServiceError>;
@@ -1083,6 +1084,7 @@ impl FactorService {
         Self {
             blobs_dir: None,
             combine_calendar: None,
+            factor_set_clock: None,
             pool,
         }
     }

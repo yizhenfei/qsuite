@@ -288,6 +288,7 @@ async fn cancelled_seed_requests_match_late_frames_and_reject_invalid_pairs() {
             FrameTag {
                 id: req_id,
                 sampled: false,
+                receipt: None,
             },
             WsMessage::Binary(frame.encode().unwrap()),
         )

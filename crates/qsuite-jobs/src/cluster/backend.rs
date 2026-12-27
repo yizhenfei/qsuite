@@ -12,8 +12,9 @@ use tokio::sync::oneshot::error::RecvError;
 
 use std::ops::Range;
 
-pub(super) mod accounting;
 mod study;
+
+pub(super) mod accounting;
 use accounting::{Outcome, RequestMetrics, TaskMetrics};
 
 struct ChunkLease {
@@ -781,6 +782,22 @@ impl Dispatch {
             }
         }
     }
+    // Take the send-return timestamp before releasing the node lock (ordinary)
+    // or publishing the local receipt (study). No tracing work under either lock.
+    fn enqueue(
+        sender: &mpsc::UnboundedSender<Outbound>,
+        message: Outbound,
+        enqueued: Option<&mut Option<Instant>>,
+    ) -> bool {
+        if sender.send(message).is_err() {
+            return false;
+        }
+        if let Some(at) = enqueued {
+            *at = Some(Instant::now());
+        }
+        true
+    }
+
     fn send(
         &self,
         input: &Input,
@@ -827,9 +844,11 @@ impl Dispatch {
             FrameTag {
                 id: a.req_id,
                 sampled,
+                receipt: None,
             },
             WsMessage::Binary(frame),
         );
+        let enqueued = trace.as_deref_mut().map(|t| &mut t.enqueued);
         if let Some(guard) = &self.study {
             let sender = n.tx.clone();
             drop(nodes);
@@ -838,6 +857,7 @@ impl Dispatch {
                 sender,
                 message,
                 a.kind == ComputeKind::PrepareSeedEval,
+                enqueued,
             )? {
                 let mut nodes = self.dispatch_nodes()?;
                 if nodes
@@ -849,7 +869,7 @@ impl Dispatch {
                 }
                 return Ok(());
             }
-        } else if n.tx.send(message).is_err() {
+        } else if !Self::enqueue(&n.tx, message, enqueued) {
             nodes.remove(&a.worker);
             self.cluster.changed();
             return Ok(());
@@ -858,7 +878,6 @@ impl Dispatch {
         }
         a.request_bytes = bytes;
         if let Some(t) = trace {
-            t.enqueued = Some(Instant::now());
             t.status = "abandoned";
             if t.sampled {
                 observe::event(

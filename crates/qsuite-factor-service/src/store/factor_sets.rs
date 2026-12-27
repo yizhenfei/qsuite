@@ -17,6 +17,7 @@ const SQL_BATCH_SIZE: usize = 500;
 mod dispatch;
 mod publication;
 pub use dispatch::StudyDispatchGuard;
+pub(super) use publication::BuildClock;
 
 #[derive(Clone)]
 struct PoolEntry {
@@ -3181,7 +3182,7 @@ impl FactorService {
                 "UPDATE study_factor_sets SET factor_count=?1, eval_config_hash=?2, quota_shortfalls_json=?3, updated_at=?4 WHERE id=?5",
                 params![items.len(), eval_config_hash, shortfalls_json, now(), set_id],
             )?;
-            publication::finish(db, task_id, version)?;
+            self.finish_static_build_in(db, task_id, run_epoch, version)?;
             Ok(true)
         })
     }

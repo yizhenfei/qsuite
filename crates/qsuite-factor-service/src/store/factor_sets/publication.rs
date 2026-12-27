@@ -1,11 +1,53 @@
 use super::*;
 
-pub(super) fn finish(tx: &Transaction<'_>, task_id: i64, version: i64) -> Result<()> {
-    TaskStore::transition_task_state_in(tx, task_id, version, TaskStatus::Completed, &now())?;
-    Ok(())
+#[derive(Clone, Copy, Debug)]
+pub(in crate::store) struct BuildClock {
+    task_id: i64,
+    epoch: i64,
+    start: std::time::Instant,
 }
 
 impl FactorService {
+    /// Scope this handle to one scheduler invocation, including all its retries.
+    /// Offline callers without a scheduler start have no elapsed time to infer.
+    pub fn with_factor_set_clock(
+        mut self,
+        task_id: i64,
+        epoch: i64,
+        start: std::time::Instant,
+    ) -> Self {
+        self.factor_set_clock = Some(BuildClock {
+            task_id,
+            epoch,
+            start,
+        });
+        self
+    }
+
+    pub(super) fn finish_static_build_in(
+        &self,
+        tx: &Transaction<'_>,
+        task_id: i64,
+        epoch: i64,
+        version: i64,
+    ) -> Result<()> {
+        if let Some(clock) = self.factor_set_clock {
+            if (clock.task_id, clock.epoch) != (task_id, epoch) {
+                return Err(Conflict(format!("mismatched factor set clock #{task_id}")));
+            }
+            if tx.execute(
+                "UPDATE task_stats SET total_wall_ms=total_wall_ms+?1
+                     WHERE task_id=?2 AND last_run_epoch=?3 AND is_finalized=0",
+                params![clock.start.elapsed().as_millis() as i64, task_id, epoch],
+            )? != 1
+            {
+                return Err(Conflict(format!("stale factor set clock #{task_id}")));
+            }
+        }
+        TaskStore::transition_task_state_in(tx, task_id, version, TaskStatus::Completed, &now())?;
+        Ok(())
+    }
+
     /// Older daemons could commit the non-rolling result and stop before marking
     /// the task completed. A matching publication needs no new selection or work.
     pub fn finish_saved_static_factor_set(&self, task_id: i64, epoch: i64) -> Result<bool> {
@@ -74,7 +116,7 @@ impl FactorService {
             if !valid || !items_match(tx,set_id,&spec,count,shortfalls,progress)? {
                 return Err(invalid());
             }
-            finish(tx, task_id, version)?;
+            self.finish_static_build_in(tx, task_id, epoch, version)?;
             Ok(true)
         })
     }
