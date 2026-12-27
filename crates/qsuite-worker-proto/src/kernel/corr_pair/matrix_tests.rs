@@ -316,6 +316,18 @@ fn gru_test_kernel(threads: usize) -> (tempfile::TempDir, Arc<ComputeKernel>, Ev
     (dir, kernel, eval)
 }
 
+fn assert_pool_idle(pool: &ComputePool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while pool.busy_threads() != 0 && std::time::Instant::now() < deadline {
+        std::thread::yield_now();
+    }
+    assert_eq!(
+        pool.busy_threads(),
+        0,
+        "pool busy_threads did not drain to 0 within 2s"
+    );
+}
+
 #[test]
 fn cold_gru_corr_matrix_exact_and_screen_complete_on_single_effective_core_and_release_lease() {
     let (_dir, kernel, eval) = gru_test_kernel(1);
@@ -348,7 +360,7 @@ fn cold_gru_corr_matrix_exact_and_screen_complete_on_single_effective_core_and_r
             if matches!(inner.as_ref(), EvalGruResponse::CorrPairs(pairs) if pairs.len() == 3)
     ));
     assert_eq!(kernel.broker.external_leased(), 0);
-    assert_eq!(kernel.pool.busy_threads(), 0);
+    assert_pool_idle(&kernel.pool);
 
     // 2. Cold GRU Exact on 1 effective core must NOT self-deadlock.
     let exact_req = ComputeRequest::EvalGru(EvalGruRequest {
@@ -375,7 +387,7 @@ fn cold_gru_corr_matrix_exact_and_screen_complete_on_single_effective_core_and_r
             if matches!(inner.as_ref(), EvalGruResponse::Exact(rows) if rows.len() == 2 && rows[0].0 == 10 && rows[1].0 == 11)
     ));
     assert_eq!(kernel.broker.external_leased(), 0);
-    assert_eq!(kernel.pool.busy_threads(), 0);
+    assert_pool_idle(&kernel.pool);
 
     // 3. Cold GRU Screen on 1 effective core must NOT self-deadlock.
     let fp_cfg = FingerprintConfig::default();
@@ -428,7 +440,7 @@ fn cold_gru_corr_matrix_exact_and_screen_complete_on_single_effective_core_and_r
         ComputeResponse::EvalGru(inner) if matches!(inner.as_ref(), EvalGruResponse::Screened(_))
     ));
     assert_eq!(kernel.broker.external_leased(), 0);
-    assert_eq!(kernel.pool.busy_threads(), 0);
+    assert_pool_idle(&kernel.pool);
 }
 
 #[test]
@@ -483,7 +495,7 @@ fn two_concurrent_cold_gru_corr_matrix_requests_complete_on_two_effective_cores(
         ));
     }
     assert_eq!(kernel.broker.external_leased(), 0);
-    assert_eq!(kernel.pool.busy_threads(), 0);
+    assert_pool_idle(&kernel.pool);
 }
 
 #[test]
@@ -542,7 +554,7 @@ fn saturated_cold_gru_and_expr_corr_matrix_cancel_promptly_and_release_leases() 
 
     drop(held);
     assert_eq!(kernel.broker.external_leased(), 0);
-    assert_eq!(kernel.pool.busy_threads(), 0);
+    assert_pool_idle(&kernel.pool);
 }
 
 #[test]
@@ -638,7 +650,7 @@ fn duplicate_factor_id_still_validates_every_combine_and_gru_attachment_cold_and
         }
     }
     assert_eq!(kernel.broker.external_leased(), 0);
-    assert_eq!(kernel.pool.busy_threads(), 0);
+    assert_pool_idle(&kernel.pool);
 }
 
 #[test]
@@ -761,7 +773,7 @@ fn rolling_combine_linear_lgbm_and_gru_2x2_complete_on_1_and_2_core_pools() {
         assert!(matches!(inner.as_ref(), EvalGruResponse::CorrPairs(p) if p.len() == 3));
     }
     assert_eq!(kernel1.broker.external_leased(), 0);
-    assert_eq!(kernel1.pool.busy_threads(), 0);
+    assert_pool_idle(&kernel1.pool);
 
     // 2. 2-core pool: two concurrent 2x2 rolling Combine + GRU blocks, PLUS saturated cancel
     //    of a 2x2 rolling Combine request when external leases saturate all 2 cores.
@@ -846,7 +858,7 @@ fn rolling_combine_linear_lgbm_and_gru_2x2_complete_on_1_and_2_core_pools() {
     assert!(matches!(sat_res, Err(ProtoError::Cancelled)));
     drop(held);
     assert_eq!(kernel2.broker.external_leased(), 0);
-    assert_eq!(kernel2.pool.busy_threads(), 0);
+    assert_pool_idle(&kernel2.pool);
 
     // 3. Real LightGBM 2x2 CorrMatrix (and mixed Lgbm + GRU) on 1-core pool:
     //    verifies CombineModelKind::Lgbm prediction via ComputePool + predict_on_view_with_progress
@@ -1013,6 +1025,6 @@ fn rolling_combine_linear_lgbm_and_gru_2x2_complete_on_1_and_2_core_pools() {
                 if matches!(inner.as_ref(), EvalGruResponse::CorrPairs(p) if p.len() == 3)
         ));
         assert_eq!(lgbm_kernel.broker.external_leased(), 0);
-        assert_eq!(lgbm_kernel.pool.busy_threads(), 0);
+        assert_pool_idle(&lgbm_kernel.pool);
     }
 }

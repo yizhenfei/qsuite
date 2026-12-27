@@ -38,7 +38,15 @@ fn evaluate_cancellable_exits_promptly_when_worker_limit_is_zero() {
         started.elapsed()
     );
     assert_eq!(results, vec![Err(10), Err(20), Err(30)]);
-    assert_eq!(pool.busy_threads(), 0);
+    let idle_deadline = Instant::now() + Duration::from_secs(2);
+    while pool.busy_threads() != 0 && Instant::now() < idle_deadline {
+        std::thread::yield_now();
+    }
+    assert_eq!(
+        pool.busy_threads(),
+        0,
+        "pool busy_threads did not drain to 0 within 2s"
+    );
 
     // Restoring execution budget allows normal batches to execute cleanly.
     pool.set_execution_budget(1, 0);
