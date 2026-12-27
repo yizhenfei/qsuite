@@ -52,6 +52,9 @@ function stats(t: TaskViewDto, now: number, remaining?: number) {
   const p = t.progress;
   const status = statuses[t.status];
   const stage = label(t.stage);
+  // A PIT build with no missing evaluations can finish before reporting any counts.
+  const initialOnly = t.kind === 'factor_set' && t.status === 'completed' && t.stage === '准备指纹' &&
+    p.unit === '因子' && p.done === 0 && p.total === null;
   const terminal = t.status === 'completed' || t.status === 'failed' || t.status === 'cancelled';
   const end = t.finished_at != null ? Date.parse(t.finished_at) : terminal ? NaN : now;
   const hasTokens = t.llm_input_tokens !== undefined || t.llm_output_tokens !== undefined;
@@ -59,8 +62,8 @@ function stats(t: TaskViewDto, now: number, remaining?: number) {
   const cost = t.llm_cost ?? t.llm_cost_usd;
   return {
     状态: status,
-    阶段: stage === status ? '—' : stage,
-    进度: number(p.done) + ' / ' + (p.total ? number(p.total) : '待定') + ' ' + label(p.unit, ''),
+    阶段: initialOnly || stage === status ? '—' : stage,
+    进度: initialOnly ? '—' : number(p.done) + ' / ' + (p.total ? number(p.total) : '待定') + ' ' + label(p.unit, ''),
     等待原因: currentWait(t, now),
     总耗时: elapsed(t.created_at, end) ?? '—',
     ...(remaining ? { 预计剩余: '约' + duration(remaining) } : {}),
