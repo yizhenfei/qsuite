@@ -127,12 +127,13 @@ impl FactorService {
         input: CreateGruFactorInput<'_>,
         prepared_fp_sha256: Option<&str>,
     ) -> Result<(FactorRecord, i64)> {
-        Self::create_gru_factor_with_prepared_fp_and_horizon_check_in(
+        let (factor, eval_id, _) = Self::create_gru_factor_with_prepared_fp_and_horizon_check_in(
             tx,
             input,
             prepared_fp_sha256,
             true,
-        )
+        )?;
+        Ok((factor, eval_id))
     }
 
     pub fn create_gru_factor_with_prepared_fp_and_horizon_check_in(
@@ -140,7 +141,7 @@ impl FactorService {
         input: CreateGruFactorInput<'_>,
         prepared_fp_sha256: Option<&str>,
         enforce_arena_ic_horizon: bool,
-    ) -> Result<(FactorRecord, i64)> {
+    ) -> Result<(FactorRecord, i64, bool)> {
         validate_sha256(input.model_blob_sha256).map_err(|e| InvalidInput(e.to_string()))?;
         input
             .gru_config
@@ -273,7 +274,7 @@ impl FactorService {
                         .map_err(|e| InvalidInput(format!("invalid arena end_date: {e}")))?;
                     register::tighten_non_null_watermark_in(tx, id, arena_end)?;
                 }
-                Ok((arena_record(tx, arena_id, id)?, eval_id))
+                Ok((arena_record(tx, arena_id, id)?, eval_id, member_updated))
             }
             (None, Some(study_id)) => {
                 let study = combine_study(tx, study_id, input.segment_seq)?;
@@ -376,7 +377,7 @@ impl FactorService {
                 if let (Some(fp), Some(sha)) = (input.fingerprint, prepared_fp_sha256) {
                     Self::write_prepared_fingerprints_in(tx, &[(id, fp, sha)])?;
                 }
-                Ok((record(tx, sid, id)?, eval_id))
+                Ok((record(tx, sid, id)?, eval_id, true))
             }
             _ => Err(InvalidInput(
                 "GRU factor must specify either mining_arena_id or study_id (mutually exclusive)"
@@ -699,8 +700,23 @@ impl FactorService {
             "SELECT 1 FROM factors f JOIN gru_mining_runs r ON r.task_id=? WHERE f.id=? AND
              f.expr_hash=? AND f.kind='gru' AND (
                  (r.mining_arena_id IS NOT NULL AND EXISTS(
-                     SELECT 1 FROM mining_arena_factors
-                     WHERE arena_id=r.mining_arena_id AND factor_id=f.id AND status='accepted'
+                     SELECT 1
+                     FROM mining_arena_factors af
+                     JOIN mining_arenas ma ON ma.id = af.arena_id
+                     JOIN factor_evals e_cur ON e_cur.id = af.eval_id
+                     WHERE af.arena_id = r.mining_arena_id
+                       AND af.factor_id = f.id
+                       AND (
+                           af.status = 'accepted'
+                           OR (
+                               e_cur.ic_horizon = ma.ic_horizon
+                               AND EXISTS(
+                                   SELECT 1 FROM factor_evals e_arch
+                                   WHERE e_arch.factor_id = f.id
+                                     AND e_arch.ic_horizon != ma.ic_horizon
+                               )
+                           )
+                       )
                  ))
                  OR (r.study_id IS NOT NULL AND EXISTS(
                      SELECT 1 FROM study_factors

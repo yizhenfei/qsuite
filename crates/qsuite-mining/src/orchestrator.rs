@@ -2608,7 +2608,10 @@ impl<'a> MineOrchestrator<'a> {
                                 )?;
                                 replaced_expr = true;
                             }
-                            let detail = json!({"replaced": conflict.map(|(old, _)| old)});
+                            let evicted = replaced_expr
+                                .then(|| conflict.map(|(old, _)| old))
+                                .flatten();
+                            let detail = json!({"replaced": evicted});
                             (Accepted, detail, SanitizedOutcome::Accepted, accepted)
                         } else if let Some((old, corr)) = conflict {
                             if let Some(id) = factor_id

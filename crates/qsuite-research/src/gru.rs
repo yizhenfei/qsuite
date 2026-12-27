@@ -1402,7 +1402,7 @@ impl Run<'_> {
                             self.cfg.factor_set_id,
                         ),
                     };
-                let (factor, _) =
+                let (factor, _, member_updated) =
                     FactorService::create_gru_factor_with_prepared_fp_and_horizon_check_in(
                         tx,
                         CreateGruFactorInput {
@@ -1430,10 +1430,12 @@ impl Run<'_> {
                         None,
                         self.enforce_arena_ic_horizon,
                     )?;
-                FactorService::write_compressed_fingerprints_in(
-                    tx,
-                    &[(factor.id, &fingerprint, &prepared_fp_sha)],
-                )?;
+                if member_updated {
+                    FactorService::write_compressed_fingerprints_in(
+                        tx,
+                        &[(factor.id, &fingerprint, &prepared_fp_sha)],
+                    )?;
+                }
                 FactorService::record_gru_mining_attempt_in(
                     tx,
                     CreateGruMiningAttemptInput {

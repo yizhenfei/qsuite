@@ -1533,7 +1533,7 @@ fn late_5d_member_write_never_overwrites_primary_1d_member_and_gru_cross_horizon
     let model_sha = "a".repeat(64);
     let gru_cfg = qsuite_factor_types::gru::GruTrainConfig::default();
     let gru_rep_5d = sample_report(spec_hash, "2019-01-02", "2022-12-30", 5, 0.02, 1.5);
-    let (gru_f5, gru_e5) = svc
+    let (gru_f5, gru_e5, gru_u5) = svc
         .write_tx(|tx| {
             FactorService::create_gru_factor_with_prepared_fp_and_horizon_check_in(
                 tx,
@@ -1571,7 +1571,7 @@ fn late_5d_member_write_never_overwrites_primary_1d_member_and_gru_cross_horizon
             .contains_key(spec_hash)
     );
     let gru_rep_1d = sample_report(spec_hash, "2019-01-02", "2022-12-30", 1, 0.03, 2.0);
-    let (gru_f1, gru_e1) = svc
+    let (gru_f1, gru_e1, gru_u1) = svc
         .write_tx(|tx| {
             FactorService::create_gru_factor_with_prepared_fp_and_horizon_check_in(
                 tx,
@@ -1598,6 +1598,8 @@ fn late_5d_member_write_never_overwrites_primary_1d_member_and_gru_cross_horizon
             )
         })
         .unwrap();
+    assert!(gru_u5);
+    assert!(gru_u1);
     assert_eq!(gru_f1.id, gru_f5.id);
     assert_ne!(gru_e1, gru_e5);
     let bound_gru_eval: i64 = conn

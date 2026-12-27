@@ -476,7 +476,7 @@ fn suppressed_late_5d_llm_and_gru_writes_preserve_primary_1d_member_and_global_w
     let mut gru_5d_rep = sample_report("gru_late_hash", 5);
     gru_5d_rep.config.end_date = "2023-11-20".parse().unwrap();
     gru_5d_rep.config.data_latest_date = gru_5d_rep.config.end_date;
-    store
+    let (_, _, gru_member_updated) = store
         .write_tx(|tx| {
             FactorService::create_gru_factor_with_prepared_fp_and_horizon_check_in(
                 tx,
@@ -503,6 +503,7 @@ fn suppressed_late_5d_llm_and_gru_writes_preserve_primary_1d_member_and_global_w
             )
         })
         .unwrap();
+    assert!(!gru_member_updated);
     assert_eq!(
         store
             .get_factor_in_arena(arena_early.id, &gru_f.id.to_string())
@@ -519,5 +520,266 @@ fn suppressed_late_5d_llm_and_gru_writes_preserve_primary_1d_member_and_global_w
             .as_deref(),
         Some("2025-12-31"),
         "suppressed late 5d GRU write must preserve global discovery_end_date watermark"
+    );
+}
+
+#[test]
+fn legacy_5d_first_member_admission_without_existing_1d_member_tightens_watermark_and_writes_fingerprint()
+ {
+    let tmp = TempDir::new("q4-first-member");
+    let store = FactorService::open_pool_default(tmp.0.join("factors.db")).unwrap();
+    let arena_early = store
+        .create_mining_arena(CreateMiningArenaInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 0.0,
+            name: "q4_early_1d",
+            description: "",
+            universe: "all-stock",
+            benchmark: "000300.SH",
+            min_list_days: 60,
+            neutralize: "sector",
+            exec_price: "open",
+            start_date: "2020-01-02",
+            end_date: "2023-11-20",
+            ic_horizon: Some(1),
+            ..Default::default()
+        })
+        .unwrap();
+    let arena_late = store
+        .create_mining_arena(CreateMiningArenaInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 0.0,
+            name: "q4_late_1d",
+            description: "",
+            universe: "all-stock",
+            benchmark: "000300.SH",
+            min_list_days: 60,
+            neutralize: "sector",
+            exec_price: "open",
+            start_date: "2020-01-02",
+            end_date: "2025-12-31",
+            ic_horizon: Some(1),
+            ..Default::default()
+        })
+        .unwrap();
+
+    // 1. Seed expr factor globally with discovery_end_date = 2025-12-31.
+    let checked = compile_expr(MarketDomain::CnA, "[steps]\noutput = 'volume'").unwrap();
+    let mut rep_late = sample_report(&checked.expr_hash, 1);
+    rep_late.config.end_date = "2025-12-31".parse().unwrap();
+    rep_late.config.data_latest_date = rep_late.config.end_date;
+    let fid = store
+        .save_mined_factor(SaveMinedFactorCmd {
+            arena_id: arena_late.id,
+            job_id: None,
+            factor: CreateFactorCmd {
+                market: MarketDomain::CnA,
+                name: Some("q4_vol"),
+                description: None,
+                definition: FactorDefinition::Expr {
+                    checked: &checked,
+                    parents: &[],
+                },
+                origin: FactorCreateOrigin::Mined {
+                    source: MinedFactorSource::Llm,
+                    source_model: Some("mock"),
+                    arena_id: arena_late.id,
+                },
+                on_duplicate: DuplicatePolicy::ReuseOriented,
+            },
+            eval: EvalReportPayload::CrossSectional(&rep_late),
+            fingerprint: None,
+            status: MiningArenaFactorStatus::Accepted,
+            status_note: None,
+        })
+        .unwrap()
+        .factor
+        .id;
+
+    // 2. Earlier 1d rejection in early arena only recorded a rejection row (NO mining_arena_factors row).
+    store
+        .write_tx(|tx| {
+            FactorService::save_rejected_candidate_for_horizon_in(
+                tx,
+                SaveArenaRejectionCmd {
+                    arena_id: arena_early.id,
+                    job_id: None,
+                    checked: &checked,
+                    origin: ArenaRejectionOrigin::Llm,
+                    source_model: Some("mock"),
+                    hypothesis: Some("1d cost reject without member"),
+                    reason: ArenaRejectReason::QualityFailed,
+                    summary_json: "{}",
+                },
+                Some(1),
+            )
+        })
+        .unwrap();
+    let pre_member_count: i64 = store
+        .write_tx(|tx| {
+            Ok(tx.query_row(
+                "SELECT COUNT(*) FROM mining_arena_factors WHERE arena_id = ?1 AND factor_id = ?2",
+                rusqlite::params![arena_early.id, fid],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(pre_member_count, 0);
+
+    // 3. Resumed legacy 5d LLM pass genuinely creates the FIRST mining_arena_factors member
+    //    (member_updated == true): MUST tighten watermark to 2023-11-20 AND write fingerprint!
+    let mut rep_5d = sample_report(&checked.expr_hash, 5);
+    rep_5d.config.end_date = "2023-11-20".parse().unwrap();
+    rep_5d.config.data_latest_date = rep_5d.config.end_date;
+    let fp_sha = "c".repeat(64);
+    let fp = PreparedRawFingerprint {
+        factor_id: 0,
+        fp_config_hash: "fp-q4-llm",
+        data_latest_date: "2023-11-20",
+        start_date: "2020-01-02",
+        end_date: "2023-11-20",
+        universe: "all-stock",
+        neutralize: "sector",
+        sample_days: 5,
+        security_count: 10,
+        coverage_ratio: 0.9,
+        blob_sha256: &fp_sha,
+    };
+    store
+        .write_tx(|tx| {
+            FactorService::save_mined_factor_with_horizon_check_in(
+                tx,
+                SaveMinedFactorCmd {
+                    arena_id: arena_early.id,
+                    job_id: None,
+                    factor: CreateFactorCmd {
+                        market: MarketDomain::CnA,
+                        name: None,
+                        description: None,
+                        definition: FactorDefinition::Expr {
+                            checked: &checked,
+                            parents: &[],
+                        },
+                        origin: FactorCreateOrigin::Mined {
+                            source: MinedFactorSource::Llm,
+                            source_model: Some("mock"),
+                            arena_id: arena_early.id,
+                        },
+                        on_duplicate: DuplicatePolicy::ReuseOriented,
+                    },
+                    eval: EvalReportPayload::CrossSectional(&rep_5d),
+                    fingerprint: Some(&fp),
+                    status: MiningArenaFactorStatus::Accepted,
+                    status_note: None,
+                },
+                false,
+            )
+        })
+        .unwrap();
+
+    assert_eq!(
+        store
+            .get_factor_in_arena(arena_early.id, &fid.to_string())
+            .unwrap()
+            .status,
+        FactorStatus::Accepted
+    );
+    assert_eq!(
+        store
+            .get_global_factor_detail(&fid.to_string())
+            .unwrap()
+            .factor
+            .discovery_end_date
+            .as_deref(),
+        Some("2023-11-20"),
+        "first-time accepted 5d member admission (member_updated=true) must tighten watermark per PR #256"
+    );
+    let fp_page = store
+        .list_accepted_expr_fingerprint_meta_page_in_arena_for_horizon(
+            arena_early.id,
+            "fp-q4-llm",
+            (10, 5),
+            i64::MIN,
+            16,
+            Some(5),
+        )
+        .unwrap();
+    assert_eq!(fp_page.len(), 1);
+    assert_eq!(fp_page[0].factor_id, fid);
+
+    // 4. Same Q4 ruling for GRU when no prior mining_arena_factors member exists in early arena.
+    let gru_cfg = GruTrainConfig::default();
+    let blob_sha = "d".repeat(64);
+    let mut gru_late_rep = sample_report("gru_q4_hash", 1);
+    gru_late_rep.config.end_date = "2025-12-31".parse().unwrap();
+    gru_late_rep.config.data_latest_date = gru_late_rep.config.end_date;
+    let (gru_f, _) = store
+        .create_gru_factor(CreateGruFactorInput {
+            name: Some("gru_q4"),
+            description: None,
+            status: FactorStatus::Accepted,
+            source: FactorSource::Gru,
+            mining_arena_id: Some(arena_late.id),
+            job_id: None,
+            study_id: None,
+            segment_seq: None,
+            model_blob_sha256: &blob_sha,
+            factor_set_id: None,
+            gru_config: &gru_cfg,
+            extra_factors: &[],
+            folds: &[],
+            oos_predicted_cells: 10,
+            report: &gru_late_rep,
+            fingerprint: None,
+        })
+        .unwrap();
+    let mut gru_5d_rep = sample_report("gru_q4_hash", 5);
+    gru_5d_rep.config.end_date = "2023-11-20".parse().unwrap();
+    gru_5d_rep.config.data_latest_date = gru_5d_rep.config.end_date;
+    let (_, _, gru_updated) = store
+        .write_tx(|tx| {
+            FactorService::create_gru_factor_with_prepared_fp_and_horizon_check_in(
+                tx,
+                CreateGruFactorInput {
+                    name: None,
+                    description: None,
+                    status: FactorStatus::Accepted,
+                    source: FactorSource::Gru,
+                    mining_arena_id: Some(arena_early.id),
+                    job_id: None,
+                    study_id: None,
+                    segment_seq: None,
+                    model_blob_sha256: &blob_sha,
+                    factor_set_id: None,
+                    gru_config: &gru_cfg,
+                    extra_factors: &[],
+                    folds: &[],
+                    oos_predicted_cells: 10,
+                    report: &gru_5d_rep,
+                    fingerprint: None,
+                },
+                None,
+                false,
+            )
+        })
+        .unwrap();
+    assert!(gru_updated);
+    assert_eq!(
+        store
+            .get_factor_in_arena(arena_early.id, &gru_f.id.to_string())
+            .unwrap()
+            .status,
+        FactorStatus::Accepted
+    );
+    assert_eq!(
+        store
+            .get_global_factor_detail(&gru_f.id.to_string())
+            .unwrap()
+            .factor
+            .discovery_end_date
+            .as_deref(),
+        Some("2023-11-20")
     );
 }

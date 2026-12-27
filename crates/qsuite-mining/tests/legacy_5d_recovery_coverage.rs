@@ -573,3 +573,92 @@ fn legacy_5d_orchestrator_covers_replace_correlated_reserve_quality_reserve_and_
     let replace_attempts = store.list_mining_attempts(run_replace.run_id).unwrap();
     assert_eq!(replace_attempts[0].outcome, MiningOutcome::Accepted);
 }
+
+#[test]
+fn legacy_5d_archive_only_conflict_does_not_evict_or_report_replaced() {
+    let tmp = Temp::new("no-false-replaced");
+    let data = fixture(&tmp.0.join("data"));
+    let store = FactorService::open_pool_default(tmp.0.join("factors.db")).unwrap();
+    let arena_id = create_arena(&store, "arena_1d_no_replace", "2024-02-29", 1);
+    let stop = Arc::new(AtomicBool::new(false));
+
+    // 1. Primary 1d run accepts `ts_mean(volume, 2)` (F1, higher fitness than `volume`).
+    let cfg_1d_raw = base_config(1, -1_000_000.0, 0.8, false, false);
+    let mut miner_1d = MineOrchestrator::with_local_engine(
+        qsuite_data_engine::DataEngine::new(data.clone()),
+        &store,
+        MineConfig::parse_toml(&cfg_1d_raw).unwrap(),
+        cfg_1d_raw,
+        stop.clone(),
+    )
+    .with_mining_arena_id(arena_id);
+    let p1 = MockProvider::new([json!({"candidates": [candidate(&expr("ts_mean(volume, 2)"))]})]);
+    miner_1d.run(&p1, None, None).unwrap();
+    let f1_id = store.get_factor_in_arena(arena_id, "1").unwrap().id;
+
+    // 2. Legacy 5d run accepts `volume` (F2) on the 5d horizon (highly correlated with F1).
+    let cfg_5d_seed = base_config(5, -1_000_000.0, 0.8, false, false);
+    let mut miner_5d_seed = MineOrchestrator::with_local_engine(
+        qsuite_data_engine::DataEngine::new(data.clone()),
+        &store,
+        MineConfig::parse_toml(&cfg_5d_seed).unwrap(),
+        cfg_5d_seed,
+        stop.clone(),
+    )
+    .with_mining_arena_id(arena_id)
+    .with_preserve_legacy_ic_horizon(true);
+    let p2 = MockProvider::new([json!({"candidates": [candidate(&expr("volume"))]})]);
+    let seed_run = miner_5d_seed.run(&p2, None, None).unwrap();
+    let f2_id = store.list_mining_attempts(seed_run.run_id).unwrap()[0]
+        .factor_id
+        .unwrap();
+    assert_ne!(f1_id, f2_id);
+    assert_eq!(
+        store
+            .get_factor_in_arena(arena_id, &f2_id.to_string())
+            .unwrap()
+            .status,
+        FactorStatus::Accepted
+    );
+
+    // 3. Resumed legacy 5d run with `allow_replace = true` proposes `ts_mean(volume, 2)` (F1),
+    //    which triggers a replacement conflict against F2 while F1 is protected at 1d
+    //    (`can_update_member == false`). Neither member may be evicted, and `detail.replaced` MUST be null!
+    let cfg_5d_rep = base_config(5, -1_000_000.0, 0.05, true, false);
+    let mut miner_5d_rep = MineOrchestrator::with_local_engine(
+        qsuite_data_engine::DataEngine::new(data),
+        &store,
+        MineConfig::parse_toml(&cfg_5d_rep).unwrap(),
+        cfg_5d_rep,
+        stop,
+    )
+    .with_mining_arena_id(arena_id)
+    .with_preserve_legacy_ic_horizon(true);
+    let p3 = MockProvider::new([json!({"candidates": [candidate(&expr("ts_mean(volume, 2)"))]})]);
+    let rep_run = miner_5d_rep.run(&p3, None, None).unwrap();
+    assert_eq!(rep_run.status, MiningRunStatus::Completed);
+    let attempts = store.list_mining_attempts(rep_run.run_id).unwrap();
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0].outcome, MiningOutcome::Accepted);
+    let diag: Value = serde_json::from_str(&attempts[0].diagnostic_json).unwrap();
+    assert_eq!(
+        diag["detail"]["replaced"],
+        Value::Null,
+        "archive-only branch must NOT report replaced when F2 was not evicted: {diag}"
+    );
+    assert_eq!(
+        store
+            .get_factor_in_arena(arena_id, &f1_id.to_string())
+            .unwrap()
+            .status,
+        FactorStatus::Accepted
+    );
+    assert_eq!(
+        store
+            .get_factor_in_arena(arena_id, &f2_id.to_string())
+            .unwrap()
+            .status,
+        FactorStatus::Accepted,
+        "F2 must NOT be evicted by a suppressed archive-only candidate"
+    );
+}

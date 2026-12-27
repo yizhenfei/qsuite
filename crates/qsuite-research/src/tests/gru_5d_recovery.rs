@@ -444,3 +444,216 @@ fn gru_rejects_invalid_eval_ic_horizon_and_runs_train_in_arena_and_study() {
         assert_eq!(st_study.status, GruMiningRunStatus::Completed);
     });
 }
+
+#[test]
+fn v38_to_v39_gru_archive_only_over_rejected_and_accepted_1d_member_commits_without_rollback_watermark_or_fp_write()
+ {
+    let f = Fixture::empty();
+    let blobs = f.dir.join("blobs");
+    let arena = f
+        .store
+        .create_mining_arena(CreateMiningArenaInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 0.0,
+            name: "gru_archive_only_arena",
+            description: "",
+            universe: "all-stock",
+            benchmark: "000300.SH",
+            min_list_days: 60,
+            neutralize: "market",
+            exec_price: "open",
+            start_date: "2024-01-01",
+            end_date: "2024-01-25",
+            ic_horizon: Some(1),
+            ..Default::default()
+        })
+        .unwrap();
+
+    let stop = AtomicBool::new(false);
+    let mut data = curation_market(&f);
+    KernelSession::with_local_cache(&mut data, &ComputePool::new(2), |kernel| {
+        let mut spy = SpyBackend {
+            inner: kernel,
+            seen_ic_horizons: Vec::new(),
+            override_periods: Some(61),
+            force_pass_metrics: true,
+        };
+
+        // 1. Complete same GRU model on 1d so factor #1 is bound to 1d.
+        let cfg_1d = gru_mine_config(1, 10);
+        let run_1d = f
+            .store
+            .create_gru_mining_run(CreateGruMiningRunInput {
+                mining_arena_id: Some(arena.id),
+                study_id: None,
+                segment_seq: None,
+                trials_total: 1,
+                config_hash: "gru_1d_first",
+                config_toml: &toml::to_string(&cfg_1d).unwrap(),
+            })
+            .unwrap()
+            .id;
+        f.store
+            .update_gru_mining_run(UpdateGruMiningRunInput {
+                run_id: run_1d,
+                status: GruMiningRunStatus::Running,
+                error_message: None,
+            })
+            .unwrap();
+        let st1 = execute(&f.store, run_1d, &mut spy, &blobs, &stop).unwrap();
+        assert_eq!(st1.status, GruMiningRunStatus::Completed);
+        let fid = f.store.list_gru_mining_attempts(run_1d).unwrap()[0]
+            .factor_id
+            .unwrap();
+
+        // Set global watermark to 2025-12-31, delete existing fingerprints so any unintended
+        // archive-only fingerprint write is immediately detected, and set 1d member to Rejected.
+        f.store
+            .write_tx(|tx| {
+                tx.execute(
+                    "UPDATE factors SET discovery_end_date = '2025-12-31' WHERE id = ?1",
+                    [fid],
+                )?;
+                tx.execute("DELETE FROM factor_fingerprints WHERE factor_id = ?1", [fid])?;
+                tx.execute(
+                    "UPDATE mining_arena_factors SET status = 'rejected' WHERE arena_id = ?1 AND factor_id = ?2",
+                    [arena.id, fid],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        // 2. Blocker 1: Recovered 5d GRU mine run over protected 1d REJECTED member must commit
+        //    cleanly (no `invalid accepted GRU trial` rollback), keep 1d Rejected member, keep
+        //    watermark 2025-12-31, and write ZERO fingerprints!
+        let cfg_5d = gru_mine_config(5, 40);
+        let run_5d_rej = f
+            .store
+            .create_gru_mining_run(CreateGruMiningRunInput {
+                mining_arena_id: Some(arena.id),
+                study_id: None,
+                segment_seq: None,
+                trials_total: 1,
+                config_hash: "gru_5d_over_rejected",
+                config_toml: &toml::to_string(&cfg_5d).unwrap(),
+            })
+            .unwrap()
+            .id;
+        f.store
+            .update_gru_mining_run(UpdateGruMiningRunInput {
+                run_id: run_5d_rej,
+                status: GruMiningRunStatus::Running,
+                error_message: None,
+            })
+            .unwrap();
+        let st5_rej = execute(&f.store, run_5d_rej, &mut spy, &blobs, &stop).unwrap();
+        assert_eq!(
+            st5_rej.status,
+            GruMiningRunStatus::Completed,
+            "archive-only 5d GRU trial over rejected 1d member must complete without rollback"
+        );
+        let a5_rej = f.store.list_gru_mining_attempts(run_5d_rej).unwrap();
+        assert_eq!(a5_rej[0].outcome, GruMiningOutcome::Accepted);
+        assert_eq!(
+            f.store
+                .get_factor_in_arena(arena.id, &fid.to_string())
+                .unwrap()
+                .status,
+            FactorStatus::Rejected
+        );
+        assert_eq!(
+            f.store
+                .get_global_factor_detail(&fid.to_string())
+                .unwrap()
+                .factor
+                .discovery_end_date
+                .as_deref(),
+            Some("2025-12-31")
+        );
+        let fp_count_after_rej: i64 = f
+            .store
+            .write_tx(|tx| {
+                Ok(tx.query_row(
+                    "SELECT COUNT(*) FROM factor_fingerprints WHERE factor_id = ?1",
+                    [fid],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(
+            fp_count_after_rej, 0,
+            "archive-only 5d GRU trial must NOT write dedup fingerprints"
+        );
+
+        // 3. Blocker 2: Switch 1d member to Accepted (still 0 fingerprints & watermark 2025-12-31),
+        //    delete the earlier 5d eval so a fresh 5d run archives cleanly, and verify ZERO
+        //    fingerprints written and watermark untouched!
+        f.store
+            .write_tx(|tx| {
+                tx.execute(
+                    "UPDATE mining_arena_factors SET status = 'accepted' WHERE arena_id = ?1 AND factor_id = ?2",
+                    [arena.id, fid],
+                )?;
+                tx.execute(
+                    "DELETE FROM factor_evals WHERE factor_id = ?1 AND ic_horizon = 5",
+                    [fid],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let run_5d_acc = f
+            .store
+            .create_gru_mining_run(CreateGruMiningRunInput {
+                mining_arena_id: Some(arena.id),
+                study_id: None,
+                segment_seq: None,
+                trials_total: 1,
+                config_hash: "gru_5d_over_accepted",
+                config_toml: &toml::to_string(&cfg_5d).unwrap(),
+            })
+            .unwrap()
+            .id;
+        f.store
+            .update_gru_mining_run(UpdateGruMiningRunInput {
+                run_id: run_5d_acc,
+                status: GruMiningRunStatus::Running,
+                error_message: None,
+            })
+            .unwrap();
+        let st5_acc = execute(&f.store, run_5d_acc, &mut spy, &blobs, &stop).unwrap();
+        assert_eq!(st5_acc.status, GruMiningRunStatus::Completed);
+        assert_eq!(
+            f.store
+                .get_global_factor_detail(&fid.to_string())
+                .unwrap()
+                .factor
+                .discovery_end_date
+                .as_deref(),
+            Some("2025-12-31")
+        );
+        let fp_count_after_acc: i64 = f
+            .store
+            .write_tx(|tx| {
+                Ok(tx.query_row(
+                    "SELECT COUNT(*) FROM factor_fingerprints WHERE factor_id = ?1",
+                    [fid],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(
+            fp_count_after_acc, 0,
+            "archive-only 5d GRU trial over accepted 1d member must NOT write dedup fingerprints"
+        );
+        let evals = f
+            .store
+            .get_global_factor_detail(&fid.to_string())
+            .unwrap()
+            .evals;
+        assert!(
+            evals.iter().any(|e| e.ic_horizon == 1) && evals.iter().any(|e| e.ic_horizon == 5),
+            "both 1d primary eval and archived 5d eval must exist"
+        );
+    });
+}
