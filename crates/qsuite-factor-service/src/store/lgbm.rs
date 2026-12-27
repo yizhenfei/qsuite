@@ -213,18 +213,42 @@ fn register(
         });
     }
     let parents: BTreeSet<_> = input.parent_ids.iter().copied().collect();
+    let allow_any_kind = report.combine_config.is_fixed_weights();
+    let mut max_discovery_end: Option<qsuite_core::TradeDate> = None;
     for parent_id in &parents {
-        let is_expr = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM factors WHERE id=?1 AND market=?2 AND kind='expr')",
-            params![parent_id, study.market],
-            |row| row.get::<_, bool>(0),
-        )?;
-        if !is_expr {
+        let row: Option<(String, Option<String>)> = tx
+            .query_row(
+                "SELECT kind, discovery_end_date FROM factors WHERE id=?1 AND market=?2",
+                params![parent_id, study.market],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((parent_kind, raw_end)) = row else {
+            return Err(FactorServiceError::InvalidInput(format!(
+                "combine parent #{parent_id} does not exist in market {}",
+                study.market
+            )));
+        };
+        let kind_ok = if allow_any_kind {
+            matches!(parent_kind.as_str(), "expr" | "lgbm" | "linear" | "gru")
+        } else {
+            parent_kind == "expr"
+        };
+        if !kind_ok {
             return Err(FactorServiceError::InvalidInput(format!(
                 "LightGBM parent #{parent_id} must be an existing expression factor"
             )));
         }
+        if let Some(raw_end) = raw_end {
+            let parsed = raw_end.parse::<qsuite_core::TradeDate>().map_err(|_| {
+                FactorServiceError::Storage(format!(
+                    "invalid discovery_end_date '{raw_end}' on factor #{parent_id}"
+                ))
+            })?;
+            max_discovery_end = Some(max_discovery_end.map_or(parsed, |cur| cur.max(parsed)));
+        }
     }
+    let discovery_end_date_str = max_discovery_end.map(|d| d.to_string());
 
     let (id, already_attached) = if let Some((id, attached)) = reusable_result? {
         let train_end: String = tx.query_row(
@@ -251,7 +275,7 @@ fn register(
                 canonical_hash: None,
                 oriented_canonical_hash: None,
                 field_groups_json: None,
-                discovery_end_date: None,
+                discovery_end_date: discovery_end_date_str.as_deref(),
             },
         )?;
         for parent_id in parents {
@@ -426,6 +450,9 @@ fn display_param(field: &str, value: String) -> String {
         "squared" => "平方损失",
         "rank_ic" => "截面 RankIC",
         "loss" => "加权损失",
+        "fixed_weights" => "固定权重线性",
+        "zero_fill" => "缺失置零",
+        "renormalize" => "缺失重归一化",
         _ => return value,
     }
     .into()
@@ -622,6 +649,22 @@ fn param_changes(base: &CombineConfig, current: &CombineConfig) -> Vec<CombinePa
                 .map_or_else(|| "关闭".into(), |v| v.to_string()),
         );
         compare(
+            "linear.missing_policy",
+            "缺失腿处理策略",
+            bl.missing_policy.to_string(),
+            cl.missing_policy.to_string(),
+        );
+        compare(
+            "linear.weights",
+            "固定腿权重",
+            bl.weights
+                .as_ref()
+                .map_or_else(|| "无".into(), |w| format!("{w:?}")),
+            cl.weights
+                .as_ref()
+                .map_or_else(|| "无".into(), |w| format!("{w:?}")),
+        );
+        compare(
             "linear.min_valid_feature_ratio",
             "有效特征最小占比",
             bl.min_valid_feature_ratio.to_string(),
@@ -725,6 +768,12 @@ fn combine_diff(
 }
 
 impl LgbmFactorSpec {
+    pub fn has_non_expr_inputs(&self) -> bool {
+        self.input_factors
+            .iter()
+            .any(|f| f.expr_toml.trim().is_empty())
+    }
+
     pub fn warmup_days(&self) -> usize {
         let ts_set: BTreeSet<i64> = self
             .combine_config

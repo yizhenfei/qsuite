@@ -1600,12 +1600,25 @@ pub enum Combine {
         run_id: i64,
     },
     Run {
-        #[arg(long)]
-        factor_set: i64,
+        /// Study factor set ID (required for all modes except fixed_weights)
+        #[arg(long, conflicts_with = "factors")]
+        factor_set: Option<i64>,
+        /// Comma-separated study factor/model IDs for fixed_weights multi-leg meta-combine (expr/lgbm/linear/gru)
+        #[arg(long, value_delimiter = ',', conflicts_with = "factor_set")]
+        factors: Vec<i64>,
+        /// Comma-separated positive weights aligned 1:1 with --factors (auto-normalized to sum to 1)
+        #[arg(long, value_delimiter = ',', requires = "factors")]
+        weights: Vec<f64>,
+        /// Cross-sectional leg preprocessing for fixed_weights: cs_zscore (default) or cs_rank
+        #[arg(long, value_parser = ["cs_zscore", "cs_rank"])]
+        preprocess: Option<String>,
+        /// Missing leg handling for fixed_weights: zero_fill (default) or renormalize
+        #[arg(long, value_parser = ["zero_fill", "renormalize"])]
+        missing_policy: Option<String>,
         /// Target result factor name (overrides auto-naming)
         #[arg(long, value_name = "TARGET_NAME")]
         name: Option<String>,
-        /// Shortcut for model family: lgbm, ridge, elastic_net, huber, equal_rank, winsor_zscore, ic_ir_linear
+        /// Shortcut for model family: lgbm, ridge, elastic_net, huber, equal_rank, winsor_zscore, ic_ir_linear, fixed_weights
         #[arg(
             long,
             value_parser = [
@@ -1615,7 +1628,8 @@ pub enum Combine {
                 "huber",
                 "equal_rank",
                 "winsor_zscore",
-                "ic_ir_linear"
+                "ic_ir_linear",
+                "fixed_weights"
             ]
         )]
         model_type: Option<String>,
@@ -1699,6 +1713,10 @@ impl Combine {
             ),
             Self::Run {
                 factor_set,
+                factors,
+                weights,
+                preprocess,
+                missing_policy,
                 name,
                 model_type,
                 no_wait,
@@ -1743,12 +1761,148 @@ impl Combine {
                         fields.insert("description".into(), json!(note));
                     }
                 }
+                let effective_model_type = if !factors.is_empty() {
+                    if let Some(mt) = model_type.as_deref()
+                        && mt != "fixed_weights"
+                    {
+                        return Err(CliError::invalid_argument(format!(
+                            "--factors is only valid with --model-type fixed_weights (got {mt})"
+                        ))
+                        .into());
+                    }
+                    Some("fixed_weights")
+                } else {
+                    model_type.as_deref()
+                };
                 let mut body = normalize_combine_payload(&mut parsed, factor_set)?;
+                let is_fw_override = body
+                    .pointer("/combine_config/linear/method")
+                    .and_then(Value::as_str)
+                    == Some("fixed_weights");
+                let is_fixed_weights =
+                    effective_model_type == Some("fixed_weights") || is_fw_override;
+                if is_fixed_weights {
+                    if factor_set.is_some() {
+                        return Err(CliError::invalid_argument(
+                            "--factor-set cannot be used with fixed_weights; pass --factors and --weights",
+                        )
+                        .into());
+                    }
+                    if !factors.is_empty() {
+                        if factors.len() < 2 {
+                            return Err(CliError::invalid_argument(
+                                "--factors requires at least 2 factor IDs",
+                            )
+                            .into());
+                        }
+                        if weights.len() != factors.len() {
+                            return Err(CliError::invalid_argument(format!(
+                                "--weights length ({}) must equal --factors length ({})",
+                                weights.len(),
+                                factors.len()
+                            ))
+                            .into());
+                        }
+                        let mut seen = std::collections::HashSet::with_capacity(factors.len());
+                        let mut weight_map = serde_json::Map::new();
+                        for (&fid, &w) in factors.iter().zip(&weights) {
+                            if fid <= 0 {
+                                return Err(CliError::invalid_argument(
+                                    "--factors must contain only positive factor IDs",
+                                )
+                                .into());
+                            }
+                            if !seen.insert(fid) {
+                                return Err(CliError::invalid_argument(format!(
+                                    "duplicate factor id {fid} in --factors"
+                                ))
+                                .into());
+                            }
+                            if !(w.is_finite() && w > 0.0) {
+                                return Err(CliError::invalid_argument(format!(
+                                    "weight for factor #{fid} must be finite and positive"
+                                ))
+                                .into());
+                            }
+                            let num = serde_json::Number::from_f64(w).ok_or_else(|| {
+                                CliError::invalid_argument(format!(
+                                    "weight for factor #{fid} is not a valid JSON number"
+                                ))
+                            })?;
+                            weight_map.insert(fid.to_string(), Value::Number(num));
+                        }
+                        let body_obj = body.as_object_mut().expect("body is object");
+                        if body_obj
+                            .get("input_factor_ids")
+                            .is_some_and(|v| !v.is_null())
+                        {
+                            return Err(CliError::invalid_argument(
+                                "cannot specify both --factors and overrides.input_factor_ids",
+                            )
+                            .into());
+                        }
+                        body_obj.insert("input_factor_ids".into(), json!(factors));
+                        let settings = body_obj
+                            .get_mut("combine_config")
+                            .and_then(Value::as_object_mut)
+                            .expect("combine_config is object");
+                        let lin_val = settings.entry("linear").or_insert_with(|| json!({}));
+                        if lin_val.is_null() {
+                            *lin_val = json!({});
+                        }
+                        let lin_obj = lin_val
+                            .as_object_mut()
+                            .ok_or("combine_config.linear must be an object")?;
+                        if lin_obj.get("weights").is_some_and(|v| !v.is_null()) {
+                            return Err(CliError::invalid_argument(
+                                "cannot specify both --weights and overrides.linear.weights",
+                            )
+                            .into());
+                        }
+                        lin_obj.insert("weights".into(), Value::Object(weight_map));
+                    }
+                } else if factor_set.is_none()
+                    && body.get("factor_set_id").is_none_or(Value::is_null)
+                {
+                    return Err(CliError::invalid_argument(
+                        "--factor-set is required unless using --model-type fixed_weights / --factors",
+                    )
+                    .into());
+                }
                 if let Some(settings) = body
                     .get_mut("combine_config")
                     .and_then(Value::as_object_mut)
                 {
-                    apply_combine_model_type(settings, model_type.as_deref())?;
+                    apply_combine_model_type(settings, effective_model_type)?;
+                    if let Some(pp) = preprocess {
+                        if settings.get("preprocess").is_some_and(|v| !v.is_null()) {
+                            return Err(CliError::invalid_argument(
+                                "cannot specify both --preprocess and overrides.preprocess",
+                            )
+                            .into());
+                        }
+                        settings.insert("preprocess".into(), json!(pp));
+                    }
+                    if let Some(mp) = missing_policy {
+                        if !is_fixed_weights {
+                            return Err(CliError::invalid_argument(
+                                "--missing-policy is only valid with --model-type fixed_weights",
+                            )
+                            .into());
+                        }
+                        let lin = settings
+                            .entry("linear")
+                            .or_insert_with(|| json!({}))
+                            .as_object_mut()
+                            .ok_or("combine_config.linear must be an object")?;
+                        if lin.get("missing_policy").is_some_and(|v| !v.is_null()) {
+                            return Err(CliError::invalid_argument(
+                                "cannot specify both --missing-policy and overrides.linear.missing_policy",
+                            )
+                            .into());
+                        }
+                        lin.insert("missing_policy".into(), json!(mp));
+                    }
                 }
                 if dry_run {
                     return c.post(&format!("{path}/dry-run"), body);
@@ -1843,6 +1997,9 @@ fn apply_combine_model_type(
                 settings.insert("valid_window".into(), json!(0));
             }
         }
+        "fixed_weights" => {
+            enforce_str(linear, "method", "fixed_weights")?;
+        }
         other => {
             return Err(format!("unsupported --model-type {other}").into());
         }
@@ -1886,11 +2043,13 @@ const COMBINE_REQUEST_KEYS: &[&str] = &[
     "combine_config",
 ];
 
-fn normalize_combine_payload(overrides: &mut Value, factor_set: i64) -> Result<Value> {
+fn normalize_combine_payload(overrides: &mut Value, factor_set: Option<i64>) -> Result<Value> {
     let fields = overrides
         .as_object_mut()
         .ok_or_else(|| CliError::invalid_argument("--overrides must contain a JSON object"))?;
-    fields.insert("factor_set_id".into(), json!(factor_set));
+    if let Some(set_id) = factor_set {
+        fields.insert("factor_set_id".into(), json!(set_id));
+    }
     let has_explicit_config = fields.contains_key("combine_config");
     let mut config = fields.remove("combine_config").unwrap_or_else(|| json!({}));
     let settings = config
@@ -2425,23 +2584,23 @@ mod tests {
             .clone();
         assert!(apply_combine_model_type(&mut method_conflict, Some("equal_rank")).is_err());
 
-        assert!(normalize_combine_payload(&mut json!([]), 1).is_err());
-        assert!(normalize_combine_payload(&mut json!({"combine_config": 123}), 1).is_err());
+        assert!(normalize_combine_payload(&mut json!([]), Some(1)).is_err());
+        assert!(normalize_combine_payload(&mut json!({"combine_config": 123}), Some(1)).is_err());
         assert!(
             normalize_combine_payload(
                 &mut json!({"window_mode": "expanding", "combine_config": {"window_mode": "rolling"}}),
-                1
+                Some(1)
             )
             .is_err()
         );
-        let routed =
-            normalize_combine_payload(&mut json!({"max_depht": 3}), 7).expect("routed cleanly");
+        let routed = normalize_combine_payload(&mut json!({"max_depht": 3}), Some(7))
+            .expect("routed cleanly");
         assert_eq!(routed["factor_set_id"], 7);
         assert_eq!(routed["combine_config"]["max_depht"], 3);
 
         let pn_flat = normalize_combine_payload(
             &mut json!({"post_neutralize": {"style": "vol", "strength": 0.5}}),
-            7,
+            Some(7),
         )
         .expect("flat post_neutralize routed");
         assert_eq!(
@@ -2454,7 +2613,7 @@ mod tests {
                     "post_neutralize": {"style": "vol", "strength": 0.5},
                     "combine_config": {"post_neutralize": {"style": "vol", "strength": 0.6}}
                 }),
-                7,
+                Some(7),
             )
             .is_err()
         );
@@ -2488,7 +2647,7 @@ mod tests {
                 overrides,
                 ..
             }) => {
-                assert_eq!(factor_set, 7);
+                assert_eq!(factor_set, Some(7));
                 let overrides: Value = serde_json::from_str(&overrides).unwrap();
                 assert_eq!(overrides["extra_factor_ids"], json!([11, 12]));
                 assert_eq!(overrides["ts_zscore_factor_ids"], json!([11]));
@@ -2517,7 +2676,7 @@ mod tests {
                 model_type,
                 ..
             }) => {
-                assert_eq!(factor_set, 7);
+                assert_eq!(factor_set, Some(7));
                 assert_eq!(name.as_deref(), Some("ridge_custom_v1"));
                 assert_eq!(model_type.as_deref(), Some("ridge"));
             }

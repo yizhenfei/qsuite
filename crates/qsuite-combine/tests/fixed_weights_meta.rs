@@ -1,0 +1,395 @@
+#[expect(dead_code, reason = "only fixture() helper from common is used")]
+mod common;
+
+use qsuite_combine::{
+    CombineConfig, CombineFactorMeta, CombineInputFactor, FeaturePreprocess, LinearFoldModel,
+    LinearMethod, LinearTrainParams, MissingLegPolicy, PostNeutralizeConfig,
+    PostNeutralizeControls, PostNeutralizeStyle, decode_fold_models_blob, encode_fold_models_blob,
+    predict_linear_row, predict_linear_row_f64, predict_precomputed_legs_on_view,
+    preprocess_section, run_combine, run_precomputed_fixed_weights,
+};
+use qsuite_core::{SecurityId, TradeDate};
+use qsuite_data_engine::DataEngine;
+use qsuite_eval::{EvalConfig, EvalConfigExt, EvalContext, NeutralizeMode, UniverseSpec};
+use qsuite_factor::{FactorSpec, FieldSet};
+use std::collections::BTreeMap;
+
+fn eval_cfg(start: TradeDate, end: TradeDate) -> EvalConfig {
+    let mut cfg = EvalConfig::new(start);
+    cfg.end = Some(end);
+    cfg.universe = UniverseSpec::AllStock;
+    cfg.benchmark = Some("000300.SH".parse().unwrap());
+    cfg.min_list_days = 0;
+    cfg.neutralize = Some(NeutralizeMode::None);
+    cfg
+}
+
+#[test]
+fn fixed_weights_zero_fill_vs_renormalize_exact_values() {
+    let weights = vec![0.7, 0.3];
+    let model_zf = LinearFoldModel {
+        intercept: 0.0,
+        weights: weights.clone(),
+        feature_means: vec![0.0, 0.0],
+        feature_scales: vec![1.0, 1.0],
+        selected_alpha: 0.0,
+        min_valid_feature_ratio: 0.0,
+        missing_policy: MissingLegPolicy::ZeroFill,
+    };
+    let model_rn = LinearFoldModel {
+        missing_policy: MissingLegPolicy::Renormalize,
+        ..model_zf.clone()
+    };
+
+    // When all legs are finite, ZeroFill and Renormalize match identically.
+    let full = [2.0_f32, -1.0_f32];
+    let zf_full = predict_linear_row(&model_zf, &full);
+    let rn_full = predict_linear_row(&model_rn, &full);
+    assert!((zf_full - 1.1).abs() < 1e-12);
+    assert!((rn_full - 1.1).abs() < 1e-12);
+
+    // When leg 1 (weight 0.3) is missing (NaN), ZeroFill yields 0.7 * 2.0 = 1.4,
+    // while Renormalize rescales by valid weight sum 0.7 -> 2.0.
+    let partial = [2.0_f32, f32::NAN];
+    let zf_part = predict_linear_row(&model_zf, &partial);
+    let rn_part = predict_linear_row(&model_rn, &partial);
+    assert!((zf_part - 1.4).abs() < 1e-12);
+    assert!((rn_part - 2.0).abs() < 1e-12);
+    assert!((predict_linear_row_f64(&model_zf, &[2.0, f64::NAN]) - 1.4).abs() < 1e-12);
+    assert!((predict_linear_row_f64(&model_rn, &[2.0, f64::NAN]) - 2.0).abs() < 1e-12);
+
+    // When all legs are NaN, both return NaN.
+    assert!(predict_linear_row(&model_zf, &[f32::NAN, f32::NAN]).is_nan());
+    assert!(predict_linear_row(&model_rn, &[f32::NAN, f32::NAN]).is_nan());
+}
+
+#[test]
+fn legacy_v3_blob_without_missing_policy_defaults_to_zero_fill() {
+    // Construct a legacy V3 JSON bundle lacking the new `missing_policy` field.
+    let legacy_json = serde_json::json!({
+        "version": 3,
+        "folds": [{
+            "fold_index": 0,
+            "pred_start": "2025-01-02",
+            "pred_end": "2025-01-10",
+            "best_iteration": 1,
+            "model_str": "",
+            "linear": {
+                "intercept": 0.0_f64.to_bits(),
+                "weights": [0.5_f64.to_bits(), 0.5_f64.to_bits()],
+                "feature_means": [0.0_f64.to_bits(), 0.0_f64.to_bits()],
+                "feature_scales": [1.0_f64.to_bits(), 1.0_f64.to_bits()],
+                "selected_alpha": 0.0_f64.to_bits(),
+                "min_valid_feature_ratio": 0.0_f64.to_bits()
+            }
+        }]
+    });
+    let encoded =
+        zstd::stream::encode_all(serde_json::to_vec(&legacy_json).unwrap().as_slice(), 3).unwrap();
+    let decoded = decode_fold_models_blob(&encoded).unwrap();
+    assert_eq!(decoded.len(), 1);
+    let lin = decoded[0].linear.as_ref().unwrap();
+    assert_eq!(lin.missing_policy, MissingLegPolicy::ZeroFill);
+
+    // Renormalize round-trips through V3 CAS codec cleanly.
+    let mut with_rn = decoded;
+    with_rn[0].linear.as_mut().unwrap().missing_policy = MissingLegPolicy::Renormalize;
+    let reencoded = encode_fold_models_blob(&with_rn).unwrap();
+    let redecoded = decode_fold_models_blob(&reencoded).unwrap();
+    assert_eq!(
+        redecoded[0].linear.as_ref().unwrap().missing_policy,
+        MissingLegPolicy::Renormalize
+    );
+}
+
+#[test]
+fn fixed_weights_scaled_dedup_and_validation_rules() {
+    let mk = |w1: f64, w2: f64, pp: FeaturePreprocess, mp: MissingLegPolicy| CombineConfig {
+        preprocess: pp,
+        linear: Some(LinearTrainParams {
+            method: LinearMethod::FixedWeights,
+            weights: Some(BTreeMap::from([(101, w1), (205, w2)])),
+            missing_policy: mp,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
+    let c1 = mk(
+        0.5,
+        0.5,
+        FeaturePreprocess::CsZscore,
+        MissingLegPolicy::ZeroFill,
+    );
+    let c2 = mk(
+        1.0,
+        1.0,
+        FeaturePreprocess::CsZscore,
+        MissingLegPolicy::ZeroFill,
+    );
+    assert!(c1.validate().is_ok());
+    assert!(c2.validate().is_ok());
+    assert_eq!(
+        c1.canonical_dedup_key().unwrap(),
+        c2.canonical_dedup_key().unwrap()
+    );
+
+    let c3 = mk(
+        0.3,
+        0.6,
+        FeaturePreprocess::CsRank,
+        MissingLegPolicy::Renormalize,
+    );
+    let c4 = mk(
+        1.0,
+        2.0,
+        FeaturePreprocess::CsRank,
+        MissingLegPolicy::Renormalize,
+    );
+    assert_eq!(
+        c3.canonical_dedup_key().unwrap(),
+        c4.canonical_dedup_key().unwrap()
+    );
+    assert_ne!(
+        c1.canonical_dedup_key().unwrap(),
+        c3.canonical_dedup_key().unwrap()
+    );
+
+    // Different missing_policy produces distinct dedup key.
+    let c_rn = mk(
+        0.5,
+        0.5,
+        FeaturePreprocess::CsZscore,
+        MissingLegPolicy::Renormalize,
+    );
+    assert_ne!(
+        c1.canonical_dedup_key().unwrap(),
+        c_rn.canonical_dedup_key().unwrap()
+    );
+
+    // JSON string keys deserialize cleanly into BTreeMap<i64, f64>.
+    let parsed: CombineConfig = serde_json::from_str(
+        r#"{"preprocess":"cs_rank","linear":{"method":"fixed_weights","weights":{"101":0.7,"205":0.3},"missing_policy":"renormalize"}}"#,
+    )
+    .unwrap();
+    assert!(parsed.validate().is_ok());
+    assert_eq!(parsed.auto_name_prefix(), "fw");
+    assert!(parsed.is_zero_param_linear());
+    assert_eq!(parsed.required_history_days(), 0);
+
+    // Validation rejections:
+    assert!(
+        mk(
+            0.0,
+            1.0,
+            FeaturePreprocess::CsZscore,
+            MissingLegPolicy::ZeroFill
+        )
+        .validate()
+        .is_err()
+    );
+    assert!(
+        mk(
+            -0.2,
+            1.0,
+            FeaturePreprocess::CsZscore,
+            MissingLegPolicy::ZeroFill
+        )
+        .validate()
+        .is_err()
+    );
+    assert!(
+        mk(
+            0.5,
+            0.5,
+            FeaturePreprocess::None,
+            MissingLegPolicy::ZeroFill
+        )
+        .validate()
+        .is_err()
+    );
+    assert!(
+        mk(
+            0.5,
+            0.5,
+            FeaturePreprocess::TsZscore,
+            MissingLegPolicy::ZeroFill
+        )
+        .validate()
+        .is_err()
+    );
+
+    // clip_sigma rejected on cs_rank for fixed_weights.
+    let mut bad_sigma = mk(
+        0.5,
+        0.5,
+        FeaturePreprocess::CsRank,
+        MissingLegPolicy::ZeroFill,
+    );
+    bad_sigma.linear.as_mut().unwrap().clip_sigma = Some(2.5);
+    assert!(bad_sigma.validate().is_err());
+
+    // missing_policy=renormalize rejected on non-fixed_weights.
+    let bad_mp = CombineConfig {
+        linear: Some(LinearTrainParams {
+            method: LinearMethod::WinsorZscore,
+            missing_policy: MissingLegPolicy::Renormalize,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    assert!(bad_mp.validate().is_err());
+}
+
+#[test]
+fn precomputed_multi_leg_meta_combine_exact_zscore_rank_and_post_neutralize() {
+    let (_dir, store, dates) = common::fixture(false);
+    let mut engine = DataEngine::new(store);
+    let eval = eval_cfg(dates[30], dates[70]);
+    let request = eval.data_request(25, FieldSet::new()).unwrap();
+    let ctx = EvalContext(engine.prepare(&request).unwrap());
+    let secs: Vec<SecurityId> = ctx
+        .panel()
+        .securities
+        .iter()
+        .map(|s| s.security_id)
+        .collect();
+    let obs = ctx.obs_dates().to_vec();
+
+    // Synthesize two heterogeneous leg signal maps; drop leg 1 for sec[0] on obs[5].
+    let mut leg_a: BTreeMap<TradeDate, Vec<(SecurityId, f64)>> = BTreeMap::new();
+    let mut leg_b: BTreeMap<TradeDate, Vec<(SecurityId, f64)>> = BTreeMap::new();
+    for (r, &date) in obs.iter().enumerate() {
+        let mut row_a = Vec::new();
+        let mut row_b = Vec::new();
+        for (c, &sec) in secs.iter().enumerate() {
+            row_a.push((sec, (c as f64 + 1.0) * 1.5 + (r as f64) * 0.1));
+            if !(r == 5 && c == 0) {
+                row_b.push((sec, (secs.len() - c) as f64 * 2.0 - (r as f64) * 0.05));
+            }
+        }
+        leg_a.insert(date, row_a);
+        leg_b.insert(date, row_b);
+    }
+
+    // Verify exact cs_rank + renormalize vs zero_fill on missing day obs[5].
+    for (policy, check_renorm) in [
+        (MissingLegPolicy::ZeroFill, false),
+        (MissingLegPolicy::Renormalize, true),
+    ] {
+        let cfg = CombineConfig {
+            preprocess: FeaturePreprocess::CsRank,
+            linear: Some(LinearTrainParams {
+                method: LinearMethod::FixedWeights,
+                weights: Some(BTreeMap::from([(11, 0.7), (22, 0.3)])),
+                missing_policy: policy,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let factors = vec![
+            CombineFactorMeta {
+                id: Some(11),
+                name: "leg_a".into(),
+                expr_hash: "a".repeat(64),
+                warmup_days: 0,
+            },
+            CombineFactorMeta {
+                id: Some(22),
+                name: "leg_b".into(),
+                expr_hash: "b".repeat(64),
+                warmup_days: 0,
+            },
+        ];
+        let (_scope, report) =
+            run_precomputed_fixed_weights(&ctx, &eval, &cfg, factors, &[&leg_a, &leg_b], 0, || {
+                false
+            })
+            .unwrap();
+        assert_eq!(report.folds.len(), 1);
+        assert!(report.oos_predicted_cells > 0);
+        assert_eq!(report.feature_importance.len(), 2);
+        assert!(
+            (report.feature_importance[0].mean_coef.unwrap() - 0.7).abs() < 1e-12
+                && (report.feature_importance[1].mean_coef.unwrap() - 0.3).abs() < 1e-12
+        );
+
+        let pred_signals = predict_precomputed_legs_on_view(
+            ctx.0,
+            cfg.projection(),
+            &[&leg_a, &leg_b],
+            &report.fold_models,
+            || false,
+        )
+        .unwrap();
+        let d5 = obs[5];
+        // Compute expected cs_rank for sec[0] on d5 (leg_a present, leg_b missing).
+        let mut sec_a: Vec<(usize, f64)> = leg_a[&d5]
+            .iter()
+            .enumerate()
+            .map(|(i, &(_, v))| (i, v))
+            .collect();
+        preprocess_section(&mut sec_a, FeaturePreprocess::CsRank, None);
+        let z_a0 = sec_a.iter().find(|&&(i, _)| i == 0).unwrap().1;
+        let expected_s0 = if check_renorm { z_a0 } else { 0.7 * z_a0 };
+        let actual_s0 = pred_signals[&d5]
+            .iter()
+            .find(|&&(s, _)| s == secs[0])
+            .unwrap()
+            .1;
+        assert!(
+            (actual_s0 - expected_s0).abs() < 1e-10,
+            "policy={policy}: actual={actual_s0} expected={expected_s0}"
+        );
+    }
+
+    // Verify all-expr fixed_weights through standard run_combine matches scaled equivalent combo_hash.
+    let f1 = CombineInputFactor {
+        id: Some(10),
+        name: "f1".into(),
+        spec: FactorSpec::parse_toml("[steps]\noutput = 'close / open - 1'").unwrap(),
+    };
+    let f2 = CombineInputFactor {
+        id: Some(20),
+        name: "f2".into(),
+        spec: FactorSpec::parse_toml("[steps]\noutput = 'volume / ts_mean(volume, 5) - 1'")
+            .unwrap(),
+    };
+    let cfg_a = CombineConfig {
+        preprocess: FeaturePreprocess::CsZscore,
+        linear: Some(LinearTrainParams {
+            method: LinearMethod::FixedWeights,
+            weights: Some(BTreeMap::from([(10, 0.6), (20, 0.4)])),
+            missing_policy: MissingLegPolicy::Renormalize,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let cfg_b = CombineConfig {
+        preprocess: FeaturePreprocess::CsZscore,
+        linear: Some(LinearTrainParams {
+            method: LinearMethod::FixedWeights,
+            weights: Some(BTreeMap::from([(10, 3.0), (20, 2.0)])),
+            missing_policy: MissingLegPolicy::Renormalize,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let r_a = run_combine(&mut engine, &[f1.clone(), f2.clone()], &eval, &cfg_a).unwrap();
+    let r_b = run_combine(&mut engine, &[f1.clone(), f2.clone()], &eval, &cfg_b).unwrap();
+    assert_eq!(r_a.combo_hash, r_b.combo_hash);
+
+    // Optional post_neutralize works cleanly when explicitly enabled and changes combo_hash.
+    let cfg_pn = CombineConfig {
+        post_neutralize: Some(PostNeutralizeConfig {
+            style: PostNeutralizeStyle::Vol,
+            lookback_days: 10,
+            strength: 0.5,
+            controls: PostNeutralizeControls::None,
+        }),
+        ..cfg_a
+    };
+    let r_pn = run_combine(&mut engine, &[f1, f2], &eval, &cfg_pn).unwrap();
+    assert_ne!(r_a.combo_hash, r_pn.combo_hash);
+    assert!(r_pn.oos_predicted_cells > 0);
+}

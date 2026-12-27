@@ -121,13 +121,135 @@ pub(in crate::store) fn cancel_runs(
     Ok(())
 }
 
+fn meta_combine_depth_in(
+    db: &Connection,
+    factor_id: i64,
+    visiting: &mut BTreeSet<i64>,
+) -> Result<usize> {
+    use qsuite_factor_types::combine::MAX_COMBINE_DEPTH;
+    if !visiting.insert(factor_id) {
+        return Err(InvalidInput(format!(
+            "circular meta-combine dependency detected involving factor #{factor_id}"
+        )));
+    }
+    let result = (|| -> Result<usize> {
+        let kind: Option<String> = db
+            .query_row("SELECT kind FROM factors WHERE id = ?1", [factor_id], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        if !matches!(kind.as_deref(), Some("lgbm" | "linear")) {
+            return Ok(0);
+        }
+        let raw_inputs: Option<String> = db
+            .query_row(
+                "SELECT input_factors_json FROM factor_combine_specs WHERE factor_id = ?1",
+                [factor_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(raw_inputs) = raw_inputs else {
+            return Ok(0);
+        };
+        let inputs: Vec<LgbmInputFactorSnapshot> = serde_json::from_str(&raw_inputs)?;
+        if !inputs.iter().any(|f| f.expr_toml.trim().is_empty()) {
+            return Ok(0);
+        }
+        let mut max_child = 0usize;
+        for leg in &inputs {
+            if let Some(leg_id) = leg.id {
+                let d = meta_combine_depth_in(db, leg_id, visiting)?;
+                max_child = max_child.max(d);
+            }
+        }
+        let depth = 1 + max_child;
+        if depth > MAX_COMBINE_DEPTH {
+            return Err(InvalidInput(format!(
+                "meta-combine nesting depth ({depth}) exceeds maximum supported depth ({MAX_COMBINE_DEPTH})"
+            )));
+        }
+        Ok(depth)
+    })();
+    visiting.remove(&factor_id);
+    result
+}
+
 fn validated_inputs(
     db: &Connection,
-    study_id: i64,
+    study: &StudyRecord,
     requested: Option<&[i64]>,
     set_id: Option<i64>,
     monotone: Option<&[i8]>,
+    fixed_weights: Option<&BTreeMap<i64, f64>>,
 ) -> Result<(Vec<i64>, Option<Vec<i8>>)> {
+    let study_id = study.id;
+    if let Some(weights) = fixed_weights {
+        if set_id.is_some() {
+            return Err(InvalidInput(
+                "linear.method=fixed_weights does not use factor_set_id; specify input_factor_ids / linear.weights directly"
+                    .into(),
+            ));
+        }
+        let weight_ids: Vec<i64> = weights.keys().copied().collect();
+        let ids = if let Some(raw_ids) = requested {
+            let mut sorted = raw_ids.to_vec();
+            sorted.sort_unstable();
+            if sorted.windows(2).any(|w| w[0] == w[1]) {
+                return Err(InvalidInput(
+                    "duplicate factor id in input_factor_ids is not allowed for fixed_weights"
+                        .into(),
+                ));
+            }
+            if sorted != weight_ids {
+                return Err(InvalidInput(
+                    "input_factor_ids must exactly match linear.weights keys for fixed_weights"
+                        .into(),
+                ));
+            }
+            sorted
+        } else {
+            weight_ids
+        };
+        if ids.len() < 2 {
+            return Err(InvalidInput(
+                "at least two factors are required for fixed_weights".into(),
+            ));
+        }
+        let allowed = db
+            .prepare(
+                "SELECT f.id FROM study_factors sf JOIN factors f ON f.id=sf.factor_id
+                 WHERE sf.study_id=?1 AND sf.status IN ('evaluated','accepted')
+                   AND f.market=?2 AND f.kind IN ('expr','lgbm','linear','gru')
+                 ORDER BY f.id",
+            )?
+            .query_map(params![study_id, study.market], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<i64>>>()?;
+        let mut max_child_depth = 0usize;
+        for &id in &ids {
+            if allowed.binary_search(&id).is_err() {
+                return Err(InvalidInput(format!(
+                    "factor #{id} is not an evaluated or accepted factor/model in this study"
+                )));
+            }
+            let mut visiting = BTreeSet::new();
+            let depth = meta_combine_depth_in(db, id, &mut visiting)?;
+            max_child_depth = max_child_depth.max(depth);
+            // Validate leg source availability on current segment (catches missing rolling continuation).
+            let _ = eval::load_factor_source_spec_in(
+                db,
+                id,
+                Some((study.id, study.current_segment_seq)),
+            )?;
+        }
+        if 1 + max_child_depth > qsuite_factor_types::combine::MAX_COMBINE_DEPTH {
+            return Err(InvalidInput(format!(
+                "meta-combine nesting depth ({}) exceeds maximum supported depth ({})",
+                1 + max_child_depth,
+                qsuite_factor_types::combine::MAX_COMBINE_DEPTH
+            )));
+        }
+        return Ok((ids, None));
+    }
     let accepted = db
         .prepare(
             "SELECT f.id FROM study_factors sf JOIN factors f ON f.id=sf.factor_id
@@ -465,6 +587,11 @@ impl FactorService {
                 "post_neutralize is only supported on market cn_a (not crypto)".into(),
             ));
         }
+        if study.market == "crypto" && input.combine_config.is_fixed_weights() {
+            return Err(InvalidInput(
+                "linear.method=fixed_weights is only supported on market cn_a (not crypto)".into(),
+            ));
+        }
         require_phase(&study, PhaseKind::FactorCombine)?;
         input
             .combine_config
@@ -490,12 +617,18 @@ impl FactorService {
         }
         factor_sets::validate_link(&tx, study.id, input.factor_set_id)?;
         let mut normalized_config = input.combine_config.clone();
+        let fw_weights = normalized_config
+            .linear
+            .as_ref()
+            .filter(|l| l.method == qsuite_factor_types::combine::LinearMethod::FixedWeights)
+            .and_then(|l| l.weights.as_ref());
         let (ids, _) = validated_inputs(
             &tx,
-            study.id,
+            &study,
             input.input_factor_ids.as_deref(),
             input.factor_set_id,
             normalized_config.lgbm.monotone_constraints.as_deref(),
+            fw_weights,
         )?;
         validated_extra_and_column_configs(
             &tx,
@@ -510,6 +643,7 @@ impl FactorService {
             "study_id": study.id,
             "segment_seq": study.current_segment_seq,
             "factor_set_id": input.factor_set_id,
+            "input_factor_ids": ids,
             "factor_count": ids.len(),
             "model_kind": normalized_config.model_kind().to_string(),
             "resolved_config": normalized_config,
@@ -565,6 +699,12 @@ impl FactorService {
                     "post_neutralize is only supported on market cn_a (not crypto)".into(),
                 ));
             }
+            if study.market == "crypto" && input.combine_config.is_fixed_weights() {
+                return Err(InvalidInput(
+                    "linear.method=fixed_weights is only supported on market cn_a (not crypto)"
+                        .into(),
+                ));
+            }
             require_phase(&study, PhaseKind::FactorCombine)?;
             input
                 .combine_config
@@ -590,12 +730,18 @@ impl FactorService {
         }
             factor_sets::validate_link(tx, study.id, input.factor_set_id)?;
             let mut normalized_config = input.combine_config.clone();
+            let fw_weights = normalized_config
+                .linear
+                .as_ref()
+                .filter(|l| l.method == qsuite_factor_types::combine::LinearMethod::FixedWeights)
+                .and_then(|l| l.weights.as_ref());
             let (ids, sorted_monotone) = validated_inputs(
                 tx,
-                study.id,
+                &study,
                 input.input_factor_ids.as_deref(),
                 input.factor_set_id,
                 normalized_config.lgbm.monotone_constraints.as_deref(),
+                fw_weights,
             )?;
             normalized_config.lgbm.monotone_constraints = sorted_monotone;
             validated_extra_and_column_configs(

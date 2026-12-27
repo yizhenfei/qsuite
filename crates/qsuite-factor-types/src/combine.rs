@@ -353,6 +353,7 @@ impl FromStr for LinearValidMetric {
 pub const DEFAULT_HUBER_DELTA: f64 = 1.35;
 pub const DEFAULT_WINSOR_CLIP_SIGMA: f64 = 3.0;
 pub const DEFAULT_IC_IR_SHRINKAGE: f64 = 0.0;
+pub const MAX_COMBINE_DEPTH: usize = 4;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -362,6 +363,7 @@ pub enum LinearMethod {
     EqualRank,
     WinsorZscore,
     IcIrLinear,
+    FixedWeights,
 }
 
 impl fmt::Display for LinearMethod {
@@ -371,6 +373,7 @@ impl fmt::Display for LinearMethod {
             Self::EqualRank => "equal_rank",
             Self::WinsorZscore => "winsor_zscore",
             Self::IcIrLinear => "ic_ir_linear",
+            Self::FixedWeights => "fixed_weights",
         })
     }
 }
@@ -384,11 +387,71 @@ impl FromStr for LinearMethod {
             "equal_rank" => Ok(Self::EqualRank),
             "winsor_zscore" => Ok(Self::WinsorZscore),
             "ic_ir_linear" => Ok(Self::IcIrLinear),
+            "fixed_weights" => Ok(Self::FixedWeights),
             _ => Err(CombineTypeError::InvalidConfig(format!(
                 "invalid LinearMethod {value:?}"
             ))),
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MissingLegPolicy {
+    #[default]
+    ZeroFill,
+    Renormalize,
+}
+
+impl fmt::Display for MissingLegPolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::ZeroFill => "zero_fill",
+            Self::Renormalize => "renormalize",
+        })
+    }
+}
+
+impl FromStr for MissingLegPolicy {
+    type Err = CombineTypeError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "zero_fill" => Ok(Self::ZeroFill),
+            "renormalize" => Ok(Self::Renormalize),
+            _ => Err(CombineTypeError::InvalidConfig(format!(
+                "invalid MissingLegPolicy {value:?}"
+            ))),
+        }
+    }
+}
+
+fn is_default_missing_leg_policy(policy: &MissingLegPolicy) -> bool {
+    *policy == MissingLegPolicy::ZeroFill
+}
+
+fn deserialize_opt_factor_weights<'de, D>(
+    deserializer: D,
+) -> Result<Option<BTreeMap<i64, f64>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw: Option<BTreeMap<String, f64>> = Option::deserialize(deserializer)?;
+    let Some(map) = raw else {
+        return Ok(None);
+    };
+    let mut out = BTreeMap::new();
+    for (k, v) in map {
+        let id = k.parse::<i64>().map_err(|_| {
+            serde::de::Error::custom(format!("invalid factor id key {k:?} in linear.weights"))
+        })?;
+        if out.insert(id, v).is_some() {
+            return Err(serde::de::Error::custom(format!(
+                "duplicate factor id {id} in linear.weights"
+            )));
+        }
+    }
+    Ok(Some(out))
 }
 
 fn is_default_linear_method(method: &LinearMethod) -> bool {
@@ -438,6 +501,14 @@ pub struct LinearTrainParams {
     pub clip_sigma: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shrinkage: Option<f64>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_factor_weights"
+    )]
+    pub weights: Option<BTreeMap<i64, f64>>,
+    #[serde(default, skip_serializing_if = "is_default_missing_leg_policy")]
+    pub missing_policy: MissingLegPolicy,
     pub min_valid_feature_ratio: f64,
     #[serde(default = "default_linear_max_iter")]
     pub max_iter: usize,
@@ -461,6 +532,8 @@ impl Default for LinearTrainParams {
             time_decay_halflife: None,
             clip_sigma: None,
             shrinkage: None,
+            weights: None,
+            missing_policy: MissingLegPolicy::ZeroFill,
             min_valid_feature_ratio: 0.0,
             max_iter: default_linear_max_iter(),
             tol: default_linear_tol(),
@@ -486,12 +559,38 @@ impl LinearTrainParams {
         self.shrinkage.unwrap_or(DEFAULT_IC_IR_SHRINKAGE)
     }
 
+    #[expect(
+        clippy::float_arithmetic,
+        reason = "statistical leg weight normalization for fixed_weights combine"
+    )]
+    pub fn normalized_weights(&self) -> Option<BTreeMap<i64, f64>> {
+        let raw = self.weights.as_ref()?;
+        if raw.len() < 2 {
+            return None;
+        }
+        let mut sum = 0.0_f64;
+        for (&id, &w) in raw {
+            if id <= 0 || !w.is_finite() || w <= 0.0 {
+                return None;
+            }
+            sum += w;
+        }
+        if !sum.is_finite() || sum <= 0.0 {
+            return None;
+        }
+        Some(raw.iter().map(|(&id, &w)| (id, w / sum)).collect())
+    }
+
     pub fn resolved_alpha_grid(&self) -> Vec<f64> {
         let mut grid = self.alpha_grid.clone().unwrap_or_else(|| vec![self.alpha]);
         grid.sort_by(|a, b| b.total_cmp(a));
         grid
     }
 
+    #[expect(
+        clippy::float_arithmetic,
+        reason = "validating finite positive sum of fixed_weights leg weights"
+    )]
     pub fn validate(&self, valid_window: usize) -> Result<(), CombineTypeError> {
         if !(self.min_valid_feature_ratio.is_finite()
             && (0.0..=1.0).contains(&self.min_valid_feature_ratio))
@@ -501,9 +600,13 @@ impl LinearTrainParams {
             ));
         }
         if let Some(sigma) = self.clip_sigma {
-            if self.method != LinearMethod::WinsorZscore {
+            if !matches!(
+                self.method,
+                LinearMethod::WinsorZscore | LinearMethod::FixedWeights
+            ) {
                 return Err(CombineTypeError::InvalidConfig(
-                    "linear.clip_sigma is only valid with linear.method=winsor_zscore".into(),
+                    "linear.clip_sigma is only valid with linear.method=winsor_zscore or fixed_weights"
+                        .into(),
                 ));
             }
             if !(sigma.is_finite() && sigma > 0.0) {
@@ -524,6 +627,18 @@ impl LinearTrainParams {
                 ));
             }
         }
+        if self.weights.is_some() && self.method != LinearMethod::FixedWeights {
+            return Err(CombineTypeError::InvalidConfig(
+                "linear.weights is only valid with linear.method=fixed_weights".into(),
+            ));
+        }
+        if self.missing_policy != MissingLegPolicy::ZeroFill
+            && self.method != LinearMethod::FixedWeights
+        {
+            return Err(CombineTypeError::InvalidConfig(
+                "linear.missing_policy is only valid with linear.method=fixed_weights".into(),
+            ));
+        }
         match self.method {
             LinearMethod::EqualRank | LinearMethod::WinsorZscore => {
                 if self.alpha_grid.is_some()
@@ -536,6 +651,49 @@ impl LinearTrainParams {
                         "linear.method={} does not support alpha_grid, huber_delta, time_decay_halflife, non_negative, or shrinkage",
                         self.method
                     )));
+                }
+                return Ok(());
+            }
+            LinearMethod::FixedWeights => {
+                if self.alpha_grid.is_some()
+                    || self.huber_delta.is_some()
+                    || self.time_decay_halflife.is_some()
+                    || self.non_negative.is_some()
+                    || self.shrinkage.is_some()
+                {
+                    return Err(CombineTypeError::InvalidConfig(
+                        "linear.method=fixed_weights does not support alpha_grid, huber_delta, time_decay_halflife, non_negative, or shrinkage"
+                            .into(),
+                    ));
+                }
+                let Some(weights) = &self.weights else {
+                    return Err(CombineTypeError::InvalidConfig(
+                        "linear.method=fixed_weights requires linear.weights".into(),
+                    ));
+                };
+                if weights.len() < 2 || weights.len() > 256 {
+                    return Err(CombineTypeError::InvalidConfig(
+                        "linear.weights must contain between 2 and 256 factor entries".into(),
+                    ));
+                }
+                let mut sum = 0.0_f64;
+                for (&id, &w) in weights {
+                    if id <= 0 {
+                        return Err(CombineTypeError::InvalidConfig(format!(
+                            "linear.weights factor id {id} must be positive"
+                        )));
+                    }
+                    if !(w.is_finite() && w > 0.0) {
+                        return Err(CombineTypeError::InvalidConfig(format!(
+                            "linear.weights[#{id}] must be finite and positive"
+                        )));
+                    }
+                    sum += w;
+                }
+                if !sum.is_finite() || sum <= 0.0 {
+                    return Err(CombineTypeError::InvalidConfig(
+                        "linear.weights sum must be finite and positive".into(),
+                    ));
                 }
                 return Ok(());
             }
@@ -664,6 +822,8 @@ pub struct LinearFoldModel {
     pub selected_alpha: f64,
     #[serde(default, with = "f64_bits")]
     pub min_valid_feature_ratio: f64,
+    #[serde(default, skip_serializing_if = "is_default_missing_leg_policy")]
+    pub missing_policy: MissingLegPolicy,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -931,8 +1091,12 @@ impl CombineConfig {
     pub fn is_zero_param_linear(&self) -> bool {
         matches!(
             self.linear_method(),
-            Some(LinearMethod::EqualRank | LinearMethod::WinsorZscore)
+            Some(LinearMethod::EqualRank | LinearMethod::WinsorZscore | LinearMethod::FixedWeights)
         )
+    }
+
+    pub fn is_fixed_weights(&self) -> bool {
+        self.linear_method() == Some(LinearMethod::FixedWeights)
     }
 
     pub fn auto_name_prefix(&self) -> &'static str {
@@ -943,6 +1107,7 @@ impl CombineConfig {
             LinearMethod::EqualRank => "eqrank",
             LinearMethod::WinsorZscore => "wzscore",
             LinearMethod::IcIrLinear => "icir",
+            LinearMethod::FixedWeights => "fw",
             LinearMethod::Regularized => match linear.loss {
                 LinearLoss::Huber => "huber",
                 LinearLoss::Squared => {
@@ -976,14 +1141,40 @@ impl CombineConfig {
     pub fn effective_winsor_clip_sigma(&self) -> Option<f64> {
         self.linear
             .as_ref()
-            .filter(|l| l.method == LinearMethod::WinsorZscore)
+            .filter(|l| {
+                l.method == LinearMethod::WinsorZscore
+                    || (l.method == LinearMethod::FixedWeights
+                        && self.preprocess == FeaturePreprocess::CsZscore)
+            })
             .map(LinearTrainParams::resolved_clip_sigma)
     }
 
     /// Canonical config view shared by `combo_hash` (for linear models without rolling/extra/column
     /// overrides) and enqueue-time duplicate matching (`canonical_dedup_key`).
     pub fn linear_config_hash_view(&self) -> serde_json::Value {
-        let mut view = if self.is_zero_param_linear() {
+        let mut view = if self.is_fixed_weights() {
+            let linear = self.linear.as_ref().expect("fixed_weights has linear");
+            let normalized: BTreeMap<String, String> = linear
+                .normalized_weights()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(id, w)| (id.to_string(), format!("{w:.12}")))
+                .collect();
+            serde_json::json!({
+                "effective_preprocess": self.effective_preprocess(),
+                "winsor_clip_sigma": self.effective_winsor_clip_sigma(),
+                "signal_ema_halflife": self.signal_ema_halflife,
+                "sample_filter": self.sample_filter,
+                "rank_within_filtered": self.rank_within_filtered,
+                "predict_scope": self.predict_scope,
+                "linear": {
+                    "method": LinearMethod::FixedWeights,
+                    "weights": normalized,
+                    "missing_policy": linear.missing_policy,
+                    "min_valid_feature_ratio": linear.min_valid_feature_ratio,
+                },
+            })
+        } else if self.is_zero_param_linear() {
             serde_json::json!({
                 "effective_preprocess": self.effective_preprocess(),
                 "winsor_clip_sigma": self.effective_winsor_clip_sigma(),
@@ -1229,7 +1420,10 @@ impl CombineConfig {
             }
             if matches!(
                 linear.method,
-                LinearMethod::EqualRank | LinearMethod::WinsorZscore | LinearMethod::IcIrLinear
+                LinearMethod::EqualRank
+                    | LinearMethod::WinsorZscore
+                    | LinearMethod::IcIrLinear
+                    | LinearMethod::FixedWeights
             ) && (self.preprocess == FeaturePreprocess::TsZscore
                 || self.label_mode == LabelMode::VolScaledReturn)
             {
@@ -1237,6 +1431,29 @@ impl CombineConfig {
                     "linear.method={} only supports cross-sectional combine",
                     linear.method
                 )));
+            }
+            if linear.method == LinearMethod::FixedWeights {
+                if !matches!(
+                    self.preprocess,
+                    FeaturePreprocess::CsZscore | FeaturePreprocess::CsRank
+                ) {
+                    return Err(CombineTypeError::InvalidConfig(
+                        "linear.method=fixed_weights requires preprocess=cs_zscore or cs_rank"
+                            .into(),
+                    ));
+                }
+                if linear.clip_sigma.is_some() && self.preprocess != FeaturePreprocess::CsZscore {
+                    return Err(CombineTypeError::InvalidConfig(
+                        "linear.clip_sigma is only valid with preprocess=cs_zscore for fixed_weights"
+                            .into(),
+                    ));
+                }
+                if self.has_extra_factors() || self.has_ts_zscore_factors() {
+                    return Err(CombineTypeError::InvalidConfig(
+                        "linear.method=fixed_weights does not support extra_factor_ids or ts_zscore_factor_ids"
+                            .into(),
+                    ));
+                }
             }
             if self.lgbm.monotone_constraints.is_some() || self.monotone_by_factor.is_some() {
                 return Err(CombineTypeError::InvalidConfig(
@@ -1912,6 +2129,7 @@ mod bundle_tests {
                 feature_scales: vec![1.0, 0.0],
                 selected_alpha: 10.0,
                 min_valid_feature_ratio: 0.5,
+                missing_policy: MissingLegPolicy::ZeroFill,
             }),
             active_input_indices: None,
         };
@@ -2186,6 +2404,7 @@ mod bundle_tests {
                 feature_scales: vec![1.0; active.len()],
                 selected_alpha: 1.0,
                 min_valid_feature_ratio: 0.0,
+                missing_policy: MissingLegPolicy::ZeroFill,
             }),
             active_input_indices: Some(active),
         };

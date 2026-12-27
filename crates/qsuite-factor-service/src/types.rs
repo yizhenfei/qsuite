@@ -764,6 +764,7 @@ pub struct LgbmInputFactorSnapshot {
     pub name: String,
     pub expr_hash: String,
     pub warmup_days: usize,
+    #[serde(default)]
     pub expr_toml: String,
 }
 

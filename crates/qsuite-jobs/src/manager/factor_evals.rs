@@ -1351,7 +1351,7 @@ fn build_factor_eval_request(
     factor_id: i64,
     study_id: Option<i64>,
     segment_seq: Option<i32>,
-    mining_arena_id: Option<i64>,
+    _mining_arena_id: Option<i64>,
     eval_config: EvalConfig,
     effective_params: BTreeMap<String, String>,
     include_series: bool,
@@ -1377,80 +1377,66 @@ fn build_factor_eval_request(
             }))
         }
         FactorKind::Lgbm | FactorKind::Linear => {
-            if let (Some(sid), Some(seq)) = (study_id, segment_seq) {
-                let source_spec = store
+            let source_spec = if let (Some(sid), Some(seq)) = (study_id, segment_seq) {
+                store
                     .sync_export()
-                    .get_factor_source_spec_for_study_segment(factor_id, sid, seq)?;
-                let mut builder = qsuite_worker_proto::BlobAttachmentBuilder::new();
-                let source = qsuite_worker_proto::pack_wire_factor_source(
-                    source_spec,
-                    blobs_dir,
-                    &mut builder,
-                )
-                .map_err(|e| JobsError::Invalid(e.to_string()))?;
-                let qsuite_worker_proto::WireFactorSource::Combine {
+                    .get_factor_source_spec_for_study_segment(factor_id, sid, seq)?
+            } else {
+                store.sync_export().get_factor_source_spec(factor_id)?
+            };
+            let mut builder = qsuite_worker_proto::BlobAttachmentBuilder::new();
+            let source =
+                qsuite_worker_proto::pack_wire_factor_source(source_spec, blobs_dir, &mut builder)
+                    .map_err(|e| JobsError::Invalid(e.to_string()))?;
+            let qsuite_worker_proto::WireFactorSource::Combine {
+                model_kind,
+                preprocess,
+                sampling,
+                signal_ema_halflife,
+                post_neutralize,
+                winsor_clip_sigma,
+                input_exprs,
+                extra_exprs,
+                ts_norm_window,
+                ts_zscore_col_indices,
+                leg_sources,
+                model_sha256,
+                model_blob,
+                ..
+            } = source
+            else {
+                return Err(JobsError::Invalid(
+                    "expected Combine source specification".into(),
+                ));
+            };
+            let to_wire = |expr_toml: String| qsuite_worker_proto::WireCombineInputFactor {
+                id: None,
+                name: String::new(),
+                expr_toml,
+            };
+            Ok(ComputeRequest::EvalCombine(
+                qsuite_worker_proto::EvalCombineRequest {
+                    segment_start: eval_config.start,
+                    segment_end: eval_config.end,
+                    eval_template: eval_config,
+                    factor_expr_hash: factor.expr_hash.clone(),
                     model_kind,
                     preprocess,
                     sampling,
                     signal_ema_halflife,
                     post_neutralize,
                     winsor_clip_sigma,
-                    input_exprs,
-                    extra_exprs,
                     ts_norm_window,
                     ts_zscore_col_indices,
+                    inputs: input_exprs.into_iter().map(to_wire).collect(),
+                    extra_inputs: extra_exprs.into_iter().map(to_wire).collect(),
+                    leg_sources,
+                    fold_count: None,
                     model_sha256,
                     model_blob,
-                    ..
-                } = source
-                else {
-                    return Err(JobsError::Invalid(
-                        "expected Combine source specification".into(),
-                    ));
-                };
-                let to_wire = |expr_toml: String| qsuite_worker_proto::WireCombineInputFactor {
-                    id: None,
-                    name: String::new(),
-                    expr_toml,
-                };
-                Ok(ComputeRequest::EvalCombine(
-                    qsuite_worker_proto::EvalCombineRequest {
-                        segment_start: eval_config.start,
-                        segment_end: eval_config.end,
-                        eval_template: eval_config,
-                        factor_expr_hash: factor.expr_hash.clone(),
-                        model_kind,
-                        preprocess,
-                        sampling,
-                        signal_ema_halflife,
-                        post_neutralize,
-                        winsor_clip_sigma,
-                        ts_norm_window,
-                        ts_zscore_col_indices,
-                        inputs: input_exprs.into_iter().map(to_wire).collect(),
-                        extra_inputs: extra_exprs.into_iter().map(to_wire).collect(),
-                        fold_count: None,
-                        model_sha256,
-                        model_blob,
-                        blobs: builder.into_bytes(),
-                    },
-                ))
-            } else {
-                let detail = if mining_arena_id.is_some() {
-                    store.get_global_factor_detail(&factor_id.to_string())?
-                } else {
-                    store.get_factor_detail_in_study(study_id, &factor_id.to_string())?
-                };
-                let lgbm_spec = detail
-                    .lgbm_spec
-                    .ok_or_else(|| JobsError::Invalid("missing LightGBM specification".into()))?;
-                Ok(qsuite_research::lgbm_eval_request(
-                    lgbm_spec,
-                    factor.expr_hash.clone(),
-                    eval_config,
-                    blobs_dir,
-                )?)
-            }
+                    blobs: builder.into_bytes(),
+                },
+            ))
         }
         FactorKind::Expr => {
             let expr_toml = factor

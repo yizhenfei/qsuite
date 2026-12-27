@@ -17,6 +17,7 @@ export function combineAutoNamePrefix(config: CombineConfig): string {
   if (method === 'equal_rank') return 'eqrank';
   if (method === 'winsor_zscore') return 'wzscore';
   if (method === 'ic_ir_linear') return 'icir';
+  if (method === 'fixed_weights') return 'fw';
   if (lin.loss === 'huber') return 'huber';
   return lin.l1_ratio > 0 ? 'enet' : 'ridge';
 }
@@ -24,7 +25,7 @@ export function combineAutoNamePrefix(config: CombineConfig): string {
 export function combineAutoNamePlaceholder(config: CombineConfig, featureCount: number): string {
   const prefix = combineAutoNamePrefix(config);
   const lin = config.linear;
-  const isZeroParam = lin != null && (lin.method === 'equal_rank' || lin.method === 'winsor_zscore');
+  const isZeroParam = lin != null && (lin.method === 'equal_rank' || lin.method === 'winsor_zscore' || lin.method === 'fixed_weights');
   return isZeroParam
     ? `${prefix}_f${featureCount}_v1`
     : `${prefix}_${config.label_horizon || 5}d_f${featureCount}_v1`;
@@ -34,6 +35,7 @@ export const linearMethods = {
   equal_rank: '等权截面秩（零参数全段）',
   winsor_zscore: '去极值标准化等权（零参数全段）',
   ic_ir_linear: '滚动 IC-IR 加权',
+  fixed_weights: '固定权重多腿元合成（零参数全段）',
 } as const;
 export const linearLosses = { squared: '平方损失（Ridge / ElasticNet）', huber: 'Huber 稳健损失' } as const;
 export const linearValidMetrics = { rank_ic: '日均截面 RankIC（推荐）', loss: '验证集加权损失' } as const;

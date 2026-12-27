@@ -1,12 +1,230 @@
 use super::*;
 use qsuite_combine::{
     CombineInputFactor, CombineRuntimeOptions, CombineShardFinalInput, CombineSlice,
-    combine_fields_for_projection, combine_inference_warmup_for_projection, decode_signals_blob,
-    encode_signals_blob, finalize_combine_shards_with_extra, predict_on_view_with_progress,
-    prepare_combine_schedule_with_extra, run_combine_shard_with_extra_options,
-    run_combine_with_extra_options, signal_matrix,
+    combine_fields_for_projection, combine_inference_warmup_for_projection,
+    compute_factor_signals_cancellable, decode_signals_blob, encode_signals_blob,
+    finalize_combine_shards_with_extra, predict_on_view_with_progress,
+    predict_precomputed_legs_on_view, prepare_combine_schedule_with_extra,
+    run_combine_shard_with_extra_options, run_combine_with_extra_options,
+    run_precomputed_fixed_weights, signal_matrix,
 };
-use qsuite_core::TradeDate;
+use qsuite_core::{SecurityId, TradeDate};
+use qsuite_data_engine::DataRequest;
+use qsuite_factor_types::combine::{CombineFactorMeta, MAX_COMBINE_DEPTH};
+use qsuite_gru::{GruError, gru_inference_warmup};
+use std::collections::BTreeMap;
+
+pub(super) type DailySignals = BTreeMap<TradeDate, Vec<(SecurityId, f64)>>;
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "evaluates an arbitrary WireFactorSource (expr/combine/gru/nested meta-combine) on an eval window"
+)]
+pub(super) fn compute_wire_source_signals_on_eval(
+    data: &mut DataEngine,
+    eval: &EvalConfig,
+    source: &WireFactorSource,
+    blobs: &[u8],
+    library: Option<&Path>,
+    threads: usize,
+    stop: &AtomicBool,
+    depth: usize,
+) -> Result<DailySignals, ProtoError> {
+    if depth > MAX_COMBINE_DEPTH {
+        return Err(ProtoError::Invalid(
+            "meta-combine nesting depth exceeds MAX_COMBINE_DEPTH",
+        ));
+    }
+    check_stop(stop)?;
+    let resolved_end = eval.end.ok_or(ProtoError::Invalid(
+        "resolved eval end date is required for leg evaluation",
+    ))?;
+    match source {
+        WireFactorSource::Expr { expr_toml } => {
+            let spec = FactorSpec::parse_toml(expr_toml)?;
+            let mut child = data.fork_admitted_session();
+            let rows = compute_factor_signals_cancellable(
+                &mut child,
+                eval.start,
+                resolved_end,
+                &eval.universe,
+                eval.benchmark,
+                eval.min_list_days,
+                &spec,
+                stop,
+            )
+            .map_err(ProtoError::from)?;
+            Ok(rows)
+        }
+        WireFactorSource::Gru {
+            train_universe,
+            train_benchmark,
+            train_min_list_days,
+            gru_config,
+            extra_factors,
+            model_sha256,
+            model_blob,
+            ..
+        } => {
+            let model_bytes = model_blob.bytes(blobs)?;
+            verify_blob_sha256(model_bytes, model_sha256)?;
+            let models = qsuite_gru::decode_gru_models_blob(model_bytes).map_err(GruError::from)?;
+            let extra_specs = extra_factors
+                .iter()
+                .map(|f| FactorSpec::parse_toml(&f.expr_toml))
+                .collect::<Result<Vec<_>, _>>()?;
+            let extras = qsuite_gru::check_gru_extras(&extra_specs)?;
+            gru_config.validate(extras.len()).map_err(GruError::from)?;
+            let warmup = gru_inference_warmup(gru_config, extras.iter().map(|e| e.warmup_days));
+            let mut child = data.fork_admitted_session();
+            let view = child.prepare(&DataRequest {
+                eval_start: eval.start,
+                eval_end: Some(resolved_end),
+                universe: train_universe.clone(),
+                benchmark: Some(*train_benchmark),
+                min_list_days: *train_min_list_days,
+                warmup_days: warmup,
+                fields: qsuite_gru::feature_fields(gru_config.feature_set, &extras),
+                sim_context: None,
+            })?;
+            check_stop(stop)?;
+            let rows = qsuite_gru::predict_gru_signals_on_view_for_backtest(
+                view,
+                &extras,
+                gru_config,
+                &models,
+                Some(threads.max(1)),
+                stop,
+                None,
+            )?;
+            Ok(rows)
+        }
+        WireFactorSource::Combine {
+            preprocess,
+            sampling,
+            signal_ema_halflife,
+            post_neutralize,
+            winsor_clip_sigma,
+            train_universe,
+            train_benchmark,
+            train_min_list_days,
+            input_exprs,
+            extra_exprs,
+            ts_norm_window,
+            ts_zscore_col_indices,
+            leg_sources,
+            model_sha256,
+            model_blob,
+            ..
+        } => {
+            source.validate_combine_projection()?;
+            let model_bytes = model_blob.bytes(blobs)?;
+            verify_blob_sha256(model_bytes, model_sha256)?;
+            let fold_models = qsuite_factor_types::combine::decode_fold_models_blob(model_bytes)
+                .map_err(|e| ProtoError::Parse(e.to_string()))?;
+            let earliest = fold_models
+                .iter()
+                .map(|m| m.pred_start)
+                .min()
+                .ok_or(ProtoError::Invalid("empty fold models"))?;
+            let pred_start = if signal_ema_halflife.is_some() && earliest < eval.start {
+                earliest
+            } else {
+                eval.start
+            };
+            let projection = qsuite_combine::Projection {
+                preprocess: *preprocess,
+                sampling: sampling.clone(),
+                signal_ema_halflife: *signal_ema_halflife,
+                post_neutralize: post_neutralize.clone(),
+                winsor_clip_sigma: *winsor_clip_sigma,
+                ts_norm_window: *ts_norm_window,
+                ts_zscore_col_indices: ts_zscore_col_indices.clone(),
+            };
+            let mut rows = if leg_sources.is_empty() {
+                let checked = input_exprs
+                    .iter()
+                    .chain(extra_exprs.iter())
+                    .map(|s| check_factor(&FactorSpec::parse_toml(s)?))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let warmup = combine_inference_warmup_for_projection(
+                    &checked,
+                    ts_zscore_col_indices,
+                    *ts_norm_window,
+                    post_neutralize.as_ref(),
+                );
+                let fields = combine_fields_for_projection(&checked, post_neutralize.as_ref());
+                let mut child = data.fork_admitted_session();
+                let view = child.prepare(&DataRequest {
+                    eval_start: pred_start,
+                    eval_end: Some(resolved_end),
+                    warmup_days: warmup,
+                    universe: train_universe.clone(),
+                    benchmark: Some(*train_benchmark),
+                    min_list_days: *train_min_list_days,
+                    fields,
+                    sim_context: None,
+                })?;
+                predict_on_view_with_progress(
+                    view,
+                    projection,
+                    &checked,
+                    &fold_models,
+                    library,
+                    Some(threads.max(1)),
+                    || stop.load(Ordering::Acquire),
+                    None,
+                )?
+            } else {
+                if depth + 1 > MAX_COMBINE_DEPTH {
+                    return Err(ProtoError::Invalid(
+                        "meta-combine nesting depth exceeds MAX_COMBINE_DEPTH",
+                    ));
+                }
+                let mut leg_eval = eval.clone();
+                leg_eval.start = pred_start;
+                leg_eval.end = Some(resolved_end);
+                leg_eval.universe = train_universe.clone();
+                leg_eval.benchmark = Some(*train_benchmark);
+                leg_eval.min_list_days = *train_min_list_days;
+                let mut leg_outputs = Vec::with_capacity(leg_sources.len());
+                for leg in leg_sources {
+                    leg_outputs.push(compute_wire_source_signals_on_eval(
+                        data,
+                        &leg_eval,
+                        leg,
+                        blobs,
+                        library,
+                        threads,
+                        stop,
+                        depth + 1,
+                    )?);
+                }
+                let leg_refs: Vec<&DailySignals> = leg_outputs.iter().collect();
+                let warmup = post_neutralize.as_ref().map_or(0, |p| p.lookback_days);
+                let fields = combine_fields_for_projection(&[], post_neutralize.as_ref());
+                let mut child = data.fork_admitted_session();
+                let view = child.prepare(&DataRequest {
+                    eval_start: pred_start,
+                    eval_end: Some(resolved_end),
+                    warmup_days: warmup,
+                    universe: train_universe.clone(),
+                    benchmark: Some(*train_benchmark),
+                    min_list_days: *train_min_list_days,
+                    fields,
+                    sim_context: None,
+                })?;
+                predict_precomputed_legs_on_view(view, projection, &leg_refs, &fold_models, || {
+                    stop.load(Ordering::Acquire)
+                })?
+            };
+            if pred_start < eval.start {
+                rows.retain(|&date, _| date >= eval.start);
+            }
+            Ok(rows)
+        }
+    }
+}
 
 fn acquire_combine_features(
     broker: Option<&Arc<ExecutionBroker>>,
@@ -142,6 +360,115 @@ impl KernelSession<'_> {
             req.segment_end,
             req.eval_template,
         )?;
+        if !req.leg_sources.is_empty() {
+            if !req.combine_config.is_fixed_weights() {
+                return Err(ProtoError::Invalid(
+                    "multi-leg leg_sources is only supported for linear.method=fixed_weights",
+                ));
+            }
+            if req.leg_sources.len() < 2 {
+                return Err(ProtoError::Invalid(
+                    "fixed_weights requires at least 2 legs",
+                ));
+            }
+            for leg in &req.leg_sources {
+                if leg.source.max_combine_depth().saturating_add(1) > MAX_COMBINE_DEPTH {
+                    return Err(ProtoError::Invalid(
+                        "meta-combine nesting depth exceeds MAX_COMBINE_DEPTH",
+                    ));
+                }
+                leg.source.validate_combine_projection()?;
+            }
+            let lease = self.lease_external(self.pool.num_threads(), stop)?;
+            let threads = lease.as_ref().map_or_else(
+                || self.pool.effective_threads(),
+                ExternalThreadLease::threads,
+            );
+            let total_legs = req.leg_sources.len();
+            let mut leg_outputs = Vec::with_capacity(total_legs);
+            let mut factors = Vec::with_capacity(total_legs);
+            for (idx, leg) in req.leg_sources.iter().enumerate() {
+                check_stop(stop)?;
+                if let Some(callback) = &mut progress {
+                    #[expect(clippy::float_arithmetic, reason = "progress fraction ratio")]
+                    let fraction = Some((idx as f64 / total_legs as f64).clamp(0.0, 1.0));
+                    callback(KernelProgress {
+                        stage: None,
+                        done: idx,
+                        total: total_legs,
+                        line: format!(
+                            "正在计算多腿元合成子腿 {}/{total_legs}（#{} {}）...\n",
+                            idx + 1,
+                            leg.factor_id,
+                            leg.name
+                        ),
+                        fraction,
+                    });
+                }
+                let signals = compute_wire_source_signals_on_eval(
+                    self.data,
+                    &eval,
+                    &leg.source,
+                    &req.blobs,
+                    self.lgbm_library_path,
+                    threads,
+                    stop,
+                    1,
+                )?;
+                leg_outputs.push(signals);
+                factors.push(CombineFactorMeta {
+                    id: Some(leg.factor_id),
+                    name: leg.name.clone(),
+                    expr_hash: leg.expr_hash.clone(),
+                    warmup_days: leg.warmup_days,
+                });
+            }
+            let leg_refs: Vec<&DailySignals> = leg_outputs.iter().collect();
+            let warmup = req
+                .combine_config
+                .post_neutralize
+                .as_ref()
+                .map_or(0, |p| p.lookback_days);
+            let fields =
+                combine_fields_for_projection(&[], req.combine_config.post_neutralize.as_ref());
+            let ctx = EvalContext::prepare(self.data, &eval, warmup, fields)?;
+            let (panel_scope, mut report) = run_precomputed_fixed_weights(
+                &ctx,
+                &eval,
+                &req.combine_config,
+                factors,
+                &leg_refs,
+                req.fold_index_offset,
+                || stop.load(Ordering::Acquire),
+            )?;
+            drop(lease);
+            check_stop(stop)?;
+            let fold_models = std::mem::take(&mut report.fold_models);
+            let fold_summaries = fold_models
+                .iter()
+                .map(|m| qsuite_factor_types::combine::LgbmFoldMeta {
+                    fold_index: m.fold_index,
+                    pred_start: m.pred_start,
+                    pred_end: m.pred_end,
+                    best_iteration: m.best_iteration,
+                })
+                .collect();
+            let blobs = qsuite_factor_types::combine::encode_fold_models_blob(&fold_models)
+                .map_err(|e| ProtoError::Parse(e.to_string()))?;
+            let model_sha256 = sha256_hex(&blobs);
+            let model_blob = BlobRef {
+                offset: 0,
+                len: u32::try_from(blobs.len()).map_err(|_| ProtoError::TooLarge)?,
+            };
+            return Ok(RunCombineOutput {
+                panel_scope,
+                report,
+                fold_summaries,
+                model_sha256,
+                model_blob,
+                blobs,
+            });
+        }
         let inputs = parse_combine_inputs(req.inputs)?;
         let extra_inputs = parse_combine_inputs(req.extra_inputs)?;
         let slices = parse_slices(req.factor_set_slices);
@@ -428,6 +755,77 @@ impl KernelSession<'_> {
             req.segment_end,
             req.eval_template,
         )?;
+        if !req.leg_sources.is_empty() {
+            let warmup = req.post_neutralize.as_ref().map_or(0, |p| p.lookback_days);
+            let fields = combine_fields_for_projection(&[], req.post_neutralize.as_ref());
+            check_stop(stop)?;
+            let earliest = fold_models.iter().map(|m| m.pred_start).min().unwrap();
+            let lease = self
+                .broker
+                .map(|broker| broker.lease_external(self.pool.num_threads(), stop))
+                .transpose()?;
+            let threads = lease.as_ref().map_or_else(
+                || self.pool.effective_threads(),
+                ExternalThreadLease::threads,
+            );
+            let mut pred_eval = eval.clone();
+            if req.signal_ema_halflife.is_some() && earliest < eval.start {
+                pred_eval.start = earliest;
+            }
+            let mut leg_outputs = Vec::with_capacity(req.leg_sources.len());
+            for leg in &req.leg_sources {
+                leg_outputs.push(compute_wire_source_signals_on_eval(
+                    self.data,
+                    &pred_eval,
+                    leg,
+                    &req.blobs,
+                    self.lgbm_library_path,
+                    threads,
+                    stop,
+                    1,
+                )?);
+            }
+            let leg_refs: Vec<&DailySignals> = leg_outputs.iter().collect();
+            let projection = qsuite_combine::Projection {
+                preprocess: req.preprocess,
+                sampling: req.sampling,
+                signal_ema_halflife: req.signal_ema_halflife,
+                post_neutralize: req.post_neutralize,
+                winsor_clip_sigma: req.winsor_clip_sigma,
+                ts_norm_window: req.ts_norm_window,
+                ts_zscore_col_indices: req.ts_zscore_col_indices,
+            };
+            let mut pred_engine = self.data.fork_admitted_session();
+            let ctx = EvalContext::prepare(self.data, &eval, warmup, fields.clone())?;
+            let signals = if pred_eval.start < eval.start {
+                let pred_ctx = EvalContext::prepare(&mut pred_engine, &pred_eval, warmup, fields)?;
+                predict_precomputed_legs_on_view(
+                    pred_ctx.0,
+                    projection,
+                    &leg_refs,
+                    &fold_models,
+                    || stop.load(Ordering::Acquire),
+                )?
+            } else {
+                predict_precomputed_legs_on_view(
+                    ctx.0,
+                    projection,
+                    &leg_refs,
+                    &fold_models,
+                    || stop.load(Ordering::Acquire),
+                )?
+            };
+            drop(lease);
+            check_stop(stop)?;
+            let values = signal_matrix(&ctx, signals);
+            let report =
+                ctx.evaluate_signal_matrix(&values, &req.factor_expr_hash, warmup, &eval)?;
+            check_stop(stop)?;
+            return Ok(EvalCombineOutput {
+                panel_scope: ctx.panel_cache_scope(&eval),
+                report,
+            });
+        }
         let checked = unify_checked_inputs(&req.inputs, &req.extra_inputs)?;
         let warmup = combine_inference_warmup_for_projection(
             &checked,

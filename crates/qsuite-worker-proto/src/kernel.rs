@@ -2552,8 +2552,18 @@ fn estimate_source_recompute_bytes(
         WireFactorSource::Combine {
             input_exprs,
             extra_exprs,
+            leg_sources,
             ..
         } => {
+            if !leg_sources.is_empty() {
+                let mut leg_peak = 0u64;
+                for leg in leg_sources {
+                    leg_peak =
+                        leg_peak.max(estimate_source_recompute_bytes(leg, days, securities)?);
+                }
+                let leg_signals = checked_mul(signal_f64, leg_sources.len() as u64, "meta_legs")?;
+                return checked_add(leg_peak, leg_signals, "meta_combine_total");
+            }
             let features = ((input_exprs.len() + extra_exprs.len()).max(1)) as u64;
             let raw_grid =
                 checked_mul(checked_mul(cells, features, "lgbm_cells")?, 4, "lgbm_grid")?;
@@ -2757,12 +2767,24 @@ fn factor_signal_memory_parts(source: &WireFactorSource, eval_days: u64, sec: u6
         WireFactorSource::Combine {
             input_exprs,
             extra_exprs,
+            leg_sources,
             ..
-        } => eval_days
-            .saturating_mul(sec)
-            .saturating_mul((input_exprs.len() + extra_exprs.len()).max(1) as u64)
-            .saturating_mul(4)
-            .min(SPILL_CAP_BYTES),
+        } => {
+            if !leg_sources.is_empty() {
+                let mut leg_peak = 0u64;
+                for leg in leg_sources {
+                    let (a, b) = factor_signal_memory_parts(leg, eval_days, sec);
+                    leg_peak = leg_peak.max(a.saturating_add(b));
+                }
+                leg_peak.min(SPILL_CAP_BYTES)
+            } else {
+                eval_days
+                    .saturating_mul(sec)
+                    .saturating_mul((input_exprs.len() + extra_exprs.len()).max(1) as u64)
+                    .saturating_mul(4)
+                    .min(SPILL_CAP_BYTES)
+            }
+        }
         WireFactorSource::Gru {
             gru_config,
             extra_factors,
@@ -3200,6 +3222,8 @@ mod broker_tests {
             extra_inputs: vec![],
             factor_set_slices: vec![],
             fold_index_offset: 0,
+            leg_sources: vec![],
+            blobs: vec![],
         });
         assert!(kernel.estimate_private_bytes(&combine_req).unwrap() > 0);
 
@@ -3381,6 +3405,7 @@ mod broker_tests {
             extra_exprs: vec![],
             ts_norm_window: None,
             ts_zscore_col_indices: vec![],
+            leg_sources: vec![],
             model_sha256: "0".repeat(64),
             model_blob: BlobRef { offset: 0, len: 0 },
         };

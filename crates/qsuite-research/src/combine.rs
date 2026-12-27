@@ -270,7 +270,46 @@ pub(super) fn execute_study_combine_run_with_backend(
             })?,
         })
     };
-    let inputs = factors.iter().map(to_wire).collect::<Result<_>>()?;
+    let has_non_expr_legs = factors.iter().any(|f| f.kind != FactorKind::Expr);
+    let (inputs, leg_sources, req_blobs) = if has_non_expr_legs {
+        let mut builder = qsuite_worker_proto::BlobAttachmentBuilder::new();
+        let mut legs = Vec::with_capacity(factors.len());
+        for f in &factors {
+            let source_spec =
+                store.get_factor_source_spec_for_study_segment(f.id, study.id, run.segment_seq)?;
+            let source =
+                qsuite_worker_proto::pack_wire_factor_source(source_spec, blobs_dir, &mut builder)
+                    .map_err(combine_error)?;
+            let warmup_days = match f.kind {
+                FactorKind::Expr => f
+                    .expr_toml
+                    .as_deref()
+                    .and_then(|s| qsuite_factor::FactorSpec::parse_toml(s).ok())
+                    .and_then(|spec| qsuite_factor::check_factor(&spec).ok())
+                    .map_or(0, |c| c.warmup_days),
+                FactorKind::Lgbm | FactorKind::Linear => store
+                    .get_factor_detail_in_study(Some(study.id), &f.id.to_string())
+                    .ok()
+                    .and_then(|d| d.lgbm_spec)
+                    .map_or(0, |s| s.warmup_days()),
+                FactorKind::Gru => 0,
+            };
+            legs.push(qsuite_worker_proto::WireCombineLeg {
+                factor_id: f.id,
+                name: f.name.clone().unwrap_or_else(|| format!("#{}", f.id)),
+                expr_hash: f.expr_hash.clone(),
+                warmup_days,
+                source,
+            });
+        }
+        (Vec::new(), legs, builder.into_bytes())
+    } else {
+        (
+            factors.iter().map(to_wire).collect::<Result<_>>()?,
+            Vec::new(),
+            Vec::new(),
+        )
+    };
     let extra_inputs = extra_factors.iter().map(to_wire).collect::<Result<_>>()?;
     let expected_sampling = run.combine_config.sampling();
     let single_req = RunCombineRequest {
@@ -282,6 +321,8 @@ pub(super) fn execute_study_combine_run_with_backend(
         extra_inputs,
         factor_set_slices,
         fold_index_offset: 0,
+        leg_sources,
+        blobs: req_blobs,
     };
     let seeds_count = run
         .combine_config
@@ -289,18 +330,23 @@ pub(super) fn execute_study_combine_run_with_backend(
         .map_err(invalid)?
         .len()
         .max(1);
-    let estimated_folds = single_req
-        .segment_end
-        .map(|end| {
-            let days = ((end.as_naive_date() - single_req.segment_start.as_naive_date())
-                .num_days()
-                .max(0)
-                * 5
-                / 7) as usize;
-            days.div_ceil(single_req.combine_config.retrain_every.max(1))
-                .max(1)
-        })
-        .unwrap_or(MIN_SHARD_FOLDS);
+    let estimated_folds =
+        if single_req.combine_config.is_fixed_weights() || !single_req.leg_sources.is_empty() {
+            1
+        } else {
+            single_req
+                .segment_end
+                .map(|end| {
+                    let days = ((end.as_naive_date() - single_req.segment_start.as_naive_date())
+                        .num_days()
+                        .max(0)
+                        * 5
+                        / 7) as usize;
+                    days.div_ceil(single_req.combine_config.retrain_every.max(1))
+                        .max(1)
+                })
+                .unwrap_or(MIN_SHARD_FOLDS)
+        };
     let mut failure = None;
     let output = if estimated_folds >= MIN_SHARD_FOLDS {
         let prep_req = ComputeRequest::PrepareCombine(PrepareCombineRequest {
@@ -312,6 +358,8 @@ pub(super) fn execute_study_combine_run_with_backend(
             extra_inputs: single_req.extra_inputs.clone(),
             factor_set_slices: single_req.factor_set_slices.clone(),
             fold_index_offset: single_req.fold_index_offset,
+            leg_sources: Vec::new(),
+            blobs: Vec::new(),
         });
         let prep_result = backend.execute_request_with_progress(prep_req, stop, None);
         if stop.load(Ordering::Acquire) || matches!(prep_result, Err(ProtoError::Cancelled)) {
@@ -701,14 +749,19 @@ pub(super) fn execute_study_combine_run_with_backend(
         .iter()
         .zip(&factors)
         .map(|(meta, f)| {
+            let expr_toml = if f.kind == FactorKind::Expr {
+                f.expr_toml.clone().ok_or_else(|| {
+                    FactorServiceError::InvalidInput(format!("factor #{} missing expr_toml", f.id))
+                })?
+            } else {
+                String::new()
+            };
             Ok::<_, FactorServiceError>(LgbmInputFactorSnapshot {
                 id: meta.id,
                 name: meta.name.clone(),
                 expr_hash: meta.expr_hash.clone(),
                 warmup_days: meta.warmup_days,
-                expr_toml: f.expr_toml.clone().ok_or_else(|| {
-                    FactorServiceError::InvalidInput(format!("factor #{} missing expr_toml", f.id))
-                })?,
+                expr_toml,
             })
         })
         .collect::<Result<Vec<_>>>()?;
@@ -828,6 +881,7 @@ pub fn lgbm_eval_request_for_model(
         ts_zscore_col_indices,
         inputs,
         extra_inputs,
+        leg_sources: Vec::new(),
         fold_count: None,
         model_sha256,
         model_blob,
@@ -1017,19 +1071,52 @@ pub(crate) fn ensure_segment_continuation_model(
     let seen_input_ids: std::collections::BTreeSet<i64> =
         new_inputs.iter().filter_map(|f| f.id).collect();
     let eval_template = segment_template(study, segment_seq)?;
+    let (req_inputs, req_extra_inputs, req_leg_sources, req_blobs) = if spec.has_non_expr_inputs() {
+        let mut builder = qsuite_worker_proto::BlobAttachmentBuilder::new();
+        let mut legs = Vec::with_capacity(new_inputs.len());
+        for inp in &new_inputs {
+            let leg_id = inp.id.ok_or_else(|| {
+                FactorServiceError::InvalidInput(
+                    "meta-combine continuation leg missing factor id".into(),
+                )
+            })?;
+            let source_spec =
+                store.get_factor_source_spec_for_study_segment(leg_id, study.id, segment_seq)?;
+            let source =
+                qsuite_worker_proto::pack_wire_factor_source(source_spec, blobs_dir, &mut builder)
+                    .map_err(combine_error)?;
+            legs.push(qsuite_worker_proto::WireCombineLeg {
+                factor_id: leg_id,
+                name: inp.name.clone(),
+                expr_hash: inp.expr_hash.clone(),
+                warmup_days: inp.warmup_days,
+                source,
+            });
+        }
+        (Vec::new(), Vec::new(), legs, builder.into_bytes())
+    } else {
+        (
+            new_inputs.iter().map(to_wire).collect(),
+            prev_extra
+                .iter()
+                .filter(|f| f.id.is_none_or(|id| !seen_input_ids.contains(&id)))
+                .map(to_wire)
+                .collect(),
+            Vec::new(),
+            Vec::new(),
+        )
+    };
     let req = ComputeRequest::RunCombine(RunCombineRequest {
         segment_start: eval_template.start,
         segment_end: eval_template.end,
         eval_template,
         combine_config: spec.combine_config.clone(),
-        inputs: new_inputs.iter().map(to_wire).collect(),
-        extra_inputs: prev_extra
-            .iter()
-            .filter(|f| f.id.is_none_or(|id| !seen_input_ids.contains(&id)))
-            .map(to_wire)
-            .collect(),
+        inputs: req_inputs,
+        extra_inputs: req_extra_inputs,
         factor_set_slices: wire_slices,
         fold_index_offset: prev_folds.len(),
+        leg_sources: req_leg_sources,
+        blobs: req_blobs,
     });
     let res = backend.execute_request_with_progress(req, stop, None);
     let ComputeResponse::CombineCompleted(out) = res.map_err(combine_error)? else {
@@ -1470,7 +1557,176 @@ pub(super) fn evaluate_frozen_lgbm_on_segment_with_backend(
     let eval_template = segment_template(&study, segment_seq)?;
     let mut count = 0;
     let mut idx = 0;
-    for (factor, spec) in lgbm_models {
+    // Partition lgbm_models into base (expr-input) models and meta-combine (multi-leg) models.
+    // Evaluate base lgbm_models + gru_models BEFORE meta-combine models, and sort meta-combine
+    // models in topological dependency order (legs before parent) so rolling_continuation sub-legs
+    // are guaranteed ready before any meta-combine model referencing them.
+    let (mut meta_models, base_lgbm_models): (Vec<_>, Vec<_>) = lgbm_models
+        .into_iter()
+        .partition(|(_, spec)| spec.has_non_expr_inputs());
+    if meta_models.len() > 1 {
+        let mut ordered = Vec::with_capacity(meta_models.len());
+        let mut placed = std::collections::BTreeSet::new();
+        let meta_ids: std::collections::BTreeSet<i64> =
+            meta_models.iter().map(|(f, _)| f.id).collect();
+        while !meta_models.is_empty() {
+            let mut progressed = false;
+            let mut remaining = Vec::new();
+            for item in meta_models {
+                let ready = item.1.input_factors.iter().all(|leg| {
+                    leg.id
+                        .is_none_or(|lid| !meta_ids.contains(&lid) || placed.contains(&lid))
+                });
+                if ready {
+                    placed.insert(item.0.id);
+                    ordered.push(item);
+                    progressed = true;
+                } else {
+                    remaining.push(item);
+                }
+            }
+            if !progressed {
+                ordered.extend(remaining);
+                break;
+            }
+            meta_models = remaining;
+        }
+        meta_models = ordered;
+    }
+    let build_eval_req_for_study_factor = |factor: &FactorRecord,
+                                           spec: &LgbmFactorSpec,
+                                           cfg: EvalConfig,
+                                           backend: &mut dyn KernelBackend|
+     -> Result<ComputeRequest> {
+        let train_seg = store
+            .factor_combine_train_segment_seq(study_id, factor.id)?
+            .unwrap_or(1);
+        if study.holdout_policy == HoldoutCombinePolicy::RollingContinuation
+            && segment_seq > train_seg
+        {
+            let seg_model = ensure_segment_continuation_model(
+                store,
+                &study,
+                segment_seq,
+                factor,
+                spec,
+                backend,
+                blobs_dir,
+                stop,
+            )?;
+            if spec.has_non_expr_inputs() {
+                let source_spec = store.get_factor_source_spec_for_study_segment(
+                    factor.id,
+                    study_id,
+                    segment_seq,
+                )?;
+                let mut builder = qsuite_worker_proto::BlobAttachmentBuilder::new();
+                let source = qsuite_worker_proto::pack_wire_factor_source(
+                    source_spec,
+                    blobs_dir,
+                    &mut builder,
+                )
+                .map_err(combine_error)?;
+                let qsuite_worker_proto::WireFactorSource::Combine {
+                    model_kind,
+                    preprocess,
+                    sampling,
+                    signal_ema_halflife,
+                    post_neutralize,
+                    winsor_clip_sigma,
+                    leg_sources,
+                    model_sha256,
+                    model_blob,
+                    ..
+                } = source
+                else {
+                    return Err(invalid("expected Combine source for meta-combine eval"));
+                };
+                return Ok(ComputeRequest::EvalCombine(EvalCombineRequest {
+                    segment_start: cfg.start,
+                    segment_end: cfg.end,
+                    eval_template: cfg,
+                    factor_expr_hash: factor.expr_hash.clone(),
+                    model_kind,
+                    preprocess,
+                    sampling,
+                    signal_ema_halflife,
+                    post_neutralize,
+                    winsor_clip_sigma,
+                    ts_norm_window: None,
+                    ts_zscore_col_indices: Vec::new(),
+                    inputs: Vec::new(),
+                    extra_inputs: Vec::new(),
+                    leg_sources,
+                    fold_count: None,
+                    model_sha256,
+                    model_blob,
+                    blobs: builder.into_bytes(),
+                }));
+            }
+            let ts_cols = resolve_ts_zscore_col_indices(
+                &seg_model.input_factors,
+                &seg_model.extra_factors,
+                &spec.combine_config,
+            );
+            lgbm_eval_request_for_model(
+                seg_model.input_factors,
+                seg_model.extra_factors,
+                seg_model.model_blob_sha256,
+                spec.combine_config.clone(),
+                ts_cols,
+                factor.expr_hash.clone(),
+                cfg,
+                blobs_dir,
+            )
+        } else if spec.has_non_expr_inputs() {
+            let source_spec =
+                store.get_factor_source_spec_for_study_segment(factor.id, study_id, segment_seq)?;
+            let mut builder = qsuite_worker_proto::BlobAttachmentBuilder::new();
+            let source =
+                qsuite_worker_proto::pack_wire_factor_source(source_spec, blobs_dir, &mut builder)
+                    .map_err(combine_error)?;
+            let qsuite_worker_proto::WireFactorSource::Combine {
+                model_kind,
+                preprocess,
+                sampling,
+                signal_ema_halflife,
+                post_neutralize,
+                winsor_clip_sigma,
+                leg_sources,
+                model_sha256,
+                model_blob,
+                ..
+            } = source
+            else {
+                return Err(invalid("expected Combine source for meta-combine eval"));
+            };
+            Ok(ComputeRequest::EvalCombine(EvalCombineRequest {
+                segment_start: cfg.start,
+                segment_end: cfg.end,
+                eval_template: cfg,
+                factor_expr_hash: factor.expr_hash.clone(),
+                model_kind,
+                preprocess,
+                sampling,
+                signal_ema_halflife,
+                post_neutralize,
+                winsor_clip_sigma,
+                ts_norm_window: None,
+                ts_zscore_col_indices: Vec::new(),
+                inputs: Vec::new(),
+                extra_inputs: Vec::new(),
+                leg_sources,
+                fold_count: None,
+                model_sha256,
+                model_blob,
+                blobs: builder.into_bytes(),
+            }))
+        } else {
+            lgbm_eval_request(spec.clone(), factor.expr_hash.clone(), cfg, blobs_dir)
+        }
+    };
+    for (factor, spec) in base_lgbm_models {
         if stop.load(Ordering::Acquire) {
             break;
         }
@@ -1484,40 +1740,7 @@ pub(super) fn evaluate_frozen_lgbm_on_segment_with_backend(
             cfg.ic_horizon = locked.ic_horizon;
         }
         let expected_fee_bps = cfg.fee_bps;
-        let train_seg = store
-            .factor_combine_train_segment_seq(study_id, factor.id)?
-            .unwrap_or(1);
-        let req = if study.holdout_policy == HoldoutCombinePolicy::RollingContinuation
-            && segment_seq > train_seg
-        {
-            let seg_model = ensure_segment_continuation_model(
-                store,
-                &study,
-                segment_seq,
-                &factor,
-                &spec,
-                backend,
-                blobs_dir,
-                stop,
-            )?;
-            let ts_cols = resolve_ts_zscore_col_indices(
-                &seg_model.input_factors,
-                &seg_model.extra_factors,
-                &spec.combine_config,
-            );
-            lgbm_eval_request_for_model(
-                seg_model.input_factors,
-                seg_model.extra_factors,
-                seg_model.model_blob_sha256,
-                spec.combine_config,
-                ts_cols,
-                factor.expr_hash,
-                cfg,
-                blobs_dir,
-            )?
-        } else {
-            lgbm_eval_request(spec, factor.expr_hash, cfg, blobs_dir)?
-        };
+        let req = build_eval_req_for_study_factor(&factor, &spec, cfg, backend)?;
         let result = backend.execute_request_with_progress(req, stop, None);
         if stop.load(Ordering::Acquire) {
             break;
@@ -1599,6 +1822,36 @@ pub(super) fn evaluate_frozen_lgbm_on_segment_with_backend(
         qsuite_worker_proto::gate::verify_eval_report_fee_bps(&report, expected_fee_bps)
             .map_err(combine_error)?;
         if !on_model(factor.id, already_done + idx + 1, total, &report)? {
+            break;
+        }
+        count += 1;
+        idx += 1;
+    }
+    for (factor, spec) in meta_models {
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+        let mut cfg = eval_template.clone();
+        if let Some(locked) =
+            store.holdout_locked_eval_settings(study_id, factor.id, segment_seq)?
+        {
+            cfg.decay = locked.decay;
+            cfg.truncation = locked.truncation;
+            cfg.booksize = locked.booksize;
+            cfg.ic_horizon = locked.ic_horizon;
+        }
+        let expected_fee_bps = cfg.fee_bps;
+        let req = build_eval_req_for_study_factor(&factor, &spec, cfg, backend)?;
+        let result = backend.execute_request_with_progress(req, stop, None);
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+        let ComputeResponse::CombineEvaluated(output) = result.map_err(combine_error)? else {
+            return Err(invalid("expected CombineEvaluated"));
+        };
+        qsuite_worker_proto::gate::verify_eval_report_fee_bps(&output.report, expected_fee_bps)
+            .map_err(combine_error)?;
+        if !on_model(factor.id, already_done + idx + 1, total, &output.report)? {
             break;
         }
         count += 1;

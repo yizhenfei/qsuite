@@ -198,6 +198,7 @@ fn project_source<T>(
             extra_exprs,
             ts_norm_window,
             ts_zscore_col_indices,
+            leg_sources,
             model_sha256,
             model_blob,
             ..
@@ -207,23 +208,6 @@ fn project_source<T>(
             verify_blob_sha256(model_bytes, model_sha256)?;
             let fold_models = qsuite_combine::decode_fold_models_blob(model_bytes)
                 .map_err(|e| ProtoError::Parse(e.to_string()))?;
-            let mut unified_checked = input_exprs
-                .iter()
-                .chain(extra_exprs.iter())
-                .map(|s| check_factor(&FactorSpec::parse_toml(s)?))
-                .collect::<Result<Vec<_>, _>>()?;
-            let warmup = qsuite_combine::combine_inference_warmup_for_projection(
-                &unified_checked,
-                ts_zscore_col_indices,
-                *ts_norm_window,
-                post_neutralize.as_ref(),
-            );
-            let fields = qsuite_combine::combine_fields_for_projection(
-                &unified_checked,
-                post_neutralize.as_ref(),
-            );
-            let mut pred_engine = data.fork_admitted_session();
-            let ctx = EvalContext::prepare(data, eval, warmup, fields.clone())?;
             let earliest = fold_models
                 .iter()
                 .map(|m| m.pred_start)
@@ -238,40 +222,101 @@ fn project_source<T>(
                 ts_norm_window: *ts_norm_window,
                 ts_zscore_col_indices: ts_zscore_col_indices.clone(),
             };
-            let mut signals = if signal_ema_halflife.is_some()
-                && ctx.obs_dates().first().is_some_and(|&d| earliest < d)
-            {
+            if !leg_sources.is_empty() {
+                let warmup = post_neutralize.as_ref().map_or(0, |p| p.lookback_days);
+                let fields =
+                    qsuite_combine::combine_fields_for_projection(&[], post_neutralize.as_ref());
                 let mut pred_eval = eval.clone();
-                pred_eval.start = earliest;
-                let pred_ctx = EvalContext::prepare(&mut pred_engine, &pred_eval, warmup, fields)?;
-                qsuite_combine::predict_on_view_with_progress(
-                    pred_ctx.0,
-                    projection,
-                    &unified_checked,
-                    &fold_models,
-                    library,
-                    Some(1),
-                    || stop.load(Ordering::Acquire),
-                    None,
-                )?
+                if signal_ema_halflife.is_some() && earliest < eval.start {
+                    pred_eval.start = earliest;
+                }
+                let mut leg_outputs = Vec::with_capacity(leg_sources.len());
+                for leg in leg_sources {
+                    leg_outputs.push(super::combine::compute_wire_source_signals_on_eval(
+                        data, &pred_eval, leg, blobs, library, 1, stop, 1,
+                    )?);
+                }
+                let leg_refs: Vec<&_> = leg_outputs.iter().collect();
+                let mut pred_engine = data.fork_admitted_session();
+                let ctx = EvalContext::prepare(data, eval, warmup, fields.clone())?;
+                let mut signals = if pred_eval.start < eval.start {
+                    let pred_ctx =
+                        EvalContext::prepare(&mut pred_engine, &pred_eval, warmup, fields)?;
+                    qsuite_combine::predict_precomputed_legs_on_view(
+                        pred_ctx.0,
+                        projection,
+                        &leg_refs,
+                        &fold_models,
+                        || stop.load(Ordering::Acquire),
+                    )?
+                } else {
+                    qsuite_combine::predict_precomputed_legs_on_view(
+                        ctx.0,
+                        projection,
+                        &leg_refs,
+                        &fold_models,
+                        || stop.load(Ordering::Acquire),
+                    )?
+                };
+                if clip_pre_fold {
+                    signals.retain(|&date, _| date >= earliest);
+                }
+                let values = signal_matrix(&ctx, signals);
+                (ctx, values)
             } else {
-                qsuite_combine::predict_on_view_with_progress(
-                    ctx.0,
-                    projection,
+                let mut unified_checked = input_exprs
+                    .iter()
+                    .chain(extra_exprs.iter())
+                    .map(|s| check_factor(&FactorSpec::parse_toml(s)?))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let warmup = qsuite_combine::combine_inference_warmup_for_projection(
                     &unified_checked,
-                    &fold_models,
-                    library,
-                    Some(1),
-                    || stop.load(Ordering::Acquire),
-                    None,
-                )?
-            };
-            let _ = &mut unified_checked;
-            if clip_pre_fold {
-                signals.retain(|&date, _| date >= earliest);
+                    ts_zscore_col_indices,
+                    *ts_norm_window,
+                    post_neutralize.as_ref(),
+                );
+                let fields = qsuite_combine::combine_fields_for_projection(
+                    &unified_checked,
+                    post_neutralize.as_ref(),
+                );
+                let mut pred_engine = data.fork_admitted_session();
+                let ctx = EvalContext::prepare(data, eval, warmup, fields.clone())?;
+                let mut signals = if signal_ema_halflife.is_some()
+                    && ctx.obs_dates().first().is_some_and(|&d| earliest < d)
+                {
+                    let mut pred_eval = eval.clone();
+                    pred_eval.start = earliest;
+                    let pred_ctx =
+                        EvalContext::prepare(&mut pred_engine, &pred_eval, warmup, fields)?;
+                    qsuite_combine::predict_on_view_with_progress(
+                        pred_ctx.0,
+                        projection,
+                        &unified_checked,
+                        &fold_models,
+                        library,
+                        Some(1),
+                        || stop.load(Ordering::Acquire),
+                        None,
+                    )?
+                } else {
+                    qsuite_combine::predict_on_view_with_progress(
+                        ctx.0,
+                        projection,
+                        &unified_checked,
+                        &fold_models,
+                        library,
+                        Some(1),
+                        || stop.load(Ordering::Acquire),
+                        None,
+                    )?
+                };
+                let _ = &mut unified_checked;
+                if clip_pre_fold {
+                    signals.retain(|&date, _| date >= earliest);
+                }
+                let values = signal_matrix(&ctx, signals);
+                (ctx, values)
             }
-            let values = signal_matrix(&ctx, signals);
-            (ctx, values)
         }
         WireFactorSource::Gru { .. } => {
             let (ctx, values, _) = gru_signals(data, eval, source, blobs, stop)?;
@@ -1192,6 +1237,7 @@ fn corr_matrix_exact_and_screen_reject_invalid_combine_post_neutralize() {
             feature_scales: vec![1.0, 1.0],
             selected_alpha: 0.0,
             min_valid_feature_ratio: 0.5,
+            missing_policy: qsuite_factor_types::combine::MissingLegPolicy::ZeroFill,
         }),
         active_input_indices: None,
     }];
@@ -1257,6 +1303,7 @@ fn corr_matrix_exact_and_screen_reject_invalid_combine_post_neutralize() {
         extra_exprs: vec![],
         ts_norm_window: None,
         ts_zscore_col_indices: vec![],
+        leg_sources: vec![],
         model_sha256: model_sha.clone(),
         model_blob,
     };

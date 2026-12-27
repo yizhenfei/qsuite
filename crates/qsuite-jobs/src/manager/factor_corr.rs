@@ -306,87 +306,9 @@ fn rebase_source_blobs(
 ) -> Result<Vec<(i64, WireFactorSource)>> {
     let mut out = Vec::with_capacity(sources.len());
     for (id, source) in sources {
-        let cloned = match source {
-            WireFactorSource::Expr { expr_toml } => WireFactorSource::Expr {
-                expr_toml: expr_toml.clone(),
-            },
-            WireFactorSource::Combine {
-                model_kind,
-                preprocess,
-                sampling,
-                signal_ema_halflife,
-                post_neutralize,
-                winsor_clip_sigma,
-                train_universe,
-                train_benchmark,
-                train_min_list_days,
-                input_exprs,
-                extra_exprs,
-                ts_norm_window,
-                ts_zscore_col_indices,
-                model_sha256,
-                model_blob,
-            } => {
-                let bytes = model_blob
-                    .bytes(src_blobs)
-                    .map_err(|e| JobsError::Invalid(e.to_string()))?;
-                let new_ref = qsuite_worker_proto::attach_dedup_blob(
-                    dst_blobs,
-                    dst_index,
-                    model_sha256,
-                    bytes,
-                )
-                .map_err(|e| JobsError::Invalid(e.to_string()))?;
-                WireFactorSource::Combine {
-                    model_kind: *model_kind,
-                    preprocess: *preprocess,
-                    sampling: sampling.clone(),
-                    signal_ema_halflife: *signal_ema_halflife,
-                    post_neutralize: post_neutralize.clone(),
-                    winsor_clip_sigma: *winsor_clip_sigma,
-                    train_universe: train_universe.clone(),
-                    train_benchmark: *train_benchmark,
-                    train_min_list_days: *train_min_list_days,
-                    input_exprs: input_exprs.clone(),
-                    extra_exprs: extra_exprs.clone(),
-                    ts_norm_window: *ts_norm_window,
-                    ts_zscore_col_indices: ts_zscore_col_indices.clone(),
-                    model_sha256: model_sha256.clone(),
-                    model_blob: new_ref,
-                }
-            }
-            WireFactorSource::Gru {
-                spec_hash,
-                train_universe,
-                train_benchmark,
-                train_min_list_days,
-                gru_config,
-                extra_factors,
-                model_sha256,
-                model_blob,
-            } => {
-                let bytes = model_blob
-                    .bytes(src_blobs)
-                    .map_err(|e| JobsError::Invalid(e.to_string()))?;
-                let new_ref = qsuite_worker_proto::attach_dedup_blob(
-                    dst_blobs,
-                    dst_index,
-                    model_sha256,
-                    bytes,
-                )
-                .map_err(|e| JobsError::Invalid(e.to_string()))?;
-                WireFactorSource::Gru {
-                    spec_hash: spec_hash.clone(),
-                    train_universe: train_universe.clone(),
-                    train_benchmark: *train_benchmark,
-                    train_min_list_days: *train_min_list_days,
-                    gru_config: gru_config.clone(),
-                    extra_factors: extra_factors.clone(),
-                    model_sha256: model_sha256.clone(),
-                    model_blob: new_ref,
-                }
-            }
-        };
+        let cloned = source
+            .rebase_blobs(src_blobs, dst_blobs, dst_index)
+            .map_err(|e| JobsError::Invalid(e.to_string()))?;
         out.push((*id, cloned));
     }
     Ok(out)
@@ -405,21 +327,9 @@ fn combine_block_pair(
     let mut combined = q_blobs.to_vec();
     let mut idx = HashMap::new();
     for (_, s) in q_src {
-        match s {
-            WireFactorSource::Combine {
-                model_sha256,
-                model_blob,
-                ..
-            }
-            | WireFactorSource::Gru {
-                model_sha256,
-                model_blob,
-                ..
-            } => {
-                idx.entry(model_sha256.clone()).or_insert(*model_blob);
-            }
-            WireFactorSource::Expr { .. } => {}
-        }
+        s.collect_model_blobs(&mut |sha, blob_ref| {
+            idx.entry(sha.to_owned()).or_insert(blob_ref);
+        });
     }
     let rebased_t = rebase_source_blobs(t_src, t_blobs, &mut combined, &mut idx)?;
     Ok((rebased_t, combined))

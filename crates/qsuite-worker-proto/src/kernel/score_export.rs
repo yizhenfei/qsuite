@@ -303,127 +303,236 @@ impl KernelSession<'_> {
                 extra_exprs,
                 ts_norm_window,
                 ts_zscore_col_indices,
+                leg_sources,
                 model_sha256,
                 model_blob,
             } => {
                 let model_bytes = model_blob.bytes(&attachments)?;
                 verify_blob_sha256(model_bytes, &model_sha256)?;
-                let specs = input_exprs
-                    .iter()
-                    .map(|s| FactorSpec::parse_toml(s))
-                    .collect::<Result<Vec<_>, _>>()?;
-                let checked = specs
-                    .iter()
-                    .map(check_factor)
-                    .collect::<Result<Vec<_>, _>>()?;
-                let extra_specs = extra_exprs
-                    .iter()
-                    .map(|s| FactorSpec::parse_toml(s))
-                    .collect::<Result<Vec<_>, _>>()?;
-                let extra_checked = extra_specs
-                    .iter()
-                    .map(check_factor)
-                    .collect::<Result<Vec<_>, _>>()?;
-                let mut unified_checked = Vec::with_capacity(checked.len() + extra_checked.len());
-                unified_checked.extend(checked.iter().cloned());
-                unified_checked.extend(extra_checked.iter().cloned());
-                let key = BacktestSignalKey::for_combine(
-                    manifest_id,
-                    start,
-                    end,
-                    model_kind,
-                    preprocess,
-                    sampling.as_ref(),
-                    signal_ema_halflife,
-                    post_neutralize.as_ref(),
-                    winsor_clip_sigma,
-                    &train_universe,
-                    train_benchmark,
-                    train_min_list_days,
-                    &checked,
-                    &input_exprs,
-                    &extra_checked,
-                    &extra_exprs,
-                    ts_norm_window,
-                    &ts_zscore_col_indices,
-                    &model_sha256,
-                );
-                signal_cache.get_or_load(key, admission.as_deref(), stop, || {
-                    let _held = admission
-                        .as_deref()
-                        .filter(|_| reserve_bytes > 0)
-                        .map(|a| a.reserve_private(reserve_bytes))
-                        .transpose()?;
-                    let fold_models =
-                        qsuite_factor_types::combine::decode_fold_models_blob(model_bytes)
-                            .map_err(|e| ProtoError::Parse(e.to_string()))?;
-                    let warmup = qsuite_combine::combine_inference_warmup_for_projection(
-                        &unified_checked,
-                        &ts_zscore_col_indices,
-                        ts_norm_window,
+                if !leg_sources.is_empty() {
+                    let key = BacktestSignalKey::for_combine_with_legs(
+                        manifest_id,
+                        start,
+                        end,
+                        model_kind,
+                        preprocess,
+                        sampling.as_ref(),
+                        signal_ema_halflife,
                         post_neutralize.as_ref(),
+                        winsor_clip_sigma,
+                        &train_universe,
+                        train_benchmark,
+                        train_min_list_days,
+                        &leg_sources,
+                        &model_sha256,
                     );
-                    let fields = qsuite_combine::combine_fields_for_projection(
-                        &unified_checked,
-                        post_neutralize.as_ref(),
-                    );
-                    let earliest = fold_models
+                    signal_cache.get_or_load(key, admission.as_deref(), stop, || {
+                        let _held = admission
+                            .as_deref()
+                            .filter(|_| reserve_bytes > 0)
+                            .map(|a| a.reserve_private(reserve_bytes))
+                            .transpose()?;
+                        let fold_models =
+                            qsuite_factor_types::combine::decode_fold_models_blob(model_bytes)
+                                .map_err(|e| ProtoError::Parse(e.to_string()))?;
+                        let earliest = fold_models
+                            .iter()
+                            .map(|m| m.pred_start)
+                            .min()
+                            .ok_or_else(|| ProtoError::Parse("meta model has no folds".into()))?;
+                        let extend_for_ema = signal_ema_halflife.is_some() && earliest < start;
+                        let eval_start = if extend_for_ema { earliest } else { start };
+                        let mut data = sessions.open();
+                        let lease = self.lease_external(self.pool.num_threads(), stop)?;
+                        let threads = lease
+                            .as_ref()
+                            .map_or_else(|| self.pool.num_threads(), ExternalThreadLease::threads);
+                        let mut leg_eval = EvalConfig::new(eval_start);
+                        leg_eval.end = Some(end);
+                        leg_eval.universe = train_universe.clone();
+                        leg_eval.benchmark = Some(train_benchmark);
+                        leg_eval.min_list_days = train_min_list_days;
+                        let mut leg_outputs = Vec::with_capacity(leg_sources.len());
+                        for leg in &leg_sources {
+                            leg_outputs.push(super::combine::compute_wire_source_signals_on_eval(
+                                &mut data,
+                                &leg_eval,
+                                leg,
+                                &attachments,
+                                library,
+                                threads,
+                                stop,
+                                1,
+                            )?);
+                        }
+                        let leg_refs: Vec<&_> = leg_outputs.iter().collect();
+                        let warmup = post_neutralize.as_ref().map_or(0, |p| p.lookback_days);
+                        let fields = qsuite_combine::combine_fields_for_projection(
+                            &[],
+                            post_neutralize.as_ref(),
+                        );
+                        let view = data.prepare(&DataRequest {
+                            eval_start,
+                            eval_end: Some(end),
+                            warmup_days: warmup,
+                            universe: train_universe,
+                            benchmark: Some(train_benchmark),
+                            min_list_days: train_min_list_days,
+                            fields,
+                            sim_context: None,
+                        })?;
+                        let target_first = if extend_for_ema {
+                            let dates = view.panel_view().cn_a_dates();
+                            let idx = dates.partition_point(|&d| d < start);
+                            dates.get(idx.saturating_sub(1)).copied()
+                        } else {
+                            None
+                        };
+                        check_stop(stop)?;
+                        let mut rows = qsuite_combine::predict_precomputed_legs_on_view(
+                            view,
+                            qsuite_combine::Projection {
+                                preprocess,
+                                sampling,
+                                signal_ema_halflife,
+                                post_neutralize,
+                                winsor_clip_sigma,
+                                ts_norm_window,
+                                ts_zscore_col_indices,
+                            },
+                            &leg_refs,
+                            &fold_models,
+                            || stop.load(std::sync::atomic::Ordering::Acquire),
+                        )
+                        .map_err(|e| match e {
+                            qsuite_combine::CombineError::Cancelled => ProtoError::Cancelled,
+                            other => config_error(other),
+                        })?;
+                        if let Some(first_date) = target_first {
+                            rows.retain(|&date, _| date >= first_date);
+                        }
+                        drop(lease);
+                        Ok(Arc::new(DailyFactorTable::from_daily_rows(rows)))
+                    })?
+                } else {
+                    let specs = input_exprs
                         .iter()
-                        .map(|m| m.pred_start)
-                        .min()
-                        .ok_or_else(|| ProtoError::Parse("lgbm model has no folds".into()))?;
-                    let extend_for_ema = signal_ema_halflife.is_some() && earliest < start;
-                    let mut data = sessions.open();
-                    let view = data.prepare(&DataRequest {
-                        eval_start: if extend_for_ema { earliest } else { start },
-                        eval_end: Some(end),
-                        warmup_days: warmup,
-                        universe: train_universe,
-                        benchmark: Some(train_benchmark),
-                        min_list_days: train_min_list_days,
-                        fields,
-                        sim_context: None,
-                    })?;
-                    let target_first = if extend_for_ema {
-                        let dates = view.panel_view().cn_a_dates();
-                        let idx = dates.partition_point(|&d| d < start);
-                        dates.get(idx.saturating_sub(1)).copied()
-                    } else {
-                        None
-                    };
-                    check_stop(stop)?;
-                    let lease = self.lease_external(self.pool.num_threads(), stop)?;
-                    let threads = lease
-                        .as_ref()
-                        .map_or_else(|| self.pool.num_threads(), ExternalThreadLease::threads);
-                    let mut rows = qsuite_combine::predict_on_view_with_progress(
-                        view,
-                        qsuite_combine::Projection {
-                            preprocess,
-                            sampling,
-                            signal_ema_halflife,
-                            post_neutralize,
-                            winsor_clip_sigma,
+                        .map(|s| FactorSpec::parse_toml(s))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let checked = specs
+                        .iter()
+                        .map(check_factor)
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let extra_specs = extra_exprs
+                        .iter()
+                        .map(|s| FactorSpec::parse_toml(s))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let extra_checked = extra_specs
+                        .iter()
+                        .map(check_factor)
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let mut unified_checked =
+                        Vec::with_capacity(checked.len() + extra_checked.len());
+                    unified_checked.extend(checked.iter().cloned());
+                    unified_checked.extend(extra_checked.iter().cloned());
+                    let key = BacktestSignalKey::for_combine(
+                        manifest_id,
+                        start,
+                        end,
+                        model_kind,
+                        preprocess,
+                        sampling.as_ref(),
+                        signal_ema_halflife,
+                        post_neutralize.as_ref(),
+                        winsor_clip_sigma,
+                        &train_universe,
+                        train_benchmark,
+                        train_min_list_days,
+                        &checked,
+                        &input_exprs,
+                        &extra_checked,
+                        &extra_exprs,
+                        ts_norm_window,
+                        &ts_zscore_col_indices,
+                        &model_sha256,
+                    );
+                    signal_cache.get_or_load(key, admission.as_deref(), stop, || {
+                        let _held = admission
+                            .as_deref()
+                            .filter(|_| reserve_bytes > 0)
+                            .map(|a| a.reserve_private(reserve_bytes))
+                            .transpose()?;
+                        let fold_models =
+                            qsuite_factor_types::combine::decode_fold_models_blob(model_bytes)
+                                .map_err(|e| ProtoError::Parse(e.to_string()))?;
+                        let warmup = qsuite_combine::combine_inference_warmup_for_projection(
+                            &unified_checked,
+                            &ts_zscore_col_indices,
                             ts_norm_window,
-                            ts_zscore_col_indices,
-                        },
-                        &unified_checked,
-                        &fold_models,
-                        library,
-                        Some(threads),
-                        || stop.load(std::sync::atomic::Ordering::Acquire),
-                        None,
-                    )
-                    .map_err(|e| match e {
-                        qsuite_combine::CombineError::Cancelled => ProtoError::Cancelled,
-                        other => config_error(other),
-                    })?;
-                    if let Some(first_date) = target_first {
-                        rows.retain(|&date, _| date >= first_date);
-                    }
-                    drop(lease);
-                    Ok(Arc::new(DailyFactorTable::from_daily_rows(rows)))
-                })?
+                            post_neutralize.as_ref(),
+                        );
+                        let fields = qsuite_combine::combine_fields_for_projection(
+                            &unified_checked,
+                            post_neutralize.as_ref(),
+                        );
+                        let earliest = fold_models
+                            .iter()
+                            .map(|m| m.pred_start)
+                            .min()
+                            .ok_or_else(|| ProtoError::Parse("lgbm model has no folds".into()))?;
+                        let extend_for_ema = signal_ema_halflife.is_some() && earliest < start;
+                        let mut data = sessions.open();
+                        let view = data.prepare(&DataRequest {
+                            eval_start: if extend_for_ema { earliest } else { start },
+                            eval_end: Some(end),
+                            warmup_days: warmup,
+                            universe: train_universe,
+                            benchmark: Some(train_benchmark),
+                            min_list_days: train_min_list_days,
+                            fields,
+                            sim_context: None,
+                        })?;
+                        let target_first = if extend_for_ema {
+                            let dates = view.panel_view().cn_a_dates();
+                            let idx = dates.partition_point(|&d| d < start);
+                            dates.get(idx.saturating_sub(1)).copied()
+                        } else {
+                            None
+                        };
+                        check_stop(stop)?;
+                        let lease = self.lease_external(self.pool.num_threads(), stop)?;
+                        let threads = lease
+                            .as_ref()
+                            .map_or_else(|| self.pool.num_threads(), ExternalThreadLease::threads);
+                        let mut rows = qsuite_combine::predict_on_view_with_progress(
+                            view,
+                            qsuite_combine::Projection {
+                                preprocess,
+                                sampling,
+                                signal_ema_halflife,
+                                post_neutralize,
+                                winsor_clip_sigma,
+                                ts_norm_window,
+                                ts_zscore_col_indices,
+                            },
+                            &unified_checked,
+                            &fold_models,
+                            library,
+                            Some(threads),
+                            || stop.load(std::sync::atomic::Ordering::Acquire),
+                            None,
+                        )
+                        .map_err(|e| match e {
+                            qsuite_combine::CombineError::Cancelled => ProtoError::Cancelled,
+                            other => config_error(other),
+                        })?;
+                        if let Some(first_date) = target_first {
+                            rows.retain(|&date, _| date >= first_date);
+                        }
+                        drop(lease);
+                        Ok(Arc::new(DailyFactorTable::from_daily_rows(rows)))
+                    })?
+                }
             }
             WireFactorSource::Gru {
                 spec_hash,
@@ -777,6 +886,8 @@ mod tests {
                 extra_inputs: extra_inputs.clone(),
                 factor_set_slices: vec![],
                 fold_index_offset: 0,
+                leg_sources: vec![],
+                blobs: vec![],
             });
             let ComputeResponse::CombineCompleted(ran) =
                 backend.execute_request(run_req, &stop).unwrap()
@@ -799,6 +910,7 @@ mod tests {
                 ts_zscore_col_indices: vec![],
                 inputs: inputs.clone(),
                 extra_inputs: extra_inputs.clone(),
+                leg_sources: vec![],
                 fold_count: Some(ran.report.folds.len()),
                 model_sha256: ran.model_sha256.clone(),
                 model_blob: ran.model_blob,
@@ -885,6 +997,7 @@ mod tests {
                 ts_zscore_col_indices: vec![],
                 inputs: inputs.clone(),
                 extra_inputs: extra_inputs.clone(),
+                leg_sources: vec![],
                 fold_count: Some(ran.report.folds.len()),
                 model_sha256: ran.model_sha256.clone(),
                 model_blob: ran.model_blob,
@@ -927,6 +1040,7 @@ mod tests {
                 extra_exprs: extra_exprs.clone(),
                 ts_norm_window: cfg.ts_norm_window,
                 ts_zscore_col_indices: vec![],
+                leg_sources: vec![],
                 model_sha256: ran.model_sha256.clone(),
                 model_blob: ran.model_blob,
             },
@@ -1154,6 +1268,8 @@ mod tests {
                 extra_inputs: vec![],
                 factor_set_slices: vec![],
                 fold_index_offset: 0,
+                leg_sources: vec![],
+                blobs: vec![],
             });
             let ComputeResponse::CombineCompleted(ran) =
                 backend.execute_request(run_req, &stop).unwrap()
@@ -1181,6 +1297,7 @@ mod tests {
                 ts_zscore_col_indices: vec![],
                 inputs: pure_inputs.clone(),
                 extra_inputs: vec![],
+                leg_sources: vec![],
                 fold_count: Some(ran.report.folds.len()),
                 model_sha256: ran.model_sha256.clone(),
                 model_blob: ran.model_blob,
@@ -1206,6 +1323,7 @@ mod tests {
                 ts_zscore_col_indices: vec![],
                 inputs: pure_inputs.clone(),
                 extra_inputs: vec![],
+                leg_sources: vec![],
                 fold_count: Some(ran.report.folds.len()),
                 model_sha256: ran.model_sha256.clone(),
                 model_blob: ran.model_blob,
@@ -1251,6 +1369,7 @@ mod tests {
                 extra_exprs: vec![],
                 ts_norm_window: None,
                 ts_zscore_col_indices: vec![],
+                leg_sources: vec![],
                 model_sha256: ran.model_sha256.clone(),
                 model_blob: ran.model_blob,
             },
@@ -1409,6 +1528,7 @@ mod tests {
                 ts_zscore_col_indices: vec![],
                 inputs: pure_inputs.clone(),
                 extra_inputs: vec![],
+                leg_sources: vec![],
                 fold_count: Some(ran.fold_summaries.len()),
                 model_sha256: ran.model_sha256.clone(),
                 model_blob: ran.model_blob,
@@ -1446,6 +1566,7 @@ mod tests {
                     extra_exprs: vec![],
                     ts_norm_window: None,
                     ts_zscore_col_indices: vec![],
+                    leg_sources: vec![],
                     model_sha256: ran.model_sha256.clone(),
                     model_blob: ran.model_blob,
                 },

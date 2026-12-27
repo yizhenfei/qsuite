@@ -88,6 +88,10 @@ function CombineJobDrawer({ run, action, onClose, busy, error }: {
             <dt className="muted">滚动 IC-IR 加权</dt>
             <dd>收缩 {c.linear.shrinkage ?? 0}{(c.linear.non_negative ?? true) ? ' · 非负' : ''}</dd>
             <dd>{c.linear.time_decay_halflife ? `半衰期 ${c.linear.time_decay_halflife} 日` : '等权日统计'}</dd>
+          </> : c.linear.method === 'fixed_weights' ? <>
+            <dt className="muted">固定权重多腿元合成</dt>
+            <dd>{c.preprocess === 'cs_rank' ? '截面排名' : `去极值 Z-score (${c.linear.clip_sigma ?? 3}σ)`}</dd>
+            <dd>{c.linear.missing_policy === 'renormalize' ? '缺失重归一化' : '缺失填 0'} · 零参数全段</dd>
           </> : <>
             <dt className="muted">正则化线性 · {c.linear.loss === 'huber' ? 'Huber' : '平方损失'}</dt>
             <dd>L1 比例 {c.linear.l1_ratio}{c.linear.non_negative ? ' · 非负' : ''}</dd>

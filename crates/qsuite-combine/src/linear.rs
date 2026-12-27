@@ -4,6 +4,7 @@ use crate::CombineError;
 use qsuite_factor::{RankSorter, stats};
 use qsuite_factor_types::combine::{
     LinearFoldModel, LinearLoss, LinearMethod, LinearTrainParams, LinearValidMetric,
+    MissingLegPolicy,
 };
 
 const EPS: f64 = 1e-12;
@@ -624,6 +625,7 @@ fn expand_model(
         feature_scales: train.feature_scales.clone(),
         selected_alpha,
         min_valid_feature_ratio,
+        missing_policy: MissingLegPolicy::ZeroFill,
     };
     (model, active_features)
 }
@@ -635,7 +637,8 @@ pub fn predict_linear_row(model: &LinearFoldModel, features: &[f32]) -> f64 {
     }
     let mut active_cols = 0usize;
     let mut valid_cols = 0usize;
-    let mut acc = model.intercept;
+    let mut weighted_sum = 0.0_f64;
+    let mut valid_weight_sum = 0.0_f64;
     for j in 0..f {
         let scale = model.feature_scales[j];
         if scale <= 0.0 {
@@ -645,7 +648,9 @@ pub fn predict_linear_row(model: &LinearFoldModel, features: &[f32]) -> f64 {
         let raw = f64::from(features[j]);
         if raw.is_finite() {
             valid_cols += 1;
-            acc += (raw - model.feature_means[j]) / scale * model.weights[j];
+            let w = model.weights[j];
+            weighted_sum += (raw - model.feature_means[j]) / scale * w;
+            valid_weight_sum += w.abs();
         }
     }
     if active_cols == 0 || valid_cols == 0 {
@@ -654,7 +659,55 @@ pub fn predict_linear_row(model: &LinearFoldModel, features: &[f32]) -> f64 {
     if (valid_cols as f64 / active_cols as f64) < model.min_valid_feature_ratio {
         return f64::NAN;
     }
-    acc
+    match model.missing_policy {
+        MissingLegPolicy::ZeroFill => model.intercept + weighted_sum,
+        MissingLegPolicy::Renormalize => {
+            if valid_weight_sum <= 0.0 || !valid_weight_sum.is_finite() {
+                return f64::NAN;
+            }
+            model.intercept + weighted_sum / valid_weight_sum
+        }
+    }
+}
+
+pub fn predict_linear_row_f64(model: &LinearFoldModel, features: &[f64]) -> f64 {
+    let f = model.weights.len();
+    if features.len() != f {
+        return f64::NAN;
+    }
+    let mut active_cols = 0usize;
+    let mut valid_cols = 0usize;
+    let mut weighted_sum = 0.0_f64;
+    let mut valid_weight_sum = 0.0_f64;
+    for j in 0..f {
+        let scale = model.feature_scales[j];
+        if scale <= 0.0 {
+            continue;
+        }
+        active_cols += 1;
+        let raw = features[j];
+        if raw.is_finite() {
+            valid_cols += 1;
+            let w = model.weights[j];
+            weighted_sum += (raw - model.feature_means[j]) / scale * w;
+            valid_weight_sum += w.abs();
+        }
+    }
+    if active_cols == 0 || valid_cols == 0 {
+        return f64::NAN;
+    }
+    if (valid_cols as f64 / active_cols as f64) < model.min_valid_feature_ratio {
+        return f64::NAN;
+    }
+    match model.missing_policy {
+        MissingLegPolicy::ZeroFill => model.intercept + weighted_sum,
+        MissingLegPolicy::Renormalize => {
+            if valid_weight_sum <= 0.0 || !valid_weight_sum.is_finite() {
+                return f64::NAN;
+            }
+            model.intercept + weighted_sum / valid_weight_sum
+        }
+    }
 }
 
 pub fn predict_linear_matrix(
@@ -871,6 +924,7 @@ fn make_equal_weight_model(n_features: usize, min_valid_feature_ratio: f64) -> L
         feature_scales: vec![1.0; n_features],
         selected_alpha: 0.0,
         min_valid_feature_ratio,
+        missing_policy: MissingLegPolicy::ZeroFill,
     };
     LinearFitResult {
         model,
@@ -878,6 +932,41 @@ fn make_equal_weight_model(n_features: usize, min_valid_feature_ratio: f64) -> L
         best_valid_metric: None,
         active_features: n_features,
     }
+}
+
+pub(crate) fn make_fixed_weight_model(
+    weights: Vec<f64>,
+    min_valid_feature_ratio: f64,
+    missing_policy: MissingLegPolicy,
+) -> Result<LinearFitResult, CombineError> {
+    let n_features = weights.len();
+    if n_features < 2 {
+        return Err(CombineError::InvalidConfig(
+            "fixed_weights requires at least 2 input features".into(),
+        ));
+    }
+    let sum: f64 = weights.iter().sum();
+    if !sum.is_finite() || sum <= 0.0 || weights.iter().any(|&w| !w.is_finite() || w <= 0.0) {
+        return Err(CombineError::InvalidConfig(
+            "fixed_weights requires finite positive weights".into(),
+        ));
+    }
+    let normalized: Vec<f64> = weights.into_iter().map(|w| w / sum).collect();
+    let model = LinearFoldModel {
+        intercept: 0.0,
+        weights: normalized,
+        feature_means: vec![0.0; n_features],
+        feature_scales: vec![1.0; n_features],
+        selected_alpha: 0.0,
+        min_valid_feature_ratio,
+        missing_policy,
+    };
+    Ok(LinearFitResult {
+        model,
+        iterations_run: 1,
+        best_valid_metric: None,
+        active_features: n_features,
+    })
 }
 
 fn fit_ic_ir_linear(
@@ -1080,6 +1169,7 @@ fn fit_ic_ir_linear(
         feature_scales: vec![1.0; n_features],
         selected_alpha: 0.0,
         min_valid_feature_ratio: params.min_valid_feature_ratio,
+        missing_policy: MissingLegPolicy::ZeroFill,
     };
     let best_valid_metric = valid_data
         .and_then(|valid| eval_valid_rank_ic(&model, valid, n_features))
@@ -1099,6 +1189,17 @@ pub(crate) fn fit_linear_fold(
     params: &LinearTrainParams,
     stopped: &(impl Fn() -> bool + Sync + ?Sized),
 ) -> Result<LinearFitResult, CombineError> {
+    fit_linear_fold_with_weights(train_data, valid_data, n_features, params, None, stopped)
+}
+
+pub(crate) fn fit_linear_fold_with_weights(
+    train_data: &LinearDataset<'_>,
+    valid_data: Option<&LinearDataset<'_>>,
+    n_features: usize,
+    params: &LinearTrainParams,
+    fixed_weights: Option<&[f64]>,
+    stopped: &(impl Fn() -> bool + Sync + ?Sized),
+) -> Result<LinearFitResult, CombineError> {
     if stopped() {
         return Err(CombineError::Cancelled);
     }
@@ -1113,6 +1214,22 @@ pub(crate) fn fit_linear_fold(
                 n_features,
                 params.min_valid_feature_ratio,
             ));
+        }
+        LinearMethod::FixedWeights => {
+            let weights = fixed_weights.ok_or_else(|| {
+                CombineError::InvalidConfig("fixed_weights requires resolved leg weights".into())
+            })?;
+            if weights.len() != n_features {
+                return Err(CombineError::InvalidConfig(format!(
+                    "fixed_weights length ({}) must equal feature count ({n_features})",
+                    weights.len()
+                )));
+            }
+            return make_fixed_weight_model(
+                weights.to_vec(),
+                params.min_valid_feature_ratio,
+                params.missing_policy,
+            );
         }
         LinearMethod::IcIrLinear => {
             return fit_ic_ir_linear(train_data, valid_data, n_features, params, stopped);

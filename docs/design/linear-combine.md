@@ -691,3 +691,37 @@ qsuite combine run --factor-set "$SET_ID" --model-type ic_ir_linear \
 qsuite combine run --factor-set "$SET_ID" --model-type ridge \
   --overrides '{"target_name":"ridge_nn_a10","train_window":240,"valid_window":40,"retrain_every":20,"linear":{"alpha":10.0,"non_negative":true}}' --wait --json
 ```
+
+---
+
+## 10. 固定权重多腿元合成（`fixed_weights`，`PROTOCOL_VERSION = 51`）
+
+> 本节记录 Item 174 多腿元合成扩展：协议版本由 `50` 升级至 **`51`**，**零 SQLite Schema 迁移**（保持 `CURRENT_DB_VERSION = 37`，复用 `factors.kind = 'linear'`、`source = 'combine'`、`factor_combine_specs`、`study_combine_runs` 与 CAS v3）。
+
+### 10.1 核心契约与语义
+
+- **输入腿（异构多腿）**：支持 Study 内任意 `2..=256` 个已评估/已采纳因子或模型（`kind ∈ {'expr', 'lgbm', 'linear', 'gru'}`），不依赖 `--factor-set`（`factor_set_id = NULL`）。通过 `linear.weights: BTreeMap<i64, f64>` 显式指定正有限权重，服务端自动按 `w_i / sum(w)` 归一化并纳入 `canonical_dedup_key` 与 `combo_hash`（使等比例权重如 `{1: 0.5, 2: 0.5}` 与 `{1: 1.0, 2: 1.0}` 精确判重）。
+- **零训练因果截面融合**：`is_zero_param_linear()` 包含 `FixedWeights`（`required_history_days = 0`，单全段 Fold）。每个交易日在 `view.mask()` 内对每条腿独立做截面预处理（`preprocess ∈ {cs_zscore, cs_rank}`，默认 `cs_zscore`，`clip_sigma` 仅 `cs_zscore` 合法、默认 `3.0`），按 `missing_policy` 融合：
+  - `zero_fill`（默认，兼容既有 CAS v3 `LinearFoldModel`）：缺失腿贡献 `0`，按归一化权重线性求和；
+  - `renormalize`：当某标的当日仅部分腿有效且有效权重和 `> 0` 时，按有效腿权重重归一化融合（全腿均 NaN 时输出 NaN）。
+- **可选后处理**：支持可选 `post_neutralize`（默认关闭，保留原生路线）与 `signal_ema_halflife`；禁止 `alpha_grid` / `huber_delta` / `time_decay_halflife` / `non_negative` / `shrinkage` / `extra_factor_ids` / `ts_zscore_factor_ids` / `ts_zscore` / `vol_scaled_return`，仅支持 `cn_a` 市场。
+- **防环与嵌套深度上限**：`MAX_COMBINE_DEPTH = 4`；入队校验、源解析（`load_factor_source_spec_in`）、打包（`pack_wire_factor_source`）及 `qworker` 推理全链路强制校验无环且嵌套深度 `≤ 4`。
+- **血缘水印继承与终态硬锁**：`lgbm::register` 统一继承 `max(parent.discovery_end_date)` 写入 `factors.discovery_end_date`，保障多级元合成水印传递闭包；复用 `POST /api/studies/{target}/combine-runs`（及 `/dry-run`）自动继承 Study 级 `fee_bps` 评估/复用、RBAC 白名单与 PR #253 已完结/作废 Study `409` 只读硬锁。
+- **全算力面消费**：`RunCombineRequest` / `EvalCombineRequest` / `WireFactorSource::Combine` 携带可选 `leg_sources` 与二进制 `blobs` 附件，使 `RunCombine`、`EvalCombine`、`Backtest`、`ScoreExport`、`FactorCorr` 与 `rolling_continuation` 的 `SegmentEval`（按拓扑序先续滚基础模型再评元合成）原生消费多腿元合成因子。
+
+### 10.2 CLI / HTTP / `/api/capabilities` 契约
+
+```bash
+# 固定权重多腿元合成（支持混合 expr / lgbm / linear / gru 因子 ID）
+qsuite combine run --model-type fixed_weights \
+  --factors 101,205,309 --weights 0.5,0.3,0.2 \
+  --preprocess cs_zscore --missing-policy renormalize \
+  --name meta_blend_v1 --wait --json
+
+# 等价干跑校验（可配合 --overrides 启用 post_neutralize 等）
+qsuite combine run --model-type fixed_weights \
+  --factors 101,205 --weights 1,1 --preprocess cs_rank \
+  --missing-policy zero_fill --dry-run --json
+```
+
+- `GET /api/capabilities` 在 `combine.linear_methods` 暴露 `"fixed_weights"`，并在 `combine.fixed_weights` 暴露 `{ preprocesses: ["cs_zscore", "cs_rank"], missing_policies: ["zero_fill", "renormalize"], allowed_input_kinds: ["expr", "lgbm", "linear", "gru"], max_combine_depth: 4 }`。
