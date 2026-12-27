@@ -27,5 +27,10 @@ qsuite-store.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
+[dev-dependencies]
+qsuite-core.workspace = true
+qsuite-data-engine.workspace = true
+qsuite-factor.workspace = true
+
 [lints]
 workspace = true

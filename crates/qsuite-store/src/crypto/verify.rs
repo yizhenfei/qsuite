@@ -8,7 +8,6 @@ use serde::Serialize;
 use crate::crypto::manifest::CryptoManifest;
 use crate::crypto::store::CryptoDataStore;
 use crate::error::StoreError;
-use crate::store::verify_file_integrity;
 
 /// Summary report emitted by [`verify_crypto`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -30,7 +29,7 @@ pub fn verify_crypto(store: &CryptoDataStore) -> Result<CryptoVerifyReport, Stor
         let verified_files = {
             let refs = manifest.referenced_files();
             for &(rel, expected_size, expected_sha) in &refs {
-                verify_file_integrity(store.root(), rel, expected_size, expected_sha)?;
+                store.resolve_file(rel, expected_size, expected_sha)?;
             }
             refs.len()
         };
