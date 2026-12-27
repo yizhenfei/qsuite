@@ -605,8 +605,10 @@ async fn start_gp_run(
     State(manager): State<JobManager>,
     Extension(principal): Extension<AuthPrincipal>,
     ApiPath(target): ApiPath<String>,
-    ApiJson(body): ApiJson<StartGpRun>,
+    body: Result<axum::body::Bytes, axum::extract::rejection::BytesRejection>,
 ) -> Result<(StatusCode, Json<GpMiningRunRecord>), ApiError> {
+    let bytes = body.map_err(|e| ApiError::new(e.status(), "invalid_json", e.body_text()))?;
+    let body = StartGpRun::from_json(&bytes).map_err(decode_api_json_error)?;
     Ok((
         StatusCode::ACCEPTED,
         Json(

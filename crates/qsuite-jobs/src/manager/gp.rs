@@ -6,6 +6,7 @@ use qsuite_factor_service::{
 use qsuite_factor_types::gp::{GpLiveProgress, GpMineConfig};
 use qsuite_research::gp::{self, GpRunOutcome};
 use qsuite_storage::tasks::{TaskCheckpoint, TaskStore};
+use serde_json::value::RawValue;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 struct GpLiveProgressClear<'a> {
@@ -37,6 +38,16 @@ impl<'de> Deserialize<'de> for StartGpRun {
     where
         D: serde::Deserializer<'de>,
     {
+        let raw = Box::<RawValue>::deserialize(deserializer)?;
+        Self::from_json(raw.get().as_bytes()).map_err(serde::de::Error::custom)
+    }
+}
+
+impl StartGpRun {
+    /// Keep the field path available to HTTP callers, including nested GP options.
+    pub fn from_json(
+        bytes: &[u8],
+    ) -> std::result::Result<Self, serde_path_to_error::Error<serde_json::Error>> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Wire {
@@ -44,15 +55,22 @@ impl<'de> Deserialize<'de> for StartGpRun {
             name: Option<String>,
             config: GpMineConfig,
         }
-        let raw = serde_json::Value::deserialize(deserializer)?;
-        let cfg_obj = raw.get("config").and_then(|v| v.as_object());
+        // Decode the original tokens first. Value can fold duplicate fields and
+        // reinterpret a literal object as a number under arbitrary_precision.
+        let wire: Wire =
+            serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_slice(bytes))?;
+        // Only inspect presence after validation. Even explicit defaults must
+        // survive the arena's horizon adjustment.
+        let fields: serde_json::Value = serde_json::from_slice(bytes).map_err(|error| {
+            serde_path_to_error::Error::new(serde_path_to_error::Track::new().path(), error)
+        })?;
+        let cfg_obj = fields.get("config").and_then(|v| v.as_object());
         let explicit_quality_gate =
             quality_gate_explicit_from_json(cfg_obj.and_then(|c| c.get("quality_gate")));
         let explicit_fitness_min_ic_periods = cfg_obj
             .and_then(|c| c.get("fitness"))
             .and_then(|v| v.as_object())
             .is_some_and(|f| f.get("min_ic_periods").is_some_and(|v| !v.is_null()));
-        let wire: Wire = serde_json::from_value(raw).map_err(serde::de::Error::custom)?;
         Ok(Self {
             name: wire.name,
             config: wire.config,
