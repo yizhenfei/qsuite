@@ -3052,7 +3052,7 @@ impl FactorService {
             if !current {
                 return Ok(false);
             }
-            build_study(db, study_id, segment_seq)?;
+            let study = build_study(db, study_id, segment_seq)?;
             if slices.is_empty() {
                 return Err(InvalidInput(
                     "rolling factor set must produce at least one slice".into(),
@@ -3064,6 +3064,7 @@ impl FactorService {
             )?;
             let stamp = now();
             insert_slices_in(db, set_id, slices, &stamp)?;
+            validate_rolling_publication_in(db, &study, set_id, None)?;
             let union_count = recompute_rolling_items_in(db, study_id, set_id, &stamp)?;
             if union_count == 0 {
                 return Err(InvalidInput(
@@ -3129,6 +3130,7 @@ impl FactorService {
                 }
                 let stamp = now();
                 insert_slices_in(db, set_id, new_slices, &stamp)?;
+                validate_rolling_publication_in(db, &study, set_id, max_existing)?;
                 let union_count = recompute_rolling_items_in(db, study_id, set_id, &stamp)?;
                 let last_shortfalls_json = new_slices
                     .last()
@@ -3331,6 +3333,68 @@ fn insert_slices_in(
             s.jaccard_prev,
             created_at,
         ])?;
+    }
+    Ok(())
+}
+
+fn validate_rolling_publication_in(
+    tx: &Transaction<'_>,
+    study: &StudyRecord,
+    set_id: i64,
+    previous_max: Option<i64>,
+) -> Result<()> {
+    let segment_end = study
+        .current_segment()
+        .filter(|_| !study.ignore_discovery_watermark)
+        .and_then(|segment| segment.end_date.as_deref())
+        .map(|raw| study::segment_end_trade_date(&study.market, raw))
+        .transpose()?
+        .map(|date| date.to_string());
+    let max_watermark: Option<String> = tx.query_row(
+        "SELECT json_extract(spec_json, '$.max_discovery_end_date')
+         FROM study_factor_sets WHERE id=?1 AND study_id=?2",
+        params![set_id, study.id],
+        |row| row.get(0),
+    )?;
+    if segment_end.is_none() && max_watermark.is_none() {
+        return Ok(());
+    }
+
+    // A new slice is checked even if the factor is already attached. The union
+    // rebuild also creates missing study links for members of older slices.
+    let mut members = tx.prepare_cached(
+        "SELECT s.slice_seq, f.id, f.discovery_end_date
+         FROM study_factor_set_slices s
+         JOIN json_each(s.factor_ids_json) member
+         JOIN factors f ON f.id = member.value
+         WHERE s.set_id = ?1
+           AND (?2 IS NULL OR s.slice_seq > ?2 OR NOT EXISTS (
+               SELECT 1 FROM study_factors WHERE study_id = ?3 AND factor_id = f.id
+           ))",
+    )?;
+    let mut rows = members.query(params![set_id, previous_max, study.id])?;
+    while let Some(row) = rows.next()? {
+        let date: Option<String> = row.get(2)?;
+        let violation = if let (Some(day), Some(end)) = (&date, &segment_end)
+            && day > end
+        {
+            format!(
+                "exceeds study #{} segment {} end {end}",
+                study.id, study.current_segment_seq
+            )
+        } else if let Some(max) = max_watermark.as_deref()
+            && !passes_max_watermark(date.as_deref(), Some(max))
+        {
+            format!("violates max_discovery_end_date {max}")
+        } else {
+            continue;
+        };
+        let slice: i64 = row.get(0)?;
+        let id: i64 = row.get(1)?;
+        return Err(StudyBoundaryViolation(format!(
+            "rolling factor set #{set_id} slice #{slice} factor #{id} discovery_end_date {} {violation}",
+            date.as_deref().unwrap_or("NULL")
+        )));
     }
     Ok(())
 }
