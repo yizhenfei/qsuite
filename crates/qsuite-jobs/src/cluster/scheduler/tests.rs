@@ -508,6 +508,7 @@ fn batch(task: i64, id: u64, input: Arc<Input>) -> ComputeBatch {
         matrices: Default::default(),
         timeout_failures: Default::default(),
         transient_failures: Default::default(),
+        disconnect_failures: Default::default(),
         input,
     }
 }
@@ -2178,7 +2179,6 @@ fn stream_watermark_allows_gap_retries() {
         chunk_id: 0,
         range: 0..2,
         estimate: 1.,
-        failures: 1,
         retry_at: now,
         memory_retry: false,
         min_memory_mb: 0,
@@ -4629,6 +4629,7 @@ fn ordered_combine_shards_enforce_slot_expose_parallelism_and_use_fold_seed_cost
         matrices: Default::default(),
         timeout_failures: Default::default(),
         transient_failures: Default::default(),
+        disconnect_failures: Default::default(),
     };
     c.scheduler.lock().unwrap().submit(b, TaskPriority::Normal);
 

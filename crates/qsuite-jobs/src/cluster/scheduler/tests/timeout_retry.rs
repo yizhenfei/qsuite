@@ -570,3 +570,682 @@ async fn repeated_worker_disconnects_fail_after_four_attempts() {
     assert!(c.observations.lock().unwrap().failures.contains(&task_id));
     assert_zero_reservations(&c, THREADS);
 }
+
+fn disconnect_req(c: &WorkerCluster, worker_id: u64, req_id: u64) {
+    let session = {
+        let mut nodes = c.nodes.lock().unwrap();
+        let n = nodes.get_mut(&worker_id).unwrap();
+        let pending = n.pending.remove(&req_id).unwrap();
+        drop(pending);
+        n.hello.session_id.clone()
+    };
+    c.release_lease_by_req(worker_id, &session, req_id);
+    c.changed();
+}
+
+fn respond_corr_tile(
+    c: &WorkerCluster,
+    worker_id: u64,
+    req_id: u64,
+    payload: &ComputeRequest,
+    err: Option<ProtoError>,
+) {
+    let ComputeRequest::EvalGru(eg) = payload else {
+        panic!("expected EvalGru");
+    };
+    let GruEvalTask::CorrMatrix { queries, targets } = &eg.task else {
+        panic!("expected CorrMatrix");
+    };
+    let (pending, session) = {
+        let mut nodes = c.nodes.lock().unwrap();
+        let n = nodes.get_mut(&worker_id).unwrap();
+        (
+            n.pending.remove(&req_id).unwrap(),
+            n.hello.session_id.clone(),
+        )
+    };
+    c.release_lease_by_req(worker_id, &session, req_id);
+    let reply = match err {
+        Some(e) => Err(e.into()),
+        None => {
+            let mut pairs = Vec::new();
+            for (i, &(left_id, _)) in queries.iter().enumerate() {
+                let row = if targets.is_empty() {
+                    &queries[i..]
+                } else {
+                    targets.as_slice()
+                };
+                for &(right_id, _) in row {
+                    if !targets.is_empty() && left_id == right_id {
+                        continue;
+                    }
+                    pairs.push(SignedCorrPair {
+                        left_id,
+                        right_id,
+                        mean_rank_corr: Some(if left_id == right_id { 1.0 } else { 0.25 }),
+                        overlap_days: 10,
+                    });
+                }
+            }
+            Ok(ComputeResponse::EvalGru(Box::new(
+                EvalGruResponse::CorrPairs(pairs),
+            )))
+        }
+    };
+    let units = reply.as_ref().map_or(0, |r| match r {
+        ComputeResponse::EvalGru(out) => match out.as_ref() {
+            EvalGruResponse::CorrPairs(p) => p.len() as u64,
+            _ => 0,
+        },
+        _ => 0,
+    });
+    pending
+        .reply
+        .send((
+            reply,
+            ChunkExecStats {
+                compute_core_secs: 0.1,
+                completed_units: units,
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    c.changed();
+}
+
+#[tokio::test]
+async fn mixed_transient_and_disconnect_budgets_stay_strictly_isolated() {
+    // Case A: 1 transient + 3 disconnects + 2 drains must NOT exhaust disconnect budget (limit 4).
+    {
+        let (_dir, c) = cluster();
+        let (_, mut backend) = task_backend(&c);
+        let mut rx = setup_worker(&c, 1);
+
+        let serve = async {
+            let (id, items) = request(&mut rx).await;
+            reply(
+                &c,
+                1,
+                id,
+                &items,
+                Some(ProtoError::Storage("transient io".into())),
+            );
+            for _ in 0..2 {
+                let (id, items) = request(&mut rx).await;
+                reply(&c, 1, id, &items, Some(ProtoError::DrainingRejected));
+            }
+            for _ in 0..3 {
+                let (id, _) = request(&mut rx).await;
+                disconnect_req(&c, 1, id);
+            }
+            let (id, items) = request(&mut rx).await;
+            reply(&c, 1, id, &items, None);
+        };
+        let (out, ()) = timeout(Duration::from_secs(5), async {
+            tokio::join!(backend.compute(seeds(1), None), serve)
+        })
+        .await
+        .unwrap();
+        assert!(matches!(out, Ok(ComputeResponse::SeedsEvaluated(_))));
+        assert_zero_reservations(&c, THREADS);
+    }
+
+    // Case B: 1 transient + 4 disconnects fails specifically on the 4th disconnect.
+    {
+        let (_dir, c) = cluster();
+        let (task_id, mut backend) = task_backend(&c);
+        let mut rx = setup_worker(&c, 1);
+
+        let serve = async {
+            let (id, items) = request(&mut rx).await;
+            reply(
+                &c,
+                1,
+                id,
+                &items,
+                Some(ProtoError::Storage("transient io".into())),
+            );
+            let mut disconnects = 0usize;
+            for _ in 0..MAX_DISCONNECT_FAILURES {
+                let (id, _) = request(&mut rx).await;
+                disconnects += 1;
+                disconnect_req(&c, 1, id);
+            }
+            disconnects
+        };
+        let (out, disconnects) = timeout(Duration::from_secs(5), async {
+            tokio::join!(backend.compute(seeds(1), None), serve)
+        })
+        .await
+        .unwrap();
+        assert_eq!(disconnects, MAX_DISCONNECT_FAILURES as usize);
+        assert!(matches!(out, Err(ProtoError::Storage(msg)) if msg == "worker disconnected"));
+        assert!(c.observations.lock().unwrap().failures.contains(&task_id));
+        assert_zero_reservations(&c, THREADS);
+    }
+}
+
+#[tokio::test]
+async fn shrink_matrix_partial_accept_and_retry_smaller_preserve_all_three_failure_budgets() {
+    // Part A: CorrMatrix across shrink_matrix + partial tile accept() preserves disconnect_failures
+    // (and stays isolated from 2 transient failures).
+    {
+        let (_dir, c) = cluster();
+        let (task_id, mut backend) = task_backend(&c);
+        let mut rx = setup_worker(&c, 1);
+        let req = corr_matrix_req(1..5, "2024-01-02", "2024-06-01");
+
+        let serve = async {
+            // 1. InsufficientMemory -> shrink_matrix (calls c.resized())
+            let (id, part) = recv_req(&mut rx).await;
+            respond_corr_tile(
+                &c,
+                1,
+                id,
+                &part,
+                Some(ProtoError::InsufficientMemory("shrink1".into())),
+            );
+            // 2. disconnect #1
+            let (id, _) = recv_req(&mut rx).await;
+            disconnect_req(&c, 1, id);
+            // 3. InsufficientMemory -> shrink_matrix again (calls c.resized())
+            let (id, part) = recv_req(&mut rx).await;
+            respond_corr_tile(
+                &c,
+                1,
+                id,
+                &part,
+                Some(ProtoError::InsufficientMemory("shrink2".into())),
+            );
+            // 4. disconnect #2
+            let (id, _) = recv_req(&mut rx).await;
+            disconnect_req(&c, 1, id);
+            // 5. Partial tile accept() succeeds (calls next.resized())
+            let (id, part) = recv_req(&mut rx).await;
+            respond_corr_tile(&c, 1, id, &part, None);
+            // 6 & 7. 2 transient errors (must NOT consume disconnect budget)
+            for _ in 0..2 {
+                let (id, part) = recv_req(&mut rx).await;
+                respond_corr_tile(
+                    &c,
+                    1,
+                    id,
+                    &part,
+                    Some(ProtoError::Storage("transient".into())),
+                );
+            }
+            // 8 & 9. disconnect #3 and #4 -> 4th disconnect must fail immediately!
+            for _ in 0..2 {
+                let (id, _) = recv_req(&mut rx).await;
+                disconnect_req(&c, 1, id);
+            }
+        };
+
+        let (out, ()) = timeout(Duration::from_secs(5), async {
+            tokio::join!(backend.compute(req, None), serve)
+        })
+        .await
+        .unwrap();
+        assert!(matches!(out, Err(ProtoError::Storage(msg)) if msg == "worker disconnected"));
+        assert!(c.observations.lock().unwrap().failures.contains(&task_id));
+        assert_zero_reservations(&c, THREADS);
+    }
+
+    // Part B1: CorrMatrix across shrink_matrix + partial tile accept() preserves timeout_failures (cap 3).
+    {
+        let (_dir, c) = cluster();
+        let (task_id, mut backend) = task_backend(&c);
+        let (mut rx, mut ctrl_rx) = setup_worker_with_ctrl(&c, 1);
+        backend.expire_attempts(10, Duration::from_millis(60));
+        let req = corr_matrix_req(1..5, "2024-01-02", "2024-06-01");
+
+        let serve = async {
+            // 1. Timeout #1 -> shrinks 4x4 to 2x2 (calls c.resized())
+            let (id, _) = recv_req(&mut rx).await;
+            ack_cancel(&c, 1, &mut ctrl_rx, id).await;
+            // 2. Partial tile accept() responds immediately (<60ms) -> calls next.resized()
+            let (id, part) = recv_req(&mut rx).await;
+            respond_corr_tile(&c, 1, id, &part, None);
+            // 3. Timeout #2 on next tile -> shrinks again
+            let (id, _) = recv_req(&mut rx).await;
+            ack_cancel(&c, 1, &mut ctrl_rx, id).await;
+            // 4. Timeout #3 -> MUST fail immediately at 3/3 (partial accept never reset timeout_failures!)
+            let (id, _) = recv_req(&mut rx).await;
+            ack_cancel(&c, 1, &mut ctrl_rx, id).await;
+        };
+
+        let (out, ()) = timeout(Duration::from_secs(5), async {
+            tokio::join!(backend.compute(req, None), serve)
+        })
+        .await
+        .unwrap();
+        assert!(
+            out.unwrap_err()
+                .to_string()
+                .contains("exceeded max timeout retries (3/3)")
+        );
+        assert!(c.observations.lock().unwrap().failures.contains(&task_id));
+        assert_zero_reservations(&c, THREADS);
+    }
+
+    // Part B2: CorrMatrix across shrink_matrix + partial tile accept() preserves transient_failures (cap 3).
+    {
+        let (_dir, c) = cluster();
+        let (task_id, mut backend) = task_backend(&c);
+        let (mut rx, mut ctrl_rx) = setup_worker_with_ctrl(&c, 1);
+        backend.expire_attempts(1, Duration::from_millis(25));
+        let req = corr_matrix_req(1..5, "2024-01-02", "2024-06-01");
+
+        let serve = async {
+            // 1. Timeout #1 -> shrinks 4x4 to 2x2
+            let (id, _) = recv_req(&mut rx).await;
+            ack_cancel(&c, 1, &mut ctrl_rx, id).await;
+            // 2. Partial tile accept() succeeds on 2x2 (calls next.resized())
+            let (id, part) = recv_req(&mut rx).await;
+            respond_corr_tile(&c, 1, id, &part, None);
+            // 3. transient #1 -> shrink -> partial accept -> transient #2 -> transient #3 fails!
+            let (id, part) = recv_req(&mut rx).await;
+            respond_corr_tile(
+                &c,
+                1,
+                id,
+                &part,
+                Some(ProtoError::Storage("transient1".into())),
+            );
+            let (id, part) = recv_req(&mut rx).await;
+            respond_corr_tile(
+                &c,
+                1,
+                id,
+                &part,
+                Some(ProtoError::InsufficientMemory(
+                    "shrink_after_transient".into(),
+                )),
+            );
+            let (id, part) = recv_req(&mut rx).await;
+            respond_corr_tile(&c, 1, id, &part, None);
+            let (id, part) = recv_req(&mut rx).await;
+            respond_corr_tile(
+                &c,
+                1,
+                id,
+                &part,
+                Some(ProtoError::Storage("transient2".into())),
+            );
+            let (id, part) = recv_req(&mut rx).await;
+            respond_corr_tile(
+                &c,
+                1,
+                id,
+                &part,
+                Some(ProtoError::Storage("transient3".into())),
+            );
+        };
+
+        let (out, ()) = timeout(Duration::from_secs(5), async {
+            tokio::join!(backend.compute(req, None), serve)
+        })
+        .await
+        .unwrap();
+        assert!(matches!(out, Err(ProtoError::Storage(msg)) if msg == "transient3"));
+        assert!(c.observations.lock().unwrap().failures.contains(&task_id));
+        assert_zero_reservations(&c, THREADS);
+    }
+
+    // Part C: Divisible batch across retry_smaller (chunk.resized()) preserves disconnect_failures (cap 4).
+    {
+        let (_dir, c) = cluster();
+        let (task_id, mut backend) = task_backend(&c);
+        let (mut rx, mut ctrl_rx) = setup_worker_with_ctrl(&c, 1);
+
+        let (done_tx, mut done_rx) = oneshot::channel::<()>();
+        let compute = async {
+            let res = backend.compute(seeds(8), None).await;
+            let _ = done_tx.send(());
+            res
+        };
+        let serve = async {
+            // 1 & 2. Two disconnects on full 0..8
+            for _ in 0..2 {
+                let (id, _) = request(&mut rx).await;
+                disconnect_req(&c, 1, id);
+            }
+            // 3. InsufficientMemory -> retry_smaller splits 0..8 into 0..4 and 4..8 (calls chunk.resized())
+            let (id, items) = request(&mut rx).await;
+            reply(
+                &c,
+                1,
+                id,
+                &items,
+                Some(ProtoError::InsufficientMemory("split".into())),
+            );
+            // 4 & 5. Two more disconnects across split children -> hits 4/4 disconnect limit!
+            let mut extra_disconnects = 0usize;
+            loop {
+                tokio::select! {
+                    Some((_, WsMessage::Binary(frame))) = rx.recv() => {
+                        if let MasterToWorker::Request { req_id, .. } = MasterToWorker::decode(&frame).unwrap()
+                            && extra_disconnects < 2
+                        {
+                            extra_disconnects += 1;
+                            disconnect_req(&c, 1, req_id);
+                        }
+                    }
+                    Some((_, WsMessage::Binary(frame))) = ctrl_rx.recv() => {
+                        if let MasterToWorker::Cancel { req_id } = MasterToWorker::decode(&frame).unwrap() {
+                            disconnect_req(&c, 1, req_id);
+                        }
+                    }
+                    _ = &mut done_rx => break,
+                }
+            }
+            while let Ok((_, WsMessage::Binary(frame))) = ctrl_rx.try_recv() {
+                if let MasterToWorker::Cancel { req_id } = MasterToWorker::decode(&frame).unwrap() {
+                    let session = {
+                        let mut nodes = c.nodes.lock().unwrap();
+                        let n = nodes.get_mut(&1).unwrap();
+                        let _ = n.pending.remove(&req_id);
+                        n.hello.session_id.clone()
+                    };
+                    c.release_lease_by_req(1, &session, req_id);
+                    c.changed();
+                }
+            }
+        };
+
+        let (out, ()) = timeout(Duration::from_secs(5), async {
+            tokio::join!(compute, serve)
+        })
+        .await
+        .unwrap();
+        assert!(matches!(out, Err(ProtoError::Storage(msg)) if msg == "worker disconnected"));
+        assert!(c.observations.lock().unwrap().failures.contains(&task_id));
+        assert_zero_reservations(&c, THREADS);
+    }
+}
+
+#[tokio::test]
+async fn execute_screen_stream_typed_retry_budgets_and_resource_release() {
+    struct OneShardProvider;
+    fn packed_reps(ids: &[i64]) -> ScreenRepChunk {
+        let date = "2024-01-01".parse().unwrap();
+        let mut blobs = Vec::new();
+        let reps = ids
+            .iter()
+            .map(|&factor_id| {
+                let fp = qsuite_factor_types::eval::FactorFingerprint {
+                    fp_config_hash: qsuite_factor_types::FingerprintConfigHash::new("fp").unwrap(),
+                    data_latest_date: date,
+                    start_date: date,
+                    end_date: date,
+                    universe: "all-stock".into(),
+                    neutralize: qsuite_eval::NeutralizeMode::None,
+                    sample_days: 1,
+                    security_count: 4,
+                    coverage_ratio: 1.0,
+                    data: vec![1, 3, -3, -1],
+                };
+                WireCurationRep {
+                    factor_id,
+                    fingerprint: WireFingerprint::attach(fp, &mut blobs).unwrap(),
+                }
+            })
+            .collect();
+        ScreenRepChunk { reps, blobs }
+    }
+    impl ScreenShardProvider for OneShardProvider {
+        fn full_ids(&self, _: u32, range: Range<usize>) -> Result<Vec<i64>, ProtoError> {
+            Ok(range.map(|i| i as i64 + 1).collect())
+        }
+        fn delta_for(&self, _: u32, _: u64) -> Option<ScreenShardDelta> {
+            None
+        }
+        fn load_reps(
+            &self,
+            ids: &[i64],
+            _: usize,
+            _: usize,
+            _: &AtomicBool,
+        ) -> Result<(usize, ScreenRepChunk), ProtoError> {
+            Ok((ids.len(), packed_reps(ids)))
+        }
+    }
+    fn screen_req() -> LogicalScreenRequest {
+        let candidates = packed_reps(&[-1]);
+        LogicalScreenRequest {
+            domain: "history".into(),
+            snapshot_ref: None,
+            fp_config_hash: "fp".into(),
+            expected_dims: Some((4, 1)),
+            threshold: 0.5,
+            fp: qsuite_eval::FingerprintConfig {
+                sample_days: 1,
+                coarse_margin: 0.0,
+                low_coverage_fallback: 0.0,
+            },
+            include_intra_candidates: false,
+            signed: false,
+            shards: vec![LogicalScreenShard {
+                shard_id: 0,
+                total_shards: 1,
+                probe_base_revision: None,
+                target_revision: 10,
+                representative_count: 1,
+                estimated_bytes: 1024,
+            }],
+            candidates: candidates.reps,
+            candidate_blobs: candidates.blobs,
+        }
+    }
+    fn respond_screen(
+        c: &WorkerCluster,
+        worker_id: u64,
+        req_id: u64,
+        result: Result<CurateScreenOutput, ProtoError>,
+    ) {
+        let (pending, session) = {
+            let mut nodes = c.nodes.lock().unwrap();
+            let n = nodes.get_mut(&worker_id).unwrap();
+            (
+                n.pending.remove(&req_id).unwrap(),
+                n.hello.session_id.clone(),
+            )
+        };
+        c.release_lease_by_req(worker_id, &session, req_id);
+        pending
+            .reply
+            .send((
+                result
+                    .map(ComputeResponse::CurationScreened)
+                    .map_err(Into::into),
+                ChunkExecStats {
+                    compute_core_secs: 0.1,
+                    completed_units: 1,
+                    ..Default::default()
+                },
+            ))
+            .unwrap();
+        c.changed();
+    }
+
+    // 1. Mixed typed isolation (proves ZERO substring matching and ZERO shared retry counter!):
+    //    2 real timeouts + 2 worker transient errors whose text literally says "worker chunk timeout"
+    //    + 3 disconnects + 2 DrainingRejected -> MUST SUCCEED on next attempt!
+    {
+        let (_dir, c) = cluster();
+        let (_, mut backend) = task_backend(&c);
+        let (mut rx, mut ctrl_rx) = setup_worker_with_ctrl(&c, 1);
+        backend.expire_attempts(2, Duration::from_millis(25));
+
+        let run = tokio::task::spawn_blocking(move || {
+            let mut chunks = Vec::new();
+            backend.execute_screen_stream(
+                screen_req(),
+                &OneShardProvider,
+                &AtomicBool::new(false),
+                &mut |chunk| {
+                    chunks.push(chunk);
+                    Ok(StreamDecision::Continue)
+                },
+            )?;
+            Ok::<_, ProtoError>(chunks)
+        });
+
+        let serve = async {
+            // 2 real timeouts
+            for _ in 0..2 {
+                let (req_id, _) = recv_req(&mut rx).await;
+                ack_cancel(&c, 1, &mut ctrl_rx, req_id).await;
+            }
+            // 2 worker transient errors with deceptive "worker chunk timeout" text
+            for _ in 0..2 {
+                let (req_id, _) = recv_req(&mut rx).await;
+                respond_screen(
+                    &c,
+                    1,
+                    req_id,
+                    Err(ProtoError::Storage("worker chunk timeout".into())),
+                );
+            }
+            // 2 DrainingRejected (0 penalty)
+            for _ in 0..2 {
+                let (req_id, _) = recv_req(&mut rx).await;
+                respond_screen(&c, 1, req_id, Err(ProtoError::DrainingRejected));
+            }
+            // 3 disconnects (limit is 4)
+            for _ in 0..3 {
+                let (req_id, _) = recv_req(&mut rx).await;
+                disconnect_req(&c, 1, req_id);
+            }
+            // Final attempt succeeds!
+            let (req_id, _) = recv_req(&mut rx).await;
+            respond_screen(
+                &c,
+                1,
+                req_id,
+                Ok(CurateScreenOutput::Screened {
+                    comparisons: 1,
+                    matches: vec![vec![]],
+                }),
+            );
+        };
+
+        let (res, ()) = timeout(Duration::from_secs(5), async { tokio::join!(run, serve) })
+            .await
+            .unwrap();
+        assert_eq!(res.unwrap().unwrap().len(), 1);
+        assert_zero_reservations(&c, THREADS);
+    }
+
+    // 2. Typed timeout cap = 3
+    {
+        let (_dir, c) = cluster();
+        let (task_id, mut backend) = task_backend(&c);
+        let (mut rx, mut ctrl_rx) = setup_worker_with_ctrl(&c, 1);
+        backend.expire_attempts(10, Duration::from_millis(25));
+
+        let run = tokio::task::spawn_blocking(move || {
+            backend.execute_screen_stream(
+                screen_req(),
+                &OneShardProvider,
+                &AtomicBool::new(false),
+                &mut |_| Ok(StreamDecision::Continue),
+            )
+        });
+        let serve = async {
+            let mut attempts = 0usize;
+            for _ in 0..MAX_EXECUTION_TIMEOUTS {
+                let (req_id, _) = recv_req(&mut rx).await;
+                attempts += 1;
+                ack_cancel(&c, 1, &mut ctrl_rx, req_id).await;
+            }
+            attempts
+        };
+        let (res, attempts) = timeout(Duration::from_secs(5), async { tokio::join!(run, serve) })
+            .await
+            .unwrap();
+        assert_eq!(attempts, MAX_EXECUTION_TIMEOUTS as usize);
+        let err = res.unwrap().unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("exceeded max timeout retries (3/3)")
+        );
+        assert!(c.observations.lock().unwrap().failures.contains(&task_id));
+        assert_zero_reservations(&c, THREADS);
+    }
+
+    // 3. Typed transient cap = 3
+    {
+        let (_dir, c) = cluster();
+        let (task_id, mut backend) = task_backend(&c);
+        let mut rx = setup_worker(&c, 1);
+
+        let run = tokio::task::spawn_blocking(move || {
+            backend.execute_screen_stream(
+                screen_req(),
+                &OneShardProvider,
+                &AtomicBool::new(false),
+                &mut |_| Ok(StreamDecision::Continue),
+            )
+        });
+        let serve = async {
+            let mut attempts = 0usize;
+            for _ in 0..MAX_TRANSIENT_FAILURES {
+                let (req_id, _) = recv_req(&mut rx).await;
+                attempts += 1;
+                respond_screen(
+                    &c,
+                    1,
+                    req_id,
+                    Err(ProtoError::Storage("transient screen error".into())),
+                );
+            }
+            attempts
+        };
+        let (res, attempts) = timeout(Duration::from_secs(5), async { tokio::join!(run, serve) })
+            .await
+            .unwrap();
+        assert_eq!(attempts, MAX_TRANSIENT_FAILURES as usize);
+        assert!(matches!(
+            res.unwrap(),
+            Err(ProtoError::Storage(msg)) if msg == "transient screen error"
+        ));
+        assert!(c.observations.lock().unwrap().failures.contains(&task_id));
+        assert_zero_reservations(&c, THREADS);
+    }
+
+    // 4. Typed disconnect cap = 4
+    {
+        let (_dir, c) = cluster();
+        let (task_id, mut backend) = task_backend(&c);
+        let mut rx = setup_worker(&c, 1);
+
+        let run = tokio::task::spawn_blocking(move || {
+            backend.execute_screen_stream(
+                screen_req(),
+                &OneShardProvider,
+                &AtomicBool::new(false),
+                &mut |_| Ok(StreamDecision::Continue),
+            )
+        });
+        let serve = async {
+            let mut attempts = 0usize;
+            for _ in 0..MAX_DISCONNECT_FAILURES {
+                let (req_id, _) = recv_req(&mut rx).await;
+                attempts += 1;
+                disconnect_req(&c, 1, req_id);
+            }
+            attempts
+        };
+        let (res, attempts) = timeout(Duration::from_secs(5), async { tokio::join!(run, serve) })
+            .await
+            .unwrap();
+        assert_eq!(attempts, MAX_DISCONNECT_FAILURES as usize);
+        assert!(matches!(
+            res.unwrap(),
+            Err(ProtoError::Storage(msg)) if msg == "worker disconnected"
+        ));
+        assert!(c.observations.lock().unwrap().failures.contains(&task_id));
+        assert_zero_reservations(&c, THREADS);
+    }
+}

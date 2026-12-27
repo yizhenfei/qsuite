@@ -396,6 +396,21 @@ enum RetryFailureKind {
     WorkerError,
 }
 
+#[derive(Debug)]
+struct RunError(ProtoError, Option<RetryFailureKind>);
+
+impl From<ProtoError> for RunError {
+    fn from(error: ProtoError) -> Self {
+        Self(error, None)
+    }
+}
+
+impl From<std::io::Error> for RunError {
+    fn from(error: std::io::Error) -> Self {
+        Self(ProtoError::Io(error), None)
+    }
+}
+
 fn timeout_exhausted_error(kind: ComputeKind, timeouts: u32) -> ProtoError {
     let hint = if kind == ComputeKind::RankCorrelation {
         "reduce matrix size or split into smaller factor correlation batches"
@@ -423,7 +438,7 @@ struct Dispatch {
     drain: Arc<AtomicBool>,
     epoch: Option<i64>,
     #[cfg(test)]
-    timeout: Option<(Duration, usize)>,
+    timeout: Option<(Duration, Arc<std::sync::atomic::AtomicUsize>)>,
 }
 type AttemptResult = (
     Attempt,
@@ -480,16 +495,16 @@ fn collected(
 }
 
 #[cfg(test)]
-fn next_test_deadline(timeout: &mut Option<(Duration, usize)>, deadline: Instant) -> Instant {
+fn next_test_deadline(
+    timeout: &Option<(Duration, Arc<std::sync::atomic::AtomicUsize>)>,
+    deadline: Instant,
+) -> Instant {
     if let Some((d, remaining)) = timeout
-        && *remaining > 0
+        && remaining
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+            .is_ok()
     {
-        let override_dur = *d;
-        *remaining -= 1;
-        if *remaining == 0 {
-            *timeout = None;
-        }
-        return Instant::now() + override_dur;
+        return Instant::now() + *d;
     }
     deadline
 }
@@ -579,7 +594,7 @@ impl Dispatch {
             Ok(())
         }
     }
-    fn check_pinned(&self, target: Option<u64>) -> Result<(), ProtoError> {
+    fn check_pinned(&self, target: Option<u64>) -> Result<(), RunError> {
         if let Some(id) = target
             && !self
                 .cluster
@@ -589,9 +604,10 @@ impl Dispatch {
                 .get(&id)
                 .is_some_and(|n| n.usable(self.cluster.local_enabled()))
         {
-            return Err(ProtoError::Storage(format!(
-                "pinned worker {id} unavailable"
-            )));
+            return Err(RunError(
+                ProtoError::Storage(format!("pinned worker {id} unavailable")),
+                Some(RetryFailureKind::Disconnected),
+            ));
         }
         Ok(())
     }
@@ -601,7 +617,7 @@ impl Dispatch {
         pinned_worker: Option<u64>,
         streaming: bool,
         screen_group: Option<u64>,
-    ) -> Result<Ticket, ProtoError> {
+    ) -> Result<Ticket, RunError> {
         if input.bytes > 4 * MAX_MESSAGE_BYTES {
             if self.observed() {
                 observe::event("admit_rejected", || {
@@ -610,7 +626,7 @@ impl Dispatch {
                     })
                 });
             }
-            return Err(ProtoError::TooLarge);
+            return Err(ProtoError::TooLarge.into());
         }
         let check_start = self.observed().then(Instant::now);
         let (run_epoch, priority) = self.context()?;
@@ -703,6 +719,7 @@ impl Dispatch {
                             matrices: Default::default(),
                             timeout_failures: Default::default(),
                             transient_failures: Default::default(),
+                            disconnect_failures: Default::default(),
                             input,
                         },
                         priority,
@@ -718,7 +735,7 @@ impl Dispatch {
             // Speculative cache fills must not queue behind the foreground
             // when the task or cluster input budget has been exhausted.
             if self.prefetch {
-                return Err(ProtoError::Cancelled);
+                return Err(ProtoError::Cancelled.into());
             }
             let wait = scan.as_ref().map(|_| Instant::now());
             let _ = updates.changed().await;
@@ -816,7 +833,7 @@ impl Dispatch {
         release_lease: bool,
         failure_kind: RetryFailureKind,
         mut trace: Option<Box<Trace>>,
-    ) -> Result<(), ProtoError> {
+    ) -> Result<(), RunError> {
         let mut s = self.cluster.scheduler.lock().unwrap();
         let settled = s.settle(&a, stats, false, release_lease);
         if let Some(t) = &mut trace {
@@ -829,7 +846,7 @@ impl Dispatch {
         }
         let batch = s.batches.get_mut(&a.batch_id).unwrap();
         if batch.pinned_worker.is_some() {
-            return Err(error);
+            return Err(RunError(error, Some(failure_kind)));
         }
         let mut c = a.chunk;
         if matches!(error, ProtoError::DrainingRejected) {
@@ -859,7 +876,10 @@ impl Dispatch {
                         .failures
                         .insert(id);
                 }
-                return Err(timeout_exhausted_error(a.kind, count));
+                return Err(RunError(
+                    timeout_exhausted_error(a.kind, count),
+                    Some(RetryFailureKind::Timeout),
+                ));
             }
             count
         } else {
@@ -929,7 +949,7 @@ impl Dispatch {
         }
         if capacity {
             if !busy && self.workload.task_id().is_none() {
-                return Err(error);
+                return Err(RunError(error, Some(failure_kind)));
             }
             c.busy_retries = c.busy_retries.saturating_add(1);
             let delay = resource_backoff(base, c.busy_retries, a.attempt_id ^ c.chunk_id);
@@ -979,8 +999,8 @@ impl Dispatch {
             return Ok(());
         }
         if failure_kind == RetryFailureKind::Disconnected {
-            c.failures += 1;
-            if c.failures >= 3
+            let disconnects = batch.record_disconnect_failure(item_key);
+            if disconnects >= 3
                 && let Some(id) = self.workload.task_id()
             {
                 self.cluster
@@ -990,13 +1010,13 @@ impl Dispatch {
                     .failures
                     .insert(id);
             }
-            if c.failures >= scheduler::MAX_DISCONNECT_FAILURES {
-                return Err(error);
+            if disconnects >= scheduler::MAX_DISCONNECT_FAILURES {
+                return Err(RunError(error, Some(RetryFailureKind::Disconnected)));
             }
             c.retry_at = Instant::now()
                 + resource_backoff(
                     base,
-                    c.failures.saturating_sub(1).max(1),
+                    disconnects.saturating_sub(1).max(1),
                     a.attempt_id ^ c.chunk_id,
                 );
             if let Some(t) = &mut trace {
@@ -1008,10 +1028,9 @@ impl Dispatch {
         }
         match error {
             ProtoError::ManifestMismatch(_) | ProtoError::Storage(_) => {}
-            _ => return Err(error),
+            _ => return Err(RunError(error, Some(RetryFailureKind::WorkerError))),
         }
         let fails = batch.record_transient_failure(item_key);
-        c.failures = c.failures.saturating_add(1);
         if fails >= scheduler::MAX_TRANSIENT_FAILURES {
             if let Some(id) = self.workload.task_id() {
                 self.cluster
@@ -1021,7 +1040,7 @@ impl Dispatch {
                     .failures
                     .insert(id);
             }
-            return Err(error);
+            return Err(RunError(error, Some(RetryFailureKind::WorkerError)));
         }
         if let Some(t) = &mut trace {
             t.disposition = "retry";
@@ -1038,7 +1057,7 @@ impl Dispatch {
         output: &mut ReadyChunks,
         accounting: &mut BatchAccounting,
         wait_tracker: &mut ResourceWaitTracker,
-    ) -> Result<(), ProtoError> {
+    ) -> Result<(), RunError> {
         let (a, result, finished_at, mut trace) = done;
         if let Some(t) = &mut trace {
             t.joined = Some(Instant::now());
@@ -1140,7 +1159,7 @@ impl Dispatch {
         if let (Some(t), Some(start)) = (&mut trace, post) {
             t.post_accept = Some((start, Instant::now()));
         }
-        result
+        result.map_err(RunError::from)
     }
 
     #[expect(
@@ -1258,7 +1277,7 @@ impl Dispatch {
         blocked: Option<scheduler::BlockedReason>,
         waiting_for_memory: bool,
         waiting_for_backoff: bool,
-    ) -> Result<bool, ProtoError> {
+    ) -> Result<bool, RunError> {
         let cluster = &self.cluster;
         loop {
             self.check_drain()?;
@@ -1293,9 +1312,10 @@ impl Dispatch {
             if let Some(id) = pinned_worker
                 && !online
             {
-                return Err(ProtoError::Storage(format!(
-                    "pinned worker {id} unavailable"
-                )));
+                return Err(RunError(
+                    ProtoError::Storage(format!("pinned worker {id} unavailable")),
+                    Some(RetryFailureKind::Disconnected),
+                ));
             }
             if pinned_worker.is_none() && !local && cluster.local_enabled() && !state.startup_failed
             {
@@ -1304,7 +1324,7 @@ impl Dispatch {
                     .await
                 {
                     if !capable && !cluster.cloud_enabled.load(Ordering::Acquire) {
-                        return Err(e);
+                        return Err(e.into());
                     }
                     tracing::warn!(error=%e,"local worker startup failed");
                     state.startup_failed = true;
@@ -1327,7 +1347,8 @@ impl Dispatch {
                         return Err(ProtoError::AbiMismatch(format!(
                             "no qworker matches backtest plugin ABI {}",
                             r.plugin_target_abi
-                        )));
+                        ))
+                        .into());
                     }
                     return Err(ProtoError::CapabilityUnavailable(format!(
                         "no qworker supports {:?}{}",
@@ -1337,17 +1358,19 @@ impl Dispatch {
                         } else {
                             ""
                         }
-                    )));
+                    ))
+                    .into());
                 }
                 if let Some(spec) = ordered_spec {
                     return Err(ProtoError::CapabilityUnavailable(format!(
                         "no qworker supports {:?}",
                         spec.kind
-                    )));
+                    ))
+                    .into());
                 }
             }
             if !online && self.drain.load(Ordering::Acquire) {
-                return Err(ProtoError::Cancelled);
+                return Err(ProtoError::Cancelled.into());
             }
             let reason = if !online || !capable {
                 Some(qsuite_storage::tasks::WaitReason::Worker)
@@ -1377,6 +1400,19 @@ impl Dispatch {
         stream: Option<&mpsc::Sender<StreamChunk>>,
         progress: Option<mpsc::UnboundedSender<KernelProgress>>,
     ) -> Result<(Ticket, Vec<(u64, ComputeResponse)>), ProtoError> {
+        self.run_typed(input, pinned_worker, screen_group, stream, progress)
+            .await
+            .map_err(|e| e.0)
+    }
+
+    async fn run_typed(
+        &mut self,
+        input: Arc<Input>,
+        pinned_worker: Option<u64>,
+        screen_group: Option<u64>,
+        stream: Option<&mpsc::Sender<StreamChunk>>,
+        progress: Option<mpsc::UnboundedSender<KernelProgress>>,
+    ) -> Result<(Ticket, Vec<(u64, ComputeResponse)>), RunError> {
         let ticket = self
             .admit(input.clone(), pinned_worker, stream.is_some(), screen_group)
             .await?;
@@ -1407,7 +1443,7 @@ impl Dispatch {
                 (ticket.2.is_some() && stream.is_none() && !output.is_empty()).then(Instant::now);
             while let Some((end, worker, bytes, response)) = output.remove(&delivered) {
                 if end <= delivered || end > input.len() {
-                    return Err(ProtoError::Invalid("invalid chunk range"));
+                    return Err(ProtoError::Invalid("invalid chunk range").into());
                 }
                 let start = std::mem::replace(&mut delivered, end);
                 if let Some(tx) = stream {
@@ -1454,7 +1490,7 @@ impl Dispatch {
                     .map(|s| s.scope.span("batch_drain"));
                 self.context()?;
                 if delivered != input.len() || !output.is_empty() {
-                    return Err(ProtoError::Invalid("incomplete batch"));
+                    return Err(ProtoError::Invalid("incomplete batch").into());
                 }
                 wait_tracker.resolved();
                 if let Some(span) = &mut draining {
@@ -1463,7 +1499,7 @@ impl Dispatch {
                 return Ok((ticket, ordered));
             }
             if *cluster.closing.borrow() {
-                return Err(ProtoError::Cancelled);
+                return Err(ProtoError::Cancelled.into());
             }
             if pending {
                 let ready = ticket
@@ -1509,11 +1545,11 @@ impl Dispatch {
                             n.complete(a.req_id, cluster.grace);
                             cluster.updates.send_replace(());
                         }
-                        return Err(e);
+                        return Err(e.into());
                     }
                     let deadline = a.deadline;
                     #[cfg(test)]
-                    let deadline = next_test_deadline(&mut self.timeout, deadline);
+                    let deadline = next_test_deadline(&self.timeout, deadline);
                     tasks.spawn(receive_attempt(a, rx, deadline, trace));
                     tokio::task::yield_now().await;
                     continue;
@@ -1553,7 +1589,10 @@ impl Dispatch {
     ) -> Result<(), ProtoError> {
         let total = input.len();
         let kind = input.kind();
-        let ticket = self.admit(input.clone(), None, true, None).await?;
+        let ticket = self
+            .admit(input.clone(), None, true, None)
+            .await
+            .map_err(|e| e.0)?;
         let mut next_ordered = 0usize;
         let mut delivered_count = 0usize;
         let cluster = &self.cluster;
@@ -1637,7 +1676,7 @@ impl Dispatch {
                 if active_attempts.get(&idx) == Some(&attempt_id) {
                     active_attempts.remove(&idx);
                 }
-                if let Err(err) = self.complete(
+                if let Err(RunError(err, _)) = self.complete(
                     done,
                     &input,
                     &mut output,
@@ -1772,7 +1811,8 @@ impl Dispatch {
                     waiting_for_memory,
                     waiting_for_backoff,
                 )
-                .await?;
+                .await
+                .map_err(|e| e.0)?;
                 wait_tracker.update(
                     state.reason.map(qsuite_storage::tasks::WaitReason::as_str),
                     now,
@@ -1830,7 +1870,7 @@ impl Dispatch {
                     });
                     let deadline = a.deadline;
                     #[cfg(test)]
-                    let deadline = next_test_deadline(&mut self.timeout, deadline);
+                    let deadline = next_test_deadline(&self.timeout, deadline);
                     tasks.spawn(receive_attempt(a, rx, deadline, trace));
                     tokio::task::yield_now().await;
                     continue;
@@ -1899,7 +1939,7 @@ impl Dispatch {
                     if active_attempts.get(&idx) == Some(&attempt_id) {
                         active_attempts.remove(&idx);
                     }
-                    if let Err(err) = self.complete(done, &input, &mut output, &mut accounting, &mut wait_tracker) {
+                    if let Err(RunError(err, _)) = self.complete(done, &input, &mut output, &mut accounting, &mut wait_tracker) {
                         if matches!(err, ProtoError::Cancelled) || is_fatal_cancel {
                             return Err(ProtoError::Cancelled);
                         }
@@ -1950,11 +1990,14 @@ impl ClusterComputeBackend {
     }
     #[cfg(test)]
     pub(super) fn expire_first_attempt(&mut self) {
-        self.dispatch.timeout = Some((Duration::from_millis(20), 1));
+        self.dispatch.timeout = Some((
+            Duration::from_millis(20),
+            Arc::new(std::sync::atomic::AtomicUsize::new(1)),
+        ));
     }
     #[cfg(test)]
     pub(super) fn expire_attempts(&mut self, count: usize, d: Duration) {
-        self.dispatch.timeout = Some((d, count));
+        self.dispatch.timeout = Some((d, Arc::new(std::sync::atomic::AtomicUsize::new(count))));
     }
     pub(crate) fn new(
         cluster: Arc<WorkerCluster>,
@@ -2000,7 +2043,7 @@ impl ClusterComputeBackend {
         batch: FinalizeRoundBatch,
         pinned_worker: Option<u64>,
     ) -> Result<ComputeResponse, ProtoError> {
-        self.dispatch.check_pinned(pinned_worker)?;
+        self.dispatch.check_pinned(pinned_worker).map_err(|e| e.0)?;
         if self.dispatch.epoch.is_none() {
             self.dispatch.epoch = self.dispatch.context().ok().map(|(epoch, _)| epoch);
         }
@@ -3088,7 +3131,9 @@ impl KernelBackend for ClusterComputeBackend {
             shard: LogicalScreenShard,
             retry: screen::Retry,
             force_passthrough: bool,
-            retries: usize,
+            timeout_failures: u32,
+            transient_failures: u32,
+            disconnect_failures: u32,
             tried_workers: HashSet<u64>,
             // Active full-sync frame state when streaming frames on one worker.
             active_worker: Option<(u64, String)>,
@@ -3110,7 +3155,7 @@ impl KernelBackend for ClusterComputeBackend {
             next_offset: usize,
             next_rev: u64,
             is_final: bool,
-            result: Result<Vec<(u64, ComputeResponse)>, ProtoError>,
+            result: Result<Vec<(u64, ComputeResponse)>, RunError>,
         }
 
         for (arena_idx, cand_range) in cand_ranges.iter().cloned().enumerate() {
@@ -3147,7 +3192,9 @@ impl KernelBackend for ClusterComputeBackend {
                     shard: shard.clone(),
                     retry: screen::Retry::default(),
                     force_passthrough: false,
-                    retries: 0,
+                    timeout_failures: 0,
+                    transient_failures: 0,
+                    disconnect_failures: 0,
                     tried_workers: HashSet::new(),
                     active_worker: None,
                     ids: None,
@@ -3185,8 +3232,8 @@ impl KernelBackend for ClusterComputeBackend {
                     async move {
                         let res = tokio::select! {
                             biased;
-                            Ok(()) = cancelled(&mut cancel) => Err(ProtoError::Cancelled),
-                            out = dispatch.run(input, Some(worker_id), Some(group_id), None, None) => {
+                            Ok(()) = cancelled(&mut cancel) => Err(ProtoError::Cancelled.into()),
+                            out = dispatch.run_typed(input, Some(worker_id), Some(group_id), None, None) => {
                                 out.map(|(_, results)| results)
                             }
                         };
@@ -3463,11 +3510,11 @@ impl KernelBackend for ClusterComputeBackend {
                         if let Some(reason) = blocked {
                             state.set(Some(reason));
                         } else {
-                            handle.block_on(
-                                self.dispatch.workers_ready(
+                            handle
+                                .block_on(self.dispatch.workers_ready(
                                     &mut state, None, None, None, None, false, false,
-                                ),
-                            )?;
+                                ))
+                                .map_err(|e| e.0)?;
                         }
                         wait_tracker
                             .update(state.reason.map(WaitReason::as_str), Instant::now())?;
@@ -3520,7 +3567,10 @@ impl KernelBackend for ClusterComputeBackend {
                             self.observe_response(id, &resp, &mut best);
                             match resp {
                                 ComputeResponse::CurationScreened(out) => Ok(out),
-                                _ => Err(ProtoError::Invalid("curation screen response")),
+                                _ => Err(RunError(
+                                    ProtoError::Invalid("curation screen response"),
+                                    None,
+                                )),
                             }
                         }
                         Err(e) => Err(e),
@@ -3591,13 +3641,14 @@ impl KernelBackend for ClusterComputeBackend {
                             s.shard.probe_base_revision = None;
                         }
                         Ok(_) => return Err(ProtoError::Invalid("curation screen response")),
-                        Err(
+                        Err(RunError(
                             e @ (ProtoError::InsufficientMemory(_)
                             | ProtoError::ResourceLimitExceeded(_)
                             | ProtoError::ResourceBusy(_)
                             | ProtoError::InsufficientTemporaryDisk(_)
                             | ProtoError::DrainingRejected),
-                        ) => {
+                            _,
+                        )) => {
                             let reason = match e {
                                 ProtoError::ResourceBusy(_) => WaitReason::Backoff,
                                 ProtoError::InsufficientTemporaryDisk(_) => {
@@ -3612,19 +3663,48 @@ impl KernelBackend for ClusterComputeBackend {
                             s.retry
                                 .reject(&cluster, worker_id, session_id, res.size, reason);
                         }
-                        Err(ProtoError::Storage(msg))
-                            if s.retries
-                                < if msg.contains("worker chunk timeout") {
-                                    scheduler::MAX_EXECUTION_TIMEOUTS as usize - 1
-                                } else {
-                                    4
-                                } =>
-                        {
-                            s.retries += 1;
-                            s.tried_workers.insert(worker_id);
+                        Err(RunError(_, Some(RetryFailureKind::Timeout))) => {
+                            s.timeout_failures = s.timeout_failures.saturating_add(1);
                             cluster.screen_revisions.lock().unwrap().remove(&rev_key);
+                            if s.timeout_failures >= scheduler::MAX_EXECUTION_TIMEOUTS {
+                                if let Some(id) = self.dispatch.workload.task_id() {
+                                    cluster.observations.lock().unwrap().failures.insert(id);
+                                }
+                                return Err(timeout_exhausted_error(
+                                    ComputeKind::CurateScreen,
+                                    s.timeout_failures,
+                                ));
+                            }
+                            s.tried_workers.insert(worker_id);
                         }
-                        Err(other) => return Err(other),
+                        Err(RunError(err, Some(RetryFailureKind::Disconnected))) => {
+                            s.disconnect_failures = s.disconnect_failures.saturating_add(1);
+                            cluster.screen_revisions.lock().unwrap().remove(&rev_key);
+                            if s.disconnect_failures >= 3
+                                && let Some(id) = self.dispatch.workload.task_id()
+                            {
+                                cluster.observations.lock().unwrap().failures.insert(id);
+                            }
+                            if s.disconnect_failures >= scheduler::MAX_DISCONNECT_FAILURES {
+                                return Err(err);
+                            }
+                            s.tried_workers.insert(worker_id);
+                        }
+                        Err(RunError(
+                            err @ (ProtoError::Storage(_) | ProtoError::ManifestMismatch(_)),
+                            Some(RetryFailureKind::WorkerError),
+                        )) => {
+                            s.transient_failures = s.transient_failures.saturating_add(1);
+                            cluster.screen_revisions.lock().unwrap().remove(&rev_key);
+                            if s.transient_failures >= scheduler::MAX_TRANSIENT_FAILURES {
+                                if let Some(id) = self.dispatch.workload.task_id() {
+                                    cluster.observations.lock().unwrap().failures.insert(id);
+                                }
+                                return Err(err);
+                            }
+                            s.tried_workers.insert(worker_id);
+                        }
+                        Err(RunError(other, _)) => return Err(other),
                     }
                 }
             })();

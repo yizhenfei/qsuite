@@ -412,7 +412,6 @@ pub(super) struct Chunk {
     pub chunk_id: u64,
     pub range: Range<usize>,
     pub estimate: f64,
-    pub failures: u32,
     pub retry_at: Instant,
     pub memory_retry: bool,
     pub min_memory_mb: u64,
@@ -475,7 +474,6 @@ impl Chunk {
         self.min_memory_mb = 0;
         self.min_scratch_bytes = 0;
         self.busy_retries = 0;
-        self.failures = 0;
         self.retry_at = Instant::now();
         self.avoid = None;
         self.memory_retry = false;
@@ -512,6 +510,7 @@ pub(super) struct ComputeBatch {
     pub matrices: HashMap<usize, correlation::Plan>,
     pub timeout_failures: HashMap<usize, u32>,
     pub transient_failures: HashMap<usize, u32>,
+    pub disconnect_failures: HashMap<usize, u32>,
 }
 impl ComputeBatch {
     pub fn record_timeout(&mut self, item_key: usize) -> u32 {
@@ -521,6 +520,11 @@ impl ComputeBatch {
     }
     pub fn record_transient_failure(&mut self, item_key: usize) -> u32 {
         let count = self.transient_failures.entry(item_key).or_insert(0);
+        *count = count.saturating_add(1);
+        *count
+    }
+    pub fn record_disconnect_failure(&mut self, item_key: usize) -> u32 {
+        let count = self.disconnect_failures.entry(item_key).or_insert(0);
         *count = count.saturating_add(1);
         *count
     }
@@ -2471,7 +2475,6 @@ impl ComputeScheduler {
                 chunk_id: start as u64,
                 range: start..choice.end,
                 estimate: choice.estimate,
-                failures: 0,
                 retry_at: now,
                 memory_retry: false,
                 min_memory_mb: 0,
