@@ -1500,14 +1500,26 @@ fn save_items(db: &Connection, id: i64, items: impl Iterator<Item = (i64, usize)
     Ok(())
 }
 
+enum SetView {
+    List,
+    Detail(i64),
+    GruInputs(i64),
+}
+
 fn records(
     db: &Connection,
     study: &StudyRecord,
-    id: Option<i64>,
+    view: SetView,
 ) -> Result<Vec<StudyFactorSetDetail>> {
+    let id = match view {
+        SetView::List => None,
+        SetView::Detail(id) | SetView::GruInputs(id) => Some(id),
+    };
     let mut stmt = db.prepare("SELECT s.*,p.name AS parent_name,b.name AS secondary_name,m.name AS model_name,
  t.task_id,t.status,t.stage,t.progress_done,t.progress_total,t.error_message,fst.segment_seq AS build_segment_seq,
- (SELECT COUNT(*) FROM study_factor_set_slices WHERE set_id=s.id) AS slice_count FROM study_factor_sets s
+ (SELECT COUNT(*) FROM study_factor_set_slices WHERE set_id=s.id) AS slice_count,
+ (SELECT eval_config_hash FROM study_factor_set_slices WHERE set_id=s.id ORDER BY slice_seq DESC LIMIT 1) AS last_slice_hash
+ FROM study_factor_sets s
  LEFT JOIN study_factor_set_tasks fst ON fst.task_id=(SELECT task_id FROM study_factor_set_tasks WHERE set_id=s.id ORDER BY task_id DESC LIMIT 1)
  LEFT JOIN tasks t ON t.task_id=fst.task_id
  LEFT JOIN study_factor_sets p ON p.id=s.parent_set_id LEFT JOIN study_factor_sets b ON b.id=s.secondary_set_id
@@ -1521,9 +1533,18 @@ fn records(
     while let Some(r) = rows.next()? {
         let include_items = id.is_some();
         let id: i64 = r.get("id")?;
-        let eval_hash: Option<String> = r.get("eval_config_hash")?;
         let mut spec: FactorSetFilterSpec =
             serde_json::from_str(&r.get::<_, String>("spec_json")?)?;
+        // Older continuations left the set hash at the initial build. Only a
+        // published slice can identify the window for the entire rolling union.
+        // GRU freezes channel order during the combine phase, before any
+        // continuation. Its build hash can include a trailing empty window.
+        let eval_hash: Option<String> =
+            if spec.is_rolling() && !matches!(view, SetView::GruInputs(_)) {
+                r.get("last_slice_hash")?
+            } else {
+                r.get("eval_config_hash")?
+            };
         spec.parent_set_id = r.get("parent_set_id")?;
         spec.secondary_set_id = r.get("secondary_set_id")?;
         let mut member_rows = Vec::new();
@@ -1615,7 +1636,7 @@ fn records(
                 }
                 sort_for_study(&mut items, study, &spec);
             }
-        } else {
+        } else if !spec.is_rolling() {
             for (fid, folded, active_slices, total_slices) in member_rows {
                 if let Some(pool_entry) = all.get(&fid) {
                     let mut item = pool_entry.item.clone();
@@ -1712,12 +1733,18 @@ fn records(
     Ok(result)
 }
 
-pub(super) fn detail(
+pub(super) fn gru_input_detail(
     db: &Connection,
     study: &StudyRecord,
     id: i64,
 ) -> Result<StudyFactorSetDetail> {
-    records(db, study, Some(id))?
+    records(db, study, SetView::GruInputs(id))?
+        .pop()
+        .ok_or_else(|| NotFound(format!("set #{id}")))
+}
+
+fn detail(db: &Connection, study: &StudyRecord, id: i64) -> Result<StudyFactorSetDetail> {
+    records(db, study, SetView::Detail(id))?
         .pop()
         .ok_or_else(|| NotFound(format!("set #{id}")))
 }
@@ -1776,12 +1803,14 @@ impl FactorService {
         let norm_tags = qsuite_core::meta::normalize_tags(tags).map_err(InvalidInput)?;
         let mut db = self.initialized_reader()?;
         let tx = db.transaction()?;
-        Ok(records(&tx, &load_study(&tx, Some(study_id))?, None)?
-            .into_iter()
-            .map(|d| d.set)
-            .filter(|s| include_archived || s.archived_at.is_none())
-            .filter(|s| norm_tags.is_empty() || norm_tags.iter().all(|t| s.tags.contains(t)))
-            .collect())
+        Ok(
+            records(&tx, &load_study(&tx, Some(study_id))?, SetView::List)?
+                .into_iter()
+                .map(|d| d.set)
+                .filter(|s| include_archived || s.archived_at.is_none())
+                .filter(|s| norm_tags.is_empty() || norm_tags.iter().all(|t| s.tags.contains(t)))
+                .collect(),
+        )
     }
 
     pub fn list_study_factor_sets_page(
@@ -1822,7 +1851,7 @@ impl FactorService {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|s| s.to_ascii_lowercase());
-        let mut filtered: Vec<StudyFactorSetRecord> = records(&tx, &study, None)?
+        let mut filtered: Vec<StudyFactorSetRecord> = records(&tx, &study, SetView::List)?
             .into_iter()
             .map(|d| d.set)
             .filter(|s| status.is_none_or(|st| s.status == st))
@@ -3236,7 +3265,7 @@ impl FactorService {
                 [set_id],
                 |r| r.get(0),
             )?;
-            if !new_slices.is_empty() {
+            if let Some(last) = new_slices.iter().max_by_key(|s| s.slice_seq) {
                 let min_allowed = max_existing.map_or(0, |m| m + 1);
                 for slice in new_slices {
                     if slice.segment_seq != segment_seq {
@@ -3256,14 +3285,10 @@ impl FactorService {
                 insert_slices_in(db, set_id, new_slices, &stamp)?;
                 validate_rolling_publication_in(db, &study, set_id, max_existing)?;
                 let union_count = recompute_rolling_items_in(db, study_id, set_id, &stamp)?;
-                let last_shortfalls_json = new_slices
-                    .last()
-                    .map(|s| serialize_shortfalls_json(&s.quota_shortfalls))
-                    .transpose()?
-                    .flatten();
+                let last_shortfalls_json = serialize_shortfalls_json(&last.quota_shortfalls)?;
                 db.execute(
-                    "UPDATE study_factor_sets SET factor_count=?1, quota_shortfalls_json=?2, updated_at=?3 WHERE id=?4",
-                    params![union_count, last_shortfalls_json, stamp, set_id],
+                    "UPDATE study_factor_sets SET factor_count=?1, eval_config_hash=?2, quota_shortfalls_json=?3, updated_at=?4 WHERE id=?5",
+                    params![union_count, last.eval_config_hash, last_shortfalls_json, stamp, set_id],
                 )?;
             }
             load_factor_set_slices_in(db, set_id)

@@ -1,3 +1,5 @@
+mod rolling_last_window;
+
 use super::*;
 use std::path::Path;
 
