@@ -299,3 +299,148 @@ fn gru_cross_horizon_reeval_succeeds_end_to_end_without_hash_dup() {
         assert!(a1[0].factor_id.is_some());
     });
 }
+
+#[test]
+fn gru_rejects_invalid_eval_ic_horizon_and_runs_train_in_arena_and_study() {
+    let f = Fixture::new();
+    let blobs = f.dir.join("blobs");
+    let arena = f
+        .store
+        .create_mining_arena(CreateMiningArenaInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 0.0,
+            name: "gru_cov_arena",
+            description: "",
+            universe: "all-stock",
+            benchmark: "000300.SH",
+            min_list_days: 60,
+            neutralize: "market",
+            exec_price: "open",
+            start_date: "2024-01-01",
+            end_date: "2024-01-25",
+            ic_horizon: Some(5),
+            min_rank_ic: Some(0.009),
+            min_rank_ic_ann_ir: Some(0.5),
+            ..Default::default()
+        })
+        .unwrap();
+
+    // 1. Persisted invalid eval.ic_horizon = 0 fails with InvalidInput.
+    let mut bad_cfg = gru_mine_config(5, 10);
+    bad_cfg.eval.ic_horizon = 0;
+    let bad_run = f
+        .store
+        .create_gru_mining_run(CreateGruMiningRunInput {
+            mining_arena_id: Some(arena.id),
+            study_id: None,
+            segment_seq: None,
+            trials_total: 1,
+            config_hash: "bad_horizon",
+            config_toml: &toml::to_string(&bad_cfg).unwrap(),
+        })
+        .unwrap()
+        .id;
+    f.store
+        .update_gru_mining_run(UpdateGruMiningRunInput {
+            run_id: bad_run,
+            status: GruMiningRunStatus::Running,
+            error_message: None,
+        })
+        .unwrap();
+
+    let stop = AtomicBool::new(false);
+    let mut data = curation_market(&f);
+    KernelSession::with_local_cache(&mut data, &ComputePool::new(2), |kernel| {
+        let mut spy = SpyBackend {
+            inner: kernel,
+            seen_ic_horizons: Vec::new(),
+            override_periods: None,
+            force_pass_metrics: true,
+        };
+        let err = execute(&f.store, bad_run, &mut spy, &blobs, &stop).unwrap_err();
+        assert!(
+            matches!(err, FactorServiceError::InvalidInput(ref m) if m.contains("invalid eval.ic_horizon 0")),
+            "expected InvalidInput for ic_horizon=0, got {err:?}"
+        );
+
+        // 2. Train-only mode (`mine: None, train: Some(...)`) in arena covers FactorStatus::Evaluated.
+        let mut train_cfg = gru_mine_config(5, 10);
+        let tc = train_cfg.mine.take().unwrap().train_config([0; 9]);
+        train_cfg.train = Some(tc.clone());
+        let train_run = f
+            .store
+            .create_gru_mining_run(CreateGruMiningRunInput {
+                mining_arena_id: Some(arena.id),
+                study_id: None,
+                segment_seq: None,
+                trials_total: 1,
+                config_hash: "arena_train_only",
+                config_toml: &toml::to_string(&train_cfg).unwrap(),
+            })
+            .unwrap()
+            .id;
+        f.store
+            .update_gru_mining_run(UpdateGruMiningRunInput {
+                run_id: train_run,
+                status: GruMiningRunStatus::Running,
+                error_message: None,
+            })
+            .unwrap();
+        let st_train = execute(&f.store, train_run, &mut spy, &blobs, &stop).unwrap();
+        assert_eq!(st_train.status, GruMiningRunStatus::Completed);
+
+        // 3. Study-scoped GRU combine train run covers GruScope::Study + accepted_ids Study branch.
+        let study_id = f.store.resolve_study(None).unwrap().id;
+        let expr_id = expression(&f.store, "close", FactorSource::Manual);
+        f.store
+            .write_tx(|tx| {
+                tx.execute(
+                    "UPDATE study_factors SET status='accepted' WHERE study_id=?1 AND factor_id=?2",
+                    [study_id, expr_id],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let fset = f
+            .store
+            .create_study_factor_set(
+                None,
+                &CreateStudyFactorSetInput {
+                    name: "gru_study_cov_set".into(),
+                    description: None,
+                    tags: Vec::new(),
+                    source_kind: FactorSetSourceKind::Manual,
+                    source_model_id: None,
+                    spec: Default::default(),
+                    factor_ids: Some(vec![expr_id]),
+                },
+            )
+            .unwrap();
+        let mut study_cfg = gru_mine_config(1, 10);
+        study_cfg.mine.as_mut().unwrap().search.seeds_groups = vec![vec![99]];
+        study_cfg.factor_set_id = Some(fset.set.id);
+        study_cfg.name = Some("gru_study_mine_cov".into());
+        let study_run = f
+            .store
+            .create_gru_mining_run(CreateGruMiningRunInput {
+                mining_arena_id: None,
+                study_id: Some(study_id),
+                segment_seq: Some(1),
+                trials_total: 1,
+                config_hash: "study_train_only",
+                config_toml: &toml::to_string(&study_cfg).unwrap(),
+            })
+            .unwrap()
+            .id;
+        f.store
+            .update_gru_mining_run(UpdateGruMiningRunInput {
+                run_id: study_run,
+                status: GruMiningRunStatus::Running,
+                error_message: None,
+            })
+            .unwrap();
+        let st_study = execute(&f.store, study_run, &mut spy, &blobs, &stop).unwrap();
+        assert_eq!(st_study.status, GruMiningRunStatus::Completed);
+    });
+}

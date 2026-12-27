@@ -490,10 +490,10 @@ pub(crate) fn upsert_mining_arena_factor_in(
     status_note: Option<&str>,
     origin: MiningArenaFactorOrigin,
     job_id: Option<i64>,
-) -> Result<()> {
+) -> Result<bool> {
     let _range = load_mining_arena(tx, arena_id)?;
     let stamp = now();
-    tx.execute(
+    let changed = tx.execute(
         "INSERT INTO mining_arena_factors(
             arena_id, factor_id, eval_id, status, status_note, origin, job_id, added_at, updated_at
         ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)
@@ -518,7 +518,7 @@ pub(crate) fn upsert_mining_arena_factor_in(
             stamp,
         ],
     )?;
-    Ok(())
+    Ok(changed > 0)
 }
 
 pub(crate) fn cancel_active_arena_tasks_in(
@@ -704,7 +704,8 @@ impl FactorService {
             status_note,
             origin,
             None,
-        )
+        )?;
+        Ok(())
     }
 
     pub fn resolve_mining_arena_in(tx: &Connection, target: &str) -> Result<MiningArenaRecord> {
@@ -1368,9 +1369,9 @@ impl FactorService {
             FactorCreateOrigin::Manual { .. } => unreachable!(),
         };
         let mut factor_cmd = cmd.factor;
-        if cmd.status != MiningArenaFactorStatus::Accepted
-            && factor_cmd.on_duplicate == DuplicatePolicy::ReuseOriented
-        {
+        let want_tighten_watermark = cmd.status == MiningArenaFactorStatus::Accepted
+            && factor_cmd.on_duplicate == DuplicatePolicy::ReuseOriented;
+        if factor_cmd.on_duplicate == DuplicatePolicy::ReuseOriented {
             factor_cmd.on_duplicate = DuplicatePolicy::ReuseOrientedKeepWatermark;
         }
         let (factor_id, reused_existing) = match register::create_factor_in(tx, factor_cmd)? {
@@ -1398,7 +1399,17 @@ impl FactorService {
                 eid
             }
         };
-        if let Some(fp) = cmd.fingerprint {
+        let member_updated = upsert_mining_arena_factor_in(
+            tx,
+            cmd.arena_id,
+            factor_id,
+            eval_id,
+            cmd.status,
+            cmd.status_note,
+            origin,
+            cmd.job_id,
+        )?;
+        if member_updated && let Some(fp) = cmd.fingerprint {
             let owned = fingerprint::PreparedRawFingerprint {
                 factor_id,
                 fp_config_hash: fp.fp_config_hash,
@@ -1414,16 +1425,13 @@ impl FactorService {
             };
             Self::write_raw_fingerprints_in(tx, &[owned])?;
         }
-        upsert_mining_arena_factor_in(
-            tx,
-            cmd.arena_id,
-            factor_id,
-            eval_id,
-            cmd.status,
-            cmd.status_note,
-            origin,
-            cmd.job_id,
-        )?;
+        if reused_existing && want_tighten_watermark && member_updated {
+            let arena_end = arena
+                .end_date
+                .parse::<TradeDate>()
+                .map_err(|e| InvalidInput(format!("invalid arena end_date: {e}")))?;
+            register::tighten_non_null_watermark_in(tx, factor_id, arena_end)?;
+        }
         let factor = arena_record(tx, cmd.arena_id, factor_id)?;
         Ok(SaveMinedFactorOutcome {
             factor,

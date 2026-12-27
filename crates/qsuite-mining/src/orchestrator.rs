@@ -2577,22 +2577,19 @@ impl<'a> MineOrchestrator<'a> {
                                 )?
                                 .is_some();
                             let accepted = if can_update_member {
-                                MiningArenaService::finalize_factor_status_in(
+                                Some(Box::new(MiningArenaService::finalize_factor_status_in(
                                     tx,
                                     session.mining_arena_id,
                                     id,
                                     MiningArenaFactorStatus::Accepted,
                                     None,
                                     proposed_name,
-                                )?
+                                )?))
                             } else {
-                                FactorService::get_factor_in_arena_in(
-                                    tx,
-                                    session.mining_arena_id,
-                                    &id.to_string(),
-                                )?
+                                None
                             };
-                            if let Some((old, _)) = conflict
+                            if can_update_member
+                                && let Some((old, _)) = conflict
                                 && (session.enforce_arena_ic_horizon
                                     || FactorService::is_factor_accepted_in_arena_for_horizon(
                                         tx,
@@ -2612,12 +2609,7 @@ impl<'a> MineOrchestrator<'a> {
                                 replaced_expr = true;
                             }
                             let detail = json!({"replaced": conflict.map(|(old, _)| old)});
-                            (
-                                Accepted,
-                                detail,
-                                SanitizedOutcome::Accepted,
-                                Some(Box::new(accepted)),
-                            )
+                            (Accepted, detail, SanitizedOutcome::Accepted, accepted)
                         } else if let Some((old, corr)) = conflict {
                             if let Some(id) = factor_id
                                 && (session.enforce_arena_ic_horizon

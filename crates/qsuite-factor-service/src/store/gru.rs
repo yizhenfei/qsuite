@@ -236,12 +236,12 @@ impl FactorService {
                             source_model: None,
                             arena_id,
                         },
-                        on_duplicate: DuplicatePolicy::ReuseOriented,
+                        on_duplicate: DuplicatePolicy::ReuseOrientedKeepWatermark,
                     },
                 )?;
-                let id = match outcome {
-                    CreateFactorOutcome::Created { factor }
-                    | CreateFactorOutcome::ReusedExisting { factor, .. } => factor.id,
+                let (id, reused_existing) = match outcome {
+                    CreateFactorOutcome::Created { factor } => (factor.id, false),
+                    CreateFactorOutcome::ReusedExisting { factor, .. } => (factor.id, true),
                 };
                 let eval_id = eval::archive_arena_eval_with_horizon_check(
                     tx,
@@ -251,7 +251,7 @@ impl FactorService {
                     enforce_arena_ic_horizon,
                 )?;
                 let rf_status = MiningArenaFactorStatus::Accepted;
-                mining_arenas::upsert_mining_arena_factor_in(
+                let member_updated = mining_arenas::upsert_mining_arena_factor_in(
                     tx,
                     arena_id,
                     id,
@@ -261,8 +261,17 @@ impl FactorService {
                     MiningArenaFactorOrigin::Gru,
                     input.job_id,
                 )?;
-                if let (Some(fp), Some(sha)) = (input.fingerprint, prepared_fp_sha256) {
+                if member_updated
+                    && let (Some(fp), Some(sha)) = (input.fingerprint, prepared_fp_sha256)
+                {
                     Self::write_prepared_fingerprints_in(tx, &[(id, fp, sha)])?;
+                }
+                if reused_existing && member_updated {
+                    let arena_end = range
+                        .end_date
+                        .parse::<qsuite_core::TradeDate>()
+                        .map_err(|e| InvalidInput(format!("invalid arena end_date: {e}")))?;
+                    register::tighten_non_null_watermark_in(tx, id, arena_end)?;
                 }
                 Ok((arena_record(tx, arena_id, id)?, eval_id))
             }
