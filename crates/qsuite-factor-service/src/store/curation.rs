@@ -897,6 +897,7 @@ impl ResearchSession {
                 return Err(invalid("seed market window changed"));
             }
             return self.read(|db| {
+                execution.verify(db, study, None)?;
                 let mut stmt = db.prepare(
                     "SELECT f.id, f.expr_toml, f.source, f.expr_hash FROM json_each(?) i LEFT JOIN
                 factors f ON f.id=i.value ORDER BY i.key",
@@ -918,6 +919,7 @@ impl ResearchSession {
             });
         }
         let (seeds, blocked) = self.read(|db| {
+            let study = &load_study(db, Some(study.id))?;
             let scope = sync_scope(study);
             let end_s = end.to_string();
             let blocked: usize = if study.ignore_discovery_watermark {
@@ -987,7 +989,7 @@ impl ResearchSession {
                 end_date) VALUES(?, ?, ?)",
                 params![execution.id, ids, end.to_string()],
             )?;
-            Ok(())
+            execution.verify(db, study, None)
         })?;
         Ok(seeds)
     }
@@ -1055,7 +1057,12 @@ impl SeedExecution<'_> {
         })
     }
 
-    fn verify(tx: &Connection, study: &StudyRecord) -> Result<()> {
+    fn verify(
+        &self,
+        tx: &Connection,
+        study: &StudyRecord,
+        chunk: Option<&[SeedCheckpoint]>,
+    ) -> Result<()> {
         let current = load_study(tx, Some(study.id))?;
         require_sync_phase(&current)?;
         if (
@@ -1086,7 +1093,36 @@ impl SeedExecution<'_> {
             ));
         }
 
+        if !current.ignore_discovery_watermark {
+            // Sync uses the resolved market end pinned at selection. Check the whole
+            // snapshot on resume, policy tightening and completion, and just the
+            // incoming IDs for an ordinary strict batch.
+            let batch = chunk
+                .filter(|_| !study.ignore_discovery_watermark)
+                .map(|rows| {
+                    serde_json::to_string(&rows.iter().map(|r| r.factor_id).collect::<Vec<_>>())
+                })
+                .transpose()?;
+            let violation = tx
+                .query_row(
+                    "SELECT f.id, i.end_date FROM study_seed_inputs i
+                 CROSS JOIN json_each(COALESCE(?2, i.candidate_ids_json)) ids
+                 JOIN factors f ON f.id=ids.value
+                 WHERE i.task_id=?1 AND f.discovery_end_date > i.end_date LIMIT 1",
+                    params![self.id, batch],
+                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+                )
+                .optional()?;
+            if let Some((id, end)) = violation {
+                return Err(FactorServiceError::StudyBoundaryViolation(format!(
+                    "factor #{id} discovery_end_date exceeds frozen sync end {end}"
+                )));
+            }
+        }
         Ok(())
+    }
+    pub fn check_dispatch(&self, db: &ResearchSession, study: &StudyRecord) -> Result<()> {
+        db.read(|conn| self.verify(conn, study, None))
     }
     pub fn interrupted(&self, db: &ResearchSession) -> Result<bool> {
         db.read(|conn| self.should_stop(conn))
@@ -1133,7 +1169,7 @@ impl SeedExecution<'_> {
             if self.should_stop(tx)? {
                 return Ok(false);
             }
-            Self::verify(tx, study)?;
+            self.verify(tx, study, Some(&results))?;
             let stamp = now();
             let mut insert = tx.prepare_cached(
                 "INSERT OR IGNORE INTO study_seed_run_items(
@@ -1255,7 +1291,7 @@ impl SeedExecution<'_> {
             if self.should_stop(tx)? {
                 return Ok(Interrupted);
             }
-            Self::verify(tx, study)?;
+            self.verify(tx, study, None)?;
             report.elapsed_ms = started.elapsed().as_millis() as u64;
             let stamp = now();
             let task = TaskStore::get_task_in(tx, self.id)?

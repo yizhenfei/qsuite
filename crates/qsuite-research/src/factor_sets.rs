@@ -64,6 +64,7 @@ fn compile_non_empty_candidates(
 
 fn backfill(
     store: &FactorService,
+    plan: &FactorSetBuildPlan,
     backend: &mut dyn KernelBackend,
     prepared: &PrepareSeedEvalOutput,
     jobs: &[&Candidate],
@@ -74,6 +75,7 @@ fn backfill(
     let supply = SupplyClear(backend, ComputeKind::ComputeFingerprints);
     supply.0.report_supply(supply.1, total, total);
     progress("补齐截面指纹", 0, total)?;
+    store.check_factor_set_dispatch(plan)?;
     let req = ComputeFingerprintsBatch {
         eval: prepared.eval.clone(),
         fp: FingerprintConfig::default(),
@@ -104,7 +106,9 @@ fn backfill(
                 fps.push((id, wire.to_compressed(&out.blobs).map_err(proto_error)?));
             }
             check_stop(stop)?;
-            store.upsert_compressed_fingerprints(
+            store.save_static_factor_set_batch(
+                plan,
+                &[],
                 &fps.iter().map(|(id, fp)| (*id, fp)).collect::<Vec<_>>(),
             )?;
             progress("补齐截面指纹", range.end, total)
@@ -682,6 +686,7 @@ fn execute_exact_orthogonal(
         if !kept_snapshot.is_empty() {
             for target_chunk in kept_snapshot.chunks(EXACT_ORTH_TARGET_CHUNK) {
                 check_stop(stop)?;
+                store.check_factor_set_dispatch(&plan)?;
                 let targets = target_chunk
                     .iter()
                     .map(|&id| {
@@ -711,6 +716,7 @@ fn execute_exact_orthogonal(
         }
         if wave_entries.len() > 1 {
             check_stop(stop)?;
+            store.check_factor_set_dispatch(&plan)?;
             let pairs = dispatch_corr_matrix(
                 supply.0,
                 &prepared,
@@ -875,6 +881,7 @@ fn evaluate_pit_window_candidates(
         let supply = SupplyClear(backend, ComputeKind::EvalSeeds);
         supply.0.report_supply(ComputeKind::EvalSeeds, total, total);
         progress("时点截断评测", 0, total)?;
+        store.check_factor_set_dispatch(plan)?;
         let expected_items: HashMap<i64, (bool, bool)> = jobs
             .iter()
             .map(|j| (j.factor_id, (j.need_eval, j.need_fingerprint)))
@@ -932,7 +939,7 @@ fn evaluate_pit_window_candidates(
                 reports.iter().map(|(id, r)| (*id, r)).collect();
             let fp_refs: Vec<(i64, &qsuite_factor_types::eval::CompressedFingerprint)> =
                 fps.iter().map(|(id, fp)| (*id, fp)).collect();
-            store.upsert_window_evals_and_fingerprints(&report_refs, &fp_refs)?;
+            store.save_static_factor_set_batch(plan, &report_refs, &fp_refs)?;
             progress("时点截断评测", range.end, total)
         })?;
         eval_map = store.load_window_evals_by_hash(&prepared.eval_config_hash, &ordered_all)?;
@@ -1166,7 +1173,7 @@ pub(super) fn execute(
             .iter()
             .filter(|c| !fingerprints.contains_key(&c.id))
             .collect();
-        backfill(store, backend, &prepared, &jobs, stop, progress)?;
+        backfill(store, &plan, backend, &prepared, &jobs, stop, progress)?;
         fingerprints.extend(
             store.factor_set_fingerprints(hash, &jobs.iter().map(|c| c.id).collect::<Vec<_>>())?,
         );
@@ -1250,6 +1257,7 @@ pub(super) fn execute(
         if submitted == compiled.len() {
             return Ok(None);
         }
+        store.check_factor_set_dispatch(&plan)?;
         let remaining = compiled.len() - submitted;
         reps.forecast(backend, offset, remaining);
         let mut bytes = 0usize;

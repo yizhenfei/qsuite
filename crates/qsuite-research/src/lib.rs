@@ -1095,12 +1095,15 @@ fn execute_seed_inner(
         });
     }
     let total = checkpoints.len();
-    let mut commit = |checkpoints: &mut VecDeque<SeedCheckpoint>, end: usize| -> Result<()> {
+    let mut commit = |db: &mut ResearchSession,
+                      checkpoints: &mut VecDeque<SeedCheckpoint>,
+                      end: usize|
+     -> Result<()> {
         while total - checkpoints.len() < end {
             let n = (end - (total - checkpoints.len())).min(2048);
-            if execution.interrupted(&db)?
+            if execution.interrupted(db)?
                 || !execution.commit_chunk(
-                    &mut db,
+                    db,
                     &study,
                     checkpoints.drain(..n).collect(),
                     &mut report,
@@ -1111,7 +1114,11 @@ fn execute_seed_inner(
         }
         Ok(())
     };
-    commit(&mut checkpoints, job_slots.first().map_or(total, |s| s.0))?;
+    commit(
+        &mut db,
+        &mut checkpoints,
+        job_slots.first().map_or(total, |s| s.0),
+    )?;
     if !jobs.is_empty() {
         let seed_units = jobs.len();
         let seed_spec = qsuite_worker_proto::ComputeDemandSpec::for_kind(ComputeKind::EvalSeeds);
@@ -1123,6 +1130,10 @@ fn execute_seed_inner(
             fp: FingerprintConfig::default(),
             items: jobs,
         });
+        if let Err(err) = execution.check_dispatch(&db, &study) {
+            backend.report_supply_spec("seed", seed_spec, 0, 0);
+            return Err(err);
+        }
         let stream_res =
             stream_compute(backend, req, None, execution.stop, |_, range, response| {
                 let ComputeResponse::SeedsEvaluated(out) = response else {
@@ -1164,7 +1175,7 @@ fn execute_seed_inner(
                         .transpose()
                         .map_err(proto_error)?;
                 }
-                commit(&mut checkpoints, end)
+                commit(&mut db, &mut checkpoints, end)
             });
         backend.report_supply_spec("seed", seed_spec, 0, 0);
         stream_res?;

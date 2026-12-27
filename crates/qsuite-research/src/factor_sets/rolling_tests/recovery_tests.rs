@@ -342,6 +342,7 @@ fn bisected_pit_and_backfill_requests_forecast_only_once_per_stream() {
     let compiled = compile_non_empty_candidates(&plan.candidates, &HashSet::new(), None).unwrap();
     backfill(
         &build.store,
+        &plan,
         backend,
         &prepared,
         &compiled.iter().collect::<Vec<_>>(),
