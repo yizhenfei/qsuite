@@ -142,7 +142,7 @@ pub struct AuthPrincipal {
 | `GET /api/capabilities`、`GET /api/strategy-sdk`、`GET /api/auth/me` | 允许 | 允许 | 允许 |
 | 各类只读查询（`GET /studies*`、`/factors*`、`/strategies*`、`/backtests*`、`/curation*`、`/mining/universes`、`/mining/benchmarks`、`/jobs*`、`/tasks*`、`/status`） | 允许 | 允许 | 允许 |
 | 因子静态检查、注册、单因子评测、状态/精选更新（`POST /factors/check`、`POST /factors`、`PUT /factors/{t}`、`POST /studies/{t}/factor-evals`、`POST /curation/run`、`PUT /factors/{t}/curation-override`） | 拒绝 (`403`) | 允许 | 允许 |
-| Study 创建、基础信息修改与单向收口（`completed` / `voided`）、Seed、Factor Set 创建/预览/更新/采纳/取消/重试（不含删除）、Combine 启动/取消 | 拒绝 (`403`) | 允许（`status=active` 仍为 `403`） | 允许 |
+| Study 创建、基础信息修改与单向收口（`completed` / `voided`）、Seed、Factor Set 创建/预览/更新/取消/重试（不含删除）、Combine 启动/取消 | 拒绝 (`403`) | 允许（`status=active` 仍为 `403`） | 允许 |
 | 策略创建、更新、触发在线编译（`POST /strategies`、`PUT /strategies/{t}`、`POST /strategies/{t}/compile`） | 拒绝 (`403`) | 允许 | 允许 |
 | 课题回测提交与取消（`POST /studies/{t}/backtest-tasks`、`POST .../cancel`） | 拒绝 (`403`) | 允许 | 允许 |
 | **LLM 自动挖掘任务写操作**（`POST /jobs`、`/jobs/{id}/cancel`、`/jobs/{id}/retry`、`/jobs/{id}/cost-policy`） | 拒绝 (`403`) | **拒绝 (`403`)** | 允许 |
