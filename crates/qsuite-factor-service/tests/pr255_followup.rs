@@ -1439,6 +1439,188 @@ fn combine_dedup_normalizes_linear_configs_and_allows_explicit_same_name_reuse()
         err_after,
         FactorServiceError::DuplicateName { existing_id, .. } if existing_id == ridge_model.id
     ));
+
+    // 3. Cross-study same-market name collision:
+    //    Study 3 owns model "taken_in_3"; Study 1 has a stale 0.0 bps equal_rank model "eq_stale_s1".
+    //    Resubmitting Study 1's stale equal_rank (even with train_window=123) using "taken_in_3" MUST
+    //    return DuplicateName (409) BEFORE enqueueing and NEVER overwrite eq_stale_s1's eval pointer!
+    let study_3 = create_study(store, "other_same_market_study", 0.0);
+    for fac in [&fa, &fc] {
+        store
+            .attach_factor_to_study(study_3.id, fac.id, StudyFactorOrigin::Manual)
+            .unwrap();
+        store
+            .save_factor_eval_in_study(
+                study_3.id,
+                Some(1),
+                &fac.id.to_string(),
+                &make_eval_report(&fac.expr_hash, &format!("s3_eval_{}", fac.id), 0.0, 1.1),
+            )
+            .unwrap();
+    }
+    let snaps_ac = make_snapshots(&[fa.clone(), fc.clone()]);
+    let s3_report = make_combine_report(
+        &"9".repeat(64),
+        "s3_taken_0bps",
+        0.0,
+        &[fa.clone(), fc.clone()],
+        eq_cfg_default.clone(),
+    );
+    let (taken_in_3, _) = store
+        .create_lgbm_factor_in_study(
+            study_3.id,
+            CreateLgbmFactorInput {
+                name: Some("taken_in_3"),
+                description: None,
+                base_factor_id: None,
+                factor_set_id: None,
+                parent_ids: &[fa.id, fc.id],
+                train_min_list_days: 60,
+                input_factors: &snaps_ac,
+                extra_factors: &[],
+                model_blob_sha256: &model_sha,
+                report: &s3_report,
+            },
+        )
+        .unwrap();
+
+    // Seed stale 0.0 bps equal_rank model on Study 1 (inputs [fa, fc]).
+    let eq_stale_hash = "0".repeat(64);
+    let eq_stale_0 = make_combine_report(
+        &eq_stale_hash,
+        "s1_eq_stale_0bps",
+        0.0,
+        &[fa.clone(), fc.clone()],
+        eq_cfg_default.clone(),
+    );
+    let (eq_stale_s1, old_eq_eval_id) = store
+        .create_lgbm_factor_in_study(
+            study.id,
+            CreateLgbmFactorInput {
+                name: Some("eq_stale_s1"),
+                description: None,
+                base_factor_id: None,
+                factor_set_id: None,
+                parent_ids: &[fa.id, fc.id],
+                train_min_list_days: 60,
+                input_factors: &snaps_ac,
+                extra_factors: &[],
+                model_blob_sha256: &model_sha,
+                report: &eq_stale_0,
+            },
+        )
+        .unwrap();
+
+    let mut eq_tw123 = eq_cfg_default.clone();
+    eq_tw123.train_window = 123;
+    let cross_name_input = CreateStudyCombineRunInput {
+        target_name: Some("taken_in_3".into()),
+        description: None,
+        tags: Vec::new(),
+        base_factor_id: None,
+        factor_set_id: None,
+        input_factor_ids: Some(vec![fa.id, fc.id]),
+        combine_config: eq_tw123.clone(),
+    };
+    let runs_before = store
+        .list_study_combine_runs(study.id, None, 20)
+        .unwrap()
+        .len();
+    assert!(matches!(
+        store.dry_run_study_combine(Some(&study.id.to_string()), &cross_name_input),
+        Err(FactorServiceError::DuplicateName { existing_id, .. }) if existing_id == taken_in_3.id
+    ));
+    assert!(matches!(
+        store.create_study_combine_run(Some(&study.id.to_string()), &cross_name_input),
+        Err(FactorServiceError::DuplicateName { existing_id, .. }) if existing_id == taken_in_3.id
+    ));
+    assert_eq!(
+        store
+            .list_study_combine_runs(study.id, None, 20)
+            .unwrap()
+            .len(),
+        runs_before,
+        "cross-study duplicate name must not enqueue a combine run"
+    );
+
+    // Direct lgbm::register with cross-study taken name MUST also reject and leave eval pointer intact!
+    let eq_stale_15 = make_combine_report(
+        &eq_stale_hash,
+        "s1_eq_stale_15bps",
+        15.0,
+        &[fa.clone(), fc.clone()],
+        eq_cfg_default,
+    );
+    assert!(matches!(
+        store.create_lgbm_factor_in_study(
+            study.id,
+            CreateLgbmFactorInput {
+                name: Some("taken_in_3"),
+                description: None,
+                base_factor_id: None,
+                factor_set_id: None,
+                parent_ids: &[fa.id, fc.id],
+                train_min_list_days: 60,
+                input_factors: &snaps_ac,
+                extra_factors: &[],
+                model_blob_sha256: &model_sha,
+                report: &eq_stale_15,
+            },
+        ),
+        Err(FactorServiceError::DuplicateName { existing_id, .. }) if existing_id == taken_in_3.id
+    ));
+    let eq_detail_unchanged = store
+        .get_factor_detail_in_study(Some(study.id), &eq_stale_s1.id.to_string())
+        .unwrap();
+    assert_eq!(eq_detail_unchanged.evals.len(), 1);
+    assert_eq!(eq_detail_unchanged.evals[0].id, old_eq_eval_id);
+
+    // Resubmitting Study 1's stale equal_rank with ITS OWN name ("eq_stale_s1") and train_window=123 SUCCEEDS!
+    let own_name_eq_run = store
+        .create_study_combine_run(
+            Some(&study.id.to_string()),
+            &CreateStudyCombineRunInput {
+                target_name: Some("eq_stale_s1".into()),
+                description: None,
+                tags: Vec::new(),
+                base_factor_id: None,
+                factor_set_id: None,
+                input_factor_ids: Some(vec![fa.id, fc.id]),
+                combine_config: eq_tw123.clone(),
+            },
+        )
+        .unwrap();
+    store
+        .mark_study_combine_run_running(own_name_eq_run.id)
+        .unwrap();
+    let done_eq = store
+        .complete_study_combine_run(
+            own_name_eq_run.id,
+            &eq_stale_15,
+            &snaps_ac,
+            &model_sha,
+            None,
+        )
+        .unwrap()
+        .expect("own-name stale equal_rank run should complete");
+    assert_eq!(done_eq.result_factor_id, Some(eq_stale_s1.id));
+
+    // Same-fee duplicate after upgrade returns 409 Conflict!
+    assert!(matches!(
+        store.create_study_combine_run(
+            Some(&study.id.to_string()),
+            &CreateStudyCombineRunInput {
+                target_name: None,
+                description: None,
+                tags: Vec::new(),
+                base_factor_id: None,
+                factor_set_id: None,
+                input_factor_ids: Some(vec![fa.id, fc.id]),
+                combine_config: eq_tw123,
+            },
+        ),
+        Err(FactorServiceError::Conflict(ref msg)) if msg.contains(&format!("model #{}", eq_stale_s1.id))
+    ));
 }
 
 #[test]

@@ -783,4 +783,138 @@ async fn http_eval_backfill_and_combine_run_fee_bps_followup() {
         StatusCode::CONFLICT,
         "equal_rank + train_window=123 must return 409 before enqueueing: {eq_dup_body}"
     );
+
+    // Cross-study same-market name collision: study_zero already owns "lin_zero" in cn_a.
+    // Resubmitting study_fee's stale equal_rank (or linear) using "lin_zero" MUST return 409 BEFORE enqueueing!
+    let fc = create_expr_factor(&store, "http_fc", "close");
+    store
+        .attach_factor_to_study(study_fee.id, fc.id, StudyFactorOrigin::Manual)
+        .unwrap();
+    store
+        .save_factor_eval_in_study(
+            study_fee.id,
+            Some(1),
+            &fc.id.to_string(),
+            &make_eval(&fc.expr_hash, "expr_15bps_fc", 15.0, 0.16, 0.19),
+        )
+        .unwrap();
+    let stale_eq_hash = "7".repeat(64);
+    let stale_eq_snaps = vec![
+        LgbmInputFactorSnapshot {
+            id: Some(fa.id),
+            name: "http_fa".into(),
+            expr_hash: fa.expr_hash.clone(),
+            warmup_days: 5,
+            expr_toml: fa.expr_toml.clone().unwrap_or_default(),
+        },
+        LgbmInputFactorSnapshot {
+            id: Some(fc.id),
+            name: "http_fc".into(),
+            expr_hash: fc.expr_hash.clone(),
+            warmup_days: 5,
+            expr_toml: fc.expr_toml.clone().unwrap_or_default(),
+        },
+    ];
+    let stale_eq_report = CombineReport {
+        combo_hash: stale_eq_hash.clone(),
+        factors: vec![
+            CombineFactorMeta {
+                id: Some(fa.id),
+                name: "http_fa".into(),
+                expr_hash: fa.expr_hash.clone(),
+                warmup_days: 5,
+            },
+            CombineFactorMeta {
+                id: Some(fc.id),
+                name: "http_fc".into(),
+                expr_hash: fc.expr_hash.clone(),
+                warmup_days: 5,
+            },
+        ],
+        extra_factors: Vec::new(),
+        combine_config: CombineConfig {
+            linear: Some(LinearTrainParams {
+                method: LinearMethod::EqualRank,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        eval: make_eval(&stale_eq_hash, "stale_eq_0bps_http", 0.0, 0.19, 0.20),
+        folds: vec![FoldSummary {
+            pool: None,
+            fold_index: 0,
+            slice_seq: None,
+            train_start: d1,
+            train_end: d1,
+            valid_start: Some(d1),
+            valid_end: Some(d1),
+            pred_start: d1,
+            pred_end: d1,
+            train_samples: 20,
+            valid_samples: 10,
+            pred_samples: 10,
+            iterations_run: 5,
+            best_iteration: 3,
+            best_valid_loss: Some(0.2),
+            neutralize_fallbacks: 0,
+            member_best_iterations: Vec::new(),
+            selected_alpha: None,
+            active_features: None,
+        }],
+        feature_importance: vec![FeatureImportanceRow {
+            active_folds: 1,
+            total_folds: 1,
+            factor_id: Some(fa.id),
+            name: "http_fa".into(),
+            expr_hash: fa.expr_hash.clone(),
+            gain: 1.0,
+            gain_share: 1.0,
+            split: 1.0,
+            split_share: 1.0,
+            mean_coef: Some(0.5),
+            coef_std: Some(0.1),
+            is_extra: false,
+        }],
+        fold_models: Vec::new(),
+        oos_predicted_cells: 10,
+    };
+    let (stale_eq_model, stale_eq_eval_id) = store
+        .create_lgbm_factor_in_study(
+            study_fee.id,
+            CreateLgbmFactorInput {
+                name: Some("http_eq_stale"),
+                description: None,
+                base_factor_id: None,
+                factor_set_id: None,
+                parent_ids: &[fa.id, fc.id],
+                train_min_list_days: 60,
+                input_factors: &stale_eq_snaps,
+                extra_factors: &[],
+                model_blob_sha256: &model_sha,
+                report: &stale_eq_report,
+            },
+        )
+        .unwrap();
+    let (st, cross_body) = send(
+        &router,
+        Method::POST,
+        &format!("/api/studies/{}/combine-runs", study_fee.id),
+        "admin-key",
+        Some(json!({
+            "target_name": "lin_zero",
+            "input_factor_ids": [fa.id, fc.id],
+            "combine_config": eq_cfg_tw123,
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::CONFLICT,
+        "cross-study taken name must return 409 before enqueueing: {cross_body}"
+    );
+    let detail = store
+        .get_factor_detail_in_study(Some(study_fee.id), &stale_eq_model.id.to_string())
+        .unwrap();
+    assert_eq!(detail.evals.len(), 1);
+    assert_eq!(detail.evals[0].id, stale_eq_eval_id);
 }

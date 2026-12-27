@@ -423,9 +423,8 @@ fn check_target_name(
     };
     let existing: Option<i64> = tx
         .query_row(
-            "SELECT f.id FROM factors f JOIN study_factors sf ON sf.factor_id=f.id
-             WHERE sf.study_id=?1 AND f.name=?2",
-            params![study.id, name],
+            "SELECT id FROM factors WHERE market = ?1 AND name = ?2",
+            params![study.market, name],
             |r| r.get(0),
         )
         .optional()?;

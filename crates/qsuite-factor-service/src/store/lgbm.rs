@@ -200,9 +200,8 @@ fn register(
     if let Some(name) = input.name
         && let Some(existing_id) = tx
             .query_row(
-                "SELECT f.id FROM factors f JOIN study_factors sf ON sf.factor_id=f.id
-  WHERE sf.study_id=? AND f.name=?",
-                params![study_id, name],
+                "SELECT id FROM factors WHERE market = ?1 AND name = ?2",
+                params![study.market, name],
                 |r| r.get(0),
             )
             .optional()?
