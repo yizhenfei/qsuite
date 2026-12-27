@@ -18,6 +18,7 @@ use rust_decimal::Decimal;
 use serde_json::Value;
 
 use super::*;
+mod archive_recovery;
 mod workbench_tests;
 
 fn date(value: &str) -> TradeDate {
@@ -784,8 +785,7 @@ fn migration_v5_to_v6_preserves_timing_and_supports_fractional_crypto() {
         .save_and_complete_backtest_task(created.id, "plugin-sha", input)
         .unwrap();
     let run_id = done.run_id.unwrap();
-    // Domain save_and_complete does NOT flip tasks.status; TaskManager::finish owns terminal state.
-    assert_eq!(done.status, BacktestTaskStatus::Running);
+    assert_eq!(done.status, BacktestTaskStatus::Completed);
     assert_eq!(done.stage.as_deref(), Some("保存报告"));
     assert_eq!(done.progress_done, Some(2));
     assert_eq!(done.progress_total, Some(2));

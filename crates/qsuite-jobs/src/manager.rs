@@ -1673,6 +1673,7 @@ impl JobManager {
     }
 
     pub fn recover_running_jobs(&self) -> Result<usize> {
+        self.recover_backtest_archives()?;
         let paths = self.recover_tasks()?;
         for id in &paths {
             let path = self.layout().task_log_path(*id);
