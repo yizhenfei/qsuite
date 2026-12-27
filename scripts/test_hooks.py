@@ -133,6 +133,26 @@ class GitHooksTest(unittest.TestCase):
             self.assertEqual(allowed.returncode, 0, allowed.stderr)
             self.assertEqual(log.read_text(encoding="utf-8").strip(), "static")
 
+    def test_pre_push_blocks_dev_unless_overridden(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._init_repo(Path(tmp))
+            log = self._install_stub_qa(repo, exit_code=0)
+            line = "refs/heads/dev 111111 refs/heads/dev 000000\n"
+
+            blocked = self._run_hook(repo, "pre-push", stdin_text=line)
+            self.assertNotEqual(blocked.returncode, 0)
+            self.assertIn("direct push to refs/heads/dev is blocked", blocked.stderr)
+            self.assertFalse(log.exists())
+
+            allowed = self._run_hook(
+                repo,
+                "pre-push",
+                stdin_text=line,
+                extra_env={"QSUITE_ALLOW_DIRECT_MAIN_PUSH": "1"},
+            )
+            self.assertEqual(allowed.returncode, 0, allowed.stderr)
+            self.assertEqual(log.read_text(encoding="utf-8").strip(), "static")
+
     def test_pre_push_runs_static_gate_for_feature_branch(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = self._init_repo(Path(tmp))

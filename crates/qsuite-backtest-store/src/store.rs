@@ -253,26 +253,76 @@ pub fn converge_backtest_tasks_in(tx: &rusqlite::Transaction<'_>) -> Result<()> 
     Ok(())
 }
 
-pub fn migrate_backtest_schema(conn: &mut Connection) -> Result<()> {
-    reject_partial_shared_upgrade(conn)?;
-    migrate_backtest_pre_convergence(conn)?;
-    qsuite_storage::tasks::migrate_task_schema(conn)?;
-    sqlite::migrate_with(
-        conn,
-        NAMESPACE,
-        BACKTEST_MIGRATIONS,
-        |tx, migration| -> Result<()> {
-            if migration.version == 7 {
-                converge_backtest_tasks_in(tx)?;
-                qsuite_storage::tasks::verify_foreign_keys_in(tx)?;
-            }
-            Ok(())
-        },
-    )?;
+fn validate_backtest_target_version(version: i64) -> Result<()> {
+    let supported = BACKTEST_MIGRATIONS.len() as i64;
+    if version <= 0 {
+        return Err(qsuite_storage::StorageError::InvalidBaselineVersion {
+            namespace: NAMESPACE.into(),
+            version,
+        }
+        .into());
+    }
+    if version > supported {
+        return Err(BacktestStoreError::UnsupportedVersion {
+            found: version,
+            supported,
+        });
+    }
     Ok(())
 }
 
+fn migrate_backtest_to_version(conn: &mut Connection, target_version: i64) -> Result<()> {
+    validate_backtest_target_version(target_version)?;
+    reject_partial_shared_upgrade(conn)?;
+    let current = sqlite::validate_migrations(conn, NAMESPACE, BACKTEST_MIGRATIONS)?;
+    if current > target_version {
+        return Err(BacktestStoreError::UnsupportedVersion {
+            found: current,
+            supported: target_version,
+        });
+    }
+    if current == target_version {
+        if target_version >= 7 {
+            qsuite_storage::tasks::migrate_task_schema(conn)?;
+        }
+        return Ok(());
+    }
+    let pre = target_version.min(6);
+    if current < pre {
+        sqlite::migrate(conn, NAMESPACE, &BACKTEST_MIGRATIONS[..pre as usize])?;
+    }
+    if target_version >= 7 {
+        qsuite_storage::tasks::migrate_task_schema(conn)?;
+        sqlite::migrate_with(
+            conn,
+            NAMESPACE,
+            &BACKTEST_MIGRATIONS[..target_version as usize],
+            |tx, migration| -> Result<()> {
+                if migration.version == 7 {
+                    converge_backtest_tasks_in(tx)?;
+                    qsuite_storage::tasks::verify_foreign_keys_in(tx)?;
+                }
+                Ok(())
+            },
+        )?;
+    }
+    Ok(())
+}
+
+pub fn migrate_backtest_schema(conn: &mut Connection) -> Result<()> {
+    migrate_backtest_to_version(conn, BACKTEST_MIGRATIONS.len() as i64)
+}
+
 impl BacktestStore {
+    /// Opens a SQLite database at `path` migrated through the formal sequential path up to
+    /// `version` (`1..=BACKTEST_MIGRATIONS.len()`). Idempotent when reopened at the same version.
+    pub fn open_at_version(path: impl AsRef<Path>, version: i64) -> Result<Connection> {
+        validate_backtest_target_version(version)?;
+        let mut conn = sqlite::open_foreign_keys_connection(path)?;
+        migrate_backtest_to_version(&mut conn, version)?;
+        Ok(conn)
+    }
+
     pub fn open_cli(path: impl AsRef<Path>) -> Result<Self> {
         Self::open_cli_with_config(path, &SqliteConfig::default())
     }

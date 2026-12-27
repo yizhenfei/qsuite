@@ -12,8 +12,11 @@ from typing import Any
 NON_RUST_SAFE_EXACT_FILES: frozenset[str] = frozenset(
     {
         ".github/workflows/nightly.yml",
+        ".github/workflows/sync-main-to-dev.yml",
         ".cargo/mutants.toml",
         "ruff.toml",
+        "scripts/sync-main-to-dev.py",
+        "scripts/test_sync_main_to_dev.py",
         "scripts/check-pr-risk.py",
         "scripts/test_pr_risk.py",
         "scripts/check-shell.py",

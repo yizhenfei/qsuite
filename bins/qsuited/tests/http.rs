@@ -1,7 +1,7 @@
 use axum::{
     Router,
     body::{Body, to_bytes},
-    http::{Method, Request, StatusCode, header},
+    http::{Method, Request, StatusCode},
 };
 use chrono::{DateTime, TimeDelta, Utc};
 use qsuite_factor_service::{
@@ -23,10 +23,11 @@ use tokio::{
 };
 use tower::ServiceExt as _;
 
+mod common;
 #[path = "../../../crates/qsuite-jobs/tests/common/mod.rs"]
 mod mining;
-#[path = "../../../crates/qsuite-jobs/tests/common/worker.rs"]
-mod worker;
+
+use common::{api, fixture, get, request, worker};
 
 #[tokio::test]
 async fn failed_task_detail_and_events_explain_the_failure() {
@@ -463,73 +464,6 @@ Ok(tx.last_insert_rowid())
     assert_eq!(usd_task["llm_currency"], "USD");
     assert_eq!(usd_task["llm_cost_usd"], "0.296");
 }
-fn fixture(hook: Option<qsuite_jobs::config::WaveHook>) -> (TempDir, JobManager, Router) {
-    let dir = tempfile::tempdir().unwrap();
-    let configuration = dir.path().join("qsuited.toml");
-    fs::write(
-        &configuration,
-        "[paths]\nhome_dir = 'home'\nbackup_dir = 'backups'\nmarket_dir = 'shared'\nmarket_read_only = true",
-    )
-    .unwrap();
-    let layout = config::resolve(Some(configuration)).unwrap();
-    let manager = JobManager::new(JobsConfig {
-        wave_hook: hook,
-        qworker_bin: worker::binary(),
-        ..JobsConfig::new(layout)
-    })
-    .unwrap();
-    let router = build_router(manager.clone(), dir.path().join("web"));
-    (dir, manager, router)
-}
-
-async fn request(
-    router: &Router,
-    method: Method,
-    uri: &str,
-    body: Option<Value>,
-) -> (StatusCode, String, String) {
-    let mut request = Request::builder().method(method).uri(uri);
-    if body.is_some() {
-        request = request.header(header::CONTENT_TYPE, "application/json");
-    }
-    let response = router
-        .clone()
-        .oneshot(
-            request
-                .body(body.map_or_else(Body::empty, |body| Body::from(body.to_string())))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let status = response.status();
-    let mime = response
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .map_or("", |value| value.to_str().unwrap())
-        .to_owned();
-    let bytes = to_bytes(response.into_body(), 2 * 1024 * 1024)
-        .await
-        .unwrap();
-    (status, mime, String::from_utf8(bytes.to_vec()).unwrap())
-}
-
-async fn api(
-    router: &Router,
-    method: Method,
-    uri: &str,
-    body: Option<Value>,
-    expected: StatusCode,
-) -> Value {
-    let (status, mime, raw) = request(router, method, uri, body).await;
-    assert_eq!(status, expected, "{uri}: {raw}");
-    assert!(mime.starts_with("application/json"), "{uri}: {mime}");
-    serde_json::from_str(&raw).unwrap()
-}
-
-async fn get(router: &Router, uri: &str) -> Value {
-    api(router, Method::GET, uri, None, StatusCode::OK).await
-}
-
 #[tokio::test]
 async fn factors_http_lists_an_empty_library_and_validates_limits() {
     let (_dir, _manager, router) = fixture(None);

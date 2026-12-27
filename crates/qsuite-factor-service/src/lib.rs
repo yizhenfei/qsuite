@@ -36,7 +36,7 @@ pub use store::{
     active_shard_checkpoint_blob_hashes_in, fingerprint_control_plane_codec_ops,
     migrate_factor_namespace, migrate_factor_namespace_with_paths,
     migrate_factor_pre_convergence_with_paths, migrate_factor_schema,
-    resolve_ts_zscore_col_indices,
+    migrate_factor_to_version_with_paths, resolve_ts_zscore_col_indices,
 };
 pub use types::*;
 

@@ -98,6 +98,9 @@ class ClassifyCiChangesTest(unittest.TestCase):
     def test_nightly_and_deploy_scripts_run_static_only(self) -> None:
         for path in (
             ".github/workflows/nightly.yml",
+            ".github/workflows/sync-main-to-dev.yml",
+            "scripts/sync-main-to-dev.py",
+            "scripts/test_sync_main_to_dev.py",
             "scripts/deploy-prod.sh",
             "scripts/check-pr-risk.py",
             ".cargo/mutants.toml",

@@ -504,18 +504,18 @@ fn rejects_unsupported_versions() {
     let path = root.path().join("qsuite.db");
     let store = BacktestStore::open_cli(&path).unwrap();
     drop(store);
+    let latest = BACKTEST_MIGRATIONS.last().unwrap().version;
+    let future = latest + 1;
     let conn = Connection::open(&path).unwrap();
     conn.execute(
-        "UPDATE schema_migrations SET version = 13 WHERE namespace = 'backtest' AND version = 12",
-        [],
+        "UPDATE schema_migrations SET version = ?1 WHERE namespace = 'backtest' AND version = ?2",
+        [future, latest],
     )
     .unwrap();
     assert!(matches!(
         BacktestStore::open_cli(&path),
-        Err(BacktestStoreError::UnsupportedVersion {
-            found: 13,
-            supported: 12
-        })
+        Err(BacktestStoreError::UnsupportedVersion { found, supported })
+            if found == future && supported == latest
     ));
 }
 
