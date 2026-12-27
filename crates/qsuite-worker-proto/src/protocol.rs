@@ -578,6 +578,9 @@ impl ComputeRequest {
                     .saturating_mul(seeds)
             }
             Self::RunCombine(b) => {
+                if b.combine_config.is_zero_param_linear() {
+                    return 1;
+                }
                 let step = b.combine_config.retrain_every.max(1);
                 let seeds = b
                     .combine_config
@@ -2011,6 +2014,42 @@ impl WireFactorSource {
                     model_sha256: model_sha256.clone(),
                     model_blob: new_ref,
                 })
+            }
+        }
+    }
+
+    pub fn verify_attachments(&self, blobs: &[u8]) -> Result<(), ProtoError> {
+        self.verify_attachments_depth(blobs, 0)
+    }
+
+    fn verify_attachments_depth(&self, blobs: &[u8], depth: usize) -> Result<(), ProtoError> {
+        if depth > qsuite_factor_types::combine::MAX_COMBINE_DEPTH {
+            return Err(ProtoError::Invalid(
+                "meta-combine nesting depth exceeds MAX_COMBINE_DEPTH",
+            ));
+        }
+        match self {
+            Self::Expr { .. } => Ok(()),
+            Self::Gru {
+                model_sha256,
+                model_blob,
+                ..
+            } => {
+                let bytes = model_blob.bytes(blobs)?;
+                crate::verify_blob_sha256(bytes, model_sha256)
+            }
+            Self::Combine {
+                leg_sources,
+                model_sha256,
+                model_blob,
+                ..
+            } => {
+                let bytes = model_blob.bytes(blobs)?;
+                crate::verify_blob_sha256(bytes, model_sha256)?;
+                for leg in leg_sources {
+                    leg.verify_attachments_depth(blobs, depth + 1)?;
+                }
+                Ok(())
             }
         }
     }

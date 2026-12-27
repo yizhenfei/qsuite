@@ -242,7 +242,11 @@ export default function NewCombineModal({ study, draft, onClose, onSubmitted }: 
   const labels = useStudyLabels();
   const segment = study.segments.find((s) => s.seq === study.current_segment_seq)!;
   const pool = useQuery(useCallback((signal: AbortSignal) => loadFactors(study.id, 'expr', signal), [study.id]));
-  const [config, setConfig] = useState(draft.initialConfig ?? defaults);
+  const [config, setConfig] = useState(
+    draft.initialConfig?.linear?.method === 'fixed_weights'
+      ? defaults
+      : (draft.initialConfig ?? defaults),
+  );
   const setsQuery = useQuery(useCallback((signal: AbortSignal) => api.studyFactorSets(study.id, signal), [study.id]));
   const sets = (setsQuery.data ?? []).filter(s => s.status === 'ready');
   const [manualMode, setMode] = useState<'set' | 'all' | 'subset'>();

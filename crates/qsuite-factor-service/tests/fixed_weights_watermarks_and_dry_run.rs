@@ -1,0 +1,483 @@
+use qsuite_core::{MarketDomain, TradeDate};
+use qsuite_factor_service::{
+    CreateFactorCmd, CreateFactorOutcome, CreateGruFactorInput, CreateLgbmFactorInput,
+    CreateStudyCombineRunInput, CreateStudyFactorSetInput, CreateStudyInput, DuplicatePolicy,
+    FactorCreateOrigin, FactorDefinition, FactorKind, FactorRecord, FactorService,
+    FactorServiceError, FactorSetFilterSpec, FactorSetSourceKind, FactorSource, FactorStatus,
+    GruExtraFactorSnapshot, LgbmInputFactorSnapshot, PhaseKind, StudyFactorOrigin,
+    StudyPhaseBinding, StudyRecord, StudySegmentInput,
+};
+use qsuite_factor_types::combine::{
+    CombineConfig, CombineFactorMeta, CombineReport, FeaturePreprocess, FoldSummary, LinearMethod,
+    LinearTrainParams, MissingLegPolicy,
+};
+use qsuite_factor_types::eval::{
+    ConstraintStats, EvalSummaryConfig, ExecPriceMode, FactorEvalReport, IcSummary, NeutralizeMode,
+    PortfolioMetrics, ResearchMetrics,
+};
+use qsuite_factor_types::gru::{GruFoldSummary, GruTrainConfig};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+struct Fixture {
+    dir: PathBuf,
+    store: FactorService,
+}
+
+impl Fixture {
+    fn new(tag: &str) -> Self {
+        static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
+        let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("qsuite-fw-wm-{tag}-{}-{seq}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = FactorService::open_pool_default(dir.join("factors.db")).unwrap();
+        Self { dir, store }
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn make_eval_report(expr_hash: &str, cfg_hash: &str, fee_bps: f64) -> FactorEvalReport {
+    let d1: TradeDate = "2020-01-02".parse().unwrap();
+    let d2: TradeDate = "2020-06-30".parse().unwrap();
+    FactorEvalReport {
+        expr_hash: expr_hash.into(),
+        eval_config_hash: cfg_hash.into(),
+        param_overrides_json: "{}".into(),
+        config: EvalSummaryConfig {
+            start_date: d1,
+            end_date: d2,
+            data_latest_date: d2,
+            trading_days: 100,
+            warmup_days: 0,
+            universe: "all-stock".into(),
+            benchmark: "000300.SH".into(),
+            min_list_days: 0,
+            neutralize: NeutralizeMode::None,
+            exec_price: ExecPriceMode::Open,
+            fee_bps,
+            truncation: 0.0,
+            decay: 0,
+            booksize: 1.0,
+            ic_horizon: 1,
+            quantiles: false,
+        },
+        ic: IcSummary {
+            periods: 100,
+            mean: Some(0.05),
+            std: Some(0.1),
+            ir: Some(0.5),
+            annualized_ir: Some(0.2),
+            t_stat: Some(2.0),
+            win_rate: Some(0.6),
+        },
+        rank_ic: IcSummary {
+            periods: 100,
+            mean: Some(0.06),
+            std: Some(0.1),
+            ir: Some(0.6),
+            annualized_ir: Some(0.3),
+            t_stat: Some(2.5),
+            win_rate: Some(0.65),
+        },
+        portfolio: PortfolioMetrics {
+            excess_pnl: 100_000.0,
+            total_excess_return: 0.08,
+            ann_excess_return: 0.15,
+            ann_raw_return: 0.16,
+            ann_excess_vol: Some(0.1),
+            ir: Some(1.5),
+            max_drawdown: -0.05,
+            max_dd_days: 10,
+            calmar: Some(3.0),
+            win_days_ratio: 0.55,
+            fitness: Some(1.2),
+            avg_long_count: 10.0,
+            avg_pool_count: 20.0,
+            one_sided_turnover: Some(0.1),
+            two_sided_turnover: Some(0.2),
+            margin_bps: Some(10.0),
+        },
+        constraints: ConstraintStats::default(),
+        quantiles: None,
+        research: Some(ResearchMetrics::default()),
+        yearly_breakdown: Vec::new(),
+        daily: Vec::new(),
+        ic_series: Vec::new(),
+    }
+}
+
+fn create_expr_with_wm(
+    store: &FactorService,
+    study_id: i64,
+    name: &str,
+    expr: &str,
+    wm: Option<&str>,
+) -> FactorRecord {
+    let toml = format!("[steps]\noutput = '{expr}'");
+    let checked = qsuite_factor::compile_expr(MarketDomain::CnA, &toml).unwrap();
+    let wm_date = wm.map(|s| s.parse::<TradeDate>().unwrap());
+    let f = match store
+        .create_factor(CreateFactorCmd {
+            market: MarketDomain::CnA,
+            name: Some(name),
+            description: None,
+            definition: FactorDefinition::Expr {
+                checked: &checked,
+                parents: &[],
+            },
+            origin: FactorCreateOrigin::Manual { watermark: wm_date },
+            on_duplicate: DuplicatePolicy::RejectExisting,
+        })
+        .unwrap()
+    {
+        CreateFactorOutcome::Created { factor }
+        | CreateFactorOutcome::ReusedExisting { factor, .. } => factor,
+    };
+    store
+        .attach_factor_to_study(study_id, f.id, StudyFactorOrigin::Manual)
+        .unwrap();
+    store
+        .save_factor_eval_in_study(
+            study_id,
+            Some(1),
+            &f.id.to_string(),
+            &make_eval_report(&f.expr_hash, &format!("eval_{}", f.id), 15.0),
+        )
+        .unwrap();
+    f
+}
+
+fn setup_study(store: &FactorService) -> StudyRecord {
+    let segs = [StudySegmentInput {
+        name: "train".into(),
+        start_date: "2020-01-02".into(),
+        end_date: Some("2020-06-30".into()),
+    }];
+    let phases = [
+        StudyPhaseBinding {
+            phase_kind: PhaseKind::FactorScreening,
+            segment_seq: 1,
+        },
+        StudyPhaseBinding {
+            phase_kind: PhaseKind::FactorCombine,
+            segment_seq: 1,
+        },
+    ];
+    store
+        .create_study(CreateStudyInput {
+            name: "wm-dry-run-study",
+            market: "cn_a",
+            bar_interval: "1d",
+            description: "",
+            universe: "all-stock",
+            benchmark: "000300.SH",
+            min_list_days: 0,
+            neutralize: "none",
+            exec_price: "open",
+            fee_bps: 15.0,
+            segments: &segs,
+            phases: &phases,
+            set_default: true,
+            ignore_discovery_watermark: false,
+            holdout_policy: Default::default(),
+        })
+        .unwrap()
+}
+
+#[test]
+fn gru_and_meta_combine_inherit_parent_discovery_watermark() {
+    let fx = Fixture::new("gru-wm");
+    let store = &fx.store;
+    let study = setup_study(store);
+
+    let e1 = create_expr_with_wm(
+        store,
+        study.id,
+        "e1",
+        "close / open - 1",
+        Some("2020-01-20"),
+    );
+    let e2 = create_expr_with_wm(
+        store,
+        study.id,
+        "e2",
+        "(high - low) / close",
+        Some("2020-02-20"),
+    );
+    let e3 = create_expr_with_wm(store, study.id, "e3", "(close - low) / close", None);
+
+    // 1. Newly registered GRU inherits max parent discovery_end_date = 2020-02-20.
+    let fs = store
+        .create_study_factor_set(
+            Some(&study.id.to_string()),
+            &CreateStudyFactorSetInput {
+                name: "gru-set".into(),
+                description: None,
+                tags: vec![],
+                source_kind: FactorSetSourceKind::Manual,
+                source_model_id: None,
+                spec: FactorSetFilterSpec::default(),
+                factor_ids: Some(vec![e1.id, e2.id]),
+            },
+        )
+        .unwrap();
+    let gru_cfg = GruTrainConfig::default();
+    let gru_sha = "1".repeat(64);
+    let gru_report = make_eval_report(&"a".repeat(64), "gru_eval_1", 15.0);
+    let extras = vec![
+        GruExtraFactorSnapshot {
+            id: Some(e1.id),
+            name: "e1".into(),
+            expr_hash: e1.expr_hash.clone(),
+            warmup_days: 0,
+            expr_toml: e1.expr_toml.clone().unwrap(),
+        },
+        GruExtraFactorSnapshot {
+            id: Some(e2.id),
+            name: "e2".into(),
+            expr_hash: e2.expr_hash.clone(),
+            warmup_days: 0,
+            expr_toml: e2.expr_toml.clone().unwrap(),
+        },
+    ];
+    let folds = vec![GruFoldSummary {
+        fold_index: 0,
+        train_start: "2020-01-02".parse().unwrap(),
+        train_end: "2020-03-02".parse().unwrap(),
+        valid_start: None,
+        valid_end: None,
+        pred_start: "2020-03-03".parse().unwrap(),
+        pred_end: "2020-06-30".parse().unwrap(),
+        train_samples: 100,
+        valid_samples: 0,
+        pred_samples: 100,
+        pool: None,
+        seeds: vec![],
+        slice_seq: None,
+    }];
+    let (gru_rec, _) = store
+        .create_gru_factor(CreateGruFactorInput {
+            name: Some("gru_wm"),
+            description: None,
+            status: FactorStatus::Evaluated,
+            source: FactorSource::Combine,
+            mining_arena_id: None,
+            job_id: None,
+            study_id: Some(study.id),
+            segment_seq: Some(1),
+            model_blob_sha256: &gru_sha,
+            factor_set_id: Some(fs.set.id),
+            gru_config: &gru_cfg,
+            extra_factors: &extras,
+            folds: &folds,
+            oos_predicted_cells: 100,
+            report: &gru_report,
+            fingerprint: None,
+        })
+        .unwrap();
+    assert_eq!(gru_rec.kind, FactorKind::Gru);
+    assert_eq!(
+        gru_rec.discovery_end_date.as_deref(),
+        Some("2020-02-20"),
+        "GRU must inherit max discovery_end_date from its extra_factors"
+    );
+
+    // 2. Simulate a legacy pre-existing GRU row whose factors.discovery_end_date is NULL,
+    //    then build a fixed_weights meta-combine over (legacy GRU + NULL-watermark e3).
+    //    Meta-combine must STILL resolve transitive max watermark 2020-02-20 via factor_parents!
+    rusqlite::Connection::open(fx.dir.join("factors.db"))
+        .unwrap()
+        .execute(
+            "UPDATE factors SET discovery_end_date = NULL WHERE id = ?1",
+            [gru_rec.id],
+        )
+        .unwrap();
+
+    let fw_cfg = CombineConfig {
+        preprocess: FeaturePreprocess::CsZscore,
+        linear: Some(LinearTrainParams {
+            method: LinearMethod::FixedWeights,
+            weights: Some(BTreeMap::from([(gru_rec.id, 0.7), (e3.id, 0.3)])),
+            missing_policy: MissingLegPolicy::Renormalize,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let meta_hash = "b".repeat(64);
+    let meta_report = CombineReport {
+        combo_hash: meta_hash.clone(),
+        factors: vec![
+            CombineFactorMeta {
+                id: Some(gru_rec.id),
+                name: "gru_wm".into(),
+                expr_hash: gru_rec.expr_hash.clone(),
+                warmup_days: 0,
+            },
+            CombineFactorMeta {
+                id: Some(e3.id),
+                name: "e3".into(),
+                expr_hash: e3.expr_hash.clone(),
+                warmup_days: 0,
+            },
+        ],
+        extra_factors: vec![],
+        combine_config: fw_cfg,
+        eval: make_eval_report(&meta_hash, "meta_eval_1", 15.0),
+        folds: vec![FoldSummary {
+            fold_index: 0,
+            train_start: "2020-01-02".parse().unwrap(),
+            train_end: "2020-01-02".parse().unwrap(),
+            valid_start: None,
+            valid_end: None,
+            pred_start: "2020-01-02".parse().unwrap(),
+            pred_end: "2020-06-30".parse().unwrap(),
+            train_samples: 0,
+            valid_samples: 0,
+            pred_samples: 100,
+            pool: None,
+            iterations_run: 1,
+            best_iteration: 1,
+            best_valid_loss: None,
+            neutralize_fallbacks: 0,
+            member_best_iterations: vec![],
+            selected_alpha: None,
+            active_features: Some(2),
+            slice_seq: None,
+        }],
+        fold_models: vec![],
+        feature_importance: vec![],
+        oos_predicted_cells: 100,
+    };
+    let snaps = vec![
+        LgbmInputFactorSnapshot {
+            id: Some(gru_rec.id),
+            name: "gru_wm".into(),
+            expr_hash: gru_rec.expr_hash.clone(),
+            warmup_days: 0,
+            expr_toml: String::new(),
+        },
+        LgbmInputFactorSnapshot {
+            id: Some(e3.id),
+            name: "e3".into(),
+            expr_hash: e3.expr_hash.clone(),
+            warmup_days: 0,
+            expr_toml: e3.expr_toml.clone().unwrap(),
+        },
+    ];
+    let (meta_rec, _) = store
+        .create_lgbm_factor_in_study(
+            study.id,
+            CreateLgbmFactorInput {
+                name: Some("meta_over_gru"),
+                description: None,
+                base_factor_id: None,
+                factor_set_id: None,
+                parent_ids: &[gru_rec.id, e3.id],
+                train_min_list_days: 0,
+                input_factors: &snaps,
+                extra_factors: &[],
+                model_blob_sha256: &"2".repeat(64),
+                report: &meta_report,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        meta_rec.discovery_end_date.as_deref(),
+        Some("2020-02-20"),
+        "meta-combine must transitively inherit parent GRU watermark even when GRU row had NULL"
+    );
+}
+
+#[test]
+fn dry_run_and_submit_align_on_scaled_duplicate_and_invalid_tags() {
+    let fx = Fixture::new("dry-run-align");
+    let store = &fx.store;
+    let study = setup_study(store);
+    let e1 = create_expr_with_wm(store, study.id, "e1", "close / open - 1", None);
+    let e2 = create_expr_with_wm(store, study.id, "e2", "(high - low) / close", None);
+
+    let cfg1 = CombineConfig {
+        preprocess: FeaturePreprocess::CsZscore,
+        linear: Some(LinearTrainParams {
+            method: LinearMethod::FixedWeights,
+            weights: Some(BTreeMap::from([(e1.id, 0.7), (e2.id, 0.3)])),
+            missing_policy: MissingLegPolicy::Renormalize,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    // Invalid tag "a b" must fail on BOTH dry_run and create with InvalidInput (400).
+    let bad_tag_input = CreateStudyCombineRunInput {
+        target_name: Some("fw_bad_tag".into()),
+        description: None,
+        tags: vec!["a b".into()],
+        base_factor_id: None,
+        factor_set_id: None,
+        input_factor_ids: None,
+        combine_config: cfg1.clone(),
+    };
+    assert!(matches!(
+        store.dry_run_study_combine(Some(&study.id.to_string()), &bad_tag_input),
+        Err(FactorServiceError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        store.create_study_combine_run(Some(&study.id.to_string()), &bad_tag_input),
+        Err(FactorServiceError::InvalidInput(_))
+    ));
+
+    // Create valid run with {e1: 0.7, e2: 0.3}.
+    let ok_input = CreateStudyCombineRunInput {
+        target_name: Some("fw_orig".into()),
+        description: None,
+        tags: vec!["meta".into()],
+        base_factor_id: None,
+        factor_set_id: None,
+        input_factor_ids: None,
+        combine_config: cfg1,
+    };
+    assert!(
+        store
+            .dry_run_study_combine(Some(&study.id.to_string()), &ok_input)
+            .is_ok()
+    );
+    let _run = store
+        .create_study_combine_run(Some(&study.id.to_string()), &ok_input)
+        .unwrap();
+
+    // New name with scaled-equivalent weights {e1: 1.4, e2: 0.6} must return Conflict (409)
+    // on BOTH dry_run and create!
+    let scaled_dup_input = CreateStudyCombineRunInput {
+        target_name: Some("fw_new_name_scaled_dup".into()),
+        description: None,
+        tags: vec![],
+        base_factor_id: None,
+        factor_set_id: None,
+        input_factor_ids: None,
+        combine_config: CombineConfig {
+            preprocess: FeaturePreprocess::CsZscore,
+            linear: Some(LinearTrainParams {
+                method: LinearMethod::FixedWeights,
+                weights: Some(BTreeMap::from([(e1.id, 1.4), (e2.id, 0.6)])),
+                missing_policy: MissingLegPolicy::Renormalize,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    };
+    assert!(matches!(
+        store.dry_run_study_combine(Some(&study.id.to_string()), &scaled_dup_input),
+        Err(FactorServiceError::Conflict(_))
+    ));
+    assert!(matches!(
+        store.create_study_combine_run(Some(&study.id.to_string()), &scaled_dup_input),
+        Err(FactorServiceError::Conflict(_))
+    ));
+}

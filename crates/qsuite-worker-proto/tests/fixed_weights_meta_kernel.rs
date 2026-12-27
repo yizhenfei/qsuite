@@ -406,3 +406,310 @@ fn protocol_v51_heterogeneous_meta_combine_eval_export_corr_and_depth_guard() {
         Err(ProtoError::Invalid(_))
     ));
 }
+
+#[test]
+fn attach_dedup_blob_rejects_inconsistent_bytes_for_same_sha() {
+    let mut blobs = Vec::new();
+    let mut idx = std::collections::HashMap::new();
+    let sha = "a".repeat(64);
+    let r1 = qsuite_worker_proto::attach_dedup_blob(&mut blobs, &mut idx, &sha, b"model").unwrap();
+    let r2 = qsuite_worker_proto::attach_dedup_blob(&mut blobs, &mut idx, &sha, b"model").unwrap();
+    assert_eq!(r1, r2);
+    let err =
+        qsuite_worker_proto::attach_dedup_blob(&mut blobs, &mut idx, &sha, b"modex").unwrap_err();
+    assert!(matches!(err, ProtoError::Invalid(_)));
+}
+
+#[test]
+fn run_combine_vs_eval_combine_two_layer_ema_bit_exact_parity_and_warmup() {
+    let (_dir, store, dates) = synthetic_market();
+    let shared = Arc::new(SharedDataEngine::new(store));
+    let kernel = ComputeKernel::new(
+        shared,
+        Arc::new(ComputePool::new(2)),
+        Arc::new(DedupPanelCache::default()),
+    );
+    let stop = AtomicBool::new(false);
+    let bench: SecurityId = "000300.SH".parse().unwrap();
+    let start = dates[15];
+    let end = dates[75];
+    let mut eval_template = EvalConfig::new(start);
+    eval_template.end = Some(end);
+    eval_template.universe = UniverseSpec::AllStock;
+    eval_template.benchmark = Some(bench);
+    eval_template.min_list_days = 0;
+    eval_template.neutralize = Some(NeutralizeMode::None);
+    eval_template.fee_bps = 15.0;
+
+    let expr1 = "[steps]\noutput = 'close / open - 1'".to_string();
+    let expr2 = "[steps]\noutput = 'volume / ts_mean(volume, 5) - 1'".to_string(); // warmup = 4
+    let expr3 = "[steps]\noutput = '(high - low) / close'".to_string();
+
+    // Layer 1: winsor_zscore with signal_ema_halflife = 2.0.
+    let wz_cfg = CombineConfig {
+        preprocess: FeaturePreprocess::CsZscore,
+        signal_ema_halflife: Some(2.0),
+        linear: Some(LinearTrainParams {
+            method: LinearMethod::WinsorZscore,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let wz_req = ComputeRequest::RunCombine(RunCombineRequest {
+        segment_start: start,
+        segment_end: Some(end),
+        eval_template: eval_template.clone(),
+        combine_config: wz_cfg.clone(),
+        inputs: vec![
+            WireCombineInputFactor {
+                id: Some(1),
+                name: "f1".into(),
+                expr_toml: expr1.clone(),
+            },
+            WireCombineInputFactor {
+                id: Some(2),
+                name: "f2".into(),
+                expr_toml: expr2.clone(),
+            },
+        ],
+        extra_inputs: vec![],
+        leg_sources: vec![],
+        factor_set_slices: vec![],
+        fold_index_offset: 0,
+        blobs: vec![],
+    });
+    let ComputeResponse::CombineCompleted(wz_out) = kernel.execute(wz_req, &stop).unwrap() else {
+        panic!("expected CombineCompleted");
+    };
+
+    // Layer 2: fixed_weights (0.65 / 0.35, renormalize) with signal_ema_halflife = 2.0.
+    let mut b1 = BlobAttachmentBuilder::new();
+    let wz_ref = b1
+        .attach_bytes(&wz_out.model_sha256, &wz_out.blobs)
+        .unwrap();
+    let wz_source = WireFactorSource::Combine {
+        model_kind: CombineModelKind::Linear,
+        preprocess: FeaturePreprocess::CsZscore,
+        sampling: None,
+        signal_ema_halflife: Some(2.0),
+        post_neutralize: None,
+        winsor_clip_sigma: Some(3.0),
+        train_universe: UniverseSpec::AllStock,
+        train_benchmark: bench,
+        train_min_list_days: 0,
+        input_exprs: vec![expr1, expr2],
+        extra_exprs: vec![],
+        ts_norm_window: None,
+        ts_zscore_col_indices: vec![],
+        leg_sources: vec![],
+        model_sha256: wz_out.model_sha256.clone(),
+        model_blob: wz_ref,
+    };
+    let expr3_source = WireFactorSource::Expr { expr_toml: expr3 };
+    let fw_cfg = CombineConfig {
+        preprocess: FeaturePreprocess::CsZscore,
+        signal_ema_halflife: Some(2.0),
+        linear: Some(LinearTrainParams {
+            method: LinearMethod::FixedWeights,
+            weights: Some(BTreeMap::from([(10, 0.65), (3, 0.35)])),
+            missing_policy: MissingLegPolicy::Renormalize,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let run_req = ComputeRequest::RunCombine(RunCombineRequest {
+        segment_start: start,
+        segment_end: Some(end),
+        eval_template: eval_template.clone(),
+        combine_config: fw_cfg.clone(),
+        inputs: vec![],
+        extra_inputs: vec![],
+        leg_sources: vec![
+            WireCombineLeg {
+                factor_id: 10,
+                name: "wz".into(),
+                expr_hash: wz_out.report.combo_hash.clone(),
+                warmup_days: 4,
+                source: wz_source.clone(),
+            },
+            WireCombineLeg {
+                factor_id: 3,
+                name: "e3".into(),
+                expr_hash: "e3_h".into(),
+                warmup_days: 0,
+                source: expr3_source.clone(),
+            },
+        ],
+        factor_set_slices: vec![],
+        fold_index_offset: 0,
+        blobs: b1.into_bytes(),
+    });
+    let ComputeResponse::CombineCompleted(run_out) = kernel.execute(run_req, &stop).unwrap() else {
+        panic!("expected CombineCompleted");
+    };
+
+    // EvalCombine on the exact same eval_template must match RunCombine bit-for-bit on
+    // warmup_days (=4) and all evaluation metrics (e.g. top5 IR / rank_ic / portfolio IR).
+    let mut b2 = BlobAttachmentBuilder::new();
+    let wz_ref2 = b2
+        .attach_bytes(&wz_out.model_sha256, &wz_out.blobs)
+        .unwrap();
+    let fw_ref2 = b2
+        .attach_bytes(&run_out.model_sha256, &run_out.blobs)
+        .unwrap();
+    let wz_source2 = match wz_source {
+        WireFactorSource::Combine {
+            model_kind,
+            preprocess,
+            sampling,
+            signal_ema_halflife,
+            post_neutralize,
+            winsor_clip_sigma,
+            train_universe,
+            train_benchmark,
+            train_min_list_days,
+            input_exprs,
+            extra_exprs,
+            ts_norm_window,
+            ts_zscore_col_indices,
+            leg_sources,
+            model_sha256,
+            ..
+        } => WireFactorSource::Combine {
+            model_kind,
+            preprocess,
+            sampling,
+            signal_ema_halflife,
+            post_neutralize,
+            winsor_clip_sigma,
+            train_universe,
+            train_benchmark,
+            train_min_list_days,
+            input_exprs,
+            extra_exprs,
+            ts_norm_window,
+            ts_zscore_col_indices,
+            leg_sources,
+            model_sha256,
+            model_blob: wz_ref2,
+        },
+        _ => unreachable!(),
+    };
+    let eval_req = ComputeRequest::EvalCombine(EvalCombineRequest {
+        segment_start: start,
+        segment_end: Some(end),
+        eval_template,
+        factor_expr_hash: run_out.report.combo_hash.clone(),
+        model_kind: CombineModelKind::Linear,
+        preprocess: FeaturePreprocess::CsZscore,
+        sampling: None,
+        signal_ema_halflife: Some(2.0),
+        post_neutralize: None,
+        winsor_clip_sigma: Some(3.0),
+        ts_norm_window: None,
+        ts_zscore_col_indices: vec![],
+        inputs: vec![],
+        extra_inputs: vec![],
+        leg_sources: vec![wz_source2, expr3_source],
+        fold_count: Some(1),
+        model_sha256: run_out.model_sha256.clone(),
+        model_blob: fw_ref2,
+        blobs: b2.into_bytes(),
+    });
+    let ComputeResponse::CombineEvaluated(eval_out) = kernel.execute(eval_req, &stop).unwrap()
+    else {
+        panic!("expected CombineEvaluated");
+    };
+    assert!(run_out.report.eval.config.warmup_days >= 4);
+    assert_eq!(
+        run_out.report.eval.config.warmup_days,
+        eval_out.report.config.warmup_days
+    );
+    assert_eq!(
+        run_out.report.eval.portfolio.ir.map(f64::to_bits),
+        eval_out.report.portfolio.ir.map(f64::to_bits),
+        "RunCombine vs EvalCombine portfolio IR mismatch"
+    );
+    assert_eq!(
+        run_out.report.eval.rank_ic.mean.map(f64::to_bits),
+        eval_out.report.rank_ic.mean.map(f64::to_bits),
+        "RunCombine vs EvalCombine rank_ic.mean mismatch"
+    );
+    assert_eq!(
+        run_out
+            .report
+            .eval
+            .research
+            .as_ref()
+            .and_then(|r| r.top5_ir_5d)
+            .map(f64::to_bits),
+        eval_out
+            .report
+            .research
+            .as_ref()
+            .and_then(|r| r.top5_ir_5d)
+            .map(f64::to_bits),
+        "RunCombine vs EvalCombine top5_ir_5d mismatch"
+    );
+}
+
+#[test]
+fn fixed_weights_memory_scales_with_leg_count_and_work_units_is_one() {
+    let start: TradeDate = "2020-01-02".parse().unwrap();
+    let end: TradeDate = "2020-06-30".parse().unwrap();
+    let make_req = |n_legs: usize| {
+        let mut weights = BTreeMap::new();
+        let mut legs = Vec::with_capacity(n_legs);
+        for i in 1..=n_legs {
+            weights.insert(i as i64, 1.0);
+            legs.push(WireCombineLeg {
+                factor_id: i as i64,
+                name: format!("f{i}"),
+                expr_hash: format!("h{i}"),
+                warmup_days: 0,
+                source: WireFactorSource::Expr {
+                    expr_toml: "[steps]\noutput = 'close / open - 1'".into(),
+                },
+            });
+        }
+        RunCombineRequest {
+            segment_start: start,
+            segment_end: Some(end),
+            eval_template: EvalConfig::new(start),
+            combine_config: CombineConfig {
+                preprocess: FeaturePreprocess::CsZscore,
+                linear: Some(LinearTrainParams {
+                    method: LinearMethod::FixedWeights,
+                    weights: Some(weights),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            inputs: vec![],
+            extra_inputs: vec![],
+            leg_sources: legs,
+            factor_set_slices: vec![],
+            fold_index_offset: 0,
+            blobs: vec![],
+        }
+    };
+    let req2 = make_req(2);
+    let req256 = make_req(256);
+    assert_eq!(
+        ComputeRequest::RunCombine(req2.clone()).estimated_units(),
+        1
+    );
+    assert_eq!(
+        ComputeRequest::RunCombine(req256.clone()).estimated_units(),
+        1
+    );
+    let safe_limit = 8 * 1024 * 1024 * 1024_u64;
+    let est2 = req2.estimate_resources(1000, 5000, safe_limit);
+    let est256 = req256.estimate_resources(1000, 5000, safe_limit);
+    assert!(
+        est256.private_bytes > est2.private_bytes * 50,
+        "256-leg estimate ({}) must scale linearly above 2-leg estimate ({})",
+        est256.private_bytes,
+        est2.private_bytes
+    );
+}

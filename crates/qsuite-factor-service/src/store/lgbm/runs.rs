@@ -638,6 +638,9 @@ impl FactorService {
             &mut normalized_config,
         )?;
         check_target_name(&tx, &study, name, &ids, &normalized_config)?;
+        check_duplicates(&tx, &study, name, &ids, &normalized_config)?;
+        qsuite_core::meta::normalize_tags(&input.tags).map_err(InvalidInput)?;
+        qsuite_core::meta::normalize_note(input.description.as_deref()).map_err(InvalidInput)?;
         Ok(serde_json::json!({
             "valid": true,
             "study_id": study.id,

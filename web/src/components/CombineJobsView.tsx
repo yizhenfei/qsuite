@@ -6,7 +6,15 @@ import type { JobTab } from '../routes';
 import { AppLink } from './AppLink';
 import { statuses } from './taskLabels';
 import { Dialog, Empty, ErrorText, dateLabel, durationLabel, errorMessage, useQuery } from './ui';
-import { objectives, preprocessing, targets, windows } from './combine';
+import {
+  canRefillCombineRun,
+  formatCombineRowSchedule,
+  isZeroParamCombine,
+  objectives,
+  preprocessing,
+  targets,
+  windows,
+} from './combine';
 import type { CombineViewProps } from './combine';
 import CombineDiffCard from './CombineDiffCard';
 import GruRunDrawer from './GruRunDrawer';
@@ -70,11 +78,13 @@ function CombineJobDrawer({ run, action, onClose, busy, error }: {
       <dl className="factor-grid">
         <div className="surface factor-card"><dt className="muted">输入特征</dt>
           <dd>{current.input_factor_ids.length} 项</dd><dd>{preprocessing[c.preprocess]}</dd></div>
-        <div className="surface factor-card"><dt className="muted">预测收益周期（交易日）</dt>
-          <dd>{c.label_horizon}</dd><dd>{targets[c.label_mode]}</dd></div>
-        <div className="surface factor-card"><dt className="muted">{windows[c.window_mode]}</dt>
-          <dd>训练 {c.train_window} 天，验证 {c.valid_window} 天</dd>
-          <dd>每 {c.retrain_every} 天重训，隔离 {c.embargo_days ?? c.label_horizon + 1} 天</dd></div>
+        {!isZeroParamCombine(c) && <>
+          <div className="surface factor-card"><dt className="muted">预测收益周期（交易日）</dt>
+            <dd>{c.label_horizon}</dd><dd>{targets[c.label_mode]}</dd></div>
+          <div className="surface factor-card"><dt className="muted">{windows[c.window_mode]}</dt>
+            <dd>训练 {c.train_window} 天，验证 {c.valid_window} 天</dd>
+            <dd>每 {c.retrain_every} 天重训，隔离 {c.embargo_days ?? c.label_horizon + 1} 天</dd></div>
+        </>}
         <div className="surface factor-card">{c.linear ? (
           (c.linear.method ?? 'regularized') === 'equal_rank' ? <>
             <dt className="muted">等权截面秩</dt>
@@ -180,6 +190,13 @@ export default function CombineJobsView({ study, canCombine, notify, onMutated, 
     const id = r.result_factor_id;
     if (r.status === 'completed') return id != null && <button className="text-button blue" onClick={() => onModel(id)}>
       {inDrawer ? '打开产出组合模型' : '查看模型'} #{id} →</button>;
+    if (!canRefillCombineRun(r)) {
+      return canCombine && <button
+        className="button"
+        disabled
+        title="固定权重多腿元合成暂请通过 CLI 重新提交"
+      >{inDrawer ? '修改参数重新提交' : '重填参数'}</button>;
+    }
     return canCombine && <button className="button" onClick={() => {
       setOpened(undefined);
       const added = new Set(r.combine_diff?.added_factors.map((f) => f.id));
@@ -246,6 +263,7 @@ export default function CombineJobsView({ study, canCombine, notify, onMutated, 
           ))}
           {groups[selected].map((r) => {
           const c = r.combine_config;
+          const schedule = formatCombineRowSchedule(c);
           const elapsed = r.started_at ? Math.max(0, Math.floor(((r.finished_at ? Date.parse(r.finished_at) : Date.now())
             - Date.parse(r.started_at)) / 1000)) : null;
           return <tr className="clickable-row" key={r.id} onClick={() => { setError(undefined); setOpened(r.id); }}>
@@ -261,8 +279,8 @@ export default function CombineJobsView({ study, canCombine, notify, onMutated, 
             </td>
             <td><RunStatus run={r} /></td>
             <td className="numeric mono">{r.input_factor_ids.length}</td>
-            <td className="nowrap">{targets[c.label_mode]} {c.label_horizon} 日
-              <div className="muted">{windows[c.window_mode]} {c.train_window} 日，步长 {c.retrain_every} 日</div></td>
+            <td className="nowrap">{schedule.primary}
+              <div className="muted">{schedule.secondary}</div></td>
             <td><Progress run={r} /></td>
             <td className="numeric nowrap mono muted">{elapsed == null ? '—' : durationLabel(elapsed)}</td>
             <td className="numeric nowrap" onClick={(e) => e.stopPropagation()}>{action(r)}</td>

@@ -133,18 +133,63 @@ fn is_expired(expires_at: &str) -> bool {
         .unwrap_or(true)
 }
 
+fn feed_source_spec_version_hash(h: &mut Sha256, spec: &qsuite_factor_types::FactorSourceSpec) {
+    let feed = |h: &mut Sha256, bytes: &[u8]| {
+        h.update((bytes.len() as u64).to_le_bytes());
+        h.update(bytes);
+    };
+    match spec {
+        qsuite_factor_types::FactorSourceSpec::Expr { expr_toml, .. } => {
+            feed(h, b"expr");
+            feed(h, expr_toml.as_bytes());
+        }
+        qsuite_factor_types::FactorSourceSpec::Gru {
+            model_blob_sha256, ..
+        } => {
+            feed(h, b"gru");
+            feed(
+                h,
+                model_blob_sha256.as_str().to_ascii_lowercase().as_bytes(),
+            );
+        }
+        qsuite_factor_types::FactorSourceSpec::Combine {
+            model_blob_sha256,
+            leg_sources,
+            ..
+        } => {
+            feed(h, b"combine");
+            feed(
+                h,
+                model_blob_sha256.as_str().to_ascii_lowercase().as_bytes(),
+            );
+            h.update((leg_sources.len() as u64).to_le_bytes());
+            for leg in leg_sources {
+                feed_source_spec_version_hash(h, leg);
+            }
+        }
+    }
+}
+
 pub(super) fn source_spec_version_hash(
     spec: &qsuite_factor_types::FactorSourceSpec,
     expr_hash: &str,
 ) -> String {
     match spec {
         qsuite_factor_types::FactorSourceSpec::Expr { .. } => expr_hash.to_owned(),
-        qsuite_factor_types::FactorSourceSpec::Combine {
-            model_blob_sha256, ..
-        }
-        | qsuite_factor_types::FactorSourceSpec::Gru {
+        qsuite_factor_types::FactorSourceSpec::Gru {
             model_blob_sha256, ..
         } => model_blob_sha256.as_str().to_ascii_lowercase(),
+        qsuite_factor_types::FactorSourceSpec::Combine {
+            model_blob_sha256,
+            leg_sources,
+            ..
+        } if leg_sources.is_empty() => model_blob_sha256.as_str().to_ascii_lowercase(),
+        qsuite_factor_types::FactorSourceSpec::Combine { .. } => {
+            let mut h = Sha256::new();
+            h.update(b"meta_combine_version:v1");
+            feed_source_spec_version_hash(&mut h, spec);
+            format!("{:x}", h.finalize())
+        }
     }
 }
 
@@ -1220,5 +1265,64 @@ mod tests {
             ),
             Err(JobsError::Invalid(_))
         ));
+    }
+
+    #[test]
+    fn meta_combine_source_spec_version_hash_changes_when_child_sha_changes() {
+        use qsuite_factor_types::combine::{CombineModelKind, FeaturePreprocess};
+        use qsuite_factor_types::{BlobSha256, FactorSourceSpec};
+
+        let make_spec = |child_sha: &str| FactorSourceSpec::Combine {
+            factor_id: 100,
+            model_kind: CombineModelKind::Linear,
+            preprocess: FeaturePreprocess::CsZscore,
+            sampling: None,
+            signal_ema_halflife: None,
+            post_neutralize: None,
+            winsor_clip_sigma: Some(3.0),
+            train_universe: qsuite_eval::UniverseSpec::AllStock,
+            train_benchmark: "000300.SH".parse().unwrap(),
+            train_min_list_days: 0,
+            input_exprs: vec![],
+            extra_exprs: vec![],
+            ts_norm_window: None,
+            ts_zscore_col_indices: vec![],
+            leg_sources: vec![
+                FactorSourceSpec::Combine {
+                    factor_id: 10,
+                    model_kind: CombineModelKind::Linear,
+                    preprocess: FeaturePreprocess::CsZscore,
+                    sampling: None,
+                    signal_ema_halflife: None,
+                    post_neutralize: None,
+                    winsor_clip_sigma: Some(3.0),
+                    train_universe: qsuite_eval::UniverseSpec::AllStock,
+                    train_benchmark: "000300.SH".parse().unwrap(),
+                    train_min_list_days: 0,
+                    input_exprs: vec!["[steps]\noutput = 'close / open - 1'".into()],
+                    extra_exprs: vec![],
+                    ts_norm_window: None,
+                    ts_zscore_col_indices: vec![],
+                    leg_sources: vec![],
+                    model_blob_sha256: BlobSha256::new(child_sha).unwrap(),
+                },
+                FactorSourceSpec::Expr {
+                    factor_id: 2,
+                    expr_toml: "[steps]\noutput = '(high - low) / close'".into(),
+                },
+            ],
+            model_blob_sha256: BlobSha256::new("f".repeat(64)).unwrap(),
+        };
+        let parent_sha = "f".repeat(64);
+        let h1 = source_spec_version_hash(&make_spec(&"a".repeat(64)), "expr_h");
+        let h2 = source_spec_version_hash(&make_spec(&"b".repeat(64)), "expr_h");
+        assert_ne!(
+            h1, parent_sha,
+            "meta-combine version hash must fold child SHAs"
+        );
+        assert_ne!(
+            h1, h2,
+            "changing child leg SHA must change frozen source_spec_version_hash"
+        );
     }
 }

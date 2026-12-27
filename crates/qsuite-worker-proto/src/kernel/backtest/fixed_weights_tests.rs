@@ -120,4 +120,16 @@ fn fixed_weights_three_leg_linear_gru_expr_backtest_and_export_parity() {
     assert_eq!(calls, 3);
     assert!(!cold.is_empty());
     fixture.check_hot(&cache, &meta_source, &blobs, (25, 40));
+
+    // Corrupting the first byte of the child linear leg's blob (while leaving the parent
+    // meta-combine blob intact) MUST fail even when the hot BacktestSignalCache is populated!
+    let mut bad_blobs = blobs.clone();
+    bad_blobs[lin_ref.offset as usize] ^= 0xff;
+    let err = fixture
+        .resolve(&cache, &meta_source, &bad_blobs, (25, 40))
+        .unwrap_err();
+    assert!(
+        matches!(err, ProtoError::Invalid(_) | ProtoError::Parse(_)),
+        "expected SHA mismatch error on hot cache with corrupted child blob, got {err:?}"
+    );
 }

@@ -13,6 +13,7 @@ use qsuite_factor_service::{
 use qsuite_store::DataStore;
 use serde_json::json;
 use std::collections::BTreeMap;
+use tower::ServiceExt;
 
 fn seed_market(market_dir: &std::path::Path) -> Vec<TradeDate> {
     let store = DataStore::new(market_dir);
@@ -299,25 +300,42 @@ async fn fixed_weights_meta_combine_end_to_end_http_watermark_dedup_export_and_c
         meta1_detail.evals
     );
 
-    // 6. Scaled equivalent weights {base: 1.4, f3: 0.6} must be rejected as duplicate (409).
+    // 6. Scaled equivalent weights {base: 1.4, f3: 0.6} must be rejected as duplicate (409)
+    //    on BOTH dry-run and submit!
+    let dup_payload = json!({
+        "target_name": "meta_l1_dup_scaled",
+        "combine_config": {
+            "preprocess": "cs_zscore",
+            "linear": {
+                "method": "fixed_weights",
+                "weights": {
+                    base_model_id.to_string(): 1.4,
+                    f3.id.to_string(): 0.6
+                },
+                "missing_policy": "renormalize"
+            }
+        }
+    });
+    let dry_dup = api(
+        &router,
+        Method::POST,
+        &format!("/api/studies/{}/combine-runs/dry-run", study.id),
+        Some(dup_payload.clone()),
+        StatusCode::CONFLICT,
+    )
+    .await;
+    assert!(
+        dry_dup["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("already exists"),
+        "{dry_dup}"
+    );
     let dup = api(
         &router,
         Method::POST,
         &format!("/api/studies/{}/combine-runs", study.id),
-        Some(json!({
-            "target_name": "meta_l1_dup_scaled",
-            "combine_config": {
-                "preprocess": "cs_zscore",
-                "linear": {
-                    "method": "fixed_weights",
-                    "weights": {
-                        base_model_id.to_string(): 1.4,
-                        f3.id.to_string(): 0.6
-                    },
-                    "missing_policy": "renormalize"
-                }
-            }
-        })),
+        Some(dup_payload),
         StatusCode::CONFLICT,
     )
     .await;
@@ -327,6 +345,100 @@ async fn fixed_weights_meta_combine_end_to_end_http_watermark_dedup_export_and_c
             .unwrap_or("")
             .contains("already exists"),
         "{dup}"
+    );
+
+    // 6b. Preflight & submit must both reject invalid configs with 400/422 and leave ZERO orphan runs:
+    //     (i) sample_filter (exclude_st=true), (ii) extreme weight underflow [1e-200, 1e200, 1],
+    //     (iii) invalid tags ["a b"], (iv) raw JSON duplicate keys in linear.weights.
+    let runs_before = store
+        .list_study_combine_runs(study.id, None, 200)
+        .unwrap()
+        .len();
+    for bad_payload in [
+        json!({
+            "target_name": "fw_bad_st",
+            "combine_config": {
+                "preprocess": "cs_zscore",
+                "sample_filter": { "exclude_st": true },
+                "linear": {
+                    "method": "fixed_weights",
+                    "weights": { base_model_id.to_string(): 0.6, f3.id.to_string(): 0.4 }
+                }
+            }
+        }),
+        json!({
+            "target_name": "fw_bad_underflow",
+            "combine_config": {
+                "preprocess": "cs_zscore",
+                "linear": {
+                    "method": "fixed_weights",
+                    "weights": { f1.id.to_string(): 1e-200, f2.id.to_string(): 1e200, f3.id.to_string(): 1.0 }
+                }
+            }
+        }),
+        json!({
+            "target_name": "fw_bad_tag",
+            "tags": ["a b"],
+            "combine_config": {
+                "preprocess": "cs_zscore",
+                "linear": {
+                    "method": "fixed_weights",
+                    "weights": { f1.id.to_string(): 0.5, f3.id.to_string(): 0.5 }
+                }
+            }
+        }),
+    ] {
+        let _ = api(
+            &router,
+            Method::POST,
+            &format!("/api/studies/{}/combine-runs/dry-run", study.id),
+            Some(bad_payload.clone()),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+        let _ = api(
+            &router,
+            Method::POST,
+            &format!("/api/studies/{}/combine-runs", study.id),
+            Some(bad_payload),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    }
+    let dup_key_raw = format!(
+        r#"{{"target_name":"fw_dup_key","combine_config":{{"preprocess":"cs_zscore","linear":{{"method":"fixed_weights","weights":{{"{0}":-1.0,"{0}":2.0,"{1}":1.0}}}}}}}}"#,
+        f1.id, f3.id
+    );
+    for path in [
+        format!("/api/studies/{}/combine-runs/dry-run", study.id),
+        format!("/api/studies/{}/combine-runs", study.id),
+    ] {
+        let resp = router
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method(Method::POST)
+                    .uri(&path)
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(dup_key_raw.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            resp.status() == StatusCode::BAD_REQUEST
+                || resp.status() == StatusCode::UNPROCESSABLE_ENTITY,
+            "duplicate JSON weight keys on {path} must fail with 400/422, got {}",
+            resp.status()
+        );
+    }
+    let runs_after = store
+        .list_study_combine_runs(study.id, None, 200)
+        .unwrap()
+        .len();
+    assert_eq!(
+        runs_before, runs_after,
+        "rejected preflight/submit requests must leave zero orphan combine runs"
     );
 
     // 7. Level-2 nested meta-combine (meta1 + f4) inherits transitive max watermark 2020-09-01.

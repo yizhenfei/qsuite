@@ -292,7 +292,18 @@ pub(super) fn execute_study_combine_run_with_backend(
                     .ok()
                     .and_then(|d| d.lgbm_spec)
                     .map_or(0, |s| s.warmup_days()),
-                FactorKind::Gru => 0,
+                FactorKind::Gru => store
+                    .get_factor_detail_in_study(Some(study.id), &f.id.to_string())
+                    .ok()
+                    .and_then(|d| d.gru_spec)
+                    .map_or(0, |s| {
+                        s.extra_factors
+                            .iter()
+                            .map(|e| e.warmup_days)
+                            .max()
+                            .unwrap_or(0)
+                            .max(s.gru_config.seq_len.saturating_sub(1))
+                    }),
             };
             legs.push(qsuite_worker_proto::WireCombineLeg {
                 factor_id: f.id,
@@ -967,6 +978,119 @@ pub(crate) fn ensure_segment_continuation_model(
     blobs_dir: &Path,
     stop: &AtomicBool,
 ) -> Result<SegmentCombineModelRecord> {
+    ensure_segment_continuation_model_depth(
+        store,
+        study,
+        segment_seq,
+        factor,
+        spec,
+        backend,
+        blobs_dir,
+        stop,
+        0,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "recursively ensures causal continuation for unaccepted ancestor combine/GRU legs"
+)]
+fn ensure_leg_continuation_in_study(
+    store: &FactorService,
+    study: &StudyRecord,
+    segment_seq: i32,
+    leg_id: i64,
+    backend: &mut dyn KernelBackend,
+    blobs_dir: &Path,
+    stop: &AtomicBool,
+    depth: usize,
+) -> Result<()> {
+    if depth > qsuite_factor_types::combine::MAX_COMBINE_DEPTH {
+        return Err(invalid(format!(
+            "meta-combine continuation depth exceeds MAX_COMBINE_DEPTH at factor #{leg_id}"
+        )));
+    }
+    let leg_rec = store.get_factor_in_study(Some(study.id), &leg_id.to_string())?;
+    match leg_rec.kind {
+        FactorKind::Expr => Ok(()),
+        FactorKind::Lgbm | FactorKind::Linear => {
+            let train_seg = store
+                .factor_combine_train_segment_seq(study.id, leg_id)?
+                .unwrap_or(1);
+            if segment_seq <= train_seg {
+                return Ok(());
+            }
+            if store
+                .get_segment_combine_model(leg_id, study.id, segment_seq)?
+                .is_some()
+            {
+                return Ok(());
+            }
+            let detail = store.get_factor_detail_in_study(Some(study.id), &leg_id.to_string())?;
+            let leg_spec = detail.lgbm_spec.ok_or_else(|| {
+                FactorServiceError::Storage(format!(
+                    "combine leg #{leg_id} missing factor_combine_specs"
+                ))
+            })?;
+            for seq in (train_seg + 1)..=segment_seq {
+                if store
+                    .get_segment_combine_model(leg_id, study.id, seq)?
+                    .is_none()
+                {
+                    let _ = ensure_segment_continuation_model_depth(
+                        store, study, seq, &leg_rec, &leg_spec, backend, blobs_dir, stop, depth,
+                    )?;
+                }
+            }
+            Ok(())
+        }
+        FactorKind::Gru => {
+            let train_seg = store
+                .factor_gru_train_segment_seq(study.id, leg_id)?
+                .unwrap_or(1);
+            if segment_seq <= train_seg {
+                return Ok(());
+            }
+            if store
+                .get_segment_gru_model(leg_id, study.id, segment_seq)?
+                .is_some()
+            {
+                return Ok(());
+            }
+            let detail = store.get_factor_detail_in_study(Some(study.id), &leg_id.to_string())?;
+            let gru_spec = detail.gru_spec.ok_or_else(|| {
+                FactorServiceError::Storage(format!("GRU leg #{leg_id} missing factor_gru_specs"))
+            })?;
+            for seq in (train_seg + 1)..=segment_seq {
+                if store
+                    .get_segment_gru_model(leg_id, study.id, seq)?
+                    .is_none()
+                {
+                    let _ = ensure_segment_gru_continuation_model(
+                        store, study, seq, &leg_rec, &gru_spec, backend, blobs_dir, stop,
+                    )?;
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "builds segment continuation model by extending rolling slices and concatenating prior and new folds"
+)]
+fn ensure_segment_continuation_model_depth(
+    store: &FactorService,
+    study: &StudyRecord,
+    segment_seq: i32,
+    factor: &FactorRecord,
+    spec: &LgbmFactorSpec,
+    backend: &mut dyn KernelBackend,
+    blobs_dir: &Path,
+    stop: &AtomicBool,
+    depth: usize,
+) -> Result<SegmentCombineModelRecord> {
     if let Some(existing) = store.get_segment_combine_model(factor.id, study.id, segment_seq)? {
         return Ok(existing);
     }
@@ -1080,6 +1204,18 @@ pub(crate) fn ensure_segment_continuation_model(
                     "meta-combine continuation leg missing factor id".into(),
                 )
             })?;
+            // Ensure full ancestor transitive closure (including unaccepted combine/GRU legs)
+            // is causally continued onto `segment_seq` before packing this meta-combine's legs.
+            ensure_leg_continuation_in_study(
+                store,
+                study,
+                segment_seq,
+                leg_id,
+                backend,
+                blobs_dir,
+                stop,
+                depth + 1,
+            )?;
             let source_spec =
                 store.get_factor_source_spec_for_study_segment(leg_id, study.id, segment_seq)?;
             let source =

@@ -166,6 +166,47 @@ impl FactorService {
     }
 }
 
+fn effective_discovery_end_date_in(
+    tx: &Transaction<'_>,
+    factor_id: i64,
+    visited: &mut BTreeSet<i64>,
+) -> Result<Option<qsuite_core::TradeDate>> {
+    if !visited.insert(factor_id) {
+        return Ok(None);
+    }
+    let row: Option<(String, Option<String>)> = tx
+        .query_row(
+            "SELECT kind, discovery_end_date FROM factors WHERE id = ?1",
+            [factor_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((kind, raw_end)) = row else {
+        return Ok(None);
+    };
+    let mut best = if let Some(raw_end) = raw_end {
+        Some(raw_end.parse::<qsuite_core::TradeDate>().map_err(|_| {
+            FactorServiceError::Storage(format!(
+                "invalid discovery_end_date '{raw_end}' on factor #{factor_id}"
+            ))
+        })?)
+    } else {
+        None
+    };
+    if matches!(kind.as_str(), "gru" | "lgbm" | "linear") {
+        let parent_ids: Vec<i64> = tx
+            .prepare("SELECT parent_id FROM factor_parents WHERE child_id = ?1 ORDER BY parent_id")?
+            .query_map([factor_id], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for pid in parent_ids {
+            if let Some(p_end) = effective_discovery_end_date_in(tx, pid, visited)? {
+                best = Some(best.map_or(p_end, |cur| cur.max(p_end)));
+            }
+        }
+    }
+    Ok(best)
+}
+
 fn register(
     tx: &Transaction<'_>,
     study_id: i64,
@@ -223,7 +264,7 @@ fn register(
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
-        let Some((parent_kind, raw_end)) = row else {
+        let Some((parent_kind, _)) = row else {
             return Err(FactorServiceError::InvalidInput(format!(
                 "combine parent #{parent_id} does not exist in market {}",
                 study.market
@@ -239,13 +280,11 @@ fn register(
                 "LightGBM parent #{parent_id} must be an existing expression factor"
             )));
         }
-        if let Some(raw_end) = raw_end {
-            let parsed = raw_end.parse::<qsuite_core::TradeDate>().map_err(|_| {
-                FactorServiceError::Storage(format!(
-                    "invalid discovery_end_date '{raw_end}' on factor #{parent_id}"
-                ))
-            })?;
-            max_discovery_end = Some(max_discovery_end.map_or(parsed, |cur| cur.max(parsed)));
+        let mut visited = BTreeSet::new();
+        if let Some(effective_end) = effective_discovery_end_date_in(tx, *parent_id, &mut visited)?
+        {
+            max_discovery_end =
+                Some(max_discovery_end.map_or(effective_end, |cur| cur.max(effective_end)));
         }
     }
     let discovery_end_date_str = max_discovery_end.map(|d| d.to_string());

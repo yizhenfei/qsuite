@@ -2041,12 +2041,18 @@ fn resolve_fixed_weights_for_ids(
         )));
     }
     let mut out = Vec::with_capacity(ids.len());
+    let mut seen = std::collections::BTreeSet::new();
     for (idx, id_opt) in ids.iter().enumerate() {
         let Some(id) = id_opt else {
             return Err(CombineError::InvalidConfig(format!(
                 "fixed_weights input at index {idx} is missing factor id"
             )));
         };
+        if !seen.insert(*id) {
+            return Err(CombineError::InvalidConfig(format!(
+                "duplicate factor id #{id} in fixed_weights inputs"
+            )));
+        }
         let Some(&w) = normalized.get(id) else {
             return Err(CombineError::InvalidConfig(format!(
                 "fixed_weights missing weight for factor #{id}"

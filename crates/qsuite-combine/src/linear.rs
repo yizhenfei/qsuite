@@ -637,31 +637,54 @@ pub fn predict_linear_row(model: &LinearFoldModel, features: &[f32]) -> f64 {
     }
     let mut active_cols = 0usize;
     let mut valid_cols = 0usize;
-    let mut weighted_sum = 0.0_f64;
-    let mut valid_weight_sum = 0.0_f64;
-    for j in 0..f {
-        let scale = model.feature_scales[j];
-        if scale <= 0.0 {
-            continue;
-        }
-        active_cols += 1;
-        let raw = f64::from(features[j]);
-        if raw.is_finite() {
-            valid_cols += 1;
-            let w = model.weights[j];
-            weighted_sum += (raw - model.feature_means[j]) / scale * w;
-            valid_weight_sum += w.abs();
-        }
-    }
-    if active_cols == 0 || valid_cols == 0 {
-        return f64::NAN;
-    }
-    if (valid_cols as f64 / active_cols as f64) < model.min_valid_feature_ratio {
-        return f64::NAN;
-    }
     match model.missing_policy {
-        MissingLegPolicy::ZeroFill => model.intercept + weighted_sum,
+        MissingLegPolicy::ZeroFill => {
+            // Preserve exact left-to-right accumulation starting from `model.intercept`
+            // so legacy V3 linear models remain 0-ULP bit-exact.
+            let mut score = model.intercept;
+            for j in 0..f {
+                let scale = model.feature_scales[j];
+                if scale <= 0.0 {
+                    continue;
+                }
+                active_cols += 1;
+                let raw = f64::from(features[j]);
+                if raw.is_finite() {
+                    valid_cols += 1;
+                    score += (raw - model.feature_means[j]) / scale * model.weights[j];
+                }
+            }
+            if active_cols == 0 || valid_cols == 0 {
+                return f64::NAN;
+            }
+            if (valid_cols as f64 / active_cols as f64) < model.min_valid_feature_ratio {
+                return f64::NAN;
+            }
+            score
+        }
         MissingLegPolicy::Renormalize => {
+            let mut weighted_sum = 0.0_f64;
+            let mut valid_weight_sum = 0.0_f64;
+            for j in 0..f {
+                let scale = model.feature_scales[j];
+                if scale <= 0.0 {
+                    continue;
+                }
+                active_cols += 1;
+                let raw = f64::from(features[j]);
+                if raw.is_finite() {
+                    valid_cols += 1;
+                    let w = model.weights[j];
+                    weighted_sum += (raw - model.feature_means[j]) / scale * w;
+                    valid_weight_sum += w.abs();
+                }
+            }
+            if active_cols == 0 || valid_cols == 0 {
+                return f64::NAN;
+            }
+            if (valid_cols as f64 / active_cols as f64) < model.min_valid_feature_ratio {
+                return f64::NAN;
+            }
             if valid_weight_sum <= 0.0 || !valid_weight_sum.is_finite() {
                 return f64::NAN;
             }
@@ -677,31 +700,52 @@ pub fn predict_linear_row_f64(model: &LinearFoldModel, features: &[f64]) -> f64 
     }
     let mut active_cols = 0usize;
     let mut valid_cols = 0usize;
-    let mut weighted_sum = 0.0_f64;
-    let mut valid_weight_sum = 0.0_f64;
-    for j in 0..f {
-        let scale = model.feature_scales[j];
-        if scale <= 0.0 {
-            continue;
-        }
-        active_cols += 1;
-        let raw = features[j];
-        if raw.is_finite() {
-            valid_cols += 1;
-            let w = model.weights[j];
-            weighted_sum += (raw - model.feature_means[j]) / scale * w;
-            valid_weight_sum += w.abs();
-        }
-    }
-    if active_cols == 0 || valid_cols == 0 {
-        return f64::NAN;
-    }
-    if (valid_cols as f64 / active_cols as f64) < model.min_valid_feature_ratio {
-        return f64::NAN;
-    }
     match model.missing_policy {
-        MissingLegPolicy::ZeroFill => model.intercept + weighted_sum,
+        MissingLegPolicy::ZeroFill => {
+            let mut score = model.intercept;
+            for j in 0..f {
+                let scale = model.feature_scales[j];
+                if scale <= 0.0 {
+                    continue;
+                }
+                active_cols += 1;
+                let raw = features[j];
+                if raw.is_finite() {
+                    valid_cols += 1;
+                    score += (raw - model.feature_means[j]) / scale * model.weights[j];
+                }
+            }
+            if active_cols == 0 || valid_cols == 0 {
+                return f64::NAN;
+            }
+            if (valid_cols as f64 / active_cols as f64) < model.min_valid_feature_ratio {
+                return f64::NAN;
+            }
+            score
+        }
         MissingLegPolicy::Renormalize => {
+            let mut weighted_sum = 0.0_f64;
+            let mut valid_weight_sum = 0.0_f64;
+            for j in 0..f {
+                let scale = model.feature_scales[j];
+                if scale <= 0.0 {
+                    continue;
+                }
+                active_cols += 1;
+                let raw = features[j];
+                if raw.is_finite() {
+                    valid_cols += 1;
+                    let w = model.weights[j];
+                    weighted_sum += (raw - model.feature_means[j]) / scale * w;
+                    valid_weight_sum += w.abs();
+                }
+            }
+            if active_cols == 0 || valid_cols == 0 {
+                return f64::NAN;
+            }
+            if (valid_cols as f64 / active_cols as f64) < model.min_valid_feature_ratio {
+                return f64::NAN;
+            }
             if valid_weight_sum <= 0.0 || !valid_weight_sum.is_finite() {
                 return f64::NAN;
             }

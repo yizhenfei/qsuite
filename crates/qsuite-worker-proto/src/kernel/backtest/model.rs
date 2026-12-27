@@ -84,8 +84,8 @@ impl ModelContext<'_> {
                 model_blob,
             } => {
                 source.validate_combine_projection()?;
+                source.verify_attachments(self.attachments)?;
                 let model_bytes = model_blob.bytes(self.attachments)?;
-                verify_blob_sha256(model_bytes, model_sha256)?;
                 let identity = CombineSource {
                     model_kind: *model_kind,
                     preprocess: *preprocess,

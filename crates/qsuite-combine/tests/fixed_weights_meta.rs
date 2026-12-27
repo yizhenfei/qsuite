@@ -393,3 +393,87 @@ fn precomputed_multi_leg_meta_combine_exact_zscore_rank_and_post_neutralize() {
     assert_ne!(r_a.combo_hash, r_pn.combo_hash);
     assert!(r_pn.oos_predicted_cells > 0);
 }
+
+#[test]
+fn legacy_v3_zero_fill_predict_linear_row_is_zero_ulp_bit_exact() {
+    let model = LinearFoldModel {
+        intercept: 0.1,
+        weights: vec![0.2, 0.3],
+        feature_means: vec![0.0, 0.0],
+        feature_scales: vec![1.0, 1.0],
+        selected_alpha: 1.0,
+        min_valid_feature_ratio: 0.0,
+        missing_policy: MissingLegPolicy::ZeroFill,
+    };
+    let out = predict_linear_row(&model, &[1.0_f32, 1.0_f32]);
+    assert_eq!(out.to_bits(), 0x3fe3_3333_3333_3334);
+    let out_f64 = predict_linear_row_f64(&model, &[1.0_f64, 1.0_f64]);
+    assert_eq!(out_f64.to_bits(), 0x3fe3_3333_3333_3334);
+}
+
+#[test]
+fn fixed_weights_dedup_distinguishes_tiny_weights_and_sign_without_truncation() {
+    let make = |w1: f64, w2: f64, w3: f64| CombineConfig {
+        preprocess: FeaturePreprocess::CsRank,
+        linear: Some(LinearTrainParams {
+            method: LinearMethod::FixedWeights,
+            weights: Some(BTreeMap::from([(1, w1), (2, w2), (3, w3)])),
+            missing_policy: MissingLegPolicy::Renormalize,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let cfg_a = make(1.0, 1e-13, 3e-13);
+    let cfg_b = make(1.0, 3e-13, 1e-13);
+    cfg_a.validate().unwrap();
+    cfg_b.validate().unwrap();
+    assert_ne!(
+        cfg_a.canonical_dedup_key().unwrap(),
+        cfg_b.canonical_dedup_key().unwrap(),
+        "tiny distinct leg weights must not collide via decimal truncation"
+    );
+
+    // Opposite-sign weights in canonical_weight_hash_entries must never collide.
+    let pos = LinearTrainParams {
+        method: LinearMethod::FixedWeights,
+        weights: Some(BTreeMap::from([(1, 1.0), (2, 2.0)])),
+        ..Default::default()
+    };
+    let neg = LinearTrainParams {
+        method: LinearMethod::FixedWeights,
+        weights: Some(BTreeMap::from([(1, -1.0), (2, -2.0)])),
+        ..Default::default()
+    };
+    assert_ne!(
+        pos.canonical_weight_hash_entries(),
+        neg.canonical_weight_hash_entries(),
+        "opposite-sign weights must remain distinct under max(|w|) normalization"
+    );
+
+    // Extreme dynamic range underflow [1e-200, 1e200, 1.0] must fail upfront in validate().
+    let underflow = make(1e-200, 1e200, 1.0);
+    assert!(underflow.validate().is_err());
+
+    // sample_filter on fixed_weights must fail upfront in validate().
+    let mut with_filter = make(0.6, 0.3, 0.1);
+    with_filter.sample_filter = Some(Box::new(
+        serde_json::from_str(r#"{"exclude_st": true}"#).unwrap(),
+    ));
+    assert!(with_filter.validate().is_err());
+}
+
+#[test]
+fn fixed_weights_rejects_duplicate_json_weight_keys_and_duplicate_input_ids() {
+    let dup_json = r#"{
+        "preprocess": "cs_zscore",
+        "linear": {
+            "method": "fixed_weights",
+            "weights": { "1": -1.0, "1": 2.0, "2": 1.0 }
+        }
+    }"#;
+    let err = serde_json::from_str::<CombineConfig>(dup_json).unwrap_err();
+    assert!(
+        err.to_string().contains("duplicate factor id 1"),
+        "unexpected error: {err}"
+    );
+}

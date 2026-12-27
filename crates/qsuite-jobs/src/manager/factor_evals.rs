@@ -1351,7 +1351,7 @@ fn build_factor_eval_request(
     factor_id: i64,
     study_id: Option<i64>,
     segment_seq: Option<i32>,
-    _mining_arena_id: Option<i64>,
+    mining_arena_id: Option<i64>,
     eval_config: EvalConfig,
     effective_params: BTreeMap<String, String>,
     include_series: bool,
@@ -1381,6 +1381,17 @@ fn build_factor_eval_request(
                 store
                     .sync_export()
                     .get_factor_source_spec_for_study_segment(factor_id, sid, seq)?
+            } else if mining_arena_id.is_some() {
+                let detail = store.get_global_factor_detail(&factor_id.to_string())?;
+                let lgbm_spec = detail
+                    .lgbm_spec
+                    .ok_or_else(|| JobsError::Invalid("missing LightGBM specification".into()))?;
+                return Ok(qsuite_research::lgbm_eval_request(
+                    lgbm_spec,
+                    factor.expr_hash.clone(),
+                    eval_config,
+                    blobs_dir,
+                )?);
             } else {
                 store.sync_export().get_factor_source_spec(factor_id)?
             };

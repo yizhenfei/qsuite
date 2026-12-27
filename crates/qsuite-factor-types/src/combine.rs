@@ -436,22 +436,75 @@ fn deserialize_opt_factor_weights<'de, D>(
 where
     D: serde::Deserializer<'de>,
 {
-    let raw: Option<BTreeMap<String, f64>> = Option::deserialize(deserializer)?;
-    let Some(map) = raw else {
-        return Ok(None);
-    };
-    let mut out = BTreeMap::new();
-    for (k, v) in map {
-        let id = k.parse::<i64>().map_err(|_| {
-            serde::de::Error::custom(format!("invalid factor id key {k:?} in linear.weights"))
-        })?;
-        if out.insert(id, v).is_some() {
-            return Err(serde::de::Error::custom(format!(
-                "duplicate factor id {id} in linear.weights"
-            )));
+    struct WeightsMapVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for WeightsMapVisitor {
+        type Value = BTreeMap<i64, f64>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a map of positive factor id keys to finite numeric weights")
+        }
+
+        fn visit_map<A>(self, mut access: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            let mut out = BTreeMap::new();
+            while let Some((k, v)) = access.next_entry::<String, f64>()? {
+                let id = k.parse::<i64>().map_err(|_| {
+                    serde::de::Error::custom(format!(
+                        "invalid factor id key {k:?} in linear.weights"
+                    ))
+                })?;
+                if out.insert(id, v).is_some() {
+                    return Err(serde::de::Error::custom(format!(
+                        "duplicate factor id {id} in linear.weights"
+                    )));
+                }
+            }
+            Ok(out)
         }
     }
-    Ok(Some(out))
+
+    struct OptWeightsVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for OptWeightsVisitor {
+        type Value = Option<BTreeMap<i64, f64>>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("null or a map of factor id keys to weights")
+        }
+
+        fn visit_none<E>(self) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            Ok(None)
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            Ok(None)
+        }
+
+        fn visit_some<D2>(self, deserializer: D2) -> Result<Self::Value, D2::Error>
+        where
+            D2: serde::Deserializer<'de>,
+        {
+            deserializer.deserialize_map(WeightsMapVisitor).map(Some)
+        }
+
+        fn visit_map<A>(self, access: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            WeightsMapVisitor.visit_map(access).map(Some)
+        }
+    }
+
+    deserializer.deserialize_option(OptWeightsVisitor)
 }
 
 fn is_default_linear_method(method: &LinearMethod) -> bool {
@@ -565,20 +618,73 @@ impl LinearTrainParams {
     )]
     pub fn normalized_weights(&self) -> Option<BTreeMap<i64, f64>> {
         let raw = self.weights.as_ref()?;
-        if raw.len() < 2 {
+        if raw.len() < 2 || raw.len() > 256 {
             return None;
         }
-        let mut sum = 0.0_f64;
+        let mut max_abs = 0.0_f64;
         for (&id, &w) in raw {
             if id <= 0 || !w.is_finite() || w <= 0.0 {
                 return None;
             }
-            sum += w;
+            max_abs = max_abs.max(w.abs());
+        }
+        if !max_abs.is_finite() || max_abs <= 0.0 {
+            return None;
+        }
+        let mut scaled = Vec::with_capacity(raw.len());
+        let mut sum = 0.0_f64;
+        for (&id, &w) in raw {
+            let s = w / max_abs;
+            if !s.is_finite() || s <= 0.0 {
+                return None;
+            }
+            sum += s;
+            scaled.push((id, s));
         }
         if !sum.is_finite() || sum <= 0.0 {
             return None;
         }
-        Some(raw.iter().map(|(&id, &w)| (id, w / sum)).collect())
+        let mut out = BTreeMap::new();
+        for (id, s) in scaled {
+            let norm = s / sum;
+            if !norm.is_finite() || norm <= 0.0 {
+                return None;
+            }
+            out.insert(id, norm);
+        }
+        Some(out)
+    }
+
+    /// Significant-digit, sign-preserving canonical dedup representation of `weights`.
+    /// Divides by strictly positive `max(|w_i|) > 0` (preserving overall sign so `[-w]` never
+    /// collides with `[+w]`) and formats in scientific notation with 14 significant digits
+    /// (preserving arbitrary tiny ratios like `1e-13` vs `3e-13` without fixed-decimal truncation
+    /// while absorbing 1-ULP IEEE-754 scaling rounding such as `0.4/0.6` vs `2.0/3.0`).
+    #[expect(
+        clippy::float_arithmetic,
+        reason = "max-abs normalization for canonical fixed_weights dedup key"
+    )]
+    pub fn canonical_weight_hash_entries(&self) -> BTreeMap<String, String> {
+        let Some(raw) = self.weights.as_ref() else {
+            return BTreeMap::new();
+        };
+        let max_abs = raw
+            .values()
+            .filter(|w| w.is_finite())
+            .map(|w| w.abs())
+            .fold(0.0_f64, f64::max);
+        let scale = if max_abs.is_finite() && max_abs > 0.0 {
+            max_abs
+        } else {
+            1.0
+        };
+        raw.iter()
+            .map(|(&id, &w)| {
+                let norm = w / scale;
+                let norm = if norm == 0.0 { 0.0 } else { norm };
+                (id.to_string(), format!("{norm:.13e}"))
+            })
+            .collect()
     }
 
     pub fn resolved_alpha_grid(&self) -> Vec<f64> {
@@ -587,10 +693,6 @@ impl LinearTrainParams {
         grid
     }
 
-    #[expect(
-        clippy::float_arithmetic,
-        reason = "validating finite positive sum of fixed_weights leg weights"
-    )]
     pub fn validate(&self, valid_window: usize) -> Result<(), CombineTypeError> {
         if !(self.min_valid_feature_ratio.is_finite()
             && (0.0..=1.0).contains(&self.min_valid_feature_ratio))
@@ -676,7 +778,7 @@ impl LinearTrainParams {
                         "linear.weights must contain between 2 and 256 factor entries".into(),
                     ));
                 }
-                let mut sum = 0.0_f64;
+                let mut max_abs = 0.0_f64;
                 for (&id, &w) in weights {
                     if id <= 0 {
                         return Err(CombineTypeError::InvalidConfig(format!(
@@ -688,11 +790,12 @@ impl LinearTrainParams {
                             "linear.weights[#{id}] must be finite and positive"
                         )));
                     }
-                    sum += w;
+                    max_abs = max_abs.max(w.abs());
                 }
-                if !sum.is_finite() || sum <= 0.0 {
+                if !max_abs.is_finite() || max_abs <= 0.0 || self.normalized_weights().is_none() {
                     return Err(CombineTypeError::InvalidConfig(
-                        "linear.weights sum must be finite and positive".into(),
+                        "linear.weights dynamic range underflows or overflows during normalization"
+                            .into(),
                     ));
                 }
                 return Ok(());
@@ -1154,12 +1257,7 @@ impl CombineConfig {
     pub fn linear_config_hash_view(&self) -> serde_json::Value {
         let mut view = if self.is_fixed_weights() {
             let linear = self.linear.as_ref().expect("fixed_weights has linear");
-            let normalized: BTreeMap<String, String> = linear
-                .normalized_weights()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|(id, w)| (id.to_string(), format!("{w:.12}")))
-                .collect();
+            let normalized = linear.canonical_weight_hash_entries();
             serde_json::json!({
                 "effective_preprocess": self.effective_preprocess(),
                 "winsor_clip_sigma": self.effective_winsor_clip_sigma(),
@@ -1451,6 +1549,15 @@ impl CombineConfig {
                 if self.has_extra_factors() || self.has_ts_zscore_factors() {
                     return Err(CombineTypeError::InvalidConfig(
                         "linear.method=fixed_weights does not support extra_factor_ids or ts_zscore_factor_ids"
+                            .into(),
+                    ));
+                }
+                if self.sample_filter.is_some()
+                    || self.rank_within_filtered.is_some()
+                    || self.predict_scope.is_some()
+                {
+                    return Err(CombineTypeError::InvalidConfig(
+                        "linear.method=fixed_weights does not support sample_filter, rank_within_filtered, or predict_scope"
                             .into(),
                     ));
                 }

@@ -16,6 +16,78 @@ use std::collections::BTreeMap;
 
 pub(super) type DailySignals = BTreeMap<TradeDate, Vec<(SecurityId, f64)>>;
 
+fn wire_source_warmup_days_depth(
+    source: &WireFactorSource,
+    depth: usize,
+) -> Result<usize, ProtoError> {
+    if depth > MAX_COMBINE_DEPTH {
+        return Err(ProtoError::Invalid(
+            "meta-combine nesting depth exceeds MAX_COMBINE_DEPTH",
+        ));
+    }
+    match source {
+        WireFactorSource::Expr { expr_toml } => {
+            let checked = check_factor(&FactorSpec::parse_toml(expr_toml)?)?;
+            Ok(checked.warmup_days)
+        }
+        WireFactorSource::Gru {
+            gru_config,
+            extra_factors,
+            ..
+        } => {
+            let extra_specs = extra_factors
+                .iter()
+                .map(|f| FactorSpec::parse_toml(&f.expr_toml))
+                .collect::<Result<Vec<_>, _>>()?;
+            let extras = qsuite_gru::check_gru_extras(&extra_specs)?;
+            Ok(gru_inference_warmup(
+                gru_config,
+                extras.iter().map(|e| e.warmup_days),
+            ))
+        }
+        WireFactorSource::Combine {
+            post_neutralize,
+            input_exprs,
+            extra_exprs,
+            ts_norm_window,
+            ts_zscore_col_indices,
+            leg_sources,
+            ..
+        } => {
+            if !leg_sources.is_empty() {
+                let mut leg_max = 0usize;
+                for leg in leg_sources {
+                    leg_max = leg_max.max(wire_source_warmup_days_depth(leg, depth + 1)?);
+                }
+                Ok(leg_max.max(post_neutralize.as_ref().map_or(0, |p| p.lookback_days)))
+            } else {
+                let checked = input_exprs
+                    .iter()
+                    .chain(extra_exprs.iter())
+                    .map(|s| check_factor(&FactorSpec::parse_toml(s)?))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(combine_inference_warmup_for_projection(
+                    &checked,
+                    ts_zscore_col_indices,
+                    *ts_norm_window,
+                    post_neutralize.as_ref(),
+                ))
+            }
+        }
+    }
+}
+
+pub(super) fn wire_legs_warmup_days(
+    legs: &[WireFactorSource],
+    post_neutralize: Option<&qsuite_factor_types::combine::PostNeutralizeConfig>,
+) -> Result<usize, ProtoError> {
+    let mut leg_max = 0usize;
+    for leg in legs {
+        leg_max = leg_max.max(wire_source_warmup_days_depth(leg, 1)?);
+    }
+    Ok(leg_max.max(post_neutralize.map_or(0, |p| p.lookback_days)))
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "evaluates an arbitrary WireFactorSource (expr/combine/gru/nested meta-combine) on an eval window"
@@ -385,6 +457,31 @@ impl KernelSession<'_> {
                 ExternalThreadLease::threads,
             );
             let total_legs = req.leg_sources.len();
+            let mut leg_warmups = Vec::with_capacity(total_legs);
+            for leg in &req.leg_sources {
+                leg_warmups
+                    .push(wire_source_warmup_days_depth(&leg.source, 1)?.max(leg.warmup_days));
+            }
+            let warmup = leg_warmups.iter().copied().max().unwrap_or(0).max(
+                req.combine_config
+                    .post_neutralize
+                    .as_ref()
+                    .map_or(0, |p| p.lookback_days),
+            );
+            let fields =
+                combine_fields_for_projection(&[], req.combine_config.post_neutralize.as_ref());
+            let mut pred_engine = self.data.fork_admitted_session();
+            let ctx = EvalContext::prepare(self.data, &eval, warmup, fields)?;
+            let obs_start = ctx.obs_dates().first().copied().unwrap_or(eval.start);
+            let obs_end = ctx
+                .obs_dates()
+                .last()
+                .copied()
+                .or(eval.end)
+                .unwrap_or(eval.start);
+            let mut leg_eval = eval.clone();
+            leg_eval.start = obs_start;
+            leg_eval.end = Some(obs_end);
             let mut leg_outputs = Vec::with_capacity(total_legs);
             let mut factors = Vec::with_capacity(total_legs);
             for (idx, leg) in req.leg_sources.iter().enumerate() {
@@ -406,8 +503,8 @@ impl KernelSession<'_> {
                     });
                 }
                 let signals = compute_wire_source_signals_on_eval(
-                    self.data,
-                    &eval,
+                    &mut pred_engine,
+                    &leg_eval,
                     &leg.source,
                     &req.blobs,
                     self.lgbm_library_path,
@@ -420,18 +517,10 @@ impl KernelSession<'_> {
                     id: Some(leg.factor_id),
                     name: leg.name.clone(),
                     expr_hash: leg.expr_hash.clone(),
-                    warmup_days: leg.warmup_days,
+                    warmup_days: leg_warmups[idx],
                 });
             }
             let leg_refs: Vec<&DailySignals> = leg_outputs.iter().collect();
-            let warmup = req
-                .combine_config
-                .post_neutralize
-                .as_ref()
-                .map_or(0, |p| p.lookback_days);
-            let fields =
-                combine_fields_for_projection(&[], req.combine_config.post_neutralize.as_ref());
-            let ctx = EvalContext::prepare(self.data, &eval, warmup, fields)?;
             let (panel_scope, mut report) = run_precomputed_fixed_weights(
                 &ctx,
                 &eval,
@@ -756,7 +845,7 @@ impl KernelSession<'_> {
             req.eval_template,
         )?;
         if !req.leg_sources.is_empty() {
-            let warmup = req.post_neutralize.as_ref().map_or(0, |p| p.lookback_days);
+            let warmup = wire_legs_warmup_days(&req.leg_sources, req.post_neutralize.as_ref())?;
             let fields = combine_fields_for_projection(&[], req.post_neutralize.as_ref());
             check_stop(stop)?;
             let earliest = fold_models.iter().map(|m| m.pred_start).min().unwrap();
@@ -768,15 +857,25 @@ impl KernelSession<'_> {
                 || self.pool.effective_threads(),
                 ExternalThreadLease::threads,
             );
-            let mut pred_eval = eval.clone();
-            if req.signal_ema_halflife.is_some() && earliest < eval.start {
-                pred_eval.start = earliest;
-            }
+            let mut pred_engine = self.data.fork_admitted_session();
+            let ctx = EvalContext::prepare(self.data, &eval, warmup, fields.clone())?;
+            let obs_start = ctx.obs_dates().first().copied().unwrap_or(eval.start);
+            let obs_end = ctx
+                .obs_dates()
+                .last()
+                .copied()
+                .or(eval.end)
+                .unwrap_or(eval.start);
+            let extend_for_ema = req.signal_ema_halflife.is_some()
+                && ctx.obs_dates().first().is_some_and(|&d| earliest < d);
+            let mut leg_eval = eval.clone();
+            leg_eval.start = if extend_for_ema { earliest } else { obs_start };
+            leg_eval.end = Some(obs_end);
             let mut leg_outputs = Vec::with_capacity(req.leg_sources.len());
             for leg in &req.leg_sources {
                 leg_outputs.push(compute_wire_source_signals_on_eval(
-                    self.data,
-                    &pred_eval,
+                    &mut pred_engine,
+                    &leg_eval,
                     leg,
                     &req.blobs,
                     self.lgbm_library_path,
@@ -795,12 +894,19 @@ impl KernelSession<'_> {
                 ts_norm_window: req.ts_norm_window,
                 ts_zscore_col_indices: req.ts_zscore_col_indices,
             };
-            let mut pred_engine = self.data.fork_admitted_session();
-            let ctx = EvalContext::prepare(self.data, &eval, warmup, fields.clone())?;
-            let signals = if pred_eval.start < eval.start {
-                let pred_ctx = EvalContext::prepare(&mut pred_engine, &pred_eval, warmup, fields)?;
+            let signals = if extend_for_ema {
+                let pred_view = pred_engine.prepare(&DataRequest {
+                    eval_start: earliest,
+                    eval_end: Some(obs_end),
+                    warmup_days: warmup,
+                    universe: eval.universe.clone(),
+                    benchmark: eval.benchmark,
+                    min_list_days: eval.min_list_days,
+                    fields,
+                    sim_context: None,
+                })?;
                 predict_precomputed_legs_on_view(
-                    pred_ctx.0,
+                    pred_view,
                     projection,
                     &leg_refs,
                     &fold_models,

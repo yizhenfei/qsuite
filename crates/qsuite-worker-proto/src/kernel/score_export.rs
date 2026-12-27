@@ -309,6 +309,9 @@ impl KernelSession<'_> {
             } => {
                 let model_bytes = model_blob.bytes(&attachments)?;
                 verify_blob_sha256(model_bytes, &model_sha256)?;
+                for leg in &leg_sources {
+                    leg.verify_attachments(&attachments)?;
+                }
                 if !leg_sources.is_empty() {
                     let key = BacktestSignalKey::for_combine_with_legs(
                         manifest_id,
