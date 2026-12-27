@@ -33,13 +33,16 @@ struct ArchivedEvalBinding {
 }
 
 fn parse_run_ic_horizon(raw: &str) -> Option<i64> {
-    toml::from_str::<toml::Value>(raw)
-        .ok()
-        .and_then(|v| match v.get("eval").and_then(|e| e.get("ic_horizon")) {
-            Some(h) => h.as_integer(),
-            None => Some(1),
-        })
-        .filter(|h| (1..=60).contains(h))
+    let v = toml::from_str::<toml::Value>(raw).ok()?;
+    let h = match v.get("eval") {
+        None => 1,
+        Some(toml::Value::Table(eval_tbl)) => match eval_tbl.get("ic_horizon") {
+            None => 1,
+            Some(val) => val.as_integer()?,
+        },
+        Some(_) => return None,
+    };
+    (1..=60).contains(&h).then_some(h)
 }
 
 fn combine_study(tx: &Connection, id: i64, seq: Option<i32>) -> Result<StudyRecord> {
@@ -180,14 +183,7 @@ impl FactorService {
                     ));
                 }
                 let range = active_arena(tx, arena_id)?;
-                if c.start_date.to_string() < range.start_date
-                    || c.end_date.to_string() > range.end_date
-                {
-                    return Err(InvalidInput(format!(
-                        "GRU eval window {}..{} exceeds mining range {}..{}",
-                        c.start_date, c.end_date, range.start_date, range.end_date
-                    )));
-                }
+                eval::check_mining_arena_contract(&range, c, enforce_arena_ic_horizon)?;
                 if !matches!(
                     input.status,
                     FactorStatus::Evaluated | FactorStatus::Accepted
@@ -453,6 +449,12 @@ impl FactorService {
                 ));
             }
         };
+        if parse_run_ic_horizon(input.config_toml).is_none() {
+            return Err(InvalidInput(
+                "invalid GRU run config_toml: eval must be a table with ic_horizon in 1..=60"
+                    .into(),
+            ));
+        }
         let config = toml::from_str::<toml::Table>(input.config_toml).ok();
         let title = config
             .as_ref()
@@ -831,9 +833,21 @@ impl FactorService {
              f.expr_hash=?3 AND f.kind='gru' AND (
                  (r.mining_arena_id IS NOT NULL AND ?4 IS NOT NULL AND EXISTS(
                      SELECT 1 FROM mining_arena_factors af
+                     JOIN mining_arenas ma ON ma.id=af.arena_id
                      JOIN factor_evals e_cur ON e_cur.id=af.eval_id
                      WHERE af.arena_id=r.mining_arena_id AND af.factor_id=f.id
                        AND af.status='accepted' AND e_cur.ic_horizon=?4
+                       AND e_cur.market=ma.market
+                       AND e_cur.bar_interval=ma.bar_interval
+                       AND e_cur.universe=ma.universe
+                       AND e_cur.benchmark=ma.benchmark
+                       AND e_cur.min_list_days=ma.min_list_days
+                       AND e_cur.neutralize=ma.neutralize
+                       AND e_cur.exec_price=ma.exec_price
+                       AND e_cur.start_date>=ma.start_date
+                       AND e_cur.end_date>=e_cur.start_date
+                       AND e_cur.end_date<=ma.end_date
+                       AND ABS(e_cur.fee_bps - ma.fee_bps) < 1e-9
                  ))
                  OR (r.study_id IS NOT NULL AND EXISTS(
                      SELECT 1 FROM study_factors

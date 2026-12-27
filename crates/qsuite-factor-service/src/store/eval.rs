@@ -2032,6 +2032,30 @@ pub(super) fn check_mining_arena_contract(
             range.name, range.market
         )));
     }
+    if range.bar_interval != "1d" {
+        return Err(FactorServiceError::InvalidInput(format!(
+            "mining range {:?} is bar_interval {:?}, not 1d",
+            range.name, range.bar_interval
+        )));
+    }
+    let report_fee_bps = qsuite_factor_types::eval::normalize_fee_bps(c.fee_bps);
+    let arena_fee_bps = qsuite_factor_types::eval::normalize_fee_bps(range.fee_bps);
+    if !report_fee_bps.is_finite()
+        || report_fee_bps < 0.0
+        || !arena_fee_bps.is_finite()
+        || f64_bits(report_fee_bps) != f64_bits(arena_fee_bps)
+    {
+        return Err(FactorServiceError::InvalidInput(format!(
+            "evaluation fee_bps {} does not match mining arena {:?} contract {}",
+            c.fee_bps, range.name, range.fee_bps
+        )));
+    }
+    if !(1..=60).contains(&c.ic_horizon) {
+        return Err(FactorServiceError::InvalidInput(format!(
+            "evaluation ic_horizon {} out of supported range 1..=60",
+            c.ic_horizon
+        )));
+    }
     check_mining_arena_window(range, &c.start_date.to_string(), &c.end_date.to_string())?;
     let expected_min_list = range.min_list_days.to_string();
     let actual_min_list = c.min_list_days.to_string();

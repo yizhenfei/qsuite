@@ -327,7 +327,7 @@ fn arena_5d_validation_crypto_rejection_and_lock_enforcement() {
     // Contract check rejects eval with mismatched ic_horizon (1d eval saved into 5d arena).
     let checked =
         compile_expr(MarketDomain::CnA, "[steps]\noutput = 'ts_mean(close, 20)'").unwrap();
-    let bad_1d_report = sample_report(
+    let mut bad_1d_report = sample_report(
         &checked.expr_hash,
         "2019-01-02",
         "2022-12-30",
@@ -335,6 +335,7 @@ fn arena_5d_validation_crypto_rejection_and_lock_enforcement() {
         0.025,
         1.8,
     );
+    bad_1d_report.config.fee_bps = 15.0;
     let mismatch = svc
         .save_mined_factor(SaveMinedFactorCmd {
             arena_id: arena5.id,
@@ -366,7 +367,7 @@ fn arena_5d_validation_crypto_rejection_and_lock_enforcement() {
     );
 
     // Saving a valid 5d eval locks the arena; subsequent ic_horizon / min_rank_ic* edits return 409 Conflict.
-    let ok_5d_report = sample_report(
+    let mut ok_5d_report = sample_report(
         &checked.expr_hash,
         "2019-01-02",
         "2022-12-30",
@@ -374,6 +375,7 @@ fn arena_5d_validation_crypto_rejection_and_lock_enforcement() {
         0.025,
         1.8,
     );
+    ok_5d_report.config.fee_bps = 15.0;
     svc.save_mined_factor(SaveMinedFactorCmd {
         arena_id: arena5.id,
         job_id: None,
@@ -1014,7 +1016,7 @@ fn run_ic_horizon_isolates_terminal_hash_dup_rejections_and_resumed_fingerprints
     svc.write_tx(|tx| FactorService::write_raw_fingerprints_in(tx, &[fp_5d]))
         .unwrap();
 
-    let rep_1d = sample_report(
+    let mut rep_1d = sample_report(
         &f1_checked.expr_hash,
         "2019-01-02",
         "2022-12-30",
@@ -1022,6 +1024,7 @@ fn run_ic_horizon_isolates_terminal_hash_dup_rejections_and_resumed_fingerprints
         0.02,
         1.5,
     );
+    rep_1d.config.fee_bps = 15.0;
     let fp_1d = PreparedRawFingerprint {
         factor_id: 0,
         fp_config_hash: fp_hash,
@@ -1453,7 +1456,8 @@ fn late_5d_member_write_never_overwrites_primary_1d_member_and_gru_cross_horizon
 
     // Part A (Blocker 2): 1d Accepted member MUST NOT be re-bound to 5d or flipped to Rejected by late 5d write.
     let f_acc = compile_expr(MarketDomain::CnA, "[steps]\noutput = 'ts_mean(close, 12)'").unwrap();
-    let rep_1d = sample_report(&f_acc.expr_hash, "2019-01-02", "2022-12-30", 1, 0.025, 1.8);
+    let mut rep_1d = sample_report(&f_acc.expr_hash, "2019-01-02", "2022-12-30", 1, 0.025, 1.8);
+    rep_1d.config.fee_bps = 15.0;
     let saved_1d = svc
         .save_mined_factor(SaveMinedFactorCmd {
             arena_id: arena.id,
@@ -1480,7 +1484,8 @@ fn late_5d_member_write_never_overwrites_primary_1d_member_and_gru_cross_horizon
         })
         .unwrap();
 
-    let rep_5d = sample_report(&f_acc.expr_hash, "2019-01-02", "2022-12-30", 5, 0.005, 0.3);
+    let mut rep_5d = sample_report(&f_acc.expr_hash, "2019-01-02", "2022-12-30", 5, 0.005, 0.3);
+    rep_5d.config.fee_bps = 15.0;
     let late_5d = svc
         .write_tx(|tx| {
             FactorService::save_mined_factor_with_horizon_check_in(
@@ -1554,7 +1559,8 @@ fn late_5d_member_write_never_overwrites_primary_1d_member_and_gru_cross_horizon
         id
     };
     let run_g5 = make_gru_run("gru_legacy_5d_run", 5);
-    let gru_rep_5d = sample_report(spec_hash, "2019-01-02", "2022-12-30", 5, 0.02, 1.5);
+    let mut gru_rep_5d = sample_report(spec_hash, "2019-01-02", "2022-12-30", 5, 0.02, 1.5);
+    gru_rep_5d.config.fee_bps = 15.0;
     let (gru_f5, _) = svc
         .write_tx(|tx| {
             FactorService::persist_accepted_gru_mining_trial_in(
@@ -1610,7 +1616,8 @@ fn late_5d_member_write_never_overwrites_primary_1d_member_and_gru_cross_horizon
             .contains_key(spec_hash)
     );
     let run_g1 = make_gru_run("gru_new_1d_run", 1);
-    let gru_rep_1d = sample_report(spec_hash, "2019-01-02", "2022-12-30", 1, 0.03, 2.0);
+    let mut gru_rep_1d = sample_report(spec_hash, "2019-01-02", "2022-12-30", 1, 0.03, 2.0);
+    gru_rep_1d.config.fee_bps = 15.0;
     let (gru_f1, _) = svc
         .write_tx(|tx| {
             FactorService::persist_accepted_gru_mining_trial_in(

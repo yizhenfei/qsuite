@@ -1133,7 +1133,16 @@ fn gru_atomic_trial_persist_enforces_rollback_and_blocks_cross_arena_or_direct_b
     let run_a_target_5d =
         make_running_run(arena_a.id, "run_a_target_5d", "[eval]\nic_horizon = 5\n");
     let run_b_5d = make_running_run(arena_b.id, "run_b_5d", "[eval]\nic_horizon = 5\n");
-    let run_bad_cfg = make_running_run(arena_a.id, "run_bad_cfg", "not = [valid toml");
+    let run_bad_cfg = make_running_run(arena_a.id, "run_bad_cfg", "[eval]\nic_horizon = 5\n");
+    store
+        .write_tx(|tx| {
+            tx.execute(
+                "UPDATE gru_mining_runs SET config_toml = 'not = [valid toml' WHERE task_id = ?1",
+                [run_bad_cfg],
+            )?;
+            Ok(())
+        })
+        .unwrap();
 
     let rep_a_037 = make_5d_report("eval-5d-same-id-a", 0.37);
     let rep_b_037 = make_5d_report("eval-5d-same-id-b", 0.37);
@@ -2648,4 +2657,795 @@ fn v39_gru_public_write_boundaries_reject_and_persist_zero_writes_across_db_reop
             .as_deref(),
         Some("2025-12-31")
     );
+}
+
+#[test]
+fn v39_gru_fee_bps_and_full_contract_and_non_table_eval_config_reject_with_reopen_zero_change() {
+    let tmp = TempDir::new("gru-full-contract-r11");
+    let db_path = tmp.0.join("factors_r11.db");
+
+    let gru_cfg = GruTrainConfig::default();
+    let blob_sha = "b".repeat(64);
+    let fp_sha = "a".repeat(64);
+    let spec_existing = "gru_r11_existing_001";
+    let spec_fresh = "gru_r11_fresh_001";
+    let dummy_fp = qsuite_factor_types::eval::CompressedFingerprint {
+        fp_config_hash: qsuite_factor_types::FingerprintConfigHash::new("fp_cfg_r11").unwrap(),
+        data_latest_date: "2024-12-31".parse().unwrap(),
+        start_date: "2020-01-02".parse().unwrap(),
+        end_date: "2024-12-31".parse().unwrap(),
+        universe: "all-stock".into(),
+        neutralize: NeutralizeMode::Sector,
+        sample_days: 31,
+        security_count: 10,
+        coverage_ratio: 0.9,
+        expanded_len: 310,
+        blob_sha256: qsuite_factor_types::BlobSha256::new(fp_sha.clone()).unwrap(),
+        blob_bytes: vec![1, 2, 3, 4],
+    };
+    let raw_fp = qsuite_factor_types::eval::FactorFingerprint {
+        fp_config_hash: qsuite_factor_types::FingerprintConfigHash::new("fp_cfg_r11_raw").unwrap(),
+        data_latest_date: "2024-12-31".parse().unwrap(),
+        start_date: "2020-01-02".parse().unwrap(),
+        end_date: "2024-12-31".parse().unwrap(),
+        universe: "all-stock".into(),
+        neutralize: NeutralizeMode::Sector,
+        sample_days: 31,
+        security_count: 10,
+        coverage_ratio: 0.9,
+        data: vec![1i8; 310],
+    };
+
+    let (
+        arena_empty_0_id,
+        arena_arch_0_id,
+        arena_15_id,
+        existing_f_id,
+        run_empty_1d,
+        run_empty_5d,
+        run_arch_5d,
+        run_non_table,
+        baseline_evals,
+    ) = {
+        let store = FactorService::open_pool_default(&db_path).unwrap();
+        let arena_empty_0 = store
+            .create_mining_arena(CreateMiningArenaInput {
+                market: "cn_a",
+                bar_interval: "1d",
+                fee_bps: 0.0,
+                name: "r11_empty_fee0",
+                description: "",
+                universe: "all-stock",
+                benchmark: "000300.SH",
+                min_list_days: 60,
+                neutralize: "sector",
+                exec_price: "open",
+                start_date: "2020-01-02",
+                end_date: "2024-12-31",
+                ic_horizon: Some(1),
+                ..Default::default()
+            })
+            .unwrap();
+        let arena_arch_0 = store
+            .create_mining_arena(CreateMiningArenaInput {
+                market: "cn_a",
+                bar_interval: "1d",
+                fee_bps: 0.0,
+                name: "r11_arch_fee0",
+                description: "",
+                universe: "all-stock",
+                benchmark: "000300.SH",
+                min_list_days: 60,
+                neutralize: "sector",
+                exec_price: "open",
+                start_date: "2020-01-02",
+                end_date: "2024-12-31",
+                ic_horizon: Some(1),
+                ..Default::default()
+            })
+            .unwrap();
+        let arena_15 = store
+            .create_mining_arena(CreateMiningArenaInput {
+                market: "cn_a",
+                bar_interval: "1d",
+                fee_bps: 15.0,
+                name: "r11_arena_fee15",
+                description: "",
+                universe: "all-stock",
+                benchmark: "000300.SH",
+                min_list_days: 60,
+                neutralize: "sector",
+                exec_price: "open",
+                start_date: "2020-01-02",
+                end_date: "2024-12-31",
+                ic_horizon: Some(1),
+                ..Default::default()
+            })
+            .unwrap();
+        let arena_crypto = store
+            .create_mining_arena(CreateMiningArenaInput {
+                market: "crypto",
+                bar_interval: "1h",
+                fee_bps: 5.0,
+                name: "r11_crypto",
+                description: "",
+                universe: "BTCUSDT-PERP.BINANCE",
+                benchmark: "BTCUSDT-PERP.BINANCE",
+                min_list_days: 0,
+                neutralize: "none",
+                exec_price: "open",
+                start_date: "2020-01-02",
+                end_date: "2024-12-31",
+                ic_horizon: None,
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Seed existing 1d member on arena_arch_0 with global watermark 2025-12-31 and 0 fingerprints.
+        let mut rep_seed = sample_report(spec_existing, 1);
+        rep_seed.config.end_date = "2024-12-31".parse().unwrap();
+        rep_seed.config.data_latest_date = rep_seed.config.end_date;
+        rep_seed.config.fee_bps = 0.0;
+        let (existing_f, _) = store
+            .create_gru_factor(CreateGruFactorInput {
+                name: Some("r11_existing"),
+                description: None,
+                status: FactorStatus::Accepted,
+                source: FactorSource::Gru,
+                mining_arena_id: Some(arena_arch_0.id),
+                job_id: None,
+                study_id: None,
+                segment_seq: None,
+                model_blob_sha256: &blob_sha,
+                factor_set_id: None,
+                gru_config: &gru_cfg,
+                extra_factors: &[],
+                folds: &[],
+                oos_predicted_cells: 10,
+                report: &rep_seed,
+                fingerprint: None,
+            })
+            .unwrap();
+        store
+            .write_tx(|tx| {
+                tx.execute(
+                    "UPDATE factors SET discovery_end_date = '2025-12-31' WHERE id = ?1",
+                    [existing_f.id],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let make_run = |arena_id: i64, tag: &str, cfg: &str| -> i64 {
+            let id = store
+                .create_gru_mining_run(CreateGruMiningRunInput {
+                    mining_arena_id: Some(arena_id),
+                    study_id: None,
+                    segment_seq: None,
+                    trials_total: 1,
+                    config_hash: tag,
+                    config_toml: cfg,
+                })
+                .unwrap()
+                .id;
+            store
+                .update_gru_mining_run(UpdateGruMiningRunInput {
+                    run_id: id,
+                    status: GruMiningRunStatus::Running,
+                    error_message: None,
+                })
+                .unwrap();
+            id
+        };
+
+        let run_empty_1d = make_run(arena_empty_0.id, "r11_empty_1d", "[eval]\nic_horizon = 1\n");
+        let run_empty_5d = make_run(arena_empty_0.id, "r11_empty_5d", "[eval]\nic_horizon = 5\n");
+        let run_arch_5d = make_run(arena_arch_0.id, "r11_arch_5d", "[eval]\nic_horizon = 5\n");
+        let run_crypto_1d = make_run(arena_crypto.id, "r11_crypto_1d", "[eval]\nic_horizon = 1\n");
+        let run_non_table = make_run(arena_arch_0.id, "r11_non_table", "[eval]\n");
+
+        let baseline_evals: i64 = store
+            .write_tx(|tx| Ok(tx.query_row("SELECT COUNT(*) FROM factor_evals", [], |r| r.get(0))?))
+            .unwrap();
+        assert_eq!(baseline_evals, 1);
+
+        // Part A: Mismatched fee_bps (15.0, NaN, +Inf, -1.0) across ALL 4 cells
+        // {first_admission (empty arena), archive_only (existing 1d member)} x {enforce=true, enforce=false}.
+        for bad_fee in [15.0, f64::NAN, f64::INFINITY, -1.0] {
+            // Cell 1 & 2: First admission (member_updated=true path) on empty 0bps arena.
+            let mut rep_first = sample_report(spec_fresh, 1);
+            rep_first.eval_config_hash = format!("r11-bad-fee-first-{bad_fee}");
+            rep_first.config.end_date = "2024-12-31".parse().unwrap();
+            rep_first.config.data_latest_date = rep_first.config.end_date;
+            rep_first.config.fee_bps = bad_fee;
+            for enforce in [true, false] {
+                let err = store
+                    .write_tx(|tx| {
+                        FactorService::persist_accepted_gru_mining_trial_in(
+                            tx,
+                            CreateGruFactorInput {
+                                name: Some("bad_fee_first"),
+                                description: None,
+                                status: FactorStatus::Accepted,
+                                source: FactorSource::Gru,
+                                mining_arena_id: Some(arena_empty_0.id),
+                                job_id: Some(run_empty_1d),
+                                study_id: None,
+                                segment_seq: None,
+                                model_blob_sha256: &blob_sha,
+                                factor_set_id: None,
+                                gru_config: &gru_cfg,
+                                extra_factors: &[],
+                                folds: &[],
+                                oos_predicted_cells: 10,
+                                report: &rep_first,
+                                fingerprint: None,
+                            },
+                            enforce,
+                            Some((&dummy_fp, &fp_sha)),
+                            CreateGruMiningAttemptInput {
+                                run_id: run_empty_1d,
+                                trial_index: 0,
+                                factor_id: None,
+                                spec_hash: spec_fresh,
+                                candidate_json: "{}",
+                                outcome: GruMiningOutcome::Accepted,
+                                diagnostic_json: "{}",
+                                elapsed_ms: 1,
+                            },
+                        )
+                    })
+                    .unwrap_err();
+                assert!(
+                    matches!(err, FactorServiceError::InvalidInput(ref m) if m.contains("fee_bps")),
+                    "first admission bad_fee={bad_fee} enforce={enforce} must reject: {err:?}"
+                );
+            }
+
+            // Cell 3 & 4: Archive-only (member_updated=false path) on existing 1d member 0bps arena.
+            let mut rep_arch = sample_report(spec_existing, 5);
+            rep_arch.eval_config_hash = format!("r11-bad-fee-arch-{bad_fee}");
+            rep_arch.config.end_date = "2024-12-31".parse().unwrap();
+            rep_arch.config.data_latest_date = rep_arch.config.end_date;
+            rep_arch.config.fee_bps = bad_fee;
+            for enforce in [true, false] {
+                let err = store
+                    .write_tx(|tx| {
+                        FactorService::persist_accepted_gru_mining_trial_in(
+                            tx,
+                            CreateGruFactorInput {
+                                name: None,
+                                description: None,
+                                status: FactorStatus::Accepted,
+                                source: FactorSource::Gru,
+                                mining_arena_id: Some(arena_arch_0.id),
+                                job_id: Some(run_arch_5d),
+                                study_id: None,
+                                segment_seq: None,
+                                model_blob_sha256: &blob_sha,
+                                factor_set_id: None,
+                                gru_config: &gru_cfg,
+                                extra_factors: &[],
+                                folds: &[],
+                                oos_predicted_cells: 10,
+                                report: &rep_arch,
+                                fingerprint: None,
+                            },
+                            enforce,
+                            Some((&dummy_fp, &fp_sha)),
+                            CreateGruMiningAttemptInput {
+                                run_id: run_arch_5d,
+                                trial_index: 0,
+                                factor_id: None,
+                                spec_hash: spec_existing,
+                                candidate_json: "{}",
+                                outcome: GruMiningOutcome::Accepted,
+                                diagnostic_json: "{}",
+                                elapsed_ms: 1,
+                            },
+                        )
+                    })
+                    .unwrap_err();
+                assert!(
+                    matches!(err, FactorServiceError::InvalidInput(ref m) if m.contains("fee_bps")),
+                    "archive-only bad_fee={bad_fee} enforce={enforce} must reject: {err:?}"
+                );
+            }
+        }
+
+        // Part B: Public create_gru_factor with wrong fee_bps (15 vs 0) + 31-day fingerprint on
+        // existing factor (watermark 2025-12-31) -> REJECTED!
+        let mut rep_create_bad = sample_report(spec_existing, 1);
+        rep_create_bad.eval_config_hash = "r11-create-bad-fee".into();
+        rep_create_bad.config.end_date = "2024-12-31".parse().unwrap();
+        rep_create_bad.config.data_latest_date = rep_create_bad.config.end_date;
+        rep_create_bad.config.fee_bps = 15.0;
+        let err_create_bad = store
+            .create_gru_factor(CreateGruFactorInput {
+                name: None,
+                description: None,
+                status: FactorStatus::Accepted,
+                source: FactorSource::Gru,
+                mining_arena_id: Some(arena_empty_0.id),
+                job_id: Some(run_empty_1d),
+                study_id: None,
+                segment_seq: None,
+                model_blob_sha256: &blob_sha,
+                factor_set_id: None,
+                gru_config: &gru_cfg,
+                extra_factors: &[],
+                folds: &[],
+                oos_predicted_cells: 10,
+                report: &rep_create_bad,
+                fingerprint: Some(&raw_fp),
+            })
+            .unwrap_err();
+        assert!(matches!(
+            err_create_bad,
+            FactorServiceError::InvalidInput(ref m) if m.contains("fee_bps")
+        ));
+
+        // Part C: All other key contract fields on persist_accepted_gru_mining_trial_in rejected:
+        // market (crypto), bar_interval (non-1d), universe, benchmark, min_list_days, neutralize,
+        // exec_price, eval_start, eval_end, ic_horizon out of range.
+        let mut rep_crypto = sample_report(spec_fresh, 1);
+        rep_crypto.config.end_date = "2024-12-31".parse().unwrap();
+        rep_crypto.config.data_latest_date = rep_crypto.config.end_date;
+        let err_mkt = store
+            .write_tx(|tx| {
+                FactorService::persist_accepted_gru_mining_trial_in(
+                    tx,
+                    CreateGruFactorInput {
+                        name: None,
+                        description: None,
+                        status: FactorStatus::Accepted,
+                        source: FactorSource::Gru,
+                        mining_arena_id: Some(arena_crypto.id),
+                        job_id: Some(run_crypto_1d),
+                        study_id: None,
+                        segment_seq: None,
+                        model_blob_sha256: &blob_sha,
+                        factor_set_id: None,
+                        gru_config: &gru_cfg,
+                        extra_factors: &[],
+                        folds: &[],
+                        oos_predicted_cells: 10,
+                        report: &rep_crypto,
+                        fingerprint: None,
+                    },
+                    false,
+                    None,
+                    CreateGruMiningAttemptInput {
+                        run_id: run_crypto_1d,
+                        trial_index: 0,
+                        factor_id: None,
+                        spec_hash: spec_fresh,
+                        candidate_json: "{}",
+                        outcome: GruMiningOutcome::Accepted,
+                        diagnostic_json: "{}",
+                        elapsed_ms: 1,
+                    },
+                )
+            })
+            .unwrap_err();
+        assert!(matches!(err_mkt, FactorServiceError::InvalidInput(_)));
+
+        type ContractMutator = fn(&mut qsuite_factor_types::eval::EvalSummaryConfig);
+        let contract_mutators: [(&str, ContractMutator); 7] = [
+            ("universe", |c| c.universe = "000300.SH".into()),
+            ("benchmark", |c| c.benchmark = "000905.SH".into()),
+            ("min_list_days", |c| c.min_list_days = 120),
+            ("neutralize", |c| c.neutralize = NeutralizeMode::Market),
+            ("exec_price", |c| c.exec_price = ExecPriceMode::Vwap),
+            ("start_date", |c| {
+                c.start_date = "2019-01-02".parse().unwrap()
+            }),
+            ("end_date", |c| {
+                c.end_date = "2025-06-01".parse().unwrap();
+                c.data_latest_date = c.end_date;
+            }),
+        ];
+        for (label, mutate) in contract_mutators {
+            let mut r = sample_report(spec_fresh, 1);
+            r.eval_config_hash = format!("r11-bad-{label}");
+            r.config.end_date = "2024-12-31".parse().unwrap();
+            r.config.data_latest_date = r.config.end_date;
+            r.config.fee_bps = 0.0;
+            mutate(&mut r.config);
+            let err = store
+                .write_tx(|tx| {
+                    FactorService::persist_accepted_gru_mining_trial_in(
+                        tx,
+                        CreateGruFactorInput {
+                            name: None,
+                            description: None,
+                            status: FactorStatus::Accepted,
+                            source: FactorSource::Gru,
+                            mining_arena_id: Some(arena_empty_0.id),
+                            job_id: Some(run_empty_1d),
+                            study_id: None,
+                            segment_seq: None,
+                            model_blob_sha256: &blob_sha,
+                            factor_set_id: None,
+                            gru_config: &gru_cfg,
+                            extra_factors: &[],
+                            folds: &[],
+                            oos_predicted_cells: 10,
+                            report: &r,
+                            fingerprint: None,
+                        },
+                        false,
+                        Some((&dummy_fp, &fp_sha)),
+                        CreateGruMiningAttemptInput {
+                            run_id: run_empty_1d,
+                            trial_index: 0,
+                            factor_id: None,
+                            spec_hash: spec_fresh,
+                            candidate_json: "{}",
+                            outcome: GruMiningOutcome::Accepted,
+                            diagnostic_json: "{}",
+                            elapsed_ms: 1,
+                        },
+                    )
+                })
+                .unwrap_err();
+            assert!(
+                matches!(err, FactorServiceError::InvalidInput(_)),
+                "contract mismatch {label} must reject: {err:?}"
+            );
+        }
+
+        // Also test non-1d cn_a bar_interval rejection via direct DB row and ic_horizon=0 rejection.
+        store
+            .write_tx(|tx| {
+                tx.execute(
+                    "UPDATE mining_arenas SET bar_interval = '1h' WHERE id = ?1",
+                    [arena_empty_0.id],
+                )?;
+                let mut r_ok = sample_report(spec_fresh, 1);
+                r_ok.config.end_date = "2024-12-31".parse().unwrap();
+                r_ok.config.data_latest_date = r_ok.config.end_date;
+                let err_bi = FactorService::persist_accepted_gru_mining_trial_in(
+                    tx,
+                    CreateGruFactorInput {
+                        name: None,
+                        description: None,
+                        status: FactorStatus::Accepted,
+                        source: FactorSource::Gru,
+                        mining_arena_id: Some(arena_empty_0.id),
+                        job_id: Some(run_empty_1d),
+                        study_id: None,
+                        segment_seq: None,
+                        model_blob_sha256: &blob_sha,
+                        factor_set_id: None,
+                        gru_config: &gru_cfg,
+                        extra_factors: &[],
+                        folds: &[],
+                        oos_predicted_cells: 10,
+                        report: &r_ok,
+                        fingerprint: None,
+                    },
+                    false,
+                    None,
+                    CreateGruMiningAttemptInput {
+                        run_id: run_empty_1d,
+                        trial_index: 0,
+                        factor_id: None,
+                        spec_hash: spec_fresh,
+                        candidate_json: "{}",
+                        outcome: GruMiningOutcome::Accepted,
+                        diagnostic_json: "{}",
+                        elapsed_ms: 1,
+                    },
+                )
+                .unwrap_err();
+                assert!(matches!(
+                    err_bi,
+                    FactorServiceError::InvalidInput(ref m) if m.contains("bar_interval")
+                ));
+                tx.execute(
+                    "UPDATE mining_arenas SET bar_interval = '1d' WHERE id = ?1",
+                    [arena_empty_0.id],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        // Also verify create_gru_factor rejects ic_horizon = 0 via check_mining_arena_contract.
+        let mut r_h0 = sample_report(spec_fresh, 0);
+        r_h0.config.end_date = "2024-12-31".parse().unwrap();
+        r_h0.config.data_latest_date = r_h0.config.end_date;
+        let err_h0 = store
+            .create_gru_factor(CreateGruFactorInput {
+                name: None,
+                description: None,
+                status: FactorStatus::Accepted,
+                source: FactorSource::Gru,
+                mining_arena_id: Some(arena_empty_0.id),
+                job_id: None,
+                study_id: None,
+                segment_seq: None,
+                model_blob_sha256: &blob_sha,
+                factor_set_id: None,
+                gru_config: &gru_cfg,
+                extra_factors: &[],
+                folds: &[],
+                oos_predicted_cells: 10,
+                report: &r_h0,
+                fingerprint: None,
+            })
+            .unwrap_err();
+        assert!(matches!(
+            err_h0,
+            FactorServiceError::InvalidInput(ref m) if m.contains("ic_horizon")
+        ));
+
+        // Part D: Non-table eval config rejection (eval=5, eval="broken", [[eval]], bad ic_horizon type)
+        // at BOTH create_gru_mining_run AND read-side attempt/atomic persist paths!
+        for bad_toml in [
+            "eval = 5\n",
+            "eval = \"broken\"\n",
+            "[[eval]]\nic_horizon = 5\n",
+            "[eval]\nic_horizon = \"broken\"\n",
+        ] {
+            let create_err = store
+                .create_gru_mining_run(CreateGruMiningRunInput {
+                    mining_arena_id: Some(arena_arch_0.id),
+                    study_id: None,
+                    segment_seq: None,
+                    trials_total: 1,
+                    config_hash: "bad_eval_type",
+                    config_toml: bad_toml,
+                })
+                .unwrap_err();
+            assert!(
+                matches!(create_err, FactorServiceError::InvalidInput(_)),
+                "create_gru_mining_run must reject non-table/invalid eval {bad_toml:?}: {create_err:?}"
+            );
+
+            // Simulate corrupted legacy DB row and verify read-side rejects across ALL 3 entries!
+            store
+                .write_tx(|tx| {
+                    tx.execute(
+                        "UPDATE gru_mining_runs SET config_toml = ?2 WHERE task_id = ?1",
+                        rusqlite::params![run_non_table, bad_toml],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+            let err_top = store
+                .record_gru_mining_attempt(CreateGruMiningAttemptInput {
+                    run_id: run_non_table,
+                    trial_index: 0,
+                    factor_id: Some(existing_f.id),
+                    spec_hash: spec_existing,
+                    candidate_json: "{}",
+                    outcome: GruMiningOutcome::Accepted,
+                    diagnostic_json: "{}",
+                    elapsed_ms: 1,
+                })
+                .unwrap_err();
+            assert!(matches!(err_top, FactorServiceError::InvalidInput(_)));
+
+            let err_in = store
+                .write_tx(|tx| {
+                    FactorService::record_gru_mining_attempt_in(
+                        tx,
+                        CreateGruMiningAttemptInput {
+                            run_id: run_non_table,
+                            trial_index: 0,
+                            factor_id: Some(existing_f.id),
+                            spec_hash: spec_existing,
+                            candidate_json: "{}",
+                            outcome: GruMiningOutcome::Accepted,
+                            diagnostic_json: "{}",
+                            elapsed_ms: 1,
+                        },
+                    )
+                })
+                .unwrap_err();
+            assert!(matches!(err_in, FactorServiceError::InvalidInput(_)));
+
+            let err_atomic = store
+                .write_tx(|tx| {
+                    FactorService::persist_accepted_gru_mining_trial_in(
+                        tx,
+                        CreateGruFactorInput {
+                            name: None,
+                            description: None,
+                            status: FactorStatus::Accepted,
+                            source: FactorSource::Gru,
+                            mining_arena_id: Some(arena_arch_0.id),
+                            job_id: Some(run_non_table),
+                            study_id: None,
+                            segment_seq: None,
+                            model_blob_sha256: &blob_sha,
+                            factor_set_id: None,
+                            gru_config: &gru_cfg,
+                            extra_factors: &[],
+                            folds: &[],
+                            oos_predicted_cells: 10,
+                            report: &rep_seed,
+                            fingerprint: None,
+                        },
+                        false,
+                        None,
+                        CreateGruMiningAttemptInput {
+                            run_id: run_non_table,
+                            trial_index: 0,
+                            factor_id: None,
+                            spec_hash: spec_existing,
+                            candidate_json: "{}",
+                            outcome: GruMiningOutcome::Accepted,
+                            diagnostic_json: "{}",
+                            elapsed_ms: 1,
+                        },
+                    )
+                })
+                .unwrap_err();
+            assert!(matches!(err_atomic, FactorServiceError::InvalidInput(_)));
+        }
+
+        // Also test CHECK_ACCEPTED rejects corrupted fee_bps on an already-bound eval row!
+        let run_corrupt_check = make_run(
+            arena_arch_0.id,
+            "r11_corrupt_fee",
+            "[eval]\nic_horizon = 1\n",
+        );
+        store
+            .write_tx(|tx| {
+                tx.execute(
+                    "UPDATE factor_evals SET fee_bps = 15.0 WHERE factor_id = ?1",
+                    [existing_f.id],
+                )?;
+                let err_c = FactorService::record_gru_mining_attempt_in(
+                    tx,
+                    CreateGruMiningAttemptInput {
+                        run_id: run_corrupt_check,
+                        trial_index: 0,
+                        factor_id: Some(existing_f.id),
+                        spec_hash: spec_existing,
+                        candidate_json: "{}",
+                        outcome: GruMiningOutcome::Accepted,
+                        diagnostic_json: "{}",
+                        elapsed_ms: 1,
+                    },
+                )
+                .unwrap_err();
+                assert!(matches!(err_c, FactorServiceError::InvalidInput(_)));
+                tx.execute(
+                    "UPDATE factor_evals SET fee_bps = 0.0 WHERE factor_id = ?1",
+                    [existing_f.id],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        (
+            arena_empty_0.id,
+            arena_arch_0.id,
+            arena_15.id,
+            existing_f.id,
+            run_empty_1d,
+            run_empty_5d,
+            run_arch_5d,
+            run_non_table,
+            baseline_evals,
+        )
+    }; // Drop SQLite pool completely!
+
+    // Reopen fresh SQLite connection and assert ALL FOUR tables + run counts have ZERO changes!
+    let reopened = FactorService::open_pool_default(&db_path).unwrap();
+    for rid in [run_empty_1d, run_empty_5d, run_arch_5d, run_non_table] {
+        let r = reopened.get_gru_mining_run(rid).unwrap();
+        assert_eq!(r.total_accepted, 0);
+        assert_eq!(r.trials_completed, 0);
+        assert!(reopened.list_gru_mining_attempts(rid).unwrap().is_empty());
+    }
+    assert!(
+        reopened
+            .accepted_factor_ids_in_arena(arena_empty_0_id)
+            .unwrap()
+            .is_empty(),
+        "empty arena must have 0 members after reopen"
+    );
+    assert_eq!(
+        reopened
+            .accepted_factor_ids_in_arena(arena_arch_0_id)
+            .unwrap(),
+        vec![existing_f_id],
+        "existing arena membership must be unchanged after reopen"
+    );
+    let (total_evals, total_fps, total_factors): (i64, i64, i64) = reopened
+        .write_tx(|tx| {
+            Ok((
+                tx.query_row("SELECT COUNT(*) FROM factor_evals", [], |r| r.get(0))?,
+                tx.query_row("SELECT COUNT(*) FROM factor_fingerprints", [], |r| r.get(0))?,
+                tx.query_row("SELECT COUNT(*) FROM factors", [], |r| r.get(0))?,
+            ))
+        })
+        .unwrap();
+    assert_eq!(
+        total_evals, baseline_evals,
+        "factor_evals row count must be unchanged"
+    );
+    assert_eq!(total_fps, 0, "factor_fingerprints must remain 0");
+    assert_eq!(total_factors, 1, "no spurious factors created");
+    assert_eq!(
+        reopened
+            .get_global_factor_detail(&existing_f_id.to_string())
+            .unwrap()
+            .factor
+            .discovery_end_date
+            .as_deref(),
+        Some("2025-12-31"),
+        "global watermark must remain 2025-12-31 after reopen"
+    );
+
+    // Positive control: matching fee_bps (15.0 == 15.0 on arena_15 and 0.0 == 0.0 on arena_empty_0)
+    // and table-omitting-ic_horizon (`[eval]\n`) succeed cleanly!
+    let run_15_ok = reopened
+        .create_gru_mining_run(CreateGruMiningRunInput {
+            mining_arena_id: Some(arena_15_id),
+            study_id: None,
+            segment_seq: None,
+            trials_total: 1,
+            config_hash: "r11_fee15_ok",
+            config_toml: "[eval]\n",
+        })
+        .unwrap()
+        .id;
+    reopened
+        .update_gru_mining_run(UpdateGruMiningRunInput {
+            run_id: run_15_ok,
+            status: GruMiningRunStatus::Running,
+            error_message: None,
+        })
+        .unwrap();
+    let mut rep_15_ok = sample_report(spec_fresh, 1);
+    rep_15_ok.eval_config_hash = "r11-fee15-ok".into();
+    rep_15_ok.config.end_date = "2024-12-31".parse().unwrap();
+    rep_15_ok.config.data_latest_date = rep_15_ok.config.end_date;
+    rep_15_ok.config.fee_bps = 15.0;
+    reopened
+        .write_tx(|tx| {
+            FactorService::persist_accepted_gru_mining_trial_in(
+                tx,
+                CreateGruFactorInput {
+                    name: Some("r11_fee15_ok_f"),
+                    description: None,
+                    status: FactorStatus::Accepted,
+                    source: FactorSource::Gru,
+                    mining_arena_id: Some(arena_15_id),
+                    job_id: Some(run_15_ok),
+                    study_id: None,
+                    segment_seq: None,
+                    model_blob_sha256: &blob_sha,
+                    factor_set_id: None,
+                    gru_config: &gru_cfg,
+                    extra_factors: &[],
+                    folds: &[],
+                    oos_predicted_cells: 10,
+                    report: &rep_15_ok,
+                    fingerprint: None,
+                },
+                true,
+                None,
+                CreateGruMiningAttemptInput {
+                    run_id: run_15_ok,
+                    trial_index: 0,
+                    factor_id: None,
+                    spec_hash: spec_fresh,
+                    candidate_json: "{}",
+                    outcome: GruMiningOutcome::Accepted,
+                    diagnostic_json: "{}",
+                    elapsed_ms: 1,
+                },
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let r15 = reopened.get_gru_mining_run(run_15_ok).unwrap();
+    assert_eq!(r15.total_accepted, 1);
+    assert_eq!(r15.trials_completed, 1);
 }

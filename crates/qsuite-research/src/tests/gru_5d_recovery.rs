@@ -326,10 +326,11 @@ fn gru_rejects_invalid_eval_ic_horizon_and_runs_train_in_arena_and_study() {
         })
         .unwrap();
 
-    // 1. Persisted invalid eval.ic_horizon = 0 fails with InvalidInput.
+    // 1. Invalid eval.ic_horizon = 0 is rejected at create_gru_mining_run AND on persisted DB read.
     let mut bad_cfg = gru_mine_config(5, 10);
     bad_cfg.eval.ic_horizon = 0;
-    let bad_run = f
+    let bad_toml = toml::to_string(&bad_cfg).unwrap();
+    let create_err = f
         .store
         .create_gru_mining_run(CreateGruMiningRunInput {
             mining_arena_id: Some(arena.id),
@@ -337,10 +338,32 @@ fn gru_rejects_invalid_eval_ic_horizon_and_runs_train_in_arena_and_study() {
             segment_seq: None,
             trials_total: 1,
             config_hash: "bad_horizon",
-            config_toml: &toml::to_string(&bad_cfg).unwrap(),
+            config_toml: &bad_toml,
+        })
+        .unwrap_err();
+    assert!(matches!(create_err, FactorServiceError::InvalidInput(_)));
+    let ok_cfg = gru_mine_config(5, 10);
+    let bad_run = f
+        .store
+        .create_gru_mining_run(CreateGruMiningRunInput {
+            mining_arena_id: Some(arena.id),
+            study_id: None,
+            segment_seq: None,
+            trials_total: 1,
+            config_hash: "bad_horizon_persisted",
+            config_toml: &toml::to_string(&ok_cfg).unwrap(),
         })
         .unwrap()
         .id;
+    f.store
+        .write_tx(|tx| {
+            tx.execute(
+                "UPDATE gru_mining_runs SET config_toml = ?2 WHERE task_id = ?1",
+                rusqlite::params![bad_run, bad_toml],
+            )?;
+            Ok(())
+        })
+        .unwrap();
     f.store
         .update_gru_mining_run(UpdateGruMiningRunInput {
             run_id: bad_run,
