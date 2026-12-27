@@ -1,6 +1,8 @@
 use super::*;
 use qsuite_storage::tasks::TaskStore;
 
+mod publication_tests;
+
 const NOW: &str = "2024-02-07T00:00:00Z";
 const MANIFEST: &str = "abababababababababababababababababababababababababababababababab";
 

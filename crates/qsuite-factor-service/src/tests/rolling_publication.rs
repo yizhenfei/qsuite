@@ -145,6 +145,37 @@ impl Build {
         )
     }
 
+    fn claim_retry(&mut self) {
+        let source = self.task;
+        let store = &self.db.store;
+        let claimed = store
+            .write_tx(|tx| {
+                let retry = TaskStore::create_task_in(
+                    tx,
+                    TaskKind::FactorSet,
+                    "retry",
+                    Some(self.study),
+                    TaskPriority::Normal,
+                    Some(source),
+                    NOW,
+                )?;
+                tx.execute(
+                    "INSERT INTO study_factor_set_tasks(task_id,study_id,set_id,segment_seq)
+                     SELECT ?1,study_id,set_id,segment_seq FROM study_factor_set_tasks WHERE task_id=?2",
+                    params![retry, source],
+                )?;
+                tx.execute(
+                    "UPDATE tasks SET progress_unit='切片' WHERE task_id=?",
+                    [retry],
+                )?;
+                Ok(TaskStore::claim_next_task_in(tx, 1, NOW)?.unwrap())
+            })
+            .unwrap();
+
+        self.task = claimed.task_id;
+        self.epoch = claimed.run_epoch;
+    }
+
     fn finish(&self, status: TaskStatus) {
         self.db
             .store
@@ -283,29 +314,23 @@ fn inherited_complete_checkpoint_cannot_publish_after_tightening() {
     );
     assert_eq!(build.persisted(), before);
     build.finish(TaskStatus::Failed);
-    let source = build.task;
-    let claimed = store
-        .write_tx(|tx| {
-            let retry = TaskStore::create_task_in(
-                tx,
-                TaskKind::FactorSet,
-                "retry",
-                Some(build.study),
-                TaskPriority::Normal,
-                Some(source),
-                NOW,
-            )?;
-            tx.execute(
-                "INSERT INTO study_factor_set_tasks(task_id,study_id,set_id,segment_seq)
-                 SELECT ?1,study_id,set_id,segment_seq FROM study_factor_set_tasks WHERE task_id=?2",
-                params![retry, source],
-            )?;
-            Ok(TaskStore::claim_next_task_in(tx, 1, NOW)?.unwrap())
-        })
-        .unwrap();
-    assert!(!build.publish(std::slice::from_ref(&slice)).unwrap());
-    build.task = claimed.task_id;
-    build.epoch = claimed.run_epoch;
+    let old_task = build.task;
+    let old_epoch = build.epoch;
+    build.claim_retry();
+    let store = &build.db.store;
+    assert!(
+        !store
+            .complete_rolling_factor_set_build(
+                old_task,
+                old_epoch,
+                build.study,
+                1,
+                build.set,
+                std::slice::from_ref(&slice),
+                None
+            )
+            .unwrap()
+    );
     assert_eq!(
         store
             .prepare_factor_set_build(build.task)
@@ -418,4 +443,114 @@ fn continuation_preserves_prior_publication_but_checks_reselection_and_new_links
         .get_factor_in_study(Some(build.study), &old.to_string())
         .unwrap();
     assert_eq!(restored.status, FactorStatus::Evaluated);
+}
+
+#[test]
+fn cancelled_selection_cannot_be_overwritten_through_a_retry_chain() {
+    let mut build = Build::new(json!({}));
+    let late = build.factor("open", Some(LATE));
+    let good = build.factor("high", Some("2024-09-01"));
+    let mut progress = RollingBuildProgress {
+        plan_digest: "plan".into(),
+        current: None,
+        position: None,
+        completed: vec![RollingWindow {
+            last_candidate_id: good,
+            input_digest: "both".into(),
+            eval_config_hash: Some("before".into()),
+            selected: vec![late, good],
+            quota_shortfalls: Vec::new(),
+        }],
+    };
+    let save = |build: &Build, p: &RollingBuildProgress| {
+        build.db.store.record_rolling_progress(
+            build.task,
+            build.epoch,
+            Some(1),
+            1,
+            ROLLING_STAGE,
+            p,
+        )
+    };
+    assert!(save(&build, &progress).unwrap());
+    build.finish(TaskStatus::Cancelling);
+    build.finish(TaskStatus::Cancelled);
+    build.strict();
+    progress.completed[0].selected = vec![good];
+    for _ in 0..2 {
+        build.claim_retry();
+        let before = build.persisted();
+        assert_violation(save(&build, &progress).unwrap_err(), late, END);
+        assert_eq!(build.persisted(), before);
+        build.finish(TaskStatus::Failed);
+    }
+}
+
+#[test]
+fn committed_single_member_retry_keeps_the_publication_even_if_the_spec_would_now_fail() {
+    let mut build = Build::new(json!({"max_discovery_end_date":LATE}));
+    let late = build.factor("low", Some(LATE));
+    let alternative = build.factor("open", Some(END));
+    let window = RollingWindow {
+        last_candidate_id: alternative,
+        input_digest: "before".into(),
+        eval_config_hash: Some("window-0".into()),
+        selected: vec![late],
+        quota_shortfalls: Vec::new(),
+    };
+    let empty = RollingWindow {
+        selected: Vec::new(),
+        eval_config_hash: None,
+        ..window.clone()
+    };
+    let cp = RollingBuildProgress {
+        plan_digest: "plan".into(),
+        current: None,
+        position: None,
+        completed: vec![window, empty],
+    };
+    assert!(
+        build
+            .db
+            .store
+            .record_rolling_progress(build.task, build.epoch, Some(1), 2, ROLLING_STAGE, &cp)
+            .unwrap()
+    );
+    assert!(build.publish(&[build.slice(0, &[late])]).unwrap());
+    build.strict();
+    let saved = build.persisted();
+    assert!(build.publish(&[build.slice(0, &[alternative])]).unwrap());
+    assert_eq!(saved, build.persisted());
+    build.finish(TaskStatus::Failed);
+    build.claim_retry();
+    let plan = build.db.store.prepare_factor_set_build(build.task).unwrap();
+    assert!(plan.rolling_published);
+    assert!(
+        build
+            .db
+            .store
+            .complete_rolling_factor_set_build(
+                build.task,
+                build.epoch,
+                build.study,
+                1,
+                build.set,
+                &[],
+                None,
+            )
+            .unwrap()
+    );
+    build.finish(TaskStatus::Completed);
+    assert_eq!(saved[..4], build.persisted()[..4]);
+    let detail = build
+        .db
+        .store
+        .get_study_factor_set(Some("rolling"), build.set)
+        .unwrap();
+    assert_eq!(detail.factor_ids, [late]);
+    assert_eq!(detail.slices[0].factor_ids, [late]);
+    assert_eq!(
+        (detail.set.progress_done, detail.set.progress_total),
+        (2, Some(2))
+    );
 }
