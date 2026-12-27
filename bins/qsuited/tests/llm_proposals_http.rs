@@ -139,14 +139,15 @@ async fn llm_proposals_http_rbac_matrix_and_sanitization() {
             "max_two_sided_turnover": 0.6,
             "max_ast_nodes": 36,
             "max_ast_depth": 6,
-            "max_candidates": 50
+            "max_candidates": 40,
+            "requested_model_id": 1
         })),
     )
     .await;
     assert_eq!(st, StatusCode::CREATED);
     let p1_id = p1["id"].as_i64().unwrap();
     assert_eq!(p1["status"], "pending");
-    assert_eq!(p1["max_candidates"], 50);
+    assert_eq!(p1["max_candidates"], 40);
     assert!(p1.get("submitted_by").is_none());
 
     let (st, p2) = send(
@@ -154,7 +155,7 @@ async fn llm_proposals_http_rbac_matrix_and_sanitization() {
         Method::POST,
         "/api/mining-arenas/r2023/llm-proposals",
         "research-a",
-        Some(json!({ "topic": "第二条定向主题" })),
+        Some(json!({ "topic": "第二条定向主题", "requested_model_id": 1 })),
     )
     .await;
     assert_eq!(st, StatusCode::CREATED);
@@ -223,7 +224,7 @@ async fn llm_proposals_http_rbac_matrix_and_sanitization() {
         Method::POST,
         &format!("/api/llm-proposals/{p1_id}/approve"),
         "admin-key",
-        Some(json!({ "max_candidates": 40, "review_note": "ok" })),
+        Some(json!({ "review_note": "ok" })),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
@@ -321,7 +322,8 @@ async fn llm_proposals_http_rbac_matrix_and_sanitization() {
             "topic": "BTC 永续资金费率均值回归",
             "preferred_field_groups": ["crypto_perp"],
             "max_candidates": 16,
-            "max_total_cost": "12.34567890"
+            "max_total_cost": "12.34567890",
+            "requested_model_id": 1
         })),
     )
     .await;
@@ -333,12 +335,12 @@ async fn llm_proposals_http_rbac_matrix_and_sanitization() {
         Method::POST,
         &format!("/api/llm-proposals/{cp_id}/approve"),
         "admin-key",
-        Some(json!({ "max_total_cost": "5.00" })),
+        Some(json!({})),
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{cp_approved}");
     assert_eq!(cp_approved["status"], "approved");
-    assert_eq!(cp_approved["max_total_cost"], "5.00");
+    assert_eq!(cp_approved["max_total_cost"], "12.34567890");
 
     // Budget decimal HTTP boundary checks: empty string, 29-decimal precision loss,
     // sub-cent CNY underflow (0.00000001 USD), and Decimal::MAX overflow all return 400.
@@ -348,39 +350,36 @@ async fn llm_proposals_http_rbac_matrix_and_sanitization() {
             Method::POST,
             "/api/mining-arenas/r2023/llm-proposals",
             "research-a",
-            Some(json!({ "topic": "bad cost", "max_total_cost": bad })),
+            Some(json!({ "topic": "bad cost", "max_total_cost": bad, "requested_model_id": 1 })),
         )
         .await;
         assert_eq!(st, StatusCode::BAD_REQUEST, "expected 400 for {bad:?}");
     }
-    let (st, p_fx) = send(
-        &router,
-        Method::POST,
-        "/api/mining-arenas/r2023/llm-proposals",
-        "research-a",
-        Some(json!({ "topic": "fx bounds" })),
-    )
-    .await;
-    assert_eq!(st, StatusCode::CREATED);
-    let p_fx_id = p_fx["id"].as_i64().unwrap();
-    for bad_approve in [
-        "",
-        "1.00000000000000000000000000001",
-        "0.00000001",
-        "79228162514264337593543950335",
-    ] {
+    for bad_fx in ["0.00000001", "79228162514264337593543950335"] {
+        let (st, p_fx) = send(
+            &router,
+            Method::POST,
+            "/api/mining-arenas/r2023/llm-proposals",
+            "research-a",
+            Some(
+                json!({ "topic": "fx bounds", "max_total_cost": bad_fx, "requested_model_id": 1 }),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let p_fx_id = p_fx["id"].as_i64().unwrap();
         let (st, _) = send(
             &router,
             Method::POST,
             &format!("/api/llm-proposals/{p_fx_id}/approve"),
             "admin-key",
-            Some(json!({ "max_total_cost": bad_approve })),
+            Some(json!({})),
         )
         .await;
         assert_eq!(
             st,
             StatusCode::BAD_REQUEST,
-            "expected 400 on approve for {bad_approve:?}"
+            "expected 400 on approve for {bad_fx:?}"
         );
     }
 }

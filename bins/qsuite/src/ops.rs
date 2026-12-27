@@ -270,76 +270,112 @@ fn parse_finite_json_number(raw: &str) -> std::result::Result<serde_json::Number
     Ok(n)
 }
 
+/// Arguments for submitting a new targeted LLM mining proposal.
+#[derive(clap::Args)]
+pub struct LlmMineProposeArgs {
+    /// Target active mining arena (ID or name).
+    #[arg(long)]
+    arena: String,
+    /// Research topic guiding candidate factor generation.
+    #[arg(long)]
+    topic: String,
+    /// Execution model ID (required; run `qsuite llm-mine models` to list available IDs).
+    #[arg(long)]
+    model_id: i64,
+    /// Optional short proposal title.
+    #[arg(long)]
+    title: Option<String>,
+    /// Preferred factor field groups (comma-separated snake_case names).
+    #[arg(long, value_delimiter = ',')]
+    prefer_groups: Vec<String>,
+    /// Optional additional research guidance notes.
+    #[arg(long)]
+    guidance: Option<String>,
+    /// Optional reasoning effort level supported by the selected model.
+    #[arg(long)]
+    reasoning_effort: Option<String>,
+    /// Optional sampling temperature in [0.0, 2.0] (only for models supporting temperature).
+    #[arg(long, value_parser = parse_finite_json_number)]
+    temperature: Option<serde_json::Number>,
+    /// Optional candidate batch size per LLM round (1..=128).
+    #[arg(long, value_parser = clap::value_parser!(u16).range(1..=128))]
+    batch_size: Option<u16>,
+    /// Maximum number of candidate factors to evaluate (1..=1000, default 48).
+    #[arg(long)]
+    max_candidates: Option<usize>,
+    /// Maximum LLM generation rounds (>= 1; auto-derived from max_candidates if omitted).
+    #[arg(long)]
+    max_rounds: Option<usize>,
+    /// Optional tighter upper bound on two-sided turnover in (0.0, 2.0].
+    #[arg(long, value_parser = parse_finite_json_number)]
+    max_turnover: Option<serde_json::Number>,
+    /// Optional tighter upper bound on AST node count (>= 4).
+    #[arg(long)]
+    max_ast_nodes: Option<usize>,
+    /// Optional tighter upper bound on AST depth (>= 2).
+    #[arg(long)]
+    max_ast_depth: Option<usize>,
+    /// Optional total LLM cost budget in USD (exact positive decimal string, e.g. 5.00).
+    #[arg(long, value_parser = parse_positive_decimal_arg)]
+    max_total_cost: Option<String>,
+    /// Optional total LLM output token budget (>= 1).
+    #[arg(long)]
+    max_output_tokens: Option<u64>,
+}
+
+/// Targeted LLM factor mining proposal commands.
 #[derive(Subcommand)]
 pub enum LlmMine {
-    Propose {
-        #[arg(long)]
-        arena: String,
-        #[arg(long)]
-        topic: String,
-        #[arg(long)]
-        title: Option<String>,
-        #[arg(long, value_delimiter = ',')]
-        prefer_groups: Vec<String>,
-        #[arg(long)]
-        guidance: Option<String>,
-        #[arg(long)]
-        max_candidates: Option<usize>,
-        #[arg(long)]
-        max_rounds: Option<usize>,
-        #[arg(long, value_parser = parse_finite_json_number)]
-        max_turnover: Option<serde_json::Number>,
-        #[arg(long)]
-        max_ast_nodes: Option<usize>,
-        #[arg(long)]
-        max_ast_depth: Option<usize>,
-        #[arg(long, value_parser = parse_positive_decimal_arg)]
-        max_total_cost: Option<String>,
-        #[arg(long)]
-        max_output_tokens: Option<u64>,
-        #[arg(long)]
-        model_id: Option<i64>,
-    },
+    /// List sanitized LLM models currently available for targeted mining proposals.
+    Models,
+    /// Submit a new targeted LLM mining proposal for admin approval.
+    Propose(Box<LlmMineProposeArgs>),
+    /// List targeted LLM mining proposals.
     List {
+        /// Filter by proposal status (pending, approved, rejected, cancelled).
         #[arg(long)]
         status: Option<enums::LlmProposalStatusArg>,
+        /// Filter by mining arena (ID or name).
         #[arg(long)]
         arena: Option<String>,
+        /// Maximum number of proposals to return (1..=200).
         #[arg(long, value_parser = clap::value_parser!(u32).range(1..=200))]
         limit: Option<u32>,
+        /// Pagination offset.
         #[arg(long)]
         offset: Option<usize>,
     },
+    /// Show details and sanitized progress of a single proposal.
     Show {
+        /// Proposal ID.
         proposal_id: i64,
     },
+    /// Wait until a proposal is rejected, cancelled, or its approved mining job finishes.
     Wait {
+        /// Proposal ID.
         proposal_id: i64,
+        /// Polling interval in seconds (1..=3600).
         #[arg(long, value_parser = clap::value_parser!(u64).range(1..=3600))]
         interval: Option<u64>,
     },
+    /// Cancel a pending proposal or cascade-cancel an approved active mining job.
     Cancel {
+        /// Proposal ID.
         proposal_id: i64,
     },
+    /// Approve a pending proposal as-is and launch its single-wave mining job (Admin only).
     Approve {
+        /// Proposal ID.
         proposal_id: i64,
-        #[arg(long)]
-        model_id: Option<i64>,
-        #[arg(long)]
-        batch_size: Option<usize>,
-        #[arg(long)]
-        max_candidates: Option<usize>,
-        #[arg(long)]
-        max_rounds: Option<usize>,
-        #[arg(long, value_parser = parse_positive_decimal_arg)]
-        max_total_cost: Option<String>,
-        #[arg(long)]
-        max_output_tokens: Option<u64>,
+        /// Optional review note recorded on approval.
         #[arg(long)]
         note: Option<String>,
     },
+    /// Reject a pending proposal with a reason (Admin only).
     Reject {
+        /// Proposal ID.
         proposal_id: i64,
+        /// Required reason explaining why the proposal was rejected.
         #[arg(long)]
         note: String,
     },
@@ -348,21 +384,32 @@ pub enum LlmMine {
 impl LlmMine {
     pub fn run(self, c: &Client) -> Result<Value> {
         match self {
-            Self::Propose {
-                arena,
-                topic,
-                title,
-                prefer_groups,
-                guidance,
-                max_candidates,
-                max_rounds,
-                max_turnover,
-                max_ast_nodes,
-                max_ast_depth,
-                max_total_cost,
-                max_output_tokens,
-                model_id,
-            } => {
+            Self::Models => {
+                let caps = c.get("capabilities")?;
+                Ok(caps
+                    .pointer("/llm_mining/models")
+                    .cloned()
+                    .unwrap_or_else(|| json!([])))
+            }
+            Self::Propose(args) => {
+                let LlmMineProposeArgs {
+                    arena,
+                    topic,
+                    model_id,
+                    title,
+                    prefer_groups,
+                    guidance,
+                    reasoning_effort,
+                    temperature,
+                    batch_size,
+                    max_candidates,
+                    max_rounds,
+                    max_turnover,
+                    max_ast_nodes,
+                    max_ast_depth,
+                    max_total_cost,
+                    max_output_tokens,
+                } = *args;
                 let groups: Vec<String> = prefer_groups
                     .into_iter()
                     .map(|s| s.trim().to_owned())
@@ -373,6 +420,10 @@ impl LlmMine {
                     "topic": topic,
                     "preferred_field_groups": if groups.is_empty() { Value::Null } else { json!(groups) },
                     "guidance_notes": guidance,
+                    "requested_model_id": model_id,
+                    "reasoning_effort": reasoning_effort,
+                    "temperature": temperature,
+                    "batch_size": batch_size,
                     "max_candidates": max_candidates,
                     "max_rounds": max_rounds,
                     "max_two_sided_turnover": max_turnover,
@@ -380,7 +431,6 @@ impl LlmMine {
                     "max_ast_depth": max_ast_depth,
                     "max_total_cost": max_total_cost,
                     "max_total_output_tokens": max_output_tokens,
-                    "requested_model_id": model_id,
                 }));
                 c.post(
                     &format!("mining-arenas/{}/llm-proposals", encode(&arena)),
@@ -405,23 +455,8 @@ impl LlmMine {
             Self::Cancel { proposal_id } => {
                 c.post(&format!("llm-proposals/{proposal_id}/cancel"), json!({}))
             }
-            Self::Approve {
-                proposal_id,
-                model_id,
-                batch_size,
-                max_candidates,
-                max_rounds,
-                max_total_cost,
-                max_output_tokens,
-                note,
-            } => {
+            Self::Approve { proposal_id, note } => {
                 let body = compact(json!({
-                    "model_id": model_id,
-                    "batch_size": batch_size,
-                    "max_candidates": max_candidates,
-                    "max_rounds": max_rounds,
-                    "max_total_cost": max_total_cost,
-                    "max_total_output_tokens": max_output_tokens,
                     "review_note": note,
                 }));
                 c.post(&format!("llm-proposals/{proposal_id}/approve"), body)
@@ -771,4 +806,113 @@ impl Tasks {
             }
         }
     }
+}
+
+pub fn llm_models_table(v: &Value) -> String {
+    use std::fmt::Write;
+    let Some(items) = v.as_array() else {
+        return format!("{v:#}\n");
+    };
+    if items.is_empty() {
+        return "No available LLM models configured.\n".to_owned();
+    }
+    let headers = [
+        "ID",
+        "PROVIDER",
+        "DISPLAY_NAME",
+        "API_MODEL",
+        "APPROVAL",
+        "EFFORTS",
+        "TEMP",
+        "BATCH",
+        "CURRENCY",
+        "RATES(hit/miss/out /1M)",
+        "DEFAULT",
+    ];
+    let mut rows: Vec<[String; 11]> = Vec::with_capacity(items.len());
+    for m in items {
+        let id = m["id"]
+            .as_i64()
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "-".into());
+        let provider = m["provider_name"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .or_else(|| m["provider_id"].as_str())
+            .unwrap_or("-")
+            .to_owned();
+        let display = m["display_name"].as_str().unwrap_or("-").to_owned();
+        let api_model = m["api_model"].as_str().unwrap_or("-").to_owned();
+        let approval = match m["requires_approval"].as_bool() {
+            Some(false) => "auto".into(),
+            Some(true) => "required".into(),
+            None => "-".into(),
+        };
+        let efforts = m["reasoning_efforts"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "-".into());
+        let temp = if m["supports_temperature"].as_bool() == Some(false) {
+            "no".into()
+        } else if let Some(t) = m["default_temperature"].as_f64() {
+            format!("{t}")
+        } else {
+            "yes".into()
+        };
+        let batch = m["default_batch_size"]
+            .as_u64()
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "default".into());
+        let currency = m["currency"].as_str().unwrap_or("-").to_owned();
+        let rates = &m["reference_rates"];
+        let rate_str = format!(
+            "{}/{}/{}",
+            rates["input_cache_hit_per_1m"].as_str().unwrap_or("-"),
+            rates["input_cache_miss_per_1m"].as_str().unwrap_or("-"),
+            rates["output_per_1m"].as_str().unwrap_or("-"),
+        );
+        let is_default = if m["is_default"].as_bool() == Some(true) {
+            "*".into()
+        } else {
+            String::new()
+        };
+        rows.push([
+            id, provider, display, api_model, approval, efforts, temp, batch, currency, rate_str,
+            is_default,
+        ]);
+    }
+    let mut widths: [usize; 11] = std::array::from_fn(|i| headers[i].len());
+    for r in &rows {
+        for (i, cell) in r.iter().enumerate() {
+            widths[i] = widths[i].max(cell.chars().count());
+        }
+    }
+    let mut out = String::new();
+    for (i, h) in headers.iter().enumerate() {
+        if i > 0 {
+            out.push_str("  ");
+        }
+        let _ = write!(out, "{h:<width$}", width = widths[i]);
+    }
+    out.push('\n');
+    for r in &rows {
+        for (i, cell) in r.iter().enumerate() {
+            if i > 0 {
+                out.push_str("  ");
+            }
+            let pad = widths[i].saturating_sub(cell.chars().count());
+            out.push_str(cell);
+            for _ in 0..pad {
+                out.push(' ');
+            }
+        }
+        out.push('\n');
+    }
+    out
 }

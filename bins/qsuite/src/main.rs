@@ -186,6 +186,7 @@ fn run(cli: Cli) -> Result<(String, bool)> {
         Report,
         ReportMarkdown,
         StrategyCheck,
+        LlmModels,
         PrettyJson,
     }
     let json_flag = cli.json;
@@ -232,6 +233,7 @@ fn run(cli: Cli) -> Result<(String, bool)> {
         },
         _ if json_flag => OutputFormat::Json,
         Command::Strategy(strategy::Strategy::Check { .. }) => OutputFormat::StrategyCheck,
+        Command::LlmMine(ops::LlmMine::Models) => OutputFormat::LlmModels,
         _ => OutputFormat::PrettyJson,
     };
     let sweep_cmd = matches!(
@@ -281,6 +283,7 @@ fn run(cli: Cli) -> Result<(String, bool)> {
         OutputFormat::Report => backtest::report_table(&v),
         OutputFormat::ReportMarkdown => backtest::report_markdown(&v),
         OutputFormat::StrategyCheck => strategy::check_table(&v),
+        OutputFormat::LlmModels => ops::llm_models_table(&v),
         OutputFormat::PrettyJson => format!("{v:#}\n"),
     };
     let exit_fail = sweep_cmd && v["ok"].as_bool() == Some(false);

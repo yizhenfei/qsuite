@@ -17,6 +17,19 @@ use std::collections::BTreeMap;
 use std::str::FromStr;
 use tempfile::tempdir;
 
+fn install_fake_codex(dir: &std::path::Path, manager: &JobManager) {
+    let script = dir.join("fake-codex.sh");
+    std::fs::write(&script, "#!/bin/sh\necho \"Logged in\"\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let mut codex = manager.store().get_provider("codex").unwrap().input;
+    codex.endpoint = script.display().to_string();
+    manager.update_provider("codex", &codex).unwrap();
+}
+
 fn make_manager(dir: &std::path::Path) -> (JobManager, i64) {
     let layout = StorageLayout::new(dir.join("home"), PathSource::Cli);
     layout.ensure_dirs().unwrap();
@@ -26,6 +39,7 @@ fn make_manager(dir: &std::path::Path) -> (JobManager, i64) {
     cfg.llm_api_keys
         .insert("cny-exempt".into(), "cny-test-key".into());
     let manager = JobManager::new(cfg).unwrap();
+    install_fake_codex(dir, &manager);
     let arena = manager
         .factor_service()
         .create_mining_arena(CreateMiningArenaInput {
@@ -67,6 +81,9 @@ fn proposal_input(topic: &str, requested_model_id: Option<i64>) -> CreateLlmMini
         max_total_cost: Some(Decimal::from_str("2.5").unwrap()),
         max_total_output_tokens: Some(50_000),
         requested_model_id,
+        reasoning_effort: None,
+        temperature: None,
+        batch_size: None,
     }
 }
 
@@ -98,8 +115,8 @@ fn table_columns(conn: &Connection, table: &str) -> Vec<(String, String, i64, Op
 #[test]
 fn migration_prev_to_latest_sets_codex_exempt_and_provider_crud_defaults_to_approval_required() {
     let tmp = tempdir().unwrap();
-    let latest = JOBS_MIGRATIONS.len() as i64;
-    let prev_version = latest - 1;
+    let pre_v23_version = 22_i64;
+    assert!(JOBS_MIGRATIONS.len() as i64 >= 24);
     let upgraded_layout = StorageLayout::new(tmp.path().join("upgraded_home"), PathSource::Cli);
     upgraded_layout.ensure_dirs().unwrap();
     let fresh_layout = StorageLayout::new(tmp.path().join("fresh_home"), PathSource::Cli);
@@ -108,7 +125,7 @@ fn migration_prev_to_latest_sets_codex_exempt_and_provider_crud_defaults_to_appr
     let fresh_path = fresh_layout.db_path();
 
     {
-        let conn = Store::open_at_version(&upgraded_path, prev_version).unwrap();
+        let conn = Store::open_at_version(&upgraded_path, pre_v23_version).unwrap();
         let cols: Vec<String> = table_columns(&conn, "llm_providers")
             .into_iter()
             .map(|(name, _, _, _)| name)
@@ -246,17 +263,18 @@ fn auto_approval_is_purely_config_driven_and_rolls_back_atomically() {
         .expect("seeded deepseek model")
         .clone();
 
-    // 1. Seeded codex provider has requires_approval=false -> auto-approved & launched in one tx
+    // 1. Seeded codex provider has requires_approval=false -> auto-approved & launched in one tx,
+    //    and explicit reasoning_effort + batch_size persist into jobs.config_toml.
+    let mut codex_req = proposal_input("codex auto launch", Some(codex_model.id));
+    codex_req.reasoning_effort = Some("high".into());
+    codex_req.batch_size = Some(4);
     let auto_p = manager
-        .create_llm_mining_proposal(
-            &research_a,
-            "alice",
-            "a_2023",
-            proposal_input("codex auto launch", Some(codex_model.id)),
-        )
+        .create_llm_mining_proposal(&research_a, "alice", "a_2023", codex_req)
         .unwrap();
     assert_eq!(auto_p.status, LlmMiningProposalStatus::Approved);
     assert_eq!(auto_p.approved_model_id, Some(codex_model.id));
+    assert_eq!(auto_p.effective_reasoning_effort.as_deref(), Some("high"));
+    assert_eq!(auto_p.effective_batch_size, 4);
     assert_eq!(auto_p.reviewer_subject.as_deref(), Some("auto"));
     assert!(auto_p.reviewed_at.is_some());
     assert_eq!(auto_p.review_note.as_deref(), Some("auto-approved"));
@@ -277,6 +295,10 @@ fn auto_approval_is_purely_config_driven_and_rolls_back_atomically() {
     );
     let auto_job = manager.store().get_job(auto_job_id).unwrap();
     assert_eq!(auto_job.max_waves, Some(1));
+    assert_eq!(auto_job.reasoning_effort.as_deref(), Some("high"));
+    let parsed_cfg = qsuite_mining::MineConfig::deserialize_toml(&auto_job.config_toml).unwrap();
+    assert_eq!(parsed_cfg.llm.batch_size, 4);
+    assert_eq!(parsed_cfg.llm.reasoning_effort.as_deref(), Some("high"));
     assert_eq!(
         manager.task(auto_job_id).unwrap().submitted_by.as_deref(),
         Some("pid-a")
@@ -300,34 +322,40 @@ fn auto_approval_is_purely_config_driven_and_rolls_back_atomically() {
     assert_eq!(gated_codex.reviewer_subject, None);
 
     // 3. Flip deepseek (openai_compat!) requires_approval=false -> non-codex provider auto-launches
+    //    and persists explicit temperature + batch_size into jobs.config_toml.
     let mut ds_input = manager.store().get_provider("deepseek").unwrap().input;
     ds_input.requires_approval = Some(false);
     manager.update_provider("deepseek", &ds_input).unwrap();
 
+    let mut ds_req = proposal_input("deepseek explicit exempt", Some(deepseek_model.id));
+    if deepseek_model.supports_temperature {
+        ds_req.temperature = Some(0.35);
+    }
+    ds_req.batch_size = Some(6);
     let auto_ds = manager
-        .create_llm_mining_proposal(
-            &research_a,
-            "alice",
-            "a_2023",
-            proposal_input("deepseek explicit exempt", Some(deepseek_model.id)),
-        )
+        .create_llm_mining_proposal(&research_a, "alice", "a_2023", ds_req)
         .unwrap();
     assert_eq!(auto_ds.status, LlmMiningProposalStatus::Approved);
     assert_eq!(auto_ds.approved_model_id, Some(deepseek_model.id));
     assert_eq!(auto_ds.reviewer_subject.as_deref(), Some("auto"));
-    assert!(auto_ds.job_id.is_some());
+    assert_eq!(auto_ds.effective_batch_size, 6);
+    let auto_ds_job = manager.store().get_job(auto_ds.job_id.unwrap()).unwrap();
+    let ds_cfg = qsuite_mining::MineConfig::deserialize_toml(&auto_ds_job.config_toml).unwrap();
+    assert_eq!(ds_cfg.llm.batch_size, 6);
+    if deepseek_model.supports_temperature {
+        assert_eq!(ds_cfg.llm.temperature, Some(0.35));
+    }
 
-    // 4. Omitting requested_model_id resolves default model (deepseek, now exempt) -> also auto-launches
-    let auto_default = manager
+    // 4. Omitting requested_model_id is rejected (400) even when default provider is exempt
+    let missing_model_err = manager
         .create_llm_mining_proposal(
             &research_a,
             "alice",
             "a_2023",
-            proposal_input("default model exempt", None),
+            proposal_input("missing model exempt", None),
         )
-        .unwrap();
-    assert_eq!(auto_default.status, LlmMiningProposalStatus::Approved);
-    assert!(auto_default.job_id.is_some());
+        .unwrap_err();
+    assert!(matches!(missing_model_err, JobsError::Invalid(_)));
 
     // 5. Atomic rollback when launch_proposal_in fails (CNY currency conversion overflow)
     let cny_provider = manager
@@ -636,8 +664,8 @@ fn write_lock_toctou_cleared_api_key_rejects_with_400_and_zero_side_effects() {
 
     let err = handle.join().unwrap().unwrap_err();
     assert!(
-        matches!(err, JobsError::Invalid(ref msg) if msg.contains("missing API key")),
-        "expected Invalid (400) when API key is cleared under write lock, got: {err:?}"
+        matches!(err, JobsError::Invalid(ref msg) if msg.contains("is unavailable") && !msg.contains("deepseek") && !msg.contains("[llm.api_keys]")),
+        "expected sanitized Invalid (400) when API key is cleared under write lock, got: {err:?}"
     );
     assert!(
         manager
@@ -662,9 +690,15 @@ fn write_lock_toctou_cleared_api_key_rejects_with_400_and_zero_side_effects() {
         "failed auto-launch must leave zero job rows"
     );
 
-    // Manual approval path must also reject missing API key in write_tx and keep proposal pending.
+    // Manual approval path: create pending proposal while key is configured, then clear key and
+    // verify approve rejects in write_tx and keeps proposal pending.
     ds.requires_approval = Some(true);
     manager.update_provider("deepseek", &ds).unwrap();
+    std::fs::write(
+        &config_path,
+        "[llm.api_keys]\ndeepseek = \"restored-live-key\"\n",
+    )
+    .unwrap();
     let pending = manager
         .create_llm_mining_proposal(
             &research_actor("pid-race"),
@@ -674,6 +708,7 @@ fn write_lock_toctou_cleared_api_key_rejects_with_400_and_zero_side_effects() {
         )
         .unwrap();
     assert_eq!(pending.status, LlmMiningProposalStatus::Pending);
+    std::fs::write(&config_path, "[llm.api_keys]\ndeepseek = \"\"\n").unwrap();
     let approve_err = manager
         .approve_llm_mining_proposal(
             &TaskActor::Admin,

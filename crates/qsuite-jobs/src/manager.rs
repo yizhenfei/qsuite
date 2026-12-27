@@ -53,8 +53,8 @@ pub use gp::{GpMiningRunDetailResponse, StartGpRun, gp_status_filter_valid};
 pub use gru::{GruLiveProgress, StartGruRun};
 pub use llm_proposals::{
     ApproveLlmMiningProposalInput, CreateLlmMiningProposalInput, ListLlmMiningProposalsQuery,
-    LlmMiningProposalRecord, LlmMiningProposalStatus, LlmProposalJobProgress,
-    RejectLlmMiningProposalInput, parse_exact_positive_decimal,
+    LlmMiningProposalRecord, LlmMiningProposalStatus, LlmProposalJobProgress, PublicLlmModelOption,
+    PublicLlmReferenceRates, RejectLlmMiningProposalInput, parse_exact_positive_decimal,
 };
 pub use study_data::*;
 mod background;
@@ -618,30 +618,51 @@ impl JobManager {
         Ok(cfg.llm_api_keys.clone())
     }
 
-    pub(super) fn ensure_provider_credentials_ready(
+    pub(crate) fn provider_credentials_ready(
         &self,
         provider: &crate::LlmProviderRecord,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if provider.protocol == "codex_cli" {
             if provider.endpoint.trim().is_empty() {
-                return Err(JobsError::Invalid(format!(
-                    "missing CLI endpoint for provider {}",
-                    provider.id
-                )));
+                return Ok(false);
             }
-            return Ok(());
+            let key = format!(
+                "{}:{}:{}",
+                provider.id, provider.updated_at, provider.endpoint
+            );
+            let mut cache = self.inner.codex_probe_cache.lock().unwrap();
+            cache.retain(|_, (at, _)| at.elapsed() < Duration::from_secs(5));
+            let (_, probe) = cache.entry(key).or_insert_with(|| {
+                let probe = probe_codex_login_status(&provider.endpoint);
+                (std::time::Instant::now(), probe)
+            });
+            return Ok(probe.logged_in);
         }
         let keys = self.api_keys()?;
-        if !keys
+        Ok(keys
             .get(&provider.id)
-            .is_some_and(|key| !key.trim().is_empty())
-        {
-            return Err(JobsError::Invalid(format!(
-                "missing API key for provider {} in [llm.api_keys]",
-                provider.id
-            )));
+            .is_some_and(|key| !key.trim().is_empty()))
+    }
+
+    pub(crate) fn configured_provider_ids_in(
+        &self,
+        conn: &rusqlite::Connection,
+    ) -> Result<std::collections::HashSet<String>> {
+        let keys = self.api_keys()?;
+        let providers = Store::list_providers_in(conn)?;
+        let mut ready = std::collections::HashSet::new();
+        for provider in providers {
+            let ok = if provider.protocol == "codex_cli" {
+                self.provider_credentials_ready(&provider)?
+            } else {
+                keys.get(&provider.id)
+                    .is_some_and(|key| !key.trim().is_empty())
+            };
+            if ok {
+                ready.insert(provider.input.id);
+            }
         }
-        Ok(())
+        Ok(ready)
     }
 
     pub fn list_providers_with_key_status(&self) -> Result<Vec<ProviderKeyStatus>> {
@@ -652,6 +673,13 @@ impl JobManager {
             .into_iter()
             .map(|provider| {
                 if provider.protocol == "codex_cli" {
+                    if provider.endpoint.trim().is_empty() {
+                        return ProviderKeyStatus {
+                            provider,
+                            api_key_configured: false,
+                            api_key_masked: None,
+                        };
+                    }
                     let key = format!(
                         "{}:{}:{}",
                         provider.id, provider.updated_at, provider.endpoint
