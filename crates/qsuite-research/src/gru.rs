@@ -1402,60 +1402,45 @@ impl Run<'_> {
                             self.cfg.factor_set_id,
                         ),
                     };
-                let (factor, _, member_updated, archive_proof) =
-                    FactorService::create_gru_factor_with_prepared_fp_and_horizon_check_in(
-                        tx,
-                        CreateGruFactorInput {
-                            name: generated.as_deref().or(self.cfg.name.as_deref()),
-                            description: self.cfg.description.as_deref(),
-                            status: if self.cfg.mine.is_some() {
-                                FactorStatus::Accepted
-                            } else {
-                                FactorStatus::Evaluated
-                            },
-                            source,
-                            mining_arena_id,
-                            job_id: mining_arena_id.map(|_| self.run_id),
-                            study_id,
-                            segment_seq,
-                            model_blob_sha256: &sha,
-                            factor_set_id,
-                            gru_config: &trial.candidate.train_config,
-                            extra_factors: &self.cfg.extra_factors,
-                            folds: &output.folds,
-                            oos_predicted_cells: output.oos_predicted_cells,
-                            report,
-                            fingerprint: None,
+                let candidate_json = serde_json::to_string(&trial.candidate)?;
+                let diagnostic_json = diagnostic.to_string();
+                FactorService::persist_accepted_gru_mining_trial_in(
+                    tx,
+                    CreateGruFactorInput {
+                        name: generated.as_deref().or(self.cfg.name.as_deref()),
+                        description: self.cfg.description.as_deref(),
+                        status: if self.cfg.mine.is_some() {
+                            FactorStatus::Accepted
+                        } else {
+                            FactorStatus::Evaluated
                         },
-                        None,
-                        self.enforce_arena_ic_horizon,
-                        mining_arena_id.map(|_| (self.run_id, trial.candidate.trial_index)),
-                    )?;
-                if member_updated {
-                    FactorService::write_compressed_fingerprints_in(
-                        tx,
-                        &[(factor.id, &fingerprint, &prepared_fp_sha)],
-                    )?;
-                }
-                let attempt_input = CreateGruMiningAttemptInput {
-                    run_id: self.run_id,
-                    trial_index: trial.candidate.trial_index,
-                    factor_id: Some(factor.id),
-                    spec_hash: &trial.hash,
-                    candidate_json: &serde_json::to_string(&trial.candidate)?,
-                    outcome: Outcome::Accepted,
-                    diagnostic_json: &diagnostic.to_string(),
-                    elapsed_ms: started.elapsed().as_millis() as u64,
-                };
-                if let Some(proof) = archive_proof {
-                    FactorService::record_gru_mining_attempt_with_archived_eval_in(
-                        tx,
-                        attempt_input,
-                        proof,
-                    )?;
-                } else {
-                    FactorService::record_gru_mining_attempt_in(tx, attempt_input)?;
-                }
+                        source,
+                        mining_arena_id,
+                        job_id: mining_arena_id.map(|_| self.run_id),
+                        study_id,
+                        segment_seq,
+                        model_blob_sha256: &sha,
+                        factor_set_id,
+                        gru_config: &trial.candidate.train_config,
+                        extra_factors: &self.cfg.extra_factors,
+                        folds: &output.folds,
+                        oos_predicted_cells: output.oos_predicted_cells,
+                        report,
+                        fingerprint: None,
+                    },
+                    self.enforce_arena_ic_horizon,
+                    Some((&fingerprint, &prepared_fp_sha)),
+                    CreateGruMiningAttemptInput {
+                        run_id: self.run_id,
+                        trial_index: trial.candidate.trial_index,
+                        factor_id: None,
+                        spec_hash: &trial.hash,
+                        candidate_json: &candidate_json,
+                        outcome: Outcome::Accepted,
+                        diagnostic_json: &diagnostic_json,
+                        elapsed_ms: started.elapsed().as_millis() as u64,
+                    },
+                )?;
                 check_stop(Some(self.stop))?;
                 let target = self
                     .cfg
