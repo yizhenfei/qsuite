@@ -1,4 +1,4 @@
-use super::{Cluster, JobManager, poll_background};
+use super::{Cluster, JobManager, RemoteWorker, poll_background};
 use qsuite_jobs::{TaskViewDto, sanitize_public_text};
 use qsuite_storage::tasks::TaskStatus;
 use qsuite_worker_proto::{ComputeResponse, ProtoError, WorkerToMaster, ws::*};
@@ -6,7 +6,6 @@ use std::panic::Location;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional},
     net::{TcpListener, TcpStream},
-    process::Child,
     sync::watch,
     task::JoinSet,
 };
@@ -139,7 +138,11 @@ async fn relay(
     }
 }
 
-pub(super) async fn drain(mut cluster: Cluster, id: i64, total: usize) -> (Child, Child) {
+pub(super) async fn drain(
+    mut cluster: Cluster,
+    id: i64,
+    total: usize,
+) -> (RemoteWorker, RemoteWorker) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = std::mem::replace(
         &mut cluster.addr,
