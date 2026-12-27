@@ -100,6 +100,7 @@ pub enum Gp {
         name: Option<String>,
         #[arg(long)]
         seed_mode: Option<enums::GpSeedModeArg>,
+        /// Comma-separated GP field groups (canonical: ohlcv,cap_valuation,flow_margin,fundamental,event,intraday,ownership; legacy aliases: price_volume,daily_basic,money_flow,margin_trading,financial_report,events).
         #[arg(long)]
         field_groups: Option<String>,
         #[arg(long)]
@@ -194,12 +195,9 @@ impl Gp {
                     }
                 }
                 if let Some(groups) = field_groups {
-                    let list: Vec<String> = groups
-                        .split(',')
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned)
-                        .collect();
+                    let raw: Vec<String> = groups.split(',').map(str::to_owned).collect();
+                    let list = parse_explicit_field_groups("--field-groups", Some(raw))?
+                        .unwrap_or_default();
                     let space = obj.entry("space").or_insert_with(|| json!({}));
                     if let Some(s) = space.as_object_mut() {
                         s.insert("field_groups".into(), json!(list));
