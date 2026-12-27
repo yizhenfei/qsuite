@@ -581,9 +581,16 @@ fn validate(db: &Connection, study: &StudyRecord, s: &FactorSetFilterSpec) -> Re
             || !resolved_quotas.is_empty())
     {
         let max_wm_str = s.max_discovery_end_date.map(|d| d.to_string());
-        let mut stmt = db.prepare_cached(
-            "SELECT source, discovery_end_date, field_groups_json FROM factors WHERE id = ?1",
-        )?;
+        // Static members must be visible before reporting their source, watermark or groups.
+        let static_study =
+            (!s.is_rolling() && !s.is_point_in_time() && s.max_abs_rank_corr.is_none())
+                .then_some(sid);
+        let mut stmt = db.prepare_cached(&format!(
+            "SELECT f.source, f.discovery_end_date, f.field_groups_json FROM factors f
+             WHERE f.id = ?1 AND (?2 IS NULL OR EXISTS (
+                SELECT 1 FROM study_factors sf LEFT JOIN factor_curations c ON c.factor_id=sf.factor_id
+                WHERE sf.study_id=?2 AND sf.factor_id=f.id AND {ELIGIBLE}))"
+        ))?;
         let mut seen_includes = HashSet::new();
         let mut include_group_counts: BTreeMap<FieldGroup, usize> = BTreeMap::new();
         for &id in &s.include_ids {
@@ -591,7 +598,7 @@ fn validate(db: &Connection, study: &StudyRecord, s: &FactorSetFilterSpec) -> Re
                 continue;
             }
             if let Some((raw_source, disc, fg_raw)) = stmt
-                .query_row([id], |r| {
+                .query_row(params![id, static_study, scope(study)], |r| {
                     Ok((
                         r.get::<_, String>(0)?,
                         r.get::<_, Option<String>>(1)?,
@@ -1429,16 +1436,13 @@ fn scalar_items(
     Ok((source_count, items))
 }
 
-fn evaluate_set(
-    db: &Connection,
+fn rank_static_candidates(
+    items: &mut Vec<FactorSetItemSummary>,
     study: &StudyRecord,
     s: &FactorSetFilterSpec,
     all: &Pool,
-    stop: Option<&AtomicBool>,
-) -> Result<FactorSetPreview> {
-    let (source_count, mut items) = scalar_items(db, study, s, all, stop)?;
-    let metric_passed_count = items.len();
-    let excluded = expand_excluded_ids(db, s)?;
+    excluded: &HashSet<i64>,
+) {
     if !excluded.is_empty() {
         items.retain(|i| !excluded.contains(&i.factor_id));
     }
@@ -1455,7 +1459,63 @@ fn evaluate_set(
             }
         }
     }
-    sort_for_study(&mut items, study, s);
+    sort_for_study(items, study, s);
+}
+
+fn select_static_members(
+    items: &[FactorSetItemSummary],
+    spec: &FactorSetFilterSpec,
+) -> Result<(BTreeSet<i64>, Vec<FieldGroupQuotaShortfall>)> {
+    // Exact mode ranks includes with all other candidates. Only eligible, distinct
+    // non-exact includes reserve seats, even when there are no group quotas.
+    let mut preselected = Vec::new();
+    if !spec.exact_orthogonal
+        && !spec.include_ids.is_empty()
+        && (spec.max_factors.is_some() || !spec.field_group_quotas.is_empty())
+    {
+        let included: HashSet<_> = spec.include_ids.iter().copied().collect();
+        preselected.extend(
+            items
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, item)| included.contains(&item.factor_id).then_some(idx)),
+        );
+        if let Some(cap) = spec.max_factors
+            && preselected.len() > cap
+        {
+            return Err(InvalidInput(format!(
+                "include_ids count ({}) exceeds max_factors ({cap})",
+                preselected.len()
+            )));
+        }
+    }
+    if spec.field_group_quotas.is_empty() && preselected.is_empty() {
+        let limit = spec.max_factors.unwrap_or(items.len());
+        let ids = items.iter().take(limit).map(|i| i.factor_id).collect();
+        return Ok((ids, Vec::new()));
+    }
+    let (picked, shortfalls) = select_indices_with_quotas(
+        items,
+        |item| &item.field_groups,
+        &preselected,
+        spec.resolved_field_group_quotas().map_err(InvalidInput)?,
+        spec.max_factors,
+    );
+    let ids = picked.into_iter().map(|idx| items[idx].factor_id).collect();
+    Ok((ids, shortfalls))
+}
+
+fn evaluate_set(
+    db: &Connection,
+    study: &StudyRecord,
+    s: &FactorSetFilterSpec,
+    all: &Pool,
+    stop: Option<&AtomicBool>,
+) -> Result<FactorSetPreview> {
+    let (source_count, mut items) = scalar_items(db, study, s, all, stop)?;
+    let metric_passed_count = items.len();
+    let excluded = expand_excluded_ids(db, s)?;
+    rank_static_candidates(&mut items, study, s, all, &excluded);
 
     let selected_count = items.len();
     let field_group_counts = count_field_groups(items.iter().map(|i| i.field_groups.as_slice()));
@@ -2083,6 +2143,7 @@ impl FactorService {
                     || effective_neutralize_override(&study, spec).is_some());
             let excluded = expand_excluded_ids(db, spec)?;
             let mut static_shortfalls: Vec<FieldGroupQuotaShortfall> = Vec::new();
+            let ranked_build = spec.exact_orthogonal || !spec.field_group_quotas.is_empty();
             let (ids, frozen_candidates, metric_passed_count) = if is_rolling && build {
                 (BTreeSet::new(), Vec::new(), 0)
             } else if is_pit && build {
@@ -2159,69 +2220,27 @@ impl FactorService {
                     }
                     static_shortfalls = tracker.shortfalls();
                     (unique_ids, Vec::new(), 0)
-                } else if spec.exact_orthogonal || !spec.field_group_quotas.is_empty() {
-                    for &id in &spec.include_ids {
-                        if !all.contains_key(&id) {
-                            return Err(InvalidInput(format!(
-                                "include_ids factor #{id} is not an evaluated or accepted expression in this study"
-                            )));
-                        }
+                } else if !build || ranked_build {
+                    if (ranked_build || spec.max_factors.is_some())
+                        && let Some(id) = spec.include_ids.iter().find(|id| !all.contains_key(*id))
+                    {
+                        return Err(InvalidInput(format!(
+                            "include_ids factor #{id} is not an evaluated or accepted expression in this study"
+                        )));
                     }
                     let (_, mut items) = scalar_items(db, &study, spec, &all, None)?;
-                    if !excluded.is_empty() {
-                        items.retain(|i| !excluded.contains(&i.factor_id));
+                    rank_static_candidates(&mut items, &study, spec, &all, &excluded);
+                    if build {
+                        let frozen: Vec<_> = items.iter().map(|i| i.factor_id).collect();
+                        let count = frozen.len();
+                        (frozen.iter().copied().collect(), frozen, count)
+                    } else {
+                        let (ids, shortfalls) = select_static_members(&items, spec)?;
+                        static_shortfalls = shortfalls;
+                        (ids, Vec::new(), 0)
                     }
-                    let max_wm = spec.max_discovery_end_date.map(|d| d.to_string());
-                    let mut seen: HashSet<_> = items.iter().map(|i| i.factor_id).collect();
-                    for &id in &spec.include_ids {
-                        if seen.insert(id)
-                            && let Some(entry) = all
-                                .get(&id)
-                                .filter(|e| entry_passes_filters(e, spec, max_wm.as_deref()))
-                        {
-                            items.push(entry.item.clone());
-                        }
-                    }
-                    sort_for_study(&mut items, &study, spec);
-                    if !build {
-                        if !spec.field_group_quotas.is_empty() {
-                            let resolved_quotas =
-                                spec.resolved_field_group_quotas().map_err(InvalidInput)?;
-                            let preselected: Vec<usize> = if spec.exact_orthogonal {
-                                Vec::new()
-                            } else {
-                                let include_set: HashSet<i64> =
-                                    spec.include_ids.iter().copied().collect();
-                                items
-                                    .iter()
-                                    .enumerate()
-                                    .filter_map(|(idx, item)| {
-                                        include_set.contains(&item.factor_id).then_some(idx)
-                                    })
-                                    .collect()
-                            };
-                            let (picked, shortfalls) = select_indices_with_quotas(
-                                &items,
-                                |i| i.field_groups.as_slice(),
-                                &preselected,
-                                resolved_quotas,
-                                spec.max_factors,
-                            );
-                            static_shortfalls = shortfalls;
-                            let mut next = Vec::with_capacity(picked.len());
-                            for idx in picked {
-                                next.push(items[idx].clone());
-                            }
-                            items = next;
-                        } else if let Some(limit) = spec.max_factors {
-                            items.truncate(limit);
-                        }
-                    }
-                    let frozen_candidates: Vec<i64> = items.iter().map(|i| i.factor_id).collect();
-                    let count = frozen_candidates.len();
-                    let ids: BTreeSet<i64> = frozen_candidates.iter().copied().collect();
-                    (ids, frozen_candidates, count)
                 } else {
+                    // Legacy correlation builds freeze the scalar pool before include/exclude.
                     let (_, mut items) = scalar_items(db, &study, spec, &all, None)?;
                     sort_for_study(&mut items, &study, spec);
                     let frozen_candidates: Vec<i64> = items.iter().map(|i| i.factor_id).collect();
@@ -2247,6 +2266,15 @@ impl FactorService {
                 return Err(InvalidInput(
                     "factor set must contain at least one factor".into(),
                 ));
+            }
+            if !build
+                && let Some(cap) = spec.max_factors
+                && ids.len() > cap
+            {
+                return Err(InvalidInput(format!(
+                    "factor_ids count ({}) exceeds max_factors ({cap})",
+                    ids.len()
+                )));
             }
             let stamp = now();
             let norm_tags = qsuite_core::meta::normalize_tags(&input.tags)
