@@ -1114,17 +1114,13 @@ impl Dispatch {
         let (response, stats) = match result {
             Err(_) => {
                 accounting.add(request, Outcome::Timeout, None);
-                let still_pending = if let Some(n) =
-                    self.cluster.nodes.lock().unwrap().get_mut(&a.worker)
-                    && n.hello.session_id == a.session_id
-                    && let Some(p) = n.pending.get_mut(&a.req_id)
-                {
-                    p.progress_tx = None;
-                    n.send(MasterToWorker::Cancel { req_id: a.req_id });
-                    true
-                } else {
-                    false
-                };
+                let still_pending = self
+                    .cluster
+                    .nodes
+                    .lock()
+                    .unwrap()
+                    .get_mut(&a.worker)
+                    .is_some_and(|n| n.cancel_pending(&a.session_id, a.req_id));
                 return self.retry(
                     a,
                     ProtoError::Storage("worker chunk timeout".into()),
@@ -2147,6 +2143,7 @@ impl ClusterComputeBackend {
             n.pending.insert(
                 req_id,
                 Pending {
+                    cancel_requested: false,
                     sampled: false,
                     workload: self.dispatch.workload,
                     progress_tx: None,

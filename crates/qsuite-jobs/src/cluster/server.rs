@@ -548,7 +548,7 @@ async fn pump<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                         if let Some(p) = pending.as_deref_mut() {
                             p.sampled = sampled;
                         }
-                        if pending.is_none_or(|p| p.reply.is_closed()) {
+                        if pending.is_none_or(|p| p.cancelled()) {
                             let sid = n.hello.session_id.clone();
                             n.complete(req, cluster.grace);
                             Some(sid)
@@ -1129,6 +1129,7 @@ async fn malformed_response_fails_only_target_request_and_keeps_worker_alive() {
                 node.pending.insert(
                     1,
                     Pending {
+                        cancel_requested: false,
                         sampled: false,
                         load: None,
                         progress_tx: None,
@@ -1139,6 +1140,7 @@ async fn malformed_response_fails_only_target_request_and_keeps_worker_alive() {
                 node.pending.insert(
                     2,
                     Pending {
+                        cancel_requested: false,
                         sampled: false,
                         load: None,
                         progress_tx: None,

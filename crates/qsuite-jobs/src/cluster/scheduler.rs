@@ -714,6 +714,13 @@ impl Load {
     }
 }
 impl Node {
+    fn holds_attempt(&self, a: &Attempt) -> bool {
+        self.hello.session_id == a.session_id
+            && self
+                .pending
+                .get(&a.req_id)
+                .is_some_and(|p| p.load.is_some())
+    }
     fn assigned_waves(&self) -> usize {
         self.pending
             .values()
@@ -738,7 +745,7 @@ impl Node {
                     used += load.reservation(self, req) as f64 * WINDOW;
                     continue;
                 }
-                used += load.reserve(if p.reply.is_closed() {
+                used += load.reserve(if p.cancelled() {
                     load.estimate
                 } else {
                     load.remaining(self, req).0
@@ -2772,6 +2779,15 @@ impl ComputeScheduler {
         local: bool,
         now: Instant,
     ) -> SchedulerDemandSnapshot {
+        self.snapshot_with_cancellations(nodes, local, now, &cancelled_requests(nodes))
+    }
+    fn snapshot_with_cancellations(
+        &self,
+        nodes: &BTreeMap<u64, Node>,
+        local: bool,
+        now: Instant,
+        cancelled: &HashSet<(u64, u64)>,
+    ) -> SchedulerDemandSnapshot {
         let mut s = self.stats.clone();
         s.starvation_threshold_secs = self.starvation_threshold.as_secs_f64();
         // Collect nominal requested memory for every active attempt across all batches
@@ -2795,12 +2811,14 @@ impl ComputeScheduler {
                 let Some(n) = nodes.get(&a.worker) else {
                     continue;
                 };
-                let Some(p) = n.pending.get(&a.req_id) else {
+                if !n.holds_attempt(a) {
                     continue;
-                };
+                }
                 let req_mb = a.chunk.min_memory_mb.max(a.requested_mb).max(base_mem_mb);
                 attempt_req_mb.insert((a.worker, a.req_id), req_mb);
-                if a.load.occupancy == Occupancy::Shared && !p.reply.is_closed() {
+                if a.load.occupancy == Occupancy::Shared
+                    && !cancelled.contains(&(a.worker, a.req_id))
+                {
                     let (_, running, waiting) = a.load.remaining(n, a.req_id);
                     if running && !waiting {
                         live_shared_reqs
@@ -2822,11 +2840,12 @@ impl ComputeScheduler {
             let mut fixed = Vec::new();
             for (&req, p) in &n.pending {
                 let Some(load) = p.load else { continue };
-                if load.occupancy == Occupancy::Shared && !p.reply.is_closed() {
+                let held = cancelled.contains(&(id, req));
+                if load.occupancy == Occupancy::Shared && !held {
                     continue;
                 }
                 let (remaining, running, _) = load.remaining(n, req);
-                if running || p.reply.is_closed() {
+                if running || held {
                     fixed.push((
                         load.occupancy == Occupancy::CpuTraining,
                         req,
@@ -3361,7 +3380,7 @@ impl ComputeScheduler {
                     ));
                     continue;
                 };
-                if !n.pending.contains_key(&a.req_id) {
+                if !n.holds_attempt(a) || cancelled.contains(&(a.worker, a.req_id)) {
                     continue;
                 }
                 let (remaining, running, waiting) = a.load.remaining(n, a.req_id);
@@ -3391,9 +3410,7 @@ impl ComputeScheduler {
                         None,
                         true,
                     ));
-                } else if a.load.occupancy == Occupancy::Shared
-                    && !n.pending[&a.req_id].reply.is_closed()
-                {
+                } else if a.load.occupancy == Occupancy::Shared {
                     let attempt_mem_mb = attempt_releasable_mb
                         .get(&(a.worker, a.req_id))
                         .copied()
@@ -3458,7 +3475,8 @@ impl WorkerCluster {
         let now = Instant::now();
         #[cfg(test)]
         let now = self.scaling_time.lock().unwrap().unwrap_or(now);
-        let demand = scheduler.snapshot(&nodes, local, now);
+        let cancelled = cancelled_requests(&nodes);
+        let demand = scheduler.snapshot_with_cancellations(&nodes, local, now, &cancelled);
         let worker = *self.worker.lock().unwrap();
         let boot = (local
             && !self.local_failed.load(Ordering::Acquire)
@@ -3476,7 +3494,7 @@ impl WorkerCluster {
                     self.local_capabilities.clone(),
                 )
             });
-        (demand, self.snapshot_locked(&nodes), boot)
+        (demand, self.worker_status(&nodes, &cancelled), boot)
     }
     pub(crate) fn concentrate(&self, surplus: HashSet<u64>) {
         let mut scheduler = self.scheduler.lock().unwrap();
@@ -3623,6 +3641,7 @@ impl WorkerCluster {
         n.pending.insert(
             a.req_id,
             Pending {
+                cancel_requested: false,
                 sampled: false,
                 workload,
                 progress_tx,
@@ -3651,15 +3670,9 @@ impl WorkerCluster {
             let flow_key = b.task_id.flow_key();
             for a in b.active.values() {
                 s.flows.get_mut(&flow_key).unwrap().service -= a.chunk.estimate / a.weight;
-                let mut pending_on_worker = false;
-                if let Some(n) = nodes.get_mut(&a.worker)
-                    && n.hello.session_id == a.session_id
-                    && let Some(p) = n.pending.get_mut(&a.req_id)
-                {
-                    p.progress_tx = None;
-                    n.send(MasterToWorker::Cancel { req_id: a.req_id });
-                    pending_on_worker = true;
-                }
+                let pending_on_worker = nodes
+                    .get_mut(&a.worker)
+                    .is_some_and(|n| n.cancel_pending(&a.session_id, a.req_id));
                 if pending_on_worker {
                     if let Some(lease) = s.leases.get_mut(&a.attempt_id) {
                         lease.cancelled = true;
