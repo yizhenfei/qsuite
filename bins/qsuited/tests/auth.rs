@@ -513,19 +513,18 @@ async fn generated_tokens_enforce_roles_and_override_cookies() {
     assert_eq!(status, 200, "{updated}");
     assert_eq!(updated["study"]["description"], "research metadata update");
 
-    for target_status in ["voided", "completed"] {
-        let (status, err) = bearer_body(
-            &router,
-            "PUT",
-            &study_url,
-            &research,
-            "",
-            json!({"status": target_status}),
-        )
-        .await;
-        assert_eq!(status, 403, "{target_status}: {err}");
-        assert_eq!(err["error"]["code"], "forbidden_role");
-    }
+    let (status, err) = bearer_body(
+        &router,
+        "PUT",
+        &study_url,
+        &research,
+        "",
+        json!({"status": "active"}),
+    )
+    .await;
+    assert_eq!(status, 403, "active: {err}");
+    assert_eq!(err["error"]["code"], "forbidden_role");
+
     let (status, current) = bearer(&router, "GET", &study_url, &research, "").await;
     assert_eq!(status, 200);
     assert_eq!(current["study"]["status"], "active");
@@ -534,13 +533,26 @@ async fn generated_tokens_enforce_roles_and_override_cookies() {
         &router,
         "PUT",
         &study_url,
-        &admin,
+        &research,
         "",
         json!({"status": "voided"}),
     )
     .await;
     assert_eq!(status, 200, "{voided}");
     assert_eq!(voided["study"]["status"], "voided");
+
+    // Reopening a voided study via research must still return 403 before 409.
+    let (status, err) = bearer_body(
+        &router,
+        "PUT",
+        &study_url,
+        &research,
+        "",
+        json!({"status": "active"}),
+    )
+    .await;
+    assert_eq!(status, 403, "reopen voided: {err}");
+    assert_eq!(err["error"]["code"], "forbidden_role");
 
     let (status, range) = bearer_body(
         &router,
@@ -2145,6 +2157,11 @@ async fn closed_study_readonly_hard_lock_full_http_rbac_matrix() {
                 format!("/api/studies/{sid}"),
                 json!({"description": "hijack_desc"}),
             ),
+            (
+                "PUT",
+                format!("/api/studies/{sid}"),
+                json!({"status": target_terminal}),
+            ),
             ("POST", format!("/api/studies/{sid}/seed"), json!({})),
             (
                 "POST",
@@ -2304,11 +2321,6 @@ async fn closed_study_readonly_hard_lock_full_http_rbac_matrix() {
 
         // 2. Admin-only write routes must return 409 Conflict for Admin (and 403 for Research).
         let admin_only_writes = vec![
-            (
-                "PUT",
-                format!("/api/studies/{sid}"),
-                json!({"status": target_terminal}),
-            ),
             (
                 "PUT",
                 format!("/api/studies/{sid}"),

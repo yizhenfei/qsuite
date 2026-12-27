@@ -739,6 +739,7 @@ pub enum Study {
         #[arg(long)]
         set_default: bool,
     },
+    /// Update study metadata, draft contract fields, or close an active study (`research` role may close active studies via `--status completed|voided`; setting `--status active` returns 403, and advancing studies via `POST /api/studies/{target}/advance` is admin-only)
     Update {
         target: Option<String>,
         #[arg(long)]
@@ -762,6 +763,7 @@ pub enum Study {
         ignore_discovery_watermark: Option<bool>,
         #[arg(long)]
         holdout_policy: Option<enums::HoldoutPolicyArg>,
+        /// Target study status (`research` role may only close active studies to `completed` or `voided`; `active` returns 403, and closed studies are irreversibly read-only)
         #[arg(long)]
         status: Option<enums::StudyStatusArg>,
     },
