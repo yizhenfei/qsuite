@@ -20,6 +20,9 @@ use std::{
 use tokio::{fs, net::TcpListener, time::timeout};
 use tokio_util::io::ReaderStream;
 
+#[cfg(test)]
+mod handoff_tests;
+
 enum WireTiming {
     Writer {
         taken: std::time::Instant,
@@ -30,6 +33,31 @@ enum WireTiming {
         send: std::time::Instant,
         sent: std::time::Instant,
     },
+}
+
+struct Dequeued {
+    tag: FrameTag,
+    frame: WsMessage,
+    taken: Option<std::time::Instant>,
+}
+
+// Keep the dequeued frame and its actual receive time across select! turns.
+// Controls, cancellation and heartbeats remain live even when a producer is
+// descheduled inside send(). Never hold a lock while receiving a receipt.
+async fn next_request(
+    rx: &mut mpsc::UnboundedReceiver<Outbound>,
+    queued: &mut Option<Dequeued>,
+) -> Option<(Dequeued, bool)> {
+    if queued.is_none() {
+        let (tag, frame) = rx.recv().await?;
+        let taken = tag.sampled.then(std::time::Instant::now);
+        *queued = Some(Dequeued { tag, frame, taken });
+    }
+    let admitted = match &mut queued.as_mut()?.tag.receipt {
+        Some(receipt) => receipt.await.is_ok(),
+        None => true,
+    };
+    Some((queued.take()?, admitted))
 }
 impl WireTiming {
     fn fields(self) -> serde_json::Value {
@@ -528,14 +556,15 @@ async fn pump<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     ));
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let writer = async {
+        let mut queued = None;
         loop {
             let mut request = None;
             let mut handoff = None;
             let (tag, frame) = tokio::select! {
                 biased;
                 Some((tag, frame)) = controls.recv() => (tag.id, frame),
-                Some((FrameTag { id: req, sampled }, frame)) = rx.recv() => {
-                    let taken = sampled.then(std::time::Instant::now);
+                Some((Dequeued { tag, frame, taken }, admitted)) = next_request(&mut rx, &mut queued) => {
+                    let FrameTag { id: req, sampled, .. } = tag;
                     let locked;
                     let closed_session = {
                         let mut nodes = cluster.nodes.lock().unwrap();
@@ -548,7 +577,7 @@ async fn pump<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                         if let Some(p) = pending.as_deref_mut() {
                             p.sampled = sampled;
                         }
-                        if pending.is_none_or(|p| p.cancelled()) {
+                        if !admitted || pending.is_none_or(|p| p.cancelled()) {
                             let sid = n.hello.session_id.clone();
                             n.complete(req, cluster.grace);
                             Some(sid)

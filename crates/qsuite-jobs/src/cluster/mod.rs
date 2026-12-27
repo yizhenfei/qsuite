@@ -85,11 +85,26 @@ type Outbound = (FrameTag, WsMessage);
 struct FrameTag {
     id: u64,
     sampled: bool,
+    // Study sends bypass the node lock at queue admission. Only sampled
+    // requests need a local receipt for their send-return observation.
+    receipt: Option<oneshot::Receiver<()>>,
 }
 
 impl FrameTag {
     fn control(id: u64) -> Self {
-        Self { id, sampled: false }
+        Self {
+            id,
+            sampled: false,
+            receipt: None,
+        }
+    }
+
+    fn study_receipt(&mut self) -> Option<oneshot::Sender<()>> {
+        self.sampled.then(|| {
+            let (issue, receipt) = oneshot::channel();
+            self.receipt = Some(receipt);
+            issue
+        })
     }
 }
 

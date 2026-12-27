@@ -9,6 +9,7 @@ mod combine_demand;
 mod gru_occupancy;
 mod observation_tests;
 mod prefetch;
+mod study_dispatch;
 mod timeout_retry;
 
 fn exact_sample(replace: bool) -> ExactDedupBatch {

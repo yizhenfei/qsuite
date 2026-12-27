@@ -529,6 +529,7 @@ async fn unsent_cancelled_frame_is_skipped_and_the_next_reply_settles_once() {
                 FrameTag {
                     id: a.req_id,
                     sampled: false,
+                    receipt: None,
                 },
                 WsMessage::Binary(frame),
             ))

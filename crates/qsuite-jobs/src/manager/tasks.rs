@@ -7,6 +7,9 @@ use qsuite_storage::{
 use qsuite_worker_proto::observe;
 use rusqlite::{OptionalExtension, Transaction, params};
 
+#[cfg(test)]
+mod factor_set_wall_tests;
+
 fn observed_task(task: &TaskRecord) -> Option<observe::Scope> {
     (matches!(
         task.kind,
@@ -86,6 +89,7 @@ pub struct TaskContext {
     pub task: TaskRecord,
     pub(super) manager: TaskManager,
     shutdown: watch::Receiver<bool>,
+    pub(super) started: std::time::Instant,
 }
 fn now() -> String {
     timestamp(Utc::now())
@@ -425,12 +429,7 @@ impl TaskExecutor for SeedExecutor {
         task_id: i64,
         cp: &TaskCheckpoint,
     ) -> Result<()> {
-        let expected: String = db.query_row(
-            "SELECT json_object('segment',r.segment_seq,'phase',t.stage,'evaluated',t.progress_done,'total',coalesce(t.progress_total,0)) FROM study_seed_runs r JOIN tasks t USING(task_id) WHERE r.task_id=?",
-            [task_id],
-            |r| r.get(0),
-        )?;
-        validate_json_cursor(self.kind(), cp, &expected)
+        Ok(FactorService::validate_seed_checkpoint_in(db, task_id, cp)?)
     }
     async fn run(&self, ctx: TaskContext, checkpoint: Option<TaskCheckpoint>) -> TaskOutcome {
         let manager = &ctx.manager;
@@ -661,6 +660,20 @@ impl TaskExecutor for FactorSetExecutor {
         let id = ctx.task.task_id;
         let mut shutdown = ctx.shutdown.clone();
         let res = async {
+            // Verify old publications before creating any missing checkpoint.
+            let epoch = ctx.task.run_epoch;
+            let started = ctx.started;
+            if (epoch > 1 || ctx.task.source_task_id.is_some())
+                && manager
+                    .blocking(move |m| {
+                        Ok(m.factor_service()
+                            .with_factor_set_clock(id, epoch, started)
+                            .finish_saved_static_factor_set(id, epoch)?)
+                    })
+                    .await?
+            {
+                return Ok(());
+            }
             if checkpoint.is_none() {
                 let (stage, unit) = if ctx.task.progress_unit.as_deref() == Some("切片") {
                     (qsuite_factor_service::ROLLING_STAGE, "切片")
@@ -936,6 +949,19 @@ pub(super) fn is_research_owned_auto_approved_mining_task_in(
 }
 
 impl TaskManager {
+    // Read the baseline before execution. A later finish can then reconcile
+    // the same invocation against the exact total even if publication already
+    // persisted most of it. A stale claim must never inherit a newer baseline.
+    fn claimed_status(&self, id: i64, epoch: i64) -> Result<(TaskStatus, Option<i64>)> {
+        Ok(self.db_pool().read().query_row(
+            "SELECT status, CASE WHEN kind='factor_set' AND run_epoch=?2 THEN
+                (SELECT total_wall_ms FROM task_stats WHERE task_id=?1 AND last_run_epoch=?2)
+             END FROM tasks WHERE task_id=?1",
+            [id, epoch],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?)
+    }
+
     pub fn task(&self, id: i64) -> Result<TaskRecord> {
         self.db_pool()
             .read()
@@ -1374,10 +1400,11 @@ impl TaskManager {
                     };
                 let id = task.task_id;
                 // Re-read status after registering signal to close claim-to-register race.
-                let post_claim_status = self
-                    .blocking(move |m| Ok(m.task(id)?.status))
+                let epoch = task.run_epoch;
+                let (post_claim_status, prior_wall_ms) = self
+                    .blocking(move |m| m.claimed_status(id, epoch))
                     .await
-                    .unwrap_or(task.status);
+                    .unwrap_or((task.status, None));
                 match post_claim_status {
                     Cancelling | Cancelled => {
                         send.send_replace(ControlSignal::Cancel);
@@ -1393,14 +1420,17 @@ impl TaskManager {
                     control: Some(rx),
                     observation_claim: Some((id, task.run_epoch)),
                 };
-                let ctx = TaskContext {
-                    task: task.clone(),
-                    manager: scoped,
-                    shutdown: shutdown.clone(),
-                };
+                let task_shutdown = shutdown.clone();
+                let running = task.clone();
                 let manager = self.clone();
                 tasks.spawn(async move {
                     let start = Instant::now();
+                    let ctx = TaskContext {
+                        task: running,
+                        manager: scoped,
+                        shutdown: task_shutdown,
+                        started: start.into_std(),
+                    };
                     let scope = observed_task(&task);
                     let outcome = tokio::spawn(async move {
                         if let Some(s) = scope {
@@ -1419,7 +1449,9 @@ impl TaskManager {
                         s.mark("finish_queued");
                     }
                     if let Err(e) = manager
-                        .blocking(move |m| m.finish(&task, outcome, elapsed))
+                        .blocking(move |m| {
+                            m.finish_measured(&task, outcome, elapsed, prior_wall_ms)
+                        })
                         .await
                     {
                         tracing::error!(%e,id,"task finalization failed");
@@ -1477,6 +1509,16 @@ impl TaskManager {
         Ok(())
     }
     fn finish(&self, task: &TaskRecord, outcome: TaskOutcome, elapsed: i64) -> Result<()> {
+        self.finish_measured(task, outcome, elapsed, None)
+    }
+
+    fn finish_measured(
+        &self,
+        task: &TaskRecord,
+        outcome: TaskOutcome,
+        elapsed: i64,
+        prior_wall_ms: Option<i64>,
+    ) -> Result<()> {
         let id = task.task_id;
         let scope = observed_task(task);
         if let Some(s) = scope {
@@ -1491,6 +1533,19 @@ impl TaskManager {
                 return Err(conflict(id));
             }
             terminal = Some(row.status);
+            if row.status == Completed && task.kind == TaskKind::FactorSet {
+                // The publication transaction already charged through completion.
+                // Settle only the remaining tail through execute()'s return, once.
+                if let Some(prior) = prior_wall_ms {
+                    tx.execute(
+                        "UPDATE task_stats SET total_wall_ms=?1 WHERE task_id=?2
+                         AND last_run_epoch=?3 AND is_finalized=1 AND total_wall_ms<?1",
+                        params![prior + elapsed, id, task.run_epoch],
+                    )?;
+                }
+                tx.execute("DELETE FROM task_resource_waits WHERE task_id=?", [id])?;
+                return Ok(());
+            }
             tx.execute(
                 "UPDATE task_stats SET total_wall_ms=total_wall_ms+? WHERE task_id=?",
                 [elapsed, id],
@@ -1574,6 +1629,8 @@ impl TaskContext {
             let cp=db.query_row("SELECT * FROM task_checkpoints WHERE task_id=?",[id],TaskCheckpoint::from_row).optional()?;
             if let Some(c)=&cp {
                 validate_task_checkpoint(state.kind,&db,&m,id,c)?;
+            } else if state.kind==TaskKind::Seed && db.prepare("SELECT 1 FROM study_seed_inputs WHERE task_id=?")?.exists([id])? {
+                return Err(JobsError::Invalid("missing frozen seed checkpoint".into()));
             }
             if state.kind==TaskKind::Mining && db.prepare("SELECT 1 FROM mining_requests WHERE task_id=? AND response_json IS NULL AND reconcile_status='pending'")?.exists([id])?{
                 return Err(JobsError::Conflict("unconfirmed LLM request requires manual reconciliation".into()))
@@ -1666,11 +1723,7 @@ pub(crate) fn initial_checkpoint_cursor_in(
             [task_id],
             |r| r.get(0),
         ),
-        TaskKind::Seed => tx.query_row(
-            "SELECT json_object('segment',r.segment_seq,'phase',t.stage,'evaluated',t.progress_done,'total',coalesce(t.progress_total,0)) FROM study_seed_runs r JOIN tasks t USING(task_id) WHERE r.task_id=?",
-            [task_id],
-            |r| r.get(0),
-        ),
+        TaskKind::Seed => FactorService::seed_checkpoint_cursor_in(tx, task_id),
         TaskKind::Curation => tx.query_row(
             "SELECT coalesce((SELECT cursor_json FROM task_checkpoints WHERE task_id=?1),'{}')",
             [task_id],

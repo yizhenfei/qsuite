@@ -2,6 +2,8 @@ use super::*;
 use qsuite_storage::{PathSource, StorageLayout};
 use serde_json::{Value, json};
 
+mod handoff;
+
 fn setup() -> (tempfile::TempDir, ClusterComputeBackend) {
     let dir = tempfile::tempdir().unwrap();
     let cfg = JobsConfig::new(StorageLayout::new(dir.path().into(), PathSource::Derived));
