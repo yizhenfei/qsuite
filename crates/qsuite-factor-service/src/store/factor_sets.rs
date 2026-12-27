@@ -2,7 +2,9 @@
 use super::*;
 use FactorServiceError::{Conflict, Interrupted, InvalidInput, NotFound, StudyBoundaryViolation};
 use qsuite_core::TradeDate;
-use qsuite_storage::tasks::{TaskCheckpoint, TaskKind, TaskPriority, TaskStatus, TaskStore};
+use qsuite_storage::tasks::{
+    TaskCheckpoint, TaskKind, TaskPriority, TaskRecord, TaskStatus, TaskStore,
+};
 use serde::Deserialize;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
@@ -165,6 +167,12 @@ fn resolve(db: &Connection, target: Option<&str>) -> Result<StudyRecord> {
 
 fn editable(db: &Connection, target: Option<&str>) -> Result<StudyRecord> {
     let s = resolve(db, target)?;
+    if s.status != StudyStatus::Active {
+        return Err(StudyBoundaryViolation(format!(
+            "study {} is {} and read-only",
+            s.name, s.status
+        )));
+    }
     if !is_editable_study(&s) {
         return Err(StudyBoundaryViolation(
             "factor sets are read-only in this study phase".into(),
@@ -2194,6 +2202,7 @@ impl FactorService {
         };
         self.write_tx(|db| {
             let study = resolve(db, target)?;
+            study::require_active_study(&study)?;
             if !exists(db, study.id, id)? {
                 return Err(NotFound(format!("set #{id}")));
             }
@@ -2252,6 +2261,46 @@ impl FactorService {
             }
             Ok(true)
         })
+    }
+
+    pub fn cancel_and_delete_study_factor_set_in(
+        db: &Transaction<'_>,
+        target: Option<&str>,
+        id: i64,
+        stamp: &str,
+    ) -> Result<(i64, Vec<TaskRecord>)> {
+        let study = editable(db, target)?;
+        if !exists(db, study.id, id)? {
+            return Err(NotFound(format!("set #{id}")));
+        }
+        let mut stmt = db.prepare(
+            "SELECT fst.task_id
+             FROM study_factor_set_tasks fst
+             INNER JOIN tasks t ON t.task_id = fst.task_id
+             WHERE fst.set_id = ?1 AND fst.study_id = ?2
+               AND t.status IN ('queued', 'running', 'pausing', 'paused', 'cancelling')
+             ORDER BY fst.task_id DESC",
+        )?;
+        let task_ids: Vec<i64> = stmt
+            .query_map(params![id, study.id], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut cancelled = Vec::with_capacity(task_ids.len());
+        for tid in task_ids {
+            let task = TaskStore::cancel_task_in(
+                db,
+                tid,
+                None,
+                Some("因子集已删除，自动取消关联构建任务"),
+                Some("cancelled"),
+                stamp,
+            )?;
+            cancelled.push(task);
+        }
+        db.execute(
+            "DELETE FROM study_factor_sets WHERE id=?1 AND study_id=?2",
+            params![id, study.id],
+        )?;
+        Ok((study.id, cancelled))
     }
 }
 
@@ -2969,6 +3018,21 @@ impl FactorService {
         new_slices: &[FactorSetSliceRecord],
     ) -> Result<Vec<FactorSetSliceRecord>> {
         self.write_tx(|db| {
+            let actual_study_id: i64 = db
+                .query_row(
+                    "SELECT study_id FROM study_factor_sets WHERE id = ?1",
+                    [set_id],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .ok_or_else(|| NotFound(format!("set #{set_id}")))?;
+            if actual_study_id != study_id {
+                return Err(StudyBoundaryViolation(format!(
+                    "factor set #{set_id} belongs to study #{actual_study_id}, not study #{study_id}"
+                )));
+            }
+            let study = load_study(db, Some(actual_study_id))?;
+            study::require_writable_segment(&study, segment_seq)?;
             let max_existing: Option<i64> = db.query_row(
                 "SELECT MAX(slice_seq) FROM study_factor_set_slices WHERE set_id = ?1",
                 [set_id],

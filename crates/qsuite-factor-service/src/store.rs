@@ -1488,6 +1488,7 @@ impl FactorService {
     ) -> Result<FactorRecord> {
         let id = resolve(tx, input.target)?;
         let study = load_study(tx, Some(study_id))?;
+        study::require_active_study(&study)?;
         let existing = record(tx, study_id, id)?;
         if input.status.is_some() || input.status_note.is_some() {
             require_phase(&study, production_phase_for_factor(tx, existing.kind, id)?)?;
