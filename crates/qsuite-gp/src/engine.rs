@@ -1,7 +1,7 @@
 #[allow(clippy::float_arithmetic, clippy::float_cmp, clippy::float_cmp_const)]
 mod inner {
     use crate::GpError;
-    use crate::checkpoint::GpCheckpointState;
+    use crate::checkpoint::{GpCheckpointState, MAX_SEEN_HASHES};
     use crate::generator::{
         BuildingBlockBank, SeedInput, generate_ramped_root, parse_seeds, seed_quota,
     };
@@ -18,8 +18,6 @@ mod inner {
     use rand_chacha::ChaCha8Rng;
     use std::cmp::Ordering;
     use std::collections::{BTreeMap, BTreeSet};
-
-    const MAX_SEEN_HASHES: usize = 50_000;
 
     #[derive(Debug, Clone)]
     pub struct EvalScoreInput {
