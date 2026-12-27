@@ -84,6 +84,8 @@ class DeployGuardsTest(unittest.TestCase):
             (["--allow-dirty"], "--allow-dirty 仅允许与 --build-only 联用"),
             (["--after-db-restore"], "--after-db-restore 仅允许与 --rollback 联用"),
             (["--rollback-target", "1" * 64], "仅允许与 --rollback 联用"),
+            (["--verified-backup", "/data/qsuite/backups/pre.db"], "--verified-backup 仅允许与 --rollback --after-db-restore 联用"),
+            (["--rollback", "--verified-backup", "/data/qsuite/backups/pre.db"], "--verified-backup 仅允许与 --rollback --after-db-restore 联用"),
             (["--status", "--rollback"], "不能同时指定"),
             (["--status", "--build-only"], "不能同时指定"),
             (["--health-timeout", "0"], "--health-timeout 必须为正整数"),

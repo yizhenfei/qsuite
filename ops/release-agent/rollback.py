@@ -34,10 +34,12 @@ import os
 import re
 import secrets
 import shlex
+import shutil
 import sqlite3
 import stat
 import subprocess
 import sys
+import tempfile
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -169,7 +171,7 @@ def _req_str_list(doc: dict[str, Any], key: str) -> list[str]:
     return val
 
 
-STOP_SENTINEL_BYTES = b"QSUITE_STOP_SERVICE_BEGIN"
+STOP_SENTINEL_PREFIX_BYTES = b"QSUITE_STOP_SERVICE_BEGIN:"
 
 
 def _is_strict_canonical_abs_path(path: Any) -> bool:
@@ -191,15 +193,17 @@ def _to_raw_bytes(data: bytes | str | None) -> bytes:
 
 
 def _has_exact_stop_sentinel_line(
-    stdout: bytes | str | None, stderr: bytes | str | None
+    stdout: bytes | str | None, stderr: bytes | str | None, token: str
 ) -> bool:
-    """Inspect raw bytes BEFORE any UTF-8 decoding for a whole line strictly equal to ``STOP_SENTINEL_BYTES``."""
+    """Inspect raw bytes BEFORE any UTF-8 decoding for a whole line strictly equal to
+    ``b'QSUITE_STOP_SERVICE_BEGIN:<128-bit-hex-token>'``."""
+    expected = STOP_SENTINEL_PREFIX_BYTES + token.encode("ascii")
     for stream in (stdout, stderr):
         raw = _to_raw_bytes(stream)
         for line in raw.splitlines():
             if line.endswith(b"\r"):
                 line = line[:-1]
-            if line == STOP_SENTINEL_BYTES:
+            if line == expected:
                 return True
     return False
 
@@ -1208,7 +1212,8 @@ def _run_deploy_rollback(
     locked_build_id: str,
     locked_from_sha: str,
     service_already_stopped: bool,
-    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    verified_backup_path: str = "",
+    runner: Callable[..., subprocess.CompletedProcess[Any]] = subprocess.run,
 ) -> dict[str, Any]:
     script = repo_root / "scripts" / "deploy-prod.sh"
     cmd = [
@@ -1229,24 +1234,43 @@ def _run_deploy_rollback(
         cmd.extend(["--rollback-from", locked_from_sha])
     if after_db_restore:
         cmd.append("--after-db-restore")
+        if verified_backup_path:
+            cmd.extend(["--verified-backup", verified_backup_path])
+
+    stop_token = secrets.token_hex(16)
+    marker_dir = tempfile.mkdtemp(prefix="qsuite-rb-marker-")
+    marker_file = Path(marker_dir) / "stopped.marker"
+    run_env = {
+        **os.environ,
+        "QSUITE_STOP_MARKER_FILE": str(marker_file),
+        "QSUITE_STOP_SENTINEL_TOKEN": stop_token,
+    }
     try:
-        proc = runner(cmd, capture_output=True, text=False, check=False)
-    except (OSError, subprocess.SubprocessError) as exc:
-        if not service_already_stopped:
-            raise _PreStopHaltError(
-                2, f"failed to invoke deploy-prod.sh before stopping service: {exc}"
-            ) from exc
-        raise RuntimeError(f"failed to invoke deploy-prod.sh after stop: {exc}") from exc
-    if proc.returncode != 0:
-        # Inspect raw bytes for whole-line sentinel BEFORE any UTF-8 decoding!
-        has_stop_sentinel = _has_exact_stop_sentinel_line(proc.stdout, proc.stderr)
-        detail = (_decode_safe(proc.stderr) or _decode_safe(proc.stdout)).strip() or f"exit {proc.returncode}"
-        if not service_already_stopped and not has_stop_sentinel:
-            raise _PreStopHaltError(
-                2, f"deploy-prod.sh --rollback aborted before stopping service: {detail}"
+        try:
+            proc = runner(cmd, capture_output=True, text=False, check=False, env=run_env)
+        except (OSError, subprocess.SubprocessError) as exc:
+            if not service_already_stopped:
+                raise _PreStopHaltError(
+                    2, f"failed to invoke deploy-prod.sh before stopping service: {exc}"
+                ) from exc
+            raise RuntimeError(f"failed to invoke deploy-prod.sh after stop: {exc}") from exc
+        if proc.returncode != 0:
+            # 1. Check out-of-band marker file (physically isolated from stdout/stderr!)
+            marker_hit = (
+                marker_file.is_file()
+                and marker_file.read_bytes().strip() == stop_token.encode("ascii")
             )
-        raise RuntimeError(f"deploy-prod.sh --rollback failed: {detail}")
-    return {"cmd": cmd, "stdout_tail": _decode_safe(proc.stdout).strip()[-400:]}
+            # 2. Fallback: raw bytes whole-line 128-bit random nonce BEFORE UTF-8 decoding
+            sentinel_hit = _has_exact_stop_sentinel_line(proc.stdout, proc.stderr, stop_token)
+            detail = (_decode_safe(proc.stderr) or _decode_safe(proc.stdout)).strip() or f"exit {proc.returncode}"
+            if not service_already_stopped and not (marker_hit or sentinel_hit):
+                raise _PreStopHaltError(
+                    2, f"deploy-prod.sh --rollback aborted before stopping service: {detail}"
+                )
+            raise RuntimeError(f"deploy-prod.sh --rollback failed: {detail}")
+        return {"cmd": cmd, "stdout_tail": _decode_safe(proc.stdout).strip()[-400:]}
+    finally:
+        shutil.rmtree(marker_dir, ignore_errors=True)
 
 
 def _run_direct_restore_to_baseline(
@@ -1263,12 +1287,13 @@ def _run_direct_restore_to_baseline(
     health_timeout: int,
     expected_ledger_sha256: str = "",
     service_already_stopped: bool = False,
-    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    runner: Callable[..., subprocess.CompletedProcess[Any]] = subprocess.run,
 ) -> dict[str, Any]:
     """Directly restore qsuited/worker tags to explicit baseline ``B`` and strictly append ledger."""
     expected_c_build_id = (
         f"{failed_target_short}-linux-x86_64" if len(failed_target_short) == 12 else ""
     )
+    stop_token = secrets.token_hex(16)
     cfg = {
         "compose_dir": compose_dir,
         "restore_short": restore_short,
@@ -1282,22 +1307,23 @@ def _run_direct_restore_to_baseline(
         "health_timeout": health_timeout,
         "expected_ledger_sha256": expected_ledger_sha256,
         "service_already_stopped": service_already_stopped,
+        "stop_sentinel_token": stop_token,
     }
     cfg_b64 = base64.b64encode(json.dumps(cfg).encode("utf-8")).decode("ascii")
     remote_script = r"""
 set -euo pipefail
 CFG_B64="$1"
-read -r COMPOSE_DIR RESTORE_SHORT RESTORE_BUILD_ID HEALTH_TIMEOUT < <(
+read -r COMPOSE_DIR RESTORE_SHORT RESTORE_BUILD_ID HEALTH_TIMEOUT STOP_SENTINEL_TOKEN < <(
   python3 -c '
 import base64, json, sys
 c = json.loads(base64.b64decode(sys.argv[1]).decode("utf-8"))
-print(c["compose_dir"], c["restore_short"], c["restore_build_id"], c["health_timeout"])
+print(c["compose_dir"], c["restore_short"], c["restore_build_id"], c["health_timeout"], c["stop_sentinel_token"])
 ' "${CFG_B64}"
 )
 cd "${COMPOSE_DIR}"
 
 # Pre-stop guard when qsuited is still running (Path A): verify ledger unchanged, writable,
-# and live /api/health positively matches expected failed release C (Fail-Closed).
+# and live /api/health positively matches expected failed release C (Fail-Closed, repr-escaped).
 python3 - "${CFG_B64}" <<'PY'
 import base64, hashlib, json, os, stat, sys, urllib.request
 from pathlib import Path
@@ -1322,7 +1348,7 @@ if not c.get("service_already_stopped"):
             with open(ledger, "ab"):
                 pass
         except OSError as exc:
-            print(f"PRE_STOP_HALTED: release-history.jsonl append check failed: {exc}", file=sys.stderr)
+            print(f"PRE_STOP_HALTED: release-history.jsonl append check failed: {exc!r}", file=sys.stderr)
             sys.exit(2)
     st_d = os.lstat(str(cdir))
     if not (st_d.st_mode & 0o222) or not os.access(str(cdir), os.W_OK):
@@ -1336,17 +1362,17 @@ if not c.get("service_already_stopped"):
         with opener.open(urllib.request.Request("http://127.0.0.1:7878/api/health"), timeout=2) as resp:
             doc = json.loads(resp.read().decode("utf-8"))
     except Exception as exc:
-        print(f"PRE_STOP_HALTED: live /api/health unreachable ({exc}); refusing fail-closed direct restore", file=sys.stderr)
+        print(f"PRE_STOP_HALTED: live /api/health unreachable ({exc!r}); refusing fail-closed direct restore", file=sys.stderr)
         sys.exit(2)
     if not isinstance(doc, dict) or not isinstance(doc.get("build_id"), str) or not doc["build_id"].strip():
         print("PRE_STOP_HALTED: live /api/health missing build_id; refusing fail-closed direct restore", file=sys.stderr)
         sys.exit(2)
     bid = doc["build_id"].strip()
     if bid == target_b:
-        print(f"PRE_STOP_HALTED: live qsuited is already running target B ({target_b}); refusing direct restore", file=sys.stderr)
+        print(f"PRE_STOP_HALTED: live qsuited is already running target B ({target_b!r}); refusing direct restore", file=sys.stderr)
         sys.exit(2)
     if not exp_c or bid != exp_c:
-        print(f"PRE_STOP_HALTED: live qsuited is running {bid} (expected {exp_c or 'unknown'}); refusing direct restore", file=sys.stderr)
+        print(f"PRE_STOP_HALTED: live qsuited is running {bid!r} (expected {exp_c or 'unknown'!r}); refusing direct restore", file=sys.stderr)
         sys.exit(2)
 PY
 
@@ -1359,7 +1385,7 @@ override=$(mktemp)
 trap 'rm -f "$override"' EXIT
 printf 'services:\n  qsuited:\n    image: 127.0.0.1:5000/qsuite:%s\n' "${RESTORE_SHORT}" > "${override}"
 docker compose -f docker-compose.yml -f "${override}" pull qsuited
-echo "QSUITE_STOP_SERVICE_BEGIN" >&2
+printf '\nQSUITE_STOP_SERVICE_BEGIN:%s\n' "${STOP_SENTINEL_TOKEN}" >&2
 docker compose -f docker-compose.yml -f "${override}" up -d qsuited
 
 healthy=0
@@ -1438,8 +1464,8 @@ echo "direct_restore_ok:${RESTORE_BUILD_ID}"
             ) from exc
         raise RuntimeError(f"failed to invoke SSH for direct restore after stop: {exc}") from exc
     if proc.returncode != 0:
-        # Inspect raw bytes for whole-line sentinel BEFORE any UTF-8 decoding!
-        has_stop_sentinel = _has_exact_stop_sentinel_line(proc.stdout, proc.stderr)
+        # Inspect raw bytes for whole-line 128-bit random nonce BEFORE any UTF-8 decoding!
+        has_stop_sentinel = _has_exact_stop_sentinel_line(proc.stdout, proc.stderr, stop_token)
         detail = (_decode_safe(proc.stderr) or _decode_safe(proc.stdout)).strip() or f"exit {proc.returncode}"
         if not service_already_stopped and not has_stop_sentinel:
             raise _PreStopHaltError(
@@ -3067,13 +3093,15 @@ def rollback_release(
         )
 
         # =====================================================================
-        # CROSS STOP BOUNDARY: raw-bytes whole-line QSUITE_STOP_SERVICE_BEGIN
-        # sentinel checked BEFORE UTF-8 decoding is the SOLE stop criterion!
+        # CROSS STOP BOUNDARY: raw-bytes whole-line 128-bit random nonce
+        # QSUITE_STOP_SERVICE_BEGIN:<token> (with forced leading+trailing \n)
+        # checked BEFORE UTF-8 decoding is the SOLE stop criterion!
         # =====================================================================
         current_step = 4
+        step4_token = secrets.token_hex(16)
         stop_cmd = (
             f"cd {shlex.quote(compose_dir)} && "
-            "echo QSUITE_STOP_SERVICE_BEGIN >&2 && "
+            f"printf '\\nQSUITE_STOP_SERVICE_BEGIN:%s\\n' {shlex.quote(step4_token)} >&2 && "
             "docker compose -f docker-compose.yml stop qsuited"
         )
         try:
@@ -3083,11 +3111,13 @@ def rollback_release(
                 4, f"step 4 failed to invoke SSH before stopping qsuited: {exc}"
             ) from exc
         if stop_proc.returncode != 0:
-            has_stop_sentinel = _has_exact_stop_sentinel_line(stop_proc.stdout, stop_proc.stderr)
+            has_stop_sentinel = _has_exact_stop_sentinel_line(
+                stop_proc.stdout, stop_proc.stderr, step4_token
+            )
             detail = (_decode_safe(stop_proc.stderr) or _decode_safe(stop_proc.stdout)).strip() or f"exit {stop_proc.returncode}"
             if not has_stop_sentinel:
                 raise _PreStopHaltError(
-                    4, f"step 4 aborted before stopping qsuited (no exact sentinel line): {detail}"
+                    4, f"step 4 aborted before stopping qsuited (no exact nonce sentinel line): {detail}"
                 )
             service_stopped = True
             steps.append({"step": 4, "name": "stop_qsuited", "ok": False, "detail": detail})
@@ -3203,7 +3233,7 @@ def rollback_release(
             {"step": 5, "name": "container_restore_db", "ok": True, "detail": restore_doc}
         )
 
-        # Step 6: Switch back to locked target B
+        # Step 6: Switch back to locked target B (passing locked --verified-backup!)
         current_step = 6
         if rollback_mode == "ledger_rollback_from_target":
             switch_out = _run_deploy_rollback(
@@ -3216,6 +3246,7 @@ def rollback_release(
                 locked_build_id=expected_build_id,
                 locked_from_sha=resolved_target_full_sha,
                 service_already_stopped=True,
+                verified_backup_path=backup_real_path,
                 runner=runner,
             )
         else:

@@ -334,6 +334,7 @@ def test_rollback_passes_locked_target_flags_to_deploy_prod_sh(tmp_path: Path) -
             assert "--rollback-target" in cmd and SHA_B in cmd
             assert "--rollback-build-id" in cmd and f"{SHA_B[:12]}-linux-x86_64" in cmd
             assert "--rollback-from" in cmd and SHA_C in cmd
+            assert "--verified-backup" in cmd and f"/data/qsuite/backups/pre-release-{SHA_B[:12]}-to-{SHA_C[:12]}.db" in cmd
             events.append("step6_locked_deploy_rollback")
             return subprocess.CompletedProcess(cmd, 0, stdout="ok\n", stderr="")
         raise AssertionError(f"unexpected command: {cmd}")
@@ -1413,7 +1414,7 @@ def test_r5_fix4_pre_stop_spawn_and_ssh255_never_mark_service_stopped(
         )
         assert res["status"] == "halted" and res["stopped_service"] is False
 
-    # 4. Step 4 failure AFTER QSUITE_STOP_SERVICE_BEGIN sentinel MUST raise RuntimeError (post-stop failed)!
+    # 4. Step 4 failure AFTER exact random-nonce sentinel MUST raise RuntimeError (post-stop failed)!
     def runner_s4_post_sentinel(cmd, **kwargs):
         remote = cmd[-1]
         if "--step3-disk-check" in remote:
@@ -1423,7 +1424,10 @@ def test_r5_fix4_pre_stop_spawn_and_ssh255_never_mark_service_stopped(
         if ":/backups:ro" in remote:
             return subprocess.CompletedProcess(cmd, 0, stdout=_step2_ok_payload(sha256=sha), stderr="")
         if "stop qsuited" in remote:
-            return subprocess.CompletedProcess(cmd, 255, stdout="", stderr="QSUITE_STOP_SERVICE_BEGIN\nconnection reset")
+            tok = remote.split("QSUITE_STOP_SERVICE_BEGIN:%s\\n' ")[1].split()[0].strip("'")
+            return subprocess.CompletedProcess(
+                cmd, 255, stdout=b"", stderr=f"\nQSUITE_STOP_SERVICE_BEGIN:{tok}\nconnection reset".encode()
+            )
         raise AssertionError(f"unexpected command: {cmd}")
 
     with pytest.raises(RuntimeError, match="step 4"):
@@ -1761,7 +1765,7 @@ def test_r6_item2_sentinel_is_sole_criterion_for_service_stopped(tmp_path: Path)
     )
     assert r_dir1["status"] == "halted" and r_dir1["stopped_service"] is False
 
-    # 4. Path A deploy-prod.sh failing AFTER QSUITE_STOP_SERVICE_BEGIN -> raises RuntimeError (failed / 1 / True)!
+    # 4. Path A deploy-prod.sh failing AFTER writing out-of-band stop marker -> raises RuntimeError (failed / 1 / True)!
     def runner_pa_after_sentinel(cmd, **kwargs):
         if cmd[0] == "ssh" and cmd[-1].startswith("python3 - "):
             return subprocess.CompletedProcess(
@@ -1777,9 +1781,9 @@ def test_r6_item2_sentinel_is_sole_criterion_for_service_stopped(tmp_path: Path)
                 stderr="",
             )
         if cmd[0].endswith("deploy-prod.sh"):
-            return subprocess.CompletedProcess(
-                cmd, 1, stdout="", stderr="QSUITE_STOP_SERVICE_BEGIN\ncompose up failed\n"
-            )
+            env = kwargs["env"]
+            Path(env["QSUITE_STOP_MARKER_FILE"]).write_text(env["QSUITE_STOP_SENTINEL_TOKEN"], encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, 1, stdout=b"", stderr=b"compose up failed\n")
         raise AssertionError(f"unexpected command: {cmd}")
 
     with pytest.raises(RuntimeError, match="deploy-prod.sh"):
@@ -2024,14 +2028,15 @@ def test_r7_item2_raw_bytes_whole_line_sentinel_rejects_substring_and_handles_0x
         )
         assert res["status"] == "halted" and res["stopped_service"] is False
 
-    # 2. Exact whole-line sentinel followed by invalid UTF-8 0xff bytes -> failed / 1 / True (NOT halted)!
-    sentinel_plus_0xff = b"QSUITE_STOP_SERVICE_BEGIN\n\xff\xfecrash after stop\n"
+    # 2. Exact whole-line 128-bit random nonce sentinel followed by invalid UTF-8 0xff bytes -> failed / 1 / True (NOT halted)!
     for mode in ("step4", "path_a_deploy", "path_a_direct"):
         def runner_0xff(cmd, _mode=mode, **kwargs):
             assert kwargs.get("text") is False or cmd[0] == "ssh"
             if cmd[0].endswith("deploy-prod.sh"):
                 assert kwargs.get("text") is False
-                return subprocess.CompletedProcess(cmd, 1, stdout=b"", stderr=sentinel_plus_0xff)
+                tok = kwargs["env"]["QSUITE_STOP_SENTINEL_TOKEN"]
+                payload = b"progress" + f"\nQSUITE_STOP_SERVICE_BEGIN:{tok}\n".encode() + b"\xff\xfecrash after stop\n"
+                return subprocess.CompletedProcess(cmd, 1, stdout=b"", stderr=payload)
             remote = cmd[-1]
             if "--step3-disk-check" in remote:
                 return subprocess.CompletedProcess(cmd, 0, stdout=_step3_ok_payload(backup_sha256=sha), stderr="")
@@ -2053,9 +2058,18 @@ def test_r7_item2_raw_bytes_whole_line_sentinel_rejects_substring_and_handles_0x
                 )
             if ":/backups:ro" in remote:
                 return subprocess.CompletedProcess(cmd, 0, stdout=_step2_ok_payload(sha256=sha), stderr="")
-            if "stop qsuited" in remote or remote.startswith("bash -s -- "):
+            if "stop qsuited" in remote:
                 assert kwargs.get("text") is False
-                return subprocess.CompletedProcess(cmd, 1, stdout=b"", stderr=sentinel_plus_0xff)
+                tok = remote.split("QSUITE_STOP_SERVICE_BEGIN:%s\\n' ")[1].split()[0].strip("'")
+                payload = b"progress" + f"\nQSUITE_STOP_SERVICE_BEGIN:{tok}\n".encode() + b"\xff\xfecrash after stop\n"
+                return subprocess.CompletedProcess(cmd, 1, stdout=b"", stderr=payload)
+            if remote.startswith("bash -s -- "):
+                assert kwargs.get("text") is False
+                import base64
+                cfg_b64 = remote.split()[-1].strip("'")
+                tok = json.loads(base64.b64decode(cfg_b64).decode("utf-8"))["stop_sentinel_token"]
+                payload = b"progress" + f"\nQSUITE_STOP_SERVICE_BEGIN:{tok}\n".encode() + b"\xff\xfecrash after stop\n"
+                return subprocess.CompletedProcess(cmd, 1, stdout=b"", stderr=payload)
             raise AssertionError(f"unexpected command: {cmd}")
 
         with pytest.raises(RuntimeError):
@@ -2249,3 +2263,345 @@ EOF
             runner=runner_pa_schema,
         )
         assert r_pa["status"] == "halted" and r_pa["halted_at_step"] == 1 and r_pa["stopped_service"] is False
+
+
+def test_r8_item1_out_of_band_marker_nonce_handles_no_newline_pull_and_3line_spoof_build_id(
+    tmp_path: Path,
+) -> None:
+    # Real deploy-prod.sh execution with mocked ssh/docker proving BOTH round-8 status.py cases!
+    sandbox_repo = tmp_path / "repo_r8"
+    (sandbox_repo / "scripts").mkdir(parents=True)
+    (sandbox_repo / "crates" / "qsuite-worker-proto" / "src").mkdir(parents=True)
+    (sandbox_repo / "crates" / "qsuite-worker-proto" / "src" / "lib.rs").write_text(
+        "pub const PROTOCOL_VERSION: u32 = 25;\n", encoding="utf-8"
+    )
+    deploy_copy = sandbox_repo / "scripts" / "deploy-prod.sh"
+    deploy_copy.write_text(
+        (rollback.REPO_ROOT / "scripts" / "deploy-prod.sh").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    os.chmod(deploy_copy, 0o755)
+    helper_copy = sandbox_repo / "scripts" / "deploy_prod_helper.py"
+    helper_copy.write_text(
+        (rollback.REPO_ROOT / "scripts" / "deploy_prod_helper.py").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    os.chmod(helper_copy, 0o755)
+
+    # Case A: 3-line spoofed build_id with middle line == "QSUITE_STOP_SERVICE_BEGIN" ->
+    #   ZERO up calls, ZERO failed ledger appends, marker file NOT written, rollback returns halted/2/False!
+    fake_bin = tmp_path / "fakebin_r8"
+    fake_bin.mkdir()
+    ssh_log = tmp_path / "ssh_r8.log"
+    fake_ssh = fake_bin / "ssh"
+    fake_ssh.write_text(
+        """#!/usr/bin/env bash
+set -euo pipefail
+echo "$*" >> "$FAKE_SSH_LOG"
+case "$FAKE_SCENARIO" in
+  spoof_3line_bid)
+    cat <<EOF
+__LEDGER_START__
+${FAKE_LEDGER}
+__LEDGER_END__
+__LAST_SHA_START__
+${FAKE_LAST_SHA}
+__LAST_SHA_END__
+__HEALTH_START__
+${FAKE_HEALTH}
+__HEALTH_END__
+__LEDGER_WRITABLE_START__
+1
+__LEDGER_WRITABLE_END__
+EOF
+    ;;
+  pull_no_newline_then_up_fail)
+    call_n="$(wc -l < "$FAKE_SSH_LOG")"
+    if [[ "$call_n" -eq 1 ]]; then
+      cat <<EOF
+__LEDGER_START__
+${FAKE_LEDGER}
+__LEDGER_END__
+__LAST_SHA_START__
+${FAKE_LAST_SHA}
+__LAST_SHA_END__
+__HEALTH_START__
+${FAKE_HEALTH}
+__HEALTH_END__
+__LEDGER_WRITABLE_START__
+1
+__LEDGER_WRITABLE_END__
+EOF
+    elif [[ "$call_n" -eq 2 ]]; then
+      # Extract 9th positional arg (STOP_SENTINEL_TOKEN) passed after bash -s --
+      tok="${*: -1}"
+      # Simulate docker compose pull writing progress WITHOUT trailing newline, then nonce sentinel, then up failing!
+      printf 'progress' >&2
+      printf '\\nQSUITE_STOP_SERVICE_BEGIN:%s\\n' "$tok" >&2
+      echo 'up failed after stop' >&2
+      exit 1
+    else
+      # 3rd SSH call is append_remote_ledger(result="failed")!
+      echo "ledger_appended" >> "$FAKE_LEDGER_APPEND_LOG"
+      exit 0
+    fi
+    ;;
+esac
+""",
+        encoding="utf-8",
+    )
+    os.chmod(fake_ssh, 0o755)
+
+    good_ledger = "\n".join(
+        [
+            json.dumps(_ledger_entry(target_sha=SHA_B, prev_sha=SHA_A, has_migration=False)),
+            json.dumps(_ledger_entry(target_sha=SHA_C, prev_sha=SHA_B, has_migration=False)),
+        ]
+    )
+    append_log = tmp_path / "append_r8.log"
+
+    # Run Case A: 3-line fake build_id with QSUITE_STOP_SERVICE_BEGIN on middle line!
+    ssh_log.write_text("", encoding="utf-8")
+    append_log.write_text("", encoding="utf-8")
+    spoof_health = json.dumps({"status": "ok", "build_id": "line1\nQSUITE_STOP_SERVICE_BEGIN\nline3"})
+
+    def runner_real_deploy_case_a(cmd, **kwargs):
+        if cmd[0] == "ssh" and cmd[-1].startswith("python3 - "):
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout=json.dumps(
+                    _preflight_payload(
+                        rollback_mode="ledger_rollback_from_target",
+                        effective_has_migration=False,
+                        ledger_has_migration=False,
+                    )
+                ),
+                stderr="",
+            )
+        if cmd[0].endswith("deploy-prod.sh"):
+            env = {
+                **kwargs["env"],
+                "PATH": f"{fake_bin}:{os.environ['PATH']}",
+                "FAKE_SCENARIO": "spoof_3line_bid",
+                "FAKE_SSH_LOG": str(ssh_log),
+                "FAKE_LEDGER_APPEND_LOG": str(append_log),
+                "FAKE_LEDGER": good_ledger,
+                "FAKE_LAST_SHA": SHA_C[:12],
+                "FAKE_HEALTH": spoof_health,
+            }
+            return subprocess.run(cmd, capture_output=True, text=False, check=False, env=env)
+        raise AssertionError(f"unexpected command: {cmd}")
+
+    res_spoof = rollback.rollback_release(
+        prev_short=SHA_B[:12],
+        target_short=SHA_C[:12],
+        has_migration=False,
+        repo_root=sandbox_repo,
+        runner=runner_real_deploy_case_a,
+    )
+    assert res_spoof["status"] == "halted" and res_spoof["stopped_service"] is False
+    assert len(ssh_log.read_text(encoding="utf-8").splitlines()) == 1  # ONLY baseline read, ZERO stop/up!
+    assert append_log.read_text(encoding="utf-8") == ""  # ZERO failed ledger append!
+
+    # Run Case B: pull prints "progress" WITHOUT trailing newline, then nonce sentinel, then up exits 1 ->
+    #   marker written, ledger appends failed, rollback raises RuntimeError (failed/1/True)!
+    ssh_log.write_text("", encoding="utf-8")
+    append_log.write_text("", encoding="utf-8")
+    ok_c_health = json.dumps({"status": "ok", "build_id": f"{SHA_C[:12]}-linux-x86_64"})
+
+    def runner_real_deploy_case_b(cmd, **kwargs):
+        if cmd[0] == "ssh" and cmd[-1].startswith("python3 - "):
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout=json.dumps(
+                    _preflight_payload(
+                        rollback_mode="ledger_rollback_from_target",
+                        effective_has_migration=False,
+                        ledger_has_migration=False,
+                    )
+                ),
+                stderr="",
+            )
+        if cmd[0].endswith("deploy-prod.sh"):
+            env = {
+                **kwargs["env"],
+                "PATH": f"{fake_bin}:{os.environ['PATH']}",
+                "FAKE_SCENARIO": "pull_no_newline_then_up_fail",
+                "FAKE_SSH_LOG": str(ssh_log),
+                "FAKE_LEDGER_APPEND_LOG": str(append_log),
+                "FAKE_LEDGER": good_ledger,
+                "FAKE_LAST_SHA": SHA_C[:12],
+                "FAKE_HEALTH": ok_c_health,
+            }
+            return subprocess.run(cmd, capture_output=True, text=False, check=False, env=env)
+        raise AssertionError(f"unexpected command: {cmd}")
+
+    with pytest.raises(RuntimeError, match="deploy-prod.sh"):
+        rollback.rollback_release(
+            prev_short=SHA_B[:12],
+            target_short=SHA_C[:12],
+            has_migration=False,
+            repo_root=sandbox_repo,
+            runner=runner_real_deploy_case_b,
+        )
+    assert "ledger_appended" in append_log.read_text(encoding="utf-8")
+
+
+def test_r8_item2_deploy_prod_sh_rejects_deleted_or_tampered_helper_pre_migration_backup(
+    tmp_path: Path,
+) -> None:
+    # Both explicit and inferred migration paths: helper deletes pre_migration_backup or replaces it
+    # with /not-the-verified-backup.db -> deploy-prod.sh MUST refuse BEFORE docker compose up (0 up calls,
+    # no succeeded ledger append), and rollback.py Step 6 raises RuntimeError (failed/1/True)!
+    sandbox_repo = tmp_path / "repo_r8_bk"
+    (sandbox_repo / "scripts").mkdir(parents=True)
+    (sandbox_repo / "crates" / "qsuite-worker-proto" / "src").mkdir(parents=True)
+    (sandbox_repo / "crates" / "qsuite-worker-proto" / "src" / "lib.rs").write_text(
+        "pub const PROTOCOL_VERSION: u32 = 25;\n", encoding="utf-8"
+    )
+    deploy_copy = sandbox_repo / "scripts" / "deploy-prod.sh"
+    deploy_copy.write_text(
+        (rollback.REPO_ROOT / "scripts" / "deploy-prod.sh").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    os.chmod(deploy_copy, 0o755)
+    helper_copy = sandbox_repo / "scripts" / "deploy_prod_helper.py"
+    helper_copy.write_text(
+        """#!/usr/bin/env python3
+import os, sys
+if len(sys.argv) > 1 and sys.argv[1] == "select-rollback":
+    print(os.environ["FAKE_HELPER_JSON"])
+    sys.exit(0)
+if len(sys.argv) > 1 and sys.argv[1] == "resolve-backup-keep":
+    print("5")
+    sys.exit(0)
+if len(sys.argv) > 1 and sys.argv[1] == "extract-protocol-version":
+    print("25")
+    sys.exit(0)
+sys.exit(0)
+""",
+        encoding="utf-8",
+    )
+    os.chmod(helper_copy, 0o755)
+
+    fake_bin = tmp_path / "fakebin_r8_bk"
+    fake_bin.mkdir()
+    ssh_log = tmp_path / "ssh_r8_bk.log"
+    fake_ssh = fake_bin / "ssh"
+    fake_ssh.write_text(
+        """#!/usr/bin/env bash
+set -euo pipefail
+echo "$*" >> "$FAKE_SSH_LOG"
+cat <<EOF
+__LEDGER_START__
+${FAKE_LEDGER}
+__LEDGER_END__
+__LAST_SHA_START__
+${FAKE_LAST_SHA}
+__LAST_SHA_END__
+__HEALTH_START__
+{}
+__HEALTH_END__
+__LEDGER_WRITABLE_START__
+1
+__LEDGER_WRITABLE_END__
+EOF
+""",
+        encoding="utf-8",
+    )
+    os.chmod(fake_ssh, 0o755)
+
+    verified_bk = f"/data/qsuite/backups/pre-release-{SHA_B[:12]}-to-{SHA_C[:12]}.db"
+    mig_ledger = "\n".join(
+        [
+            json.dumps(_ledger_entry(target_sha=SHA_B, prev_sha=SHA_A, has_migration=False)),
+            json.dumps(_ledger_entry(target_sha=SHA_C, prev_sha=SHA_B, has_migration=True, pre_migration_backup=verified_bk)),
+        ]
+    )
+    base_helper = {
+        "current_sha": SHA_C,
+        "current_short": SHA_C[:12],
+        "current_build_id": f"{SHA_C[:12]}-linux-x86_64",
+        "prev_sha": SHA_B,
+        "prev_short": SHA_B[:12],
+        "prev_build_id": f"{SHA_B[:12]}-linux-x86_64",
+        "has_migration": True,
+        "pre_migration_backup": verified_bk,
+    }
+    tampered_helpers = [
+        {k: v for k, v in base_helper.items() if k != "pre_migration_backup"},
+        {**base_helper, "pre_migration_backup": None},
+        {**base_helper, "pre_migration_backup": "/not-the-verified-backup.db"},
+    ]
+    sha = "a" * 64
+    for explicit_flag in (True, False):
+        for bad_h in tampered_helpers:
+            ssh_log.write_text("", encoding="utf-8")
+
+            def runner_mig_tamper(cmd, _bh=bad_h, **kwargs):
+                if cmd[0].endswith("deploy-prod.sh"):
+                    assert "--verified-backup" in cmd and verified_bk in cmd
+                    env = {
+                        **kwargs["env"],
+                        "PATH": f"{fake_bin}:{os.environ['PATH']}",
+                        "FAKE_SSH_LOG": str(ssh_log),
+                        "FAKE_LEDGER": mig_ledger,
+                        "FAKE_LAST_SHA": SHA_C[:12],
+                        "FAKE_HELPER_JSON": json.dumps(_bh),
+                    }
+                    return subprocess.run(cmd, capture_output=True, text=False, check=False, env=env)
+                remote = cmd[-1]
+                if "--step3-disk-check" in remote:
+                    return subprocess.CompletedProcess(
+                        cmd, 0, stdout=_step3_ok_payload(release_id="r8bk", backup_sha256=sha), stderr=""
+                    )
+                if remote.startswith("python3 - "):
+                    return subprocess.CompletedProcess(
+                        cmd,
+                        0,
+                        stdout=json.dumps(
+                            _preflight_payload(
+                                release_id="r8bk",
+                                ledger_has_migration=True,
+                                effective_has_migration=True,
+                                backup_sha256=sha,
+                            )
+                        ),
+                        stderr="",
+                    )
+                if ":/backups:ro" in remote:
+                    return subprocess.CompletedProcess(cmd, 0, stdout=_step2_ok_payload(sha256=sha), stderr="")
+                if "stop qsuited" in remote:
+                    return subprocess.CompletedProcess(cmd, 0, stdout=b"", stderr=b"")
+                if ":/data/qsuite" in remote and "docker run --rm" in remote:
+                    return subprocess.CompletedProcess(
+                        cmd,
+                        0,
+                        stdout=json.dumps(
+                            {
+                                "ok": True,
+                                "db_path": "/data/qsuite/db/qsuite.db",
+                                "restored_from": verified_bk,
+                                "restored_sha256": sha,
+                                "evidence_dir": "/data/qsuite/backups/rolled-back-r8bk",
+                                "evidence_path": "/data/qsuite/backups/rolled-back-r8bk/qsuite.db",
+                                "quick_check": "ok",
+                            }
+                        ),
+                        stderr="",
+                    )
+                raise AssertionError(f"unexpected command: {cmd}")
+
+            with pytest.raises(RuntimeError, match="deploy-prod.sh"):
+                rollback.rollback_release(
+                    prev_short=SHA_B[:12],
+                    target_short=SHA_C[:12],
+                    has_migration=explicit_flag,
+                    release_id="r8bk",
+                    repo_root=sandbox_repo,
+                    runner=runner_mig_tamper,
+                )
+            # deploy-prod.sh only performed baseline read (1 SSH call), ZERO docker compose up / ledger append!
+            assert len(ssh_log.read_text(encoding="utf-8").splitlines()) == 1
