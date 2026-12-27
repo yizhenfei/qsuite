@@ -2977,6 +2977,22 @@ impl ComputeScheduler {
                 },
             );
         }
+        let active_nodes: Vec<(u64, usize, u64)> = nodes
+            .iter()
+            .filter(|(_, n)| n.active() && (local || n.remote()))
+            .map(|(&id, n)| {
+                (
+                    id,
+                    n.hello.compute_threads.max(1),
+                    n.hello.static_safe_limit_bytes(),
+                )
+            })
+            .collect();
+        let default_threads = active_nodes
+            .iter()
+            .map(|&(_, threads, _)| threads)
+            .min()
+            .unwrap_or(1);
         for b in self.batches.values() {
             let is_ordered = b.input.is_ordered();
             let batch_kind = b.input.kind();
@@ -3019,19 +3035,44 @@ impl ComputeScheduler {
                 || b.input.payload.requires_lightgbm(),
                 |s| s.requires_lightgbm,
             );
-            // Forecast the minimum across possible workers. The smallest positive
-            // budget selects the adaptive spill floor (zero selects the legacy cap).
+            // Align per-item admission memory with `ComputeScheduler::budgets()`
+            // (`node.hello.compute_threads.max(1)` + `static_safe_limit_bytes` for training).
             const MIN_POSITIVE_LIMIT_BYTES: u64 = 1;
-            let base_mem_mb = demand_for_batch(
-                b,
-                None,
-                self.security_count_hint,
-                1,
-                MIN_POSITIVE_LIMIT_BYTES,
-            )
-            .unwrap_or_default()
-            .memory_mb;
+            let training = b.input.kind() == ComputeKind::RunCombine && b.explicit_demand.is_none();
             let shortage_mem_mb = b.shortage.map_or(0, |d| d.memory_mb);
+            let item_mem_profile = |idx: usize, apply_shortage: bool| -> (u64, Vec<(u64, u64)>) {
+                let extra = if apply_shortage { shortage_mem_mb } else { 0 };
+                let default_mem = demand_for_batch_at(
+                    b,
+                    idx,
+                    0,
+                    self.security_count_hint,
+                    default_threads,
+                    MIN_POSITIVE_LIMIT_BYTES,
+                )
+                .unwrap_or_default()
+                .memory_mb
+                .max(extra);
+                let mut host_mem_mb = Vec::new();
+                for &(wid, threads, safe) in &active_nodes {
+                    let host_safe = if training { safe } else { 0 };
+                    let mem = demand_for_batch_at(
+                        b,
+                        idx,
+                        0,
+                        self.security_count_hint,
+                        threads,
+                        host_safe,
+                    )
+                    .unwrap_or_default()
+                    .memory_mb
+                    .max(extra);
+                    if mem != default_mem {
+                        host_mem_mb.push((wid, mem));
+                    }
+                }
+                (default_mem, host_mem_mb)
+            };
             let wait_secs = |since: Instant| {
                 let secs = now.saturating_duration_since(since).as_secs_f64();
                 if secs >= 1. { secs } else { 0. }
@@ -3046,19 +3087,17 @@ impl ComputeScheduler {
             let slice = |core_secs,
                          parallelism: usize,
                          min_memory_mb: u64,
+                         host_mem_mb: Vec<(u64, u64)>,
                          queue_wait_secs: f64,
                          in_flight: bool,
-                         host_worker_id: Option<u64>| DemandSlice {
+                         host_worker_id: Option<u64>,
+                         single_host: bool| DemandSlice {
                 task_id: b.task_id.task_id(),
                 kind: batch_kind,
                 lightgbm: requires_lightgbm,
                 required_gru_backend,
                 required_target_abi: required_target_abi.clone(),
-                min_memory_mb: if in_flight {
-                    min_memory_mb
-                } else {
-                    min_memory_mb.max(base_mem_mb)
-                },
+                min_memory_mb,
                 core_secs,
                 parallelism: parallelism.max(1),
                 source: crate::DemandSource::Actual,
@@ -3067,15 +3106,11 @@ impl ComputeScheduler {
                 in_flight,
                 host_worker_id,
                 batch_id: Some(b.batch_id),
-                split_unit_core_secs: None,
-                max_chunk_items: None,
+                single_host,
+                host_mem_mb,
+                chunked: None,
                 discrete_requests: Vec::new(),
             };
-            let max_active_window = nodes
-                .values()
-                .filter(|n| n.active() && (local || n.remote()))
-                .map(|n| n.effective_threads() as f64 * WINDOW)
-                .fold(0.0_f64, f64::max);
             let enqueued = b.input.ordered_enqueued();
             if b.cursor < enqueued {
                 const DISCRETE_ITEM_SLICE_CAP: usize = 32;
@@ -3083,7 +3118,7 @@ impl ComputeScheduler {
                 if b.input.is_ordered() {
                     let mut total_w = 0.;
                     let mut total_par = 0usize;
-                    let mut max_item_mem = shortage_mem_mb;
+                    let mut max_item_mem = 0u64;
                     let mut discrete_requests = Vec::new();
                     if remaining_items <= DISCRETE_ITEM_SLICE_CAP {
                         discrete_requests.reserve(remaining_items);
@@ -3093,17 +3128,11 @@ impl ComputeScheduler {
                             let item_units = b.input.units(idx..idx + 1);
                             let item_w = item_units as f64 * self.unit(item_kind);
                             let item_par = spec.as_ref().map_or(1, |sp| sp.max_parallelism.max(1));
-                            let item_mem_mb = demand_for_batch_at(
-                                b,
-                                idx,
-                                0,
-                                self.security_count_hint,
-                                1,
-                                MIN_POSITIVE_LIMIT_BYTES,
-                            )
-                            .unwrap_or_default()
-                            .memory_mb
-                            .max(shortage_mem_mb);
+                            // Apply `shortage_mem_mb` ONLY to the actual blocked cursor item,
+                            // never copying it onto sibling heterogeneous items.
+                            let apply_shortage = idx == b.cursor && b.retries.is_empty();
+                            let (item_mem_mb, item_host_mem) =
+                                item_mem_profile(idx, apply_shortage);
                             total_w += item_w;
                             total_par = total_par.saturating_add(item_par);
                             max_item_mem = max_item_mem.max(item_mem_mb);
@@ -3111,8 +3140,22 @@ impl ComputeScheduler {
                                 core_secs: item_w,
                                 parallelism: item_par,
                                 min_memory_mb: item_mem_mb,
+                                host_mem_mb: item_host_mem,
                             });
                         }
+                        s.unassigned += total_w;
+                        let mut aggregated = slice(
+                            total_w,
+                            total_par.max(1),
+                            max_item_mem,
+                            Vec::new(),
+                            batch_wait_secs,
+                            false,
+                            None,
+                            false,
+                        );
+                        aggregated.discrete_requests = discrete_requests;
+                        s.work.push(aggregated);
                     } else {
                         let units = b.input.units(b.cursor..enqueued);
                         total_w = units as f64 * self.unit(batch_kind);
@@ -3123,23 +3166,31 @@ impl ComputeScheduler {
                                     .map_or(1, |spec| spec.max_parallelism.max(1))
                             })
                             .sum::<usize>();
+                        let per_item_par = b
+                            .input
+                            .ordered_spec(b.cursor)
+                            .map_or(1, |spec| spec.max_parallelism.max(1));
+                        let (head_mem, head_host_mem) =
+                            item_mem_profile(b.cursor, b.retries.is_empty());
+                        s.unassigned += total_w;
+                        let mut aggregated = slice(
+                            total_w,
+                            total_par.max(1),
+                            head_mem,
+                            head_host_mem,
+                            batch_wait_secs,
+                            false,
+                            None,
+                            false,
+                        );
+                        aggregated.chunked = Some(crate::ChunkedRequestSpec {
+                            unit_core_secs: total_w / remaining_items as f64,
+                            remaining_items,
+                            max_chunk_items: Some(1),
+                            max_threads_per_request: Some(per_item_par),
+                        });
+                        s.work.push(aggregated);
                     }
-                    s.unassigned += total_w;
-                    let mut aggregated = slice(
-                        total_w,
-                        total_par.max(1),
-                        max_item_mem,
-                        batch_wait_secs,
-                        false,
-                        None,
-                    );
-                    if discrete_requests.is_empty() {
-                        aggregated.split_unit_core_secs = Some(f64::MAX);
-                        aggregated.max_chunk_items = Some(1);
-                    } else {
-                        aggregated.discrete_requests = discrete_requests;
-                    }
-                    s.work.push(aggregated);
                 } else {
                     let open_gru_units = gru_batch_units(b);
                     let units = open_gru_units.unwrap_or_else(|| b.input.units(b.cursor..enqueued));
@@ -3166,45 +3217,44 @@ impl ComputeScheduler {
                     } else {
                         b.input.max_parallelism.min(limit)
                     };
-                    let single_item_chunks_on_pool =
-                        max_active_window > 0. && unit > max_active_window;
-                    let mut queued_slice =
-                        slice(w, par, shortage_mem_mb, batch_wait_secs, false, None);
-                    if !open_cpu_gru
-                        && b.input.len() > 1
-                        && par > 1
-                        && remaining_items > 1
-                        && remaining_items <= par
-                        && remaining_items <= DISCRETE_ITEM_SLICE_CAP
-                        && (single_item_chunks_on_pool || b.input.max_chunk_items() == Some(1))
-                    {
-                        let item_mem = queued_slice.min_memory_mb;
-                        queued_slice.discrete_requests = (b.cursor..enqueued)
-                            .map(|idx| crate::DiscreteRequest {
-                                core_secs: b.input.units(idx..idx + 1) as f64 * unit,
-                                parallelism: 1,
-                                min_memory_mb: item_mem,
-                            })
-                            .collect();
-                    } else if !open_cpu_gru && b.input.len() > 1 && par > 1 {
-                        queued_slice.split_unit_core_secs = Some(unit);
-                        queued_slice.max_chunk_items = b.input.max_chunk_items();
+                    let (mem_mb, host_mem_mb) = item_mem_profile(b.cursor, b.retries.is_empty());
+                    let is_multi_chunk = !open_cpu_gru && b.input.len() > 1 && remaining_items > 1;
+                    let mut queued_slice = slice(
+                        w,
+                        par,
+                        mem_mb,
+                        host_mem_mb,
+                        batch_wait_secs,
+                        false,
+                        None,
+                        !is_multi_chunk && !open_cpu_gru,
+                    );
+                    if is_multi_chunk {
+                        queued_slice.chunked = Some(crate::ChunkedRequestSpec {
+                            unit_core_secs: unit,
+                            remaining_items,
+                            max_chunk_items: b.input.max_chunk_items(),
+                            max_threads_per_request: None,
+                        });
                     }
                     s.work.push(queued_slice);
                 }
             }
-            for c in &b.retries {
+            for (r_idx, c) in b.retries.iter().enumerate() {
                 let w = b.matrices.get(&c.range.start).map_or(c.estimate, |p| {
                     p.remaining_units() as f64 * self.unit(batch_kind)
                 });
                 s.unassigned += w;
+                let (base_retry_mem, retry_host_mem) = item_mem_profile(c.range.start, r_idx == 0);
                 s.work.push(slice(
                     w,
                     c.range.len().min(b.input.max_parallelism),
-                    c.min_memory_mb.max(shortage_mem_mb),
+                    c.min_memory_mb.max(base_retry_mem),
+                    retry_host_mem,
                     batch_wait_secs,
                     false,
                     None,
+                    true,
                 ));
             }
             for a in b.active.values() {
@@ -3213,8 +3263,18 @@ impl ComputeScheduler {
                     if tail > 0 {
                         let w = tail as f64 * self.unit(batch_kind);
                         s.unassigned += w;
-                        s.work
-                            .push(slice(w, 1, shortage_mem_mb, batch_wait_secs, false, None));
+                        let (tail_mem, tail_host_mem) =
+                            item_mem_profile(a.chunk.range.start, false);
+                        s.work.push(slice(
+                            w,
+                            1,
+                            tail_mem,
+                            tail_host_mem,
+                            batch_wait_secs,
+                            false,
+                            None,
+                            true,
+                        ));
                     }
                 }
                 let Some(n) = nodes.get(&a.worker) else {
@@ -3223,9 +3283,11 @@ impl ComputeScheduler {
                         a.chunk.estimate,
                         a.load.threads,
                         a.chunk.min_memory_mb.max(a.requested_mb),
+                        Vec::new(),
                         wait_secs(a.started_at),
                         false,
                         None,
+                        true,
                     ));
                     continue;
                 };
@@ -3233,16 +3295,19 @@ impl ComputeScheduler {
                     continue;
                 }
                 let (remaining, running, waiting) = a.load.remaining(n, a.req_id);
-                let req_mb = a.chunk.min_memory_mb.max(a.requested_mb).max(base_mem_mb);
+                let (item_base_mem, item_host_mem) = item_mem_profile(a.chunk.range.start, false);
+                let req_mb = a.chunk.min_memory_mb.max(a.requested_mb).max(item_base_mem);
                 if waiting {
                     s.memory_wait_core_secs += remaining;
                     s.work.push(slice(
                         remaining,
                         a.load.threads,
                         req_mb.max(shortage_mem_mb),
+                        item_host_mem,
                         wait_secs(a.started_at),
                         false,
                         None,
+                        true,
                     ));
                 } else if !running {
                     s.worker_queued += remaining;
@@ -3250,9 +3315,11 @@ impl ComputeScheduler {
                         remaining,
                         a.load.threads,
                         req_mb.max(shortage_mem_mb),
+                        item_host_mem,
                         wait_secs(a.started_at),
                         false,
                         None,
+                        true,
                     ));
                 } else if a.load.occupancy == Occupancy::Shared
                     && !n.pending[&a.req_id].reply.is_closed()
@@ -3266,9 +3333,11 @@ impl ComputeScheduler {
                         remaining,
                         a.load.threads,
                         attempt_mem_mb,
+                        Vec::new(),
                         0.,
                         true,
                         Some(a.worker),
+                        true,
                     ));
                 }
             }
@@ -3294,8 +3363,9 @@ impl ComputeScheduler {
                 in_flight: false,
                 host_worker_id: None,
                 batch_id: None,
-                split_unit_core_secs: None,
-                max_chunk_items: None,
+                single_host: false,
+                host_mem_mb: Vec::new(),
+                chunked: None,
                 discrete_requests: Vec::new(),
             });
             s.forecast_core_secs += w;

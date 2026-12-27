@@ -80,8 +80,9 @@ fn slice(
         in_flight,
         host_worker_id: None,
         batch_id: None,
-        split_unit_core_secs: None,
-        max_chunk_items: None,
+        single_host: false,
+        host_mem_mb: Vec::new(),
+        chunked: None,
         discrete_requests: Vec::new(),
     }
 }
