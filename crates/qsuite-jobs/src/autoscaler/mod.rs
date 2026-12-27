@@ -777,10 +777,18 @@ pub(crate) fn worker_capacity(
         0 => w.hello.compute_threads,
         n => n.min(w.hello.compute_threads),
     };
+    let safe_memory_mb = if w.telemetry.memory_safe_limit_mb > 0 {
+        w.telemetry
+            .memory_safe_limit_mb
+            .min(w.hello.memory_limit_mb)
+    } else {
+        w.hello.memory_limit_mb
+    };
+    let memory_mb = safe_memory_mb.saturating_sub(w.telemetry.non_reclaimable_baseline_mb);
     let mut free = Capacity {
         threads,
         ready_secs: 0.,
-        memory_mb: w.hello.memory_limit_mb,
+        memory_mb,
         capabilities: w.hello.capabilities.clone(),
     };
     let mut pool = vec![];
@@ -797,40 +805,8 @@ pub(crate) fn worker_capacity(
     pool
 }
 
-fn launch_types(
-    types: &[String],
-    min_memory_mb: u64,
-    gru: Option<qsuite_worker_proto::GruBackendCapability>,
-    abi: Option<&qsuite_worker_proto::WorkerTargetAbi>,
-) -> Vec<String> {
-    types
-        .iter()
-        .filter(|ty| {
-            let caps = cloud_capabilities_for_instance(ty);
-            estimated_memory(ty) >= min_memory_mb
-                && gru.is_none_or(|required| required == caps.gru_backend)
-                && abi.is_none_or(|required| required == &caps.target_abi)
-        })
-        .cloned()
-        .collect()
-}
-
 fn blocks_delete(state: WorkerState, active: usize, drain_complete: bool) -> bool {
     state == WorkerState::Active || active > 0 || !drain_complete
-}
-#[test]
-fn launch_options_match_backend_and_abi_before_billing_fallback() {
-    use qsuite_worker_proto::{GruBackendCapability::Cuda, WorkerTargetAbi};
-    let types = ["ecs.c7.2xlarge".to_owned(), "ecs.gn7i.2xlarge".to_owned()];
-    let linux = WorkerTargetAbi::for_target("linux", "x86_64");
-    let mac = WorkerTargetAbi::for_target("macos", "aarch64");
-    assert_eq!(
-        launch_types(&types, 1, Some(Cuda), Some(&linux)),
-        types[1..]
-    );
-    assert!(launch_types(&types, 1, Some(Cuda), Some(&mac)).is_empty());
-    assert!(launch_types(&types, u64::MAX, None, None).is_empty());
-    assert_eq!(launch_types(&types, 1, None, None), types);
 }
 #[test]
 fn draining_with_no_batches_still_requires_acknowledgment() {
@@ -841,10 +817,9 @@ fn draining_with_no_batches_still_requires_acknowledgment() {
 }
 
 struct Plan {
-    launches: usize,
+    launches: Vec<Vec<String>>,
     fallback: bool,
     delete: Vec<CloudInstance>,
-    instance_types: Vec<String>,
 }
 
 const CONCENTRATE_HORIZON_SECS: u64 = 15;
@@ -1015,30 +990,10 @@ impl State {
             .flat_map(|w| worker_capacity(w, &demand))
             .chain(local_boot)
             .collect();
-        let min_memory_mb = demand
-            .work
-            .iter()
-            .map(|w| w.min_memory_mb)
-            .max()
-            .unwrap_or(0);
-        let required_gru = demand.work.iter().find_map(|w| w.required_gru_backend);
-        let required_abi = demand
-            .work
-            .iter()
-            .find_map(|w| w.required_target_abi.as_ref());
-        let instance_types = config.aliyun.as_ref().map_or_else(Vec::new, |a| {
-            launch_types(&a.instance_types, min_memory_mb, required_gru, required_abi)
-        });
-        let ty = instance_types.first();
-        let candidate = Capacity {
-            threads: ty.map_or(0, |ty| infer_instance_vcpus(ty)),
-            memory_mb: ty.map_or(0, |ty| estimated_memory(ty)),
-            capabilities: ty.map_or_else(
-                || WorkerCapabilities::new(true),
-                |ty| cloud_capabilities_for_instance(ty),
-            ),
-            ready_secs: settings.boot_estimate_secs as f64,
-        };
+        let (verified_specs, disabled_specs) = config
+            .aliyun
+            .as_ref()
+            .map_or_else(|| (Vec::new(), Vec::new()), specs::resolve_instance_specs);
         let mut surplus = HashSet::new();
         let mut candidates = vec![];
         let mut groups = Vec::new();
@@ -1104,38 +1059,27 @@ impl State {
             }
         }
         cluster.concentrate(surplus);
-        let demand_for_shadow = demand.clone();
-        let mut decision =
-            self.policy
-                .decide(now, settings, demand, &pool, &candidate, nodes.len());
+        let (mut decision, mut launch_plans) = self.policy.decide_multi_slice(
+            now,
+            settings,
+            demand,
+            &pool,
+            &verified_specs,
+            disabled_specs,
+            nodes.len(),
+        );
         decision.scale_down_candidates = candidates;
         decision.pending_operations = pending_ops.len();
-        if let Some(aliyun_cfg) = config.aliyun.as_ref() {
-            let (verified_specs, disabled_specs) = specs::resolve_instance_specs(aliyun_cfg);
-            let shadow = multi_slice::plan_shadow(
-                &demand_for_shadow,
-                &pool,
-                &verified_specs,
-                disabled_specs,
-                settings,
-                nodes.len(),
-                decision.requested_instances,
+        if let Some(plan) = decision.shadow_plan.as_ref()
+            && (!plan.unsolvable_groups.is_empty() || !plan.disabled_specs.is_empty())
+        {
+            tracing::warn!(
+                requested = decision.requested_instances,
+                unsolvable = plan.unsolvable_groups.len(),
+                disabled_specs = plan.disabled_specs.len(),
+                reason = %decision.reason,
+                "autoscaler multi-slice plan encountered unsolvable groups or disabled specs"
             );
-            if shadow.diff_from_active_launches != 0
-                || !shadow.unsolvable_groups.is_empty()
-                || !shadow.disabled_specs.is_empty()
-            {
-                tracing::info!(
-                    active_requested = decision.requested_instances,
-                    shadow_recommended = shadow.total_recommended_instances,
-                    diff = shadow.diff_from_active_launches,
-                    unsolvable = shadow.unsolvable_groups.len(),
-                    disabled_specs = shadow.disabled_specs.len(),
-                    shadow_reason = %shadow.shadow_reason,
-                    "autoscaler shadow multi-slice plan differs from active legacy plan"
-                );
-            }
-            decision.shadow_plan = Some(shadow);
         }
         if unresolved > 0
             || self.backoff.until.is_some_and(|t| t > now)
@@ -1149,6 +1093,16 @@ impl State {
                 "backoff"
             }
             .into();
+            launch_plans.clear();
+        }
+        let mut launches = Vec::with_capacity(decision.requested_instances);
+        for spec_plan in launch_plans {
+            let mut types = Vec::with_capacity(1 + spec_plan.fallback_types.len());
+            types.push(spec_plan.instance_type);
+            types.extend(spec_plan.fallback_types);
+            for _ in 0..spec_plan.count {
+                launches.push(types.clone());
+            }
         }
         self.snapshot.demand_cores = (decision.demand_core_secs.ceil() as usize)
             .div_ceil(settings.target_backlog_secs.max(1) as usize);
@@ -1201,10 +1155,9 @@ impl State {
         }
         self.snapshot.instances = views;
         Plan {
-            launches: self.snapshot.decision.requested_instances,
+            launches,
             fallback: settings.allow_pay_as_you_go_fallback,
             delete,
-            instance_types,
         }
     }
 }
@@ -1313,7 +1266,7 @@ impl CloudAutoscaler {
             );
             let mut plan = state.plan(cfg, cluster, &pending, instances);
             if error.is_some() {
-                plan.launches = 0;
+                plan.launches.clear();
                 state.snapshot.decision.requested_instances = 0;
                 state.snapshot.decision.reason = "ownership_mismatch".into();
             }
@@ -1406,7 +1359,7 @@ impl CloudAutoscaler {
                 }
             }
         }
-        for _ in 0..plan.launches {
+        for instance_types in &plan.launches {
             if stopping() {
                 return Ok(());
             }
@@ -1422,8 +1375,7 @@ impl CloudAutoscaler {
                 .as_ref()
                 .and_then(|c| c.auth_token.as_deref())
                 .ok_or_else(|| JobsError::Invalid("未配置节点令牌".into()))?;
-            let result =
-                client.launch_worker(plan.fallback, port, token, &journal, &plan.instance_types);
+            let result = client.launch_worker(plan.fallback, port, token, &journal, instance_types);
             let mut state = self.state.lock().unwrap();
             match result {
                 Ok(launched) => {

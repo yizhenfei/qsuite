@@ -14,6 +14,14 @@ pub enum DemandSource {
     Forecast,
 }
 
+fn is_zero_f64(v: &f64) -> bool {
+    *v <= 0.
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct DemandSlice {
     pub task_id: Option<i64>,
@@ -30,6 +38,10 @@ pub struct DemandSlice {
     pub source: DemandSource,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stage: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub queue_wait_secs: f64,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub in_flight: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -76,47 +88,138 @@ pub struct AutoscalerDecisionSnapshot {
     pub shadow_plan: Option<super::multi_slice::ShadowMultiSlicePlan>,
 }
 
-fn simulate(work: &[DemandSlice], pool: &[Capacity], horizon: f64) -> f64 {
-    let mut remaining: Vec<_> = work.iter().map(|w| w.core_secs).collect();
-    let mut order: Vec<_> = (0..work.len()).collect();
-    let compatible: Vec<Vec<_>> = work
+#[derive(Clone, Copy, Debug)]
+pub(super) struct SimMetrics {
+    pub gap_core_secs: f64,
+    /// Core-seconds remaining past `target_horizon` from now (ignoring past `queue_wait_secs`).
+    pub forward_gap_core_secs: f64,
+    pub eta_secs: f64,
+    pub total_tardiness_secs: f64,
+    pub any_overdue: bool,
+}
+
+pub(super) fn constraint_specificity(s: &DemandSlice) -> u8 {
+    u8::from(s.lightgbm)
+        + u8::from(s.required_gru_backend.is_some())
+        + u8::from(s.required_target_abi.is_some())
+        + u8::from(s.min_memory_mb > 0)
+}
+
+pub(super) fn simulate_work(
+    work: &[DemandSlice],
+    pool: &[Capacity],
+    base_pool_len: usize,
+    target_horizon: f64,
+) -> SimMetrics {
+    let active_work: Vec<&DemandSlice> = work.iter().filter(|w| w.core_secs > 0.).collect();
+    if active_work.is_empty() {
+        return SimMetrics {
+            gap_core_secs: 0.,
+            forward_gap_core_secs: 0.,
+            eta_secs: 0.,
+            total_tardiness_secs: 0.,
+            any_overdue: false,
+        };
+    }
+    let n = active_work.len();
+    let mut remaining: Vec<f64> = active_work.iter().map(|w| w.core_secs).collect();
+    let wait_secs: Vec<f64> = active_work
+        .iter()
+        .map(|w| w.queue_wait_secs.max(0.))
+        .collect();
+    let deadlines: Vec<f64> = wait_secs
+        .iter()
+        .map(|&wait| {
+            if target_horizon.is_finite() {
+                (target_horizon - wait).max(0.)
+            } else {
+                f64::INFINITY
+            }
+        })
+        .collect();
+    let mut gap_recorded: Vec<Option<f64>> = deadlines
+        .iter()
+        .enumerate()
+        .map(|(i, &d)| (d <= 0.).then_some(remaining[i]))
+        .collect();
+    let mut forward_gap_recorded: Option<f64> =
+        (target_horizon.is_finite() && target_horizon <= 0.).then(|| remaining.iter().sum());
+    let mut finish_time: Vec<Option<f64>> = vec![None; n];
+    let compatible: Vec<Vec<usize>> = active_work
         .iter()
         .map(|w| {
             pool.iter()
                 .enumerate()
-                .filter_map(|(i, n)| n.supports(w).then_some(i))
+                .filter_map(|(j, cap)| {
+                    let eligible_host = !w.in_flight || (j < base_pool_len && cap.ready_secs <= 0.);
+                    (eligible_host && cap.supports(w)).then_some(j)
+                })
                 .collect()
         })
         .collect();
+    let mut order: Vec<usize> = (0..n).collect();
     order.sort_by(|&a, &b| {
-        compatible[a].len().cmp(&compatible[b].len()).then_with(|| {
-            (remaining[b] / work[b].parallelism.max(1) as f64)
-                .total_cmp(&(remaining[a] / work[a].parallelism.max(1) as f64))
-        })
+        active_work[b]
+            .in_flight
+            .cmp(&active_work[a].in_flight)
+            .then_with(|| compatible[a].len().cmp(&compatible[b].len()))
+            .then_with(|| {
+                constraint_specificity(active_work[b]).cmp(&constraint_specificity(active_work[a]))
+            })
+            .then_with(|| deadlines[a].total_cmp(&deadlines[b]))
+            .then_with(|| {
+                (remaining[b] / active_work[b].parallelism.max(1) as f64)
+                    .total_cmp(&(remaining[a] / active_work[a].parallelism.max(1) as f64))
+            })
     });
+
     let mut now = 0.;
     while remaining.iter().any(|&r| r > 0.) {
+        for i in 0..n {
+            if gap_recorded[i].is_none() && now + 1e-9 >= deadlines[i] {
+                gap_recorded[i] = Some(remaining[i]);
+            }
+        }
+        if forward_gap_recorded.is_none()
+            && target_horizon.is_finite()
+            && now + 1e-9 >= target_horizon
+        {
+            forward_gap_recorded = Some(remaining.iter().sum());
+        }
         let mut next = f64::INFINITY;
-        let mut free: Vec<_> = pool
-            .iter()
-            .map(|n| {
-                if n.ready_secs > now {
-                    next = next.min(n.ready_secs);
-                    0
-                } else {
-                    n.threads
-                }
-            })
-            .collect();
-        let mut rates = vec![0.; work.len()];
+        let mut has_future_node = false;
+        let mut free_threads = vec![0usize; pool.len()];
+        let mut free_mem = vec![0u64; pool.len()];
+        for (j, cap) in pool.iter().enumerate() {
+            if cap.ready_secs > now {
+                has_future_node = true;
+                next = next.min(cap.ready_secs);
+            } else {
+                free_threads[j] = cap.threads;
+                free_mem[j] = cap.memory_mb;
+            }
+        }
+        let mut rates = vec![0.; n];
+        let mut any_running = false;
         for &i in &order {
             if remaining[i] <= 0. {
                 continue;
             }
-            let mut limit = work[i].parallelism;
+            let mem_need = active_work[i].min_memory_mb;
+            let mut limit = active_work[i].parallelism.max(1);
             for &j in &compatible[i] {
-                let take = free[j].min(limit);
-                free[j] -= take;
+                if free_threads[j] == 0 {
+                    continue;
+                }
+                if mem_need > 0 && free_mem[j] < mem_need {
+                    continue;
+                }
+                if pool[j].memory_mb > 0 && free_mem[j] == 0 && !active_work[i].in_flight {
+                    continue;
+                }
+                let take = free_threads[j].min(limit);
+                free_threads[j] -= take;
+                free_mem[j] = free_mem[j].saturating_sub(mem_need);
                 limit -= take;
                 rates[i] += take as f64;
                 if limit == 0 {
@@ -124,36 +227,85 @@ fn simulate(work: &[DemandSlice], pool: &[Capacity], horizon: f64) -> f64 {
                 }
             }
             if rates[i] > 0. {
+                any_running = true;
                 next = next.min(now + remaining[i] / rates[i]);
             }
         }
-        if !next.is_finite() {
-            return if horizon.is_finite() {
-                remaining.iter().sum()
-            } else {
-                next
-            };
+        if !any_running && !has_future_node {
+            break;
         }
-        let until = next.min(horizon);
-        for (r, rate) in remaining.iter_mut().zip(rates) {
-            if rate > 0. {
-                *r = if now + *r / rate <= until {
-                    0.
-                } else {
-                    (*r - rate * (until - now)).max(0.)
-                };
+        for i in 0..n {
+            if remaining[i] > 0.
+                && gap_recorded[i].is_none()
+                && deadlines[i].is_finite()
+                && deadlines[i] > now + 1e-9
+            {
+                next = next.min(deadlines[i]);
             }
         }
-        if until >= horizon {
-            return remaining.iter().sum();
+        if forward_gap_recorded.is_none()
+            && target_horizon.is_finite()
+            && target_horizon > now + 1e-9
+        {
+            next = next.min(target_horizon);
         }
-        now = until;
+        if !next.is_finite() {
+            break;
+        }
+        let dt = (next - now).max(0.);
+        for i in 0..n {
+            let rate = rates[i];
+            if rate > 0. {
+                if now + remaining[i] / rate <= next + 1e-12 {
+                    remaining[i] = 0.;
+                    finish_time[i] = Some(next);
+                    if gap_recorded[i].is_none() && next <= deadlines[i] + 1e-9 {
+                        gap_recorded[i] = Some(0.);
+                    }
+                } else {
+                    remaining[i] = (remaining[i] - rate * dt).max(0.);
+                }
+            }
+        }
+        now = next;
     }
-    if horizon.is_finite() { 0. } else { now }
+
+    let mut gap_core_secs = 0.;
+    let mut total_tardiness_secs = 0.;
+    let mut eta_secs = 0.0_f64;
+    let mut all_finished = true;
+    for i in 0..n {
+        let gap_i = gap_recorded[i].unwrap_or(remaining[i]);
+        gap_core_secs += gap_i;
+        if let Some(ft) = finish_time[i] {
+            eta_secs = eta_secs.max(ft);
+            if target_horizon.is_finite() {
+                total_tardiness_secs += (wait_secs[i] + ft - target_horizon).max(0.);
+            }
+        } else {
+            all_finished = false;
+        }
+    }
+    if !all_finished {
+        eta_secs = f64::INFINITY;
+    }
+    let forward_gap_core_secs = forward_gap_recorded.unwrap_or_else(|| remaining.iter().sum());
+    let any_overdue = gap_core_secs > 1e-8
+        || forward_gap_core_secs > 1e-8
+        || total_tardiness_secs > 1e-8
+        || !eta_secs.is_finite()
+        || (target_horizon.is_finite() && eta_secs > target_horizon + 1e-8);
+    SimMetrics {
+        gap_core_secs,
+        forward_gap_core_secs,
+        eta_secs,
+        total_tardiness_secs,
+        any_overdue,
+    }
 }
 
 pub(super) fn fits(demand: &SchedulerDemandSnapshot, pool: &[Capacity], target: u64) -> bool {
-    simulate(&demand.work, pool, target as f64) <= 1e-8
+    !simulate_work(&demand.work, pool, pool.len(), target as f64).any_overdue
 }
 
 pub(super) fn retained(
@@ -222,6 +374,7 @@ pub(super) fn retained(
 #[derive(Default)]
 pub struct ScalingPolicy {
     pub(super) gap_since: Option<Instant>,
+    pub(super) non_scalable_since: Option<Instant>,
     pub(super) idle_since: HashMap<String, Instant>,
 }
 
@@ -236,6 +389,32 @@ impl ScalingPolicy {
             >= delay
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Active multi-slice planning inputs"
+    )]
+    pub fn decide_multi_slice(
+        &mut self,
+        now: Instant,
+        settings: &AutoscalerRuntimeSettings,
+        demand: SchedulerDemandSnapshot,
+        pool: &[Capacity],
+        specs: &[VerifiedInstanceSpec],
+        disabled_specs: Vec<DisabledInstanceSpec>,
+        managed: usize,
+    ) -> (AutoscalerDecisionSnapshot, Vec<SpecLaunchPlan>) {
+        self.decide_with_specs(
+            now,
+            settings,
+            demand,
+            pool,
+            specs,
+            disabled_specs,
+            None,
+            managed,
+        )
+    }
+
     pub fn decide(
         &mut self,
         now: Instant,
@@ -245,91 +424,169 @@ impl ScalingPolicy {
         candidate: &Capacity,
         managed: usize,
     ) -> AutoscalerDecisionSnapshot {
+        let single_spec = (candidate.threads > 0).then(|| VerifiedInstanceSpec {
+            instance_type: "candidate".into(),
+            vcpus: candidate.threads,
+            safe_memory_mb: candidate.memory_mb,
+            capabilities: candidate.capabilities.clone(),
+        });
+        let specs = single_spec.as_slice();
+        self.decide_with_specs(
+            now,
+            settings,
+            demand,
+            pool,
+            specs,
+            Vec::new(),
+            Some(candidate.ready_secs),
+            managed,
+        )
+        .0
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Internal multi-slice solver entry"
+    )]
+    fn decide_with_specs(
+        &mut self,
+        now: Instant,
+        settings: &AutoscalerRuntimeSettings,
+        demand: SchedulerDemandSnapshot,
+        pool: &[Capacity],
+        specs: &[VerifiedInstanceSpec],
+        disabled_specs: Vec<DisabledInstanceSpec>,
+        boot_secs_override: Option<f64>,
+        managed: usize,
+    ) -> (AutoscalerDecisionSnapshot, Vec<SpecLaunchPlan>) {
         let work = &demand.work;
-        let target = settings.target_backlog_secs as f64;
-        let w = demand.scalable_core_secs();
+        let target = settings.target_backlog_secs.max(1) as f64;
+        let work_core_secs: f64 = work.iter().map(|x| x.core_secs.max(0.)).sum();
+        let w = demand.scalable_core_secs().max(work_core_secs);
         let capacity: f64 = pool
             .iter()
             .filter(|n| work.is_empty() || work.iter().any(|x| n.supports(x)))
             .map(|n| n.threads as f64 * (target - n.ready_secs).max(0.))
             .sum();
-        let gap = simulate(work, pool, target);
-        let eta = simulate(work, pool, f64::INFINITY);
-        let mut projected = eta;
-        let mut remaining_gap = gap;
-        let cold = work
-            .iter()
-            .any(|x| candidate.supports(x) && !pool.iter().any(|n| n.supports(x)));
+        let overall = simulate_work(work, pool, pool.len(), target);
+        let gap = overall.gap_core_secs;
+        let eta = overall.eta_secs;
         let quota = settings.max_instances.saturating_sub(managed);
-        let contribution = candidate.threads as f64 * (target - candidate.ready_secs).max(0.);
-        let mut count = 0;
-        if gap > 1e-8 {
-            let mut expanded = pool.to_vec();
-            let limit = if contribution <= 0. || cold {
-                1
-            } else if work.len() == 1
-                && work[0].parallelism
-                    >= pool.iter().map(|n| n.threads).sum::<usize>()
-                        + candidate.threads * quota.max(1)
-            {
-                (((w - capacity).max(0.) / contribution).ceil() as usize).min(quota.max(1))
-            } else {
-                quota.max(1)
-            };
-            for _ in 0..limit {
-                expanded.push(candidate.clone());
-                let next_gap = simulate(work, &expanded, target);
-                let faster = simulate(work, &expanded, f64::INFINITY);
-                let reduces_gap = next_gap + 1e-8 < remaining_gap;
-                let reduces_eta = faster + 1e-8 < projected;
-                if !cold && !reduces_gap && !reduces_eta {
-                    break;
-                }
-                count += 1;
-                remaining_gap = next_gap;
-                projected = faster;
-                if remaining_gap <= 1e-8 || projected <= target {
-                    break;
-                }
-            }
-        }
-        let elapsed = if count == 0 {
+        let outcome = multi_slice::plan_active(
+            &demand,
+            pool,
+            specs,
+            disabled_specs,
+            settings,
+            boot_secs_override,
+            managed,
+        );
+
+        let no_demand = w <= 0. && work_core_secs <= 0.;
+        let within_target = !no_demand && !overall.any_overdue;
+        let (reason, elapsed, selected_launches, projected) = if no_demand {
             self.gap_since = None;
-            0
-        } else {
-            now.saturating_duration_since(*self.gap_since.get_or_insert(now))
-                .as_secs()
-        };
-        let reason = if w <= 0. {
-            "no_demand"
-        } else if gap <= 1e-8 {
-            "within_target"
+            self.non_scalable_since = None;
+            ("no_demand", 0, Vec::new(), eta)
+        } else if within_target {
+            self.gap_since = None;
+            self.non_scalable_since = None;
+            ("within_target", 0, Vec::new(), eta)
         } else if !settings.enabled {
-            "disabled"
+            self.gap_since = None;
+            self.non_scalable_since = None;
+            ("disabled", 0, Vec::new(), eta)
+        } else if !outcome.any_spec_compatible {
+            self.gap_since = None;
+            self.non_scalable_since = None;
+            ("incompatible", 0, Vec::new(), eta)
+        } else if !outcome.would_speedup_with_quota {
+            // Overdue backlog exists, but adding capacity cannot speed up this tick
+            // (e.g., lone serial/in-flight task, or brief dip while starving tasks wait).
+            // Never start a fresh debounce from no_speedup; preserve an already-active
+            // debounce briefly across transient dips so pulse workloads do not reset to 0s.
+            let elapsed = if let Some(since) = self.gap_since {
+                let ns_since = *self.non_scalable_since.get_or_insert(now);
+                let grace = settings.scale_up_debounce_secs;
+                if grace > 0 && now.saturating_duration_since(ns_since).as_secs() < grace {
+                    now.saturating_duration_since(since).as_secs()
+                } else {
+                    self.gap_since = None;
+                    self.non_scalable_since = None;
+                    0
+                }
+            } else {
+                self.non_scalable_since = None;
+                0
+            };
+            ("no_speedup", elapsed, Vec::new(), eta)
         } else if quota == 0 {
-            "at_capacity"
-        } else if !work.iter().any(|x| candidate.supports(x)) {
-            "incompatible"
-        } else if count == 0 {
-            "no_speedup"
-        } else if cold {
-            "cold_start"
-        } else if elapsed < settings.scale_up_debounce_secs {
-            "debouncing"
+            self.non_scalable_since = None;
+            let since = *self.gap_since.get_or_insert(now);
+            let elapsed = now.saturating_duration_since(since).as_secs();
+            ("at_capacity", elapsed, Vec::new(), eta)
         } else {
-            "scale_up"
+            self.non_scalable_since = None;
+            let since = *self.gap_since.get_or_insert(now);
+            let elapsed = now.saturating_duration_since(since).as_secs();
+            if outcome.cold_instances > 0 {
+                if elapsed >= settings.scale_up_debounce_secs {
+                    (
+                        "cold_start",
+                        elapsed,
+                        outcome.launches.clone(),
+                        outcome.projected_eta_secs.unwrap_or(f64::INFINITY),
+                    )
+                } else {
+                    (
+                        "cold_start",
+                        elapsed,
+                        outcome.cold_launches.clone(),
+                        outcome.cold_projected_eta_secs.unwrap_or(f64::INFINITY),
+                    )
+                }
+            } else if elapsed < settings.scale_up_debounce_secs {
+                ("debouncing", elapsed, Vec::new(), eta)
+            } else {
+                (
+                    "scale_up",
+                    elapsed,
+                    outcome.launches.clone(),
+                    outcome.projected_eta_secs.unwrap_or(f64::INFINITY),
+                )
+            }
         };
-        if !matches!(reason, "cold_start" | "scale_up") {
-            count = 0;
-            projected = eta;
-        }
+
+        let count: usize = selected_launches.iter().map(|l| l.count).sum();
+        let shadow_reason = if !outcome.unsolvable_groups.is_empty() && count == 0 {
+            "unsolvable".into()
+        } else if count > 0 {
+            "active_scale_up".into()
+        } else if reason == "at_capacity" {
+            "quota_exhausted".into()
+        } else if reason == "debouncing" {
+            "debouncing".into()
+        } else {
+            "sufficient".into()
+        };
+        let shadow_plan = (!specs.is_empty() || !outcome.disabled_specs.is_empty()).then_some(
+            ShadowMultiSlicePlan {
+                recommended_launches: outcome.launches,
+                total_recommended_instances: outcome.total_instances,
+                unsolvable_groups: outcome.unsolvable_groups,
+                disabled_specs: outcome.disabled_specs,
+                diff_from_active_launches: 0,
+                shadow_reason,
+            },
+        );
+
         let reserved_threads = demand
             .releases
             .values()
             .flatten()
             .map(|(threads, _)| threads)
             .sum();
-        AutoscalerDecisionSnapshot {
+        let snapshot = AutoscalerDecisionSnapshot {
             reserved_threads,
             demand,
             demand_core_secs: w,
@@ -348,13 +605,16 @@ impl ScalingPolicy {
             gap_core_secs: gap,
             gap_duration_secs: elapsed,
             target_backlog_secs: settings.target_backlog_secs,
-            boot_estimate_secs: candidate.ready_secs as u64,
+            boot_estimate_secs: boot_secs_override
+                .map_or(settings.boot_estimate_secs, |v| v.max(0.) as u64),
             eta_secs: eta.is_finite().then_some(eta),
             projected_eta_secs: projected.is_finite().then_some(projected),
             requested_instances: count,
             reason: reason.into(),
+            shadow_plan,
             ..Default::default()
-        }
+        };
+        (snapshot, selected_launches)
     }
 }
 
@@ -381,6 +641,8 @@ fn minimum_retention_precedes_cache_preference_for_mixed_sizes() {
             parallelism: 32,
             source: DemandSource::Actual,
             stage: None,
+            queue_wait_secs: 0.,
+            in_flight: false,
         }],
         ..Default::default()
     };

@@ -49,7 +49,11 @@ pub struct SchedulerDemandSnapshot {
 }
 impl SchedulerDemandSnapshot {
     pub fn scalable_core_secs(&self) -> f64 {
-        self.unassigned + self.worker_queued + self.in_flight_remaining + self.forecast_core_secs
+        self.unassigned
+            + self.worker_queued
+            + self.in_flight_remaining
+            + self.memory_wait_core_secs
+            + self.forecast_core_secs
     }
 }
 
@@ -2820,7 +2824,23 @@ impl ComputeScheduler {
             )
             .unwrap_or_default()
             .memory_mb;
-            let slice = |core_secs, parallelism: usize, min_memory_mb: u64| DemandSlice {
+            let shortage_mem_mb = b.shortage.map_or(0, |d| d.memory_mb);
+            let wait_secs = |since: Instant| {
+                let secs = now.saturating_duration_since(since).as_secs_f64();
+                if secs >= 1. { secs } else { 0. }
+            };
+            let batch_wait_secs = b.wait_started_at.map(&wait_secs).unwrap_or_else(|| {
+                if b.active.is_empty() {
+                    wait_secs(b.submitted_at)
+                } else {
+                    0.
+                }
+            });
+            let slice = |core_secs,
+                         parallelism: usize,
+                         min_memory_mb: u64,
+                         queue_wait_secs: f64,
+                         in_flight: bool| DemandSlice {
                 task_id: b.task_id.task_id(),
                 kind: batch_kind,
                 lightgbm: requires_lightgbm,
@@ -2831,6 +2851,8 @@ impl ComputeScheduler {
                 parallelism: parallelism.max(1),
                 source: crate::DemandSource::Actual,
                 stage: None,
+                queue_wait_secs,
+                in_flight,
             };
             let enqueued = b.input.ordered_enqueued();
             if b.cursor < enqueued {
@@ -2866,7 +2888,8 @@ impl ComputeScheduler {
                 } else {
                     b.input.max_parallelism.min(limit)
                 };
-                s.work.push(slice(w, par, 0));
+                s.work
+                    .push(slice(w, par, shortage_mem_mb, batch_wait_secs, false));
             }
             for c in &b.retries {
                 let w = b.matrices.get(&c.range.start).map_or(c.estimate, |p| {
@@ -2876,7 +2899,9 @@ impl ComputeScheduler {
                 s.work.push(slice(
                     w,
                     c.range.len().min(b.input.max_parallelism),
-                    c.min_memory_mb,
+                    c.min_memory_mb.max(shortage_mem_mb),
+                    batch_wait_secs,
+                    false,
                 ));
             }
             for a in b.active.values() {
@@ -2885,7 +2910,8 @@ impl ComputeScheduler {
                     if tail > 0 {
                         let w = tail as f64 * self.unit(batch_kind);
                         s.unassigned += w;
-                        s.work.push(slice(w, 1, 0));
+                        s.work
+                            .push(slice(w, 1, shortage_mem_mb, batch_wait_secs, false));
                     }
                 }
                 let Some(n) = nodes.get(&a.worker) else {
@@ -2893,7 +2919,9 @@ impl ComputeScheduler {
                     s.work.push(slice(
                         a.chunk.estimate,
                         a.load.threads,
-                        a.chunk.min_memory_mb,
+                        a.chunk.min_memory_mb.max(a.requested_mb),
+                        wait_secs(a.started_at),
+                        false,
                     ));
                     continue;
                 };
@@ -2901,16 +2929,61 @@ impl ComputeScheduler {
                     continue;
                 }
                 let (remaining, running, waiting) = a.load.remaining(n, a.req_id);
-                if !waiting && (!running || a.load.occupancy == Occupancy::Shared) {
-                    s.work
-                        .push(slice(remaining, a.load.threads, a.chunk.min_memory_mb));
-                }
+                let running_on_node = n
+                    .telemetry
+                    .request_running_ms
+                    .keys()
+                    .filter(|id| !n.telemetry.memory_waiters.contains(id))
+                    .count()
+                    .max(1) as u64;
+                let safe_mb = if n.telemetry.memory_safe_limit_mb > 0 {
+                    n.telemetry
+                        .memory_safe_limit_mb
+                        .min(n.hello.memory_limit_mb)
+                } else {
+                    n.hello.memory_limit_mb
+                };
+                let idle_mem_mb = safe_mb.saturating_sub(n.telemetry.non_reclaimable_baseline_mb);
+                let pressured = n.telemetry.memory_pressure
+                    || n.telemetry.wait_reason.as_deref() == Some("memory");
+                let live_mem_mb = if running && !waiting {
+                    let share = n.telemetry.memory_reserved_mb.div_ceil(running_on_node);
+                    let mem = if pressured {
+                        share.max(idle_mem_mb)
+                    } else {
+                        share
+                    };
+                    if idle_mem_mb > 0 {
+                        mem.min(idle_mem_mb)
+                    } else {
+                        mem
+                    }
+                } else {
+                    0
+                };
+                let attempt_mem_mb = a.chunk.min_memory_mb.max(a.requested_mb).max(live_mem_mb);
                 if waiting {
                     s.memory_wait_core_secs += remaining;
+                    s.work.push(slice(
+                        remaining,
+                        a.load.threads,
+                        attempt_mem_mb.max(shortage_mem_mb),
+                        wait_secs(a.started_at),
+                        false,
+                    ));
                 } else if !running {
                     s.worker_queued += remaining;
+                    s.work.push(slice(
+                        remaining,
+                        a.load.threads,
+                        attempt_mem_mb.max(shortage_mem_mb),
+                        wait_secs(a.started_at),
+                        false,
+                    ));
                 } else if a.load.occupancy == Occupancy::Shared {
                     s.in_flight_remaining += remaining;
+                    s.work
+                        .push(slice(remaining, a.load.threads, attempt_mem_mb, 0., true));
                 }
             }
         }
@@ -2931,6 +3004,8 @@ impl ComputeScheduler {
                 parallelism: f.max_parallelism.min(f.units),
                 source: crate::DemandSource::Forecast,
                 stage: Some(f.stage.clone()),
+                queue_wait_secs: 0.,
+                in_flight: false,
             });
             s.forecast_core_secs += w;
             s.forecast_parallelism += f.max_parallelism.min(f.units);

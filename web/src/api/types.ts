@@ -1101,6 +1101,8 @@ export interface DemandSlice {
   parallelism: number;
   source?: 'actual' | 'forecast';
   stage?: string;
+  queue_wait_secs?: number;
+  in_flight?: boolean;
 }
 
 export interface SpecLaunchPlan {

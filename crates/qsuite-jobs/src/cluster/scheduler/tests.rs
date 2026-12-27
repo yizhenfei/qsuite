@@ -1,6 +1,7 @@
 use super::*;
 
 mod adaptive;
+mod autoscaler_demand;
 mod combine_demand;
 mod gru_occupancy;
 mod observation_tests;
