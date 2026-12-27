@@ -144,6 +144,7 @@ struct Inner {
     autoscaler: crate::autoscaler::CloudAutoscaler,
     runtime: std::sync::RwLock<SiteSettingsValues>,
     provider_changes: Mutex<()>,
+    claim_guard: Mutex<()>,
     scheduler: tokio::sync::Mutex<()>,
     daemon: std::sync::atomic::AtomicBool,
     cluster: Arc<crate::cluster::WorkerCluster>,
@@ -527,6 +528,7 @@ impl JobManager {
                 cfg,
                 runtime: std::sync::RwLock::new(runtime),
                 provider_changes: Mutex::new(()),
+                claim_guard: Mutex::new(()),
                 codex_probe_cache: Mutex::default(),
                 scheduler: tokio::sync::Mutex::new(()),
                 daemon: Default::default(),
@@ -614,6 +616,32 @@ impl JobManager {
             return Ok(qsuite_storage::config::load_llm_api_keys(path)?);
         }
         Ok(cfg.llm_api_keys.clone())
+    }
+
+    pub(super) fn ensure_provider_credentials_ready(
+        &self,
+        provider: &crate::LlmProviderRecord,
+    ) -> Result<()> {
+        if provider.protocol == "codex_cli" {
+            if provider.endpoint.trim().is_empty() {
+                return Err(JobsError::Invalid(format!(
+                    "missing CLI endpoint for provider {}",
+                    provider.id
+                )));
+            }
+            return Ok(());
+        }
+        let keys = self.api_keys()?;
+        if !keys
+            .get(&provider.id)
+            .is_some_and(|key| !key.trim().is_empty())
+        {
+            return Err(JobsError::Invalid(format!(
+                "missing API key for provider {} in [llm.api_keys]",
+                provider.id
+            )));
+        }
+        Ok(())
     }
 
     pub fn list_providers_with_key_status(&self) -> Result<Vec<ProviderKeyStatus>> {

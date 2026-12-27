@@ -140,12 +140,13 @@ pub struct AuthPrincipal {
 | 接口分组 | `readonly` | `research`（Agent 默认） | `admin` |
 | --- | :---: | :---: | :---: |
 | `GET /api/capabilities`、`GET /api/strategy-sdk`、`GET /api/auth/me` | 允许 | 允许 | 允许 |
-| 各类只读查询（`GET /studies*`、`/factors*`、`/strategies*`、`/backtests*`、`/curation*`、`/mining/universes`、`/mining/benchmarks`、`/jobs*`、`/tasks*`、`/status`） | 允许 | 允许 | 允许 |
+| 各类研究只读查询（`GET /studies*`、`/factors*`、`/strategies*`、`/backtests*`、`/curation*`、`/mining/universes`、`/mining/benchmarks`、`/tasks*` 脱敏摘要） | 允许（不含 `mining` 任务） | 允许（`mining` 任务仅限本人免审批提案） | 允许 |
 | 因子静态检查、注册、单因子评测、状态/精选更新（`POST /factors/check`、`POST /factors`、`PUT /factors/{t}`、`POST /studies/{t}/factor-evals`、`POST /curation/run`、`PUT /factors/{t}/curation-override`） | 拒绝 (`403`) | 允许 | 允许 |
 | Study 创建、基础信息修改与单向收口（`completed` / `voided`）、Seed、Factor Set 创建/预览/更新/取消/重试（不含删除）、Combine 启动/取消 | 拒绝 (`403`) | 允许（`status=active` 仍为 `403`） | 允许 |
 | 策略创建、更新、触发在线编译（`POST /strategies`、`PUT /strategies/{t}`、`POST /strategies/{t}/compile`） | 拒绝 (`403`) | 允许 | 允许 |
 | 课题回测提交与取消（`POST /studies/{t}/backtest-tasks`、`POST .../cancel`） | 拒绝 (`403`) | 允许 | 允许 |
-| **LLM 自动挖掘任务写操作**（`POST /jobs`、`/jobs/{id}/cancel`、`/jobs/{id}/retry`、`/jobs/{id}/cost-policy`） | 拒绝 (`403`) | **拒绝 (`403`)** | 允许 |
+| 定向 LLM 挖掘提案与取消（`POST /mining-arenas/{t}/llm-proposals`、`GET /llm-proposals*`、`POST /llm-proposals/{id}/cancel`；免审批供应商对应任务的 `GET /tasks*`、`POST /tasks/{id}/cancel`） | 提案只读 / 写操作拒绝 (`403`) | 仅本人提交（免审批供应商自动审批直启且 `review_note="auto-approved"` 脱敏；`llm-mine cancel` 保留本人已批提案止损；`/tasks*` 仅开放本人免审批挖掘任务，`qsuite tasks wait` 仅对 `kind=mining` 的 `/api/jobs/{id}` 403 回退输出任务摘要） | 允许 |
+| **LLM 自动挖掘任务管理与运维只读/写操作**（`GET/POST /jobs*`、`GET /status`、`POST /llm-proposals/{id}/approve\|reject`） | 拒绝 (`403`) | **拒绝 (`403`)** | 允许 |
 | **样本外推进**（`POST /studies/{t}/advance`） | 拒绝 (`403`) | **拒绝 (`403`)** | 允许 |
 | **危险删除**（`DELETE /strategies/{t}`、`DELETE /studies/{t}/backtests/{id}`、`DELETE /studies/{t}/factor-sets/{id}`） | 拒绝 (`403`) | **拒绝 (`403`)** | 允许 |
 | **全站运维、算力操控、LLM 密钥与定价管理**（`/settings/*`、`/llm/*`、`/pricing/*`、`/workers/*`、`/autoscaler/*`、`/maintenance/*`、`/background-tasks*` 写操作） | 拒绝 (`403`) | **拒绝 (`403`)** | 允许 |

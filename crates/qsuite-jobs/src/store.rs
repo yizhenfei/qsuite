@@ -206,6 +206,13 @@ UPDATE llm_providers SET max_concurrent_requests=1 WHERE protocol='codex_cli';"}
         name: "targeted_llm_mining_proposals",
         sql: include_str!("targeted_llm_mining_proposals.sql"),
     },
+    Migration {
+        disable_foreign_keys: false,
+        namespace: NAMESPACE,
+        version: 23,
+        name: "llm_provider_requires_approval",
+        sql: "",
+    },
 ];
 
 const JOB_SELECT: &str = "SELECT
@@ -619,6 +626,8 @@ pub struct LlmProviderInput {
     #[serde(default)]
     pub max_concurrent_requests: Option<u32>,
     #[serde(default)]
+    pub requires_approval: Option<bool>,
+    #[serde(default)]
     pub sort_order: i32,
     pub id: String,
     pub name: String,
@@ -861,6 +870,7 @@ fn provider_row(row: &Row<'_>) -> rusqlite::Result<LlmProviderRecord> {
     Ok(LlmProviderRecord {
         input: LlmProviderInput {
             max_concurrent_requests: Some(row.get("max_concurrent_requests")?),
+            requires_approval: Some(row.get("requires_approval")?),
             sort_order: row.get("sort_order")?,
             id: row.get("id")?,
             name: row.get("name")?,
@@ -1659,6 +1669,17 @@ fn apply_jobs_post_convergence_hook(
             "ALTER TABLE jobs ADD COLUMN max_waves INTEGER CHECK (max_waves IS NULL OR max_waves >= 1);",
         )?;
     }
+    if migration.name == "llm_provider_requires_approval"
+        && !tx
+            .prepare(
+                "SELECT 1 FROM pragma_table_info('llm_providers') WHERE name = 'requires_approval'",
+            )?
+            .exists([])?
+    {
+        tx.execute_batch(
+            "ALTER TABLE llm_providers ADD COLUMN requires_approval INTEGER NOT NULL DEFAULT 1 CHECK(requires_approval IN (0, 1));\nUPDATE llm_providers SET requires_approval = 0 WHERE protocol = 'codex_cli';",
+        )?;
+    }
     Ok(())
 }
 
@@ -2220,6 +2241,10 @@ impl Store {
             }
             Ok(())
         })
+    }
+
+    pub(crate) fn find_provider_in(tx: &Connection, id: &str) -> Result<LlmProviderRecord> {
+        find_provider(tx, id)
     }
 
     pub(crate) fn find_model_in(tx: &Connection, id: i64) -> Result<LlmModelRecord> {
@@ -3106,10 +3131,10 @@ impl Store {
     pub fn create_provider(&self, input: &LlmProviderInput) -> Result<LlmProviderRecord> {
         validate_provider(input)?;
         let input = input.clone();
-        let provider=self.pool.write_tx::<_,JobsError>(move |tx| {
+        let provider = self.pool.write_tx::<_, JobsError>(move |tx| {
             if tx.execute(
-                "INSERT INTO llm_providers(id,name,protocol,endpoint,created_at,updated_at,sort_order,max_concurrent_requests) VALUES (?1,?2,?3,?4,?5,?5,?6,coalesce(?7,CASE WHEN ?3='codex_cli' THEN 1 ELSE 4 END)) ON CONFLICT(id) DO NOTHING",
-                params![input.id, input.name, input.protocol, input.endpoint, now(), input.sort_order,input.max_concurrent_requests],
+                "INSERT INTO llm_providers(id,name,protocol,endpoint,created_at,updated_at,sort_order,max_concurrent_requests,requires_approval) VALUES (?1,?2,?3,?4,?5,?5,?6,coalesce(?7,CASE WHEN ?3='codex_cli' THEN 1 ELSE 4 END),coalesce(?8,1)) ON CONFLICT(id) DO NOTHING",
+                params![input.id, input.name, input.protocol, input.endpoint, now(), input.sort_order, input.max_concurrent_requests, input.requires_approval],
             )? == 0
             {
                 return Err(JobsError::Conflict("LLM provider already exists".into()));
@@ -3127,11 +3152,11 @@ impl Store {
             return Err(JobsError::Invalid("provider id must match URL".into()));
         }
         let input = input.clone();
-        let provider=self.pool.write_tx::<_,JobsError>(move |tx| {
+        let provider = self.pool.write_tx::<_, JobsError>(move |tx| {
             tx.execute(
-                "UPDATE llm_providers SET name=?2, protocol=?3, endpoint=?4, updated_at=?5, sort_order=?6,max_concurrent_requests=coalesce(?7,max_concurrent_requests)
+                "UPDATE llm_providers SET name=?2, protocol=?3, endpoint=?4, updated_at=?5, sort_order=?6, max_concurrent_requests=coalesce(?7,max_concurrent_requests), requires_approval=coalesce(?8,requires_approval)
                  WHERE id=?1",
-                params![input.id, input.name, input.protocol, input.endpoint, now(), input.sort_order,input.max_concurrent_requests],
+                params![input.id, input.name, input.protocol, input.endpoint, now(), input.sort_order, input.max_concurrent_requests, input.requires_approval],
             )?;
             find_provider(tx, &input.id)
         })?;

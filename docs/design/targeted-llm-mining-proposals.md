@@ -15,7 +15,7 @@
 ### 1.2 关键架构取舍
 1. **逐单审批解耦（独立 `llm_mining_proposals` 表，严禁与 `mining_requests` 撞名）**：
    - `mining_requests` 已用于 LLM 轮次请求幂等日志与中断核对（Migration v16），因此定向挖掘申请单单独建模为 `llm_mining_proposals`。
-   - `research` 仅可向活跃靶场提交结构化申请单、查询/等待/撤回本人申请；真实 `jobs` 与 `tasks(kind='mining')` 仅在 `Admin` 显式批准时由服务端单事务合成并创建，保持 `POST /api/jobs`、`GET /api/llm/models|providers`、`GET /api/settings/mining` 继续严格 `AdminOnly`。
+   - `research` 仅可向活跃靶场提交结构化申请单、查询/等待/撤回本人申请；真实 `jobs` 与 `tasks(kind='mining')` 默认在 `Admin` 显式批准时由服务端单事务合成并创建；当目标模型所属供应商配置为「免审批（`llm_providers.requires_approval = 0`）」时，`POST /api/mining-arenas/{target}/llm-proposals` 在同一 `write_tx` 事务内复核模型与供应商凭据就绪后自动审批（`status='approved'`、`reviewer_subject='auto'`、`review_note='auto-approved'`，脱敏文案严禁暴露供应商 ID、协议或配置键名）并直接创建启动单波次挖掘任务，同时在 `GET /api/tasks*` 与 `POST /api/tasks/{id}/cancel` 中仅向提交者本人开放该免审批挖掘任务的查看与取消；`POST /api/jobs`、`GET/POST /api/jobs/{id}*`、`GET /api/llm/models|providers`、`GET /api/settings/mining` 继续严格 `AdminOnly`。
 2. **保留 `batch_size = 8` 与双层硬止损（`max_candidates` + `max_waves = 1`）**：
    - `LlmConfig.batch_size` 维持默认 `8`，不因小预算牺牲单轮批量去重效率与前缀缓存摊薄；
    - `BudgetConfig` 新增可选 `max_candidates: Option<usize>`。`MineOrchestrator::run_with_hooks` 在恢复路径上先完成已持久化待评候选的评测，并以 `mining_attempts` 实际持久化计数为权威真源核算预算；当 `max_candidates` 与 `max_rounds` 同轮触发时优先记录 `"max_candidates_reached"`，且绝不丢弃当轮已评估的合规因子；
@@ -35,7 +35,8 @@
 
 ```mermaid
 stateDiagram-v2
-    [*] --> pending: POST /api/mining-arenas/{target}/llm-proposals (Research / Admin)
+    [*] --> pending: POST /api/mining-arenas/{target}/llm-proposals (provider.requires_approval = 1)
+    [*] --> approved: POST /api/mining-arenas/{target}/llm-proposals (provider.requires_approval = 0, single write_tx auto-launch)
     pending --> cancelled: POST /api/llm-proposals/{id}/cancel (Submitter Research / Admin)
     pending --> rejected: POST /api/llm-proposals/{id}/reject (AdminOnly)
     pending --> approved: POST /api/llm-proposals/{id}/approve (AdminOnly, single write_tx)
@@ -46,13 +47,14 @@ stateDiagram-v2
 
 | 路由 | `ReadOnly` | `Research` | `Admin` | 说明 |
 | --- | :---: | :---: | :---: | --- |
-| `POST /api/mining-arenas/{target}/llm-proposals` | `403` | 允许 | 允许 | 仅允许活跃靶场；登记 `submitted_by` |
+| `POST /api/mining-arenas/{target}/llm-proposals` | `403` | 允许 | 允许 | 仅允许活跃靶场；若目标模型所属供应商 `requires_approval = 0` 则单事务自动审批并启动单波次任务 |
 | `GET /api/llm-proposals` | 允许（全部） | 仅本人 | 允许（全部） | `Research` 强制按 `submitted_by` 过滤 |
 | `GET /api/llm-proposals/{id}` | 允许 | 仅本人（他人 `404`） | 允许 | 附脱敏 `job_progress`，无凭据/端点 |
-| `POST /api/llm-proposals/{id}/cancel` | `403` | 仅本人（他人 `404`） | 允许 | `pending` 直撤；`approved` 活跃任务级联取消 |
-| `POST /api/llm-proposals/{id}/approve` | `403` | `403` | 允许 | 严格 `AdminOnly`；单事务建 `jobs`/`tasks` |
+| `POST /api/llm-proposals/{id}/cancel` | `403` | 仅本人（他人 `404`） | 允许 | `pending` 直撤；`approved` 活跃任务级联取消（保留本人已批提案异常止损，并含非活跃运行态任务防悬挂收尾） |
+| `GET /api/tasks*`、`POST /api/tasks/{id}/cancel`（`kind=mining`） | 列表 `200`（过滤不可见的 `mining` 任务）；详情/事件 `404`；取消 `403` | 仅本人提交 + 免审批供应商 + 关联提案 | 允许 | 继续隐藏 token/cost 敏感字段；他人/管理员/`requires_approval=1` 任务仍返回 `404`（列表过滤）；`qsuite tasks wait` 仅对 `kind=mining` 且 `/api/jobs/{id}` 返回 `403` 时回退输出任务摘要 |
+| `POST /api/llm-proposals/{id}/approve` | `403` | `403` | 允许 | 严格 `AdminOnly`；单事务复核凭据并建 `jobs`/`tasks` |
 | `POST /api/llm-proposals/{id}/reject` | `403` | `403` | 允许 | 严格 `AdminOnly` |
-| `POST /api/jobs`、`GET /api/llm/models\|providers`、`GET /api/settings/mining` | `403` | `403` | 允许 | 维持既有 `AdminOnly` 不变 |
+| `GET/POST /api/jobs*`、`GET/POST/PUT/DELETE /api/llm/providers*`、`GET /api/llm/models`、`GET /api/settings/mining` | `403` | `403` | 允许 | 维持既有 `AdminOnly` 不变 |
 
 ---
 
@@ -99,6 +101,18 @@ CREATE INDEX idx_llm_mining_proposals_arena
 ```
 
 > 注：`jobs` 表主键在 Migration v16 后已收敛为 `task_id INTEGER PRIMARY KEY REFERENCES tasks(task_id)`，故 `llm_mining_proposals.job_id` 外键引用 `jobs(task_id)`，`task_id` 列保存对应的字符串任务标识便于跨系统追踪。
+
+### 3.1 供应商免审批配置（`llm_providers.requires_approval`）
+
+```sql
+ALTER TABLE llm_providers
+    ADD COLUMN requires_approval INTEGER NOT NULL DEFAULT 1 CHECK(requires_approval IN (0, 1));
+UPDATE llm_providers SET requires_approval = 0 WHERE protocol = 'codex_cli';
+```
+
+- 仅在一次性迁移中将存量 `codex_cli` 供应商初始化为免审批（`0`），其余存量与后续新建供应商未显式传入时默认均为 `1`（需审批）；
+- 运行期所有自动审批与统一任务面放行判断 100% 严格读取 `llm_providers.requires_approval`，禁止硬编码协议类型判断；管理员可在 Web「模型与定价」编辑供应商弹窗或 `PUT /api/llm/providers/{id}` 实时切换（前端未改勾选框时省略 `requires_approval` 字段以防并发保存覆盖）。
+- 免审批自动审批与人工审批共用写事务内模型与供应商凭据就绪复核，凭据缺失或模型已删除时一律返回 `400 Bad Request` 并整事务回滚；自动审批写入的 `review_note` 固定为脱敏文案 `"auto-approved"`，不向任何角色暴露供应商 ID、协议名或内部配置键名。
 
 ---
 
