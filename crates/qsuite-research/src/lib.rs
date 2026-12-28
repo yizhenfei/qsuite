@@ -24,10 +24,12 @@ fn invalid(msg: impl ToString) -> FactorServiceError {
     FactorServiceError::InvalidInput(msg.to_string())
 }
 
+mod arena_import;
 mod combine;
 pub mod gp;
 pub mod gru;
 mod shard_checkpoint;
+pub use arena_import::execute_arena_import_run_with_backend;
 pub use combine::{evaluate_archived_lgbm_factor, lgbm_eval_request, segment_template};
 
 mod factor_sets;
@@ -88,6 +90,12 @@ pub trait FactorResearchExt {
         backend: &mut dyn KernelBackend,
         stop: Option<&AtomicBool>,
     ) -> Result<StudySeedExecutionOutcome>;
+    fn execute_arena_import_run_with_backend(
+        &self,
+        run_id: i64,
+        backend: &mut dyn KernelBackend,
+        stop: Option<&AtomicBool>,
+    ) -> Result<ArenaImportExecutionOutcome>;
 }
 impl FactorResearchExt for FactorService {
     fn execute_study_factor_set_build_with_backend(
@@ -175,6 +183,14 @@ impl FactorResearchExt for FactorService {
     ) -> Result<StudySeedExecutionOutcome> {
         execute_study_seed_run_with_backend(self, run_id, backend, stop)
     }
+    fn execute_arena_import_run_with_backend(
+        &self,
+        run_id: i64,
+        backend: &mut dyn KernelBackend,
+        stop: Option<&AtomicBool>,
+    ) -> Result<ArenaImportExecutionOutcome> {
+        execute_arena_import_run_with_backend(self, run_id, backend, stop)
+    }
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -240,6 +256,13 @@ pub mod test_support {
             pool: Option<&ComputePool>,
             stop: Option<&AtomicBool>,
         ) -> Result<StudySeedExecutionOutcome>;
+        fn execute_arena_import_run(
+            &self,
+            run_id: i64,
+            data: &mut DataEngine,
+            pool: Option<&ComputePool>,
+            stop: Option<&AtomicBool>,
+        ) -> Result<ArenaImportExecutionOutcome>;
     }
 
     impl FactorResearchTestExt for FactorService {
@@ -349,6 +372,18 @@ pub mod test_support {
             let owned = temp_pool(pool, None);
             KernelSession::with_local_cache(data, pool.or(owned.as_ref()).unwrap(), |backend| {
                 execute_study_seed_run_with_backend(self, run_id, backend, stop)
+            })
+        }
+        fn execute_arena_import_run(
+            &self,
+            run_id: i64,
+            data: &mut DataEngine,
+            pool: Option<&ComputePool>,
+            stop: Option<&AtomicBool>,
+        ) -> Result<ArenaImportExecutionOutcome> {
+            let owned = temp_pool(pool, None);
+            KernelSession::with_local_cache(data, pool.or(owned.as_ref()).unwrap(), |backend| {
+                execute_arena_import_run_with_backend(self, run_id, backend, stop)
             })
         }
     }

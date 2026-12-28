@@ -2342,7 +2342,7 @@ pub struct CreateGruMiningAttemptInput<'a> {
 
 controlled_enum!(MiningArenaStatus, "lowercase", Active => "active", Archived => "archived");
 controlled_enum!(MiningArenaFactorStatus, "lowercase", Accepted => "accepted", Rejected => "rejected");
-controlled_enum!(MiningArenaFactorOrigin, "lowercase", Llm => "llm", Gru => "gru", Gp => "gp");
+controlled_enum!(MiningArenaFactorOrigin, "lowercase", Llm => "llm", Gru => "gru", Gp => "gp", Import => "import");
 
 fn default_arena_ic_horizon() -> u32 {
     1
@@ -2681,7 +2681,8 @@ controlled_enum!(
     ArenaRejectionOrigin,
     "snake_case",
     Llm => "llm",
-    Gp => "gp"
+    Gp => "gp",
+    Import => "import"
 );
 
 impl ArenaRejectionOrigin {
@@ -2689,6 +2690,7 @@ impl ArenaRejectionOrigin {
         match self {
             Self::Llm => "llm",
             Self::Gp => "gp",
+            Self::Import => "import",
         }
     }
 }
@@ -2770,4 +2772,218 @@ pub struct ArenaRejectionHash {
     pub canonical_hash: String,
     pub oriented_canonical_hash: String,
     pub reason: ArenaRejectReason,
+}
+
+controlled_enum!(
+    ArenaImportRunStatus,
+    "lowercase",
+    Queued => "queued",
+    Running => "running",
+    Completed => "completed",
+    Cancelled => "cancelled",
+    Failed => "failed"
+);
+
+controlled_enum!(
+    ArenaImportRunPhase,
+    "lowercase",
+    Queued => "queued",
+    Selecting => "selecting",
+    Evaluating => "evaluating",
+    Screening => "screening",
+    Completed => "completed",
+    Cancelled => "cancelled",
+    Failed => "failed"
+);
+
+controlled_enum!(
+    ArenaImportOutcome,
+    "snake_case",
+    Pending => "pending",
+    FirewallBlocked => "firewall_blocked",
+    SkippedExisting => "skipped_existing",
+    EvalFailed => "eval_failed",
+    QualityFailed => "quality_failed",
+    TooCorrelated => "too_correlated",
+    Accepted => "accepted"
+);
+
+pub const DEFAULT_ARENA_IMPORT_MAX_ABS_RANK_CORR: f64 = 0.55;
+
+fn default_import_kinds() -> Vec<FactorKind> {
+    vec![FactorKind::Expr]
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct ArenaImportOptions {
+    pub source_arena_ids: Option<Vec<String>>,
+    pub source_study_id: Option<String>,
+    pub factor_ids: Option<Vec<i64>>,
+    #[serde(default = "default_import_kinds")]
+    pub kinds: Vec<FactorKind>,
+    pub exclude_sources: Vec<FactorSource>,
+    pub exclude_field_groups: Vec<String>,
+    pub max_discovery_end_date: Option<String>,
+    pub recheck_rejected: bool,
+    #[serde(default = "default_true")]
+    pub record_rejections: bool,
+    pub max_abs_rank_corr: Option<f64>,
+}
+
+impl Default for ArenaImportOptions {
+    fn default() -> Self {
+        Self {
+            source_arena_ids: None,
+            source_study_id: None,
+            factor_ids: None,
+            kinds: default_import_kinds(),
+            exclude_sources: Vec::new(),
+            exclude_field_groups: Vec::new(),
+            max_discovery_end_date: None,
+            recheck_rejected: false,
+            record_rejections: true,
+            max_abs_rank_corr: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ArenaImportDryRunPreview {
+    pub dry_run: bool,
+    pub arena_id: i64,
+    pub arena_name: String,
+    pub market: String,
+    pub ic_horizon: u32,
+    pub watermark_cutoff: String,
+    pub total_candidates: usize,
+    pub firewall_blocked_count: usize,
+    pub skipped_existing_count: usize,
+    pub eval_cache_hit_count: usize,
+    pub to_evaluate_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArenaImportRunRecord {
+    pub run_id: i64,
+    pub task_id: i64,
+    pub arena_id: i64,
+    pub ic_horizon: u32,
+    pub status: ArenaImportRunStatus,
+    pub phase: ArenaImportRunPhase,
+    pub options: ArenaImportOptions,
+    pub total_candidates: usize,
+    pub firewall_blocked_count: usize,
+    pub skipped_existing_count: usize,
+    pub eval_cache_hit_count: usize,
+    pub evaluated_count: usize,
+    pub eval_failed_count: usize,
+    pub quality_failed_count: usize,
+    pub corr_rejected_count: usize,
+    pub accepted_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_json: Option<String>,
+    pub error_message: Option<String>,
+    pub created_at: String,
+    pub started_at: Option<String>,
+    pub updated_at: String,
+    pub finished_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ArenaImportRunPage {
+    pub items: Vec<ArenaImportRunRecord>,
+    pub total: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArenaImportItemRecord {
+    pub run_id: i64,
+    pub factor_id: i64,
+    pub ordinal: usize,
+    pub outcome: ArenaImportOutcome,
+    pub eval_id: Option<i64>,
+    pub eval_cache_hit: bool,
+    pub rank_ic_mean: Option<f64>,
+    pub rank_ic_ann_ir: Option<f64>,
+    pub conflict_factor_id: Option<i64>,
+    pub max_abs_corr: Option<f64>,
+    pub detail_json: Option<String>,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArenaImportDetail {
+    pub run: ArenaImportRunRecord,
+    pub items: Vec<ArenaImportItemRecord>,
+    pub items_total: usize,
+    pub items_limit: usize,
+    pub items_offset: usize,
+}
+
+#[derive(Debug, Clone)]
+pub enum ArenaImportExecutionOutcome {
+    Completed(Box<ArenaImportRunRecord>),
+    Interrupted,
+}
+
+#[derive(Debug, Clone)]
+pub struct ArenaImportCandidate {
+    pub factor_id: i64,
+    pub ordinal: usize,
+    pub market: String,
+    pub kind: FactorKind,
+    pub source: FactorSource,
+    pub expr_hash: String,
+    pub canonical_hash: String,
+    pub oriented_canonical_hash: String,
+    pub expr_toml: String,
+    pub discovery_end_date: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ArenaImportSelection {
+    pub total_candidates: usize,
+    pub watermark_cutoff: String,
+    pub firewall_blocked: Vec<(i64, usize, String)>,
+    pub skipped_existing: Vec<(i64, usize, String)>,
+    pub eligible: Vec<ArenaImportCandidate>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ArenaImportCachedCnAEval {
+    pub eval_id: i64,
+    pub report: qsuite_factor_types::eval::FactorEvalReport,
+    pub has_fingerprint: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ArenaImportCachedCryptoEval {
+    pub eval_id: i64,
+    pub report: qsuite_factor_types::eval::TimeSeriesEvalReport,
+}
+
+pub struct AdmitImportedFactorCmd<'a> {
+    pub run_id: i64,
+    pub arena_id: i64,
+    pub factor_id: i64,
+    pub eval_id: i64,
+    pub eval_cache_hit: bool,
+    pub watermark_cutoff: &'a str,
+    pub expected_generation: Option<i64>,
+    pub rank_ic_mean: Option<f64>,
+    pub rank_ic_ann_ir: Option<f64>,
+    pub fingerprint: Option<&'a crate::PreparedRawFingerprint<'a>>,
+    pub detail_json: Option<&'a str>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AdmitImportedFactorResult {
+    Admitted,
+    GenerationDrift { current_generation: i64 },
+    FirewallBlocked(String),
 }

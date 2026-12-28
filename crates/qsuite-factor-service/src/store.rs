@@ -29,6 +29,7 @@ mod lgbm;
 #[cfg(test)]
 pub(crate) use lgbm::enqueue_segment_eval_in;
 pub use lgbm::{SegmentEvalTaskRecord, active_model_blob_hashes_in, resolve_ts_zscore_col_indices};
+pub(crate) mod arena_imports;
 pub(crate) mod migrate_v23;
 pub(crate) mod migrate_v31;
 pub(crate) mod migrate_v37;
@@ -335,6 +336,13 @@ pub const FACTOR_MIGRATIONS: &[Migration] = &[
         name: "frozen_combine_plans",
         sql: include_str!("schema_v40.sql"),
     },
+    Migration {
+        disable_foreign_keys: true,
+        namespace: NAMESPACE,
+        version: 41,
+        name: "mining_arena_batch_eval_import",
+        sql: include_str!("schema_v41.sql"),
+    },
 ];
 
 fn needs_backfill(conn: &Connection) -> Result<bool> {
@@ -439,6 +447,10 @@ fn apply_factor_post_convergence_hook(tx: &Transaction<'_>, migration: &Migratio
     }
     if migration.version == 38 {
         migrate_v38::apply(tx)?;
+    }
+    if migration.version == 41 {
+        restore_jobs_v19_views_if_present_in(tx)?;
+        qsuite_storage::tasks::verify_foreign_keys_in(tx)?;
     }
     Ok(())
 }
