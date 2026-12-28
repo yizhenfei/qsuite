@@ -33,21 +33,21 @@ fn combine_report_maps_by_id_and_rejects_missing_duplicate_or_stale_training_inp
         warmup_days: 0,
     };
     let report = [meta(&inputs[1]), meta(&inputs[0])];
-    let snapshots = archive_inputs(&report, &inputs).unwrap();
+    let snapshots = archive_inputs(&report, &inputs, false).unwrap();
     for (snap, f) in snapshots.iter().zip(inputs.iter().rev()) {
         assert_eq!(snap.id, Some(f.id));
         assert_eq!(snap.expr_toml, f.expr_toml.as_deref().unwrap());
         assert_eq!(snap.expr_hash, f.expr_hash);
     }
-    assert!(archive_inputs(&report, &inputs[..1]).is_err());
-    assert!(archive_inputs(&report, &[inputs[0].clone(), inputs[0].clone()]).is_err());
-    assert!(archive_inputs(&[report[0].clone(), report[0].clone()], &inputs).is_err());
+    assert!(archive_inputs(&report, &inputs[..1], false).is_err());
+    assert!(archive_inputs(&report, &[inputs[0].clone(), inputs[0].clone()], false).is_err());
+    assert!(archive_inputs(&[report[0].clone(), report[0].clone()], &inputs, false).is_err());
     for wrong in [None, Some(99), Some(31)] {
         let mut stale = report.clone();
         stale[0].id = wrong;
-        assert!(archive_inputs(&stale, &inputs).is_err());
+        assert!(archive_inputs(&stale, &inputs, false).is_err());
     }
     inputs[1].expr_toml = None;
-    let err = archive_inputs(&report, &inputs).unwrap_err();
+    let err = archive_inputs(&report, &inputs, false).unwrap_err();
     assert!(err.to_string().contains("#38 missing expr_toml"));
 }

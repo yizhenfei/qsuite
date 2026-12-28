@@ -1530,6 +1530,10 @@ impl CombineConfig {
         config.embargo_days = Some(config.resolved_embargo());
         if let Some(linear) = &mut config.linear {
             match linear.method {
+                LinearMethod::FixedWeights => {
+                    // `linear_config_hash_view()` canonicalizes scaled weights, clip_sigma,
+                    // missing_policy, and min_valid_feature_ratio directly.
+                }
                 LinearMethod::EqualRank | LinearMethod::WinsorZscore => {
                     *linear = LinearTrainParams {
                         method: linear.method,

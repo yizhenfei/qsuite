@@ -971,7 +971,7 @@ fn fixed_weights_retry_missing_leg_and_fee_update_boundaries() {
     let retry_ok = store
         .write_tx(|tx| FactorService::prepare_combine_retry_in(tx, run.id, None))
         .unwrap();
-    assert_eq!(retry_ok.as_deref(), Some("rf_meta"));
+    assert_eq!(retry_ok.0.as_deref(), Some("rf_meta"));
 
     // Corrupt m1's spec into a self-cycle -> prepare_combine_retry_in must fail closed with Conflict.
     let cycle_json = serde_json::to_string(&vec![

@@ -803,7 +803,7 @@ fn linear_row_and_precomputed_engine_error_branches() {
     )
     .unwrap_err();
     assert!(
-        err.to_string().contains("at least 2"),
+        err.to_string().contains("at least two"),
         "unexpected error: {err}"
     );
     let tree_fold = FoldModelSnapshot {

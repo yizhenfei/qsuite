@@ -698,7 +698,7 @@ qsuite combine run --factor-set "$SET_ID" --model-type ridge \
 
 ## 10. 固定权重多腿元合成（`fixed_weights`，`PROTOCOL_VERSION = 52`）
 
-> 本节记录 Item 174 多腿元合成扩展：协议版本由 `51` 升级至 **`52`**，**零 SQLite Schema 迁移**（保持 `CURRENT_DB_VERSION = 40`，复用 `factors.kind = 'linear'`、`source = 'combine'`、`factor_combine_specs`、`study_combine_runs` 与 CAS v3）。
+> 本节记录 Item 174 多腿元合成扩展：协议版本由 `51` 升级至 **`52`**，**零 SQLite Schema 迁移**（保持 `CURRENT_DB_VERSION = 41`，复用 `factors.kind = 'linear'`、`source = 'combine'`、`factor_combine_specs`、`study_combine_runs` 与 CAS v3）。
 
 ### 10.1 核心契约与语义
 
