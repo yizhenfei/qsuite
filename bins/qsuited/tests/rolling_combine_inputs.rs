@@ -505,7 +505,7 @@ async fn incomplete_legacy_snapshot_fails_before_compute_and_cannot_be_retried()
         .db_pool()
         .write_tx(|tx| {
             tx.execute(
-                "UPDATE study_combine_runs SET factor_set_id=? WHERE task_id=?",
+                "UPDATE study_combine_runs SET factor_set_id=?,training_plan_json=NULL WHERE task_id=?",
                 [p.set, id],
             )
         })

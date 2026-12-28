@@ -670,6 +670,7 @@ pub(crate) fn update_factor_meta_in(
         })
         .optional()?
         .ok_or_else(|| NotFound(id.to_string()))?;
+    super::lgbm::require_editable(tx, id)?;
     if let Some(Some(name)) = patch.name {
         validate_factor_name(name)?;
         check_name(tx, &market, Some(name), id)?;

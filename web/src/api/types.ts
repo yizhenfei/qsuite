@@ -697,6 +697,7 @@ export interface LgbmFactorSpec {
 }
 
 export interface FactorFullDetail {
+  input_issue?: { kind: 'mismatch' | 'unverified'; message: string };
   curation?: FactorCurationRecord | null;
   segment_history?: FactorSegmentEval[];
   factor: FactorRecord;

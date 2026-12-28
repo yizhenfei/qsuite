@@ -4,6 +4,10 @@ use qsuite_storage::blobs::{put_blob, validate_sha256};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 mod active_folds;
+mod input_proof;
+pub(super) use input_proof::{archived_issue, require_editable};
+mod plan;
+pub(super) use plan::check_continuation;
 mod runs;
 pub use runs::SegmentEvalTaskRecord;
 pub(super) use runs::cancel_runs;
@@ -163,7 +167,37 @@ impl FactorService {
         study_id: i64,
         input: CreateLgbmFactorInput<'_>,
     ) -> Result<(FactorRecord, i64)> {
-        self.write_tx(|tx| register(tx, study_id, input))
+        let (snapshot, dates) = self.combine_calendar_snapshot();
+        self.write_tx(|tx| {
+            let study = load_study(tx, Some(study_id))?;
+            factor_sets::validate_link(tx, study_id, input.factor_set_id)?;
+            let ids = input
+                .input_factors
+                .iter()
+                .map(|s| s.id)
+                .collect::<Option<Vec<_>>>();
+            let plan = ids
+                .as_deref()
+                .map(|ids| {
+                    let inputs = plan::Inputs {
+                        study: &study,
+                        ids,
+                        config: &input.report.combine_config,
+                        dates: dates.as_deref(),
+                    };
+                    let source = plan::submission_source(tx, &study, input.factor_set_id)?;
+                    let plan = inputs.resolve(source, FactorServiceError::InvalidInput)?;
+                    plan.check_report(&input.report.folds)?;
+                    Ok::<_, FactorServiceError>(plan)
+                })
+                .transpose()?;
+            let hash = plan
+                .as_ref()
+                .zip(snapshot.as_deref())
+                .map(|(plan, id)| plan.model_hash(id))
+                .transpose()?;
+            register(tx, study_id, input, plan.as_ref(), hash.as_deref())
+        })
     }
 }
 
@@ -171,12 +205,14 @@ fn register(
     tx: &Transaction<'_>,
     study_id: i64,
     input: CreateLgbmFactorInput<'_>,
+    plan: Option<&plan::FrozenPlan>,
+    model_hash: Option<&str>,
 ) -> Result<(FactorRecord, i64)> {
     validate_sha256(input.model_blob_sha256)
         .map_err(|e| FactorServiceError::InvalidInput(e.to_string()))?;
     let study = load_study(tx, Some(study_id))?;
     require_phase(&study, PhaseKind::FactorCombine)?;
-    factor_sets::validate_link(tx, study_id, input.factor_set_id)?;
+    input_proof::validate_registration(&input)?;
     let report = input.report;
     eval::check_range(
         &study,
@@ -191,13 +227,14 @@ fn register(
         qsuite_factor_types::combine::CombineModelKind::Lgbm => FactorKind::Lgbm,
         qsuite_factor_types::combine::CombineModelKind::Linear => FactorKind::Linear,
     };
-    let reusable_result = reusable_combine(
-        tx,
-        &study,
-        &report.combo_hash,
-        target_kind,
-        report.eval.config.fee_bps,
-    );
+    if report.combo_hash != report.eval.expr_hash {
+        return Err(FactorServiceError::Conflict(
+            "组合模型和评测报告的输入哈希不一致".into(),
+        ));
+    }
+    let hash = model_hash.unwrap_or(&report.combo_hash);
+    let reusable_result =
+        reusable_combine(tx, &study, hash, target_kind, report.eval.config.fee_bps);
     if let Some(name) = input.name
         && let Some(existing_id) = tx
             .query_row(
@@ -228,6 +265,7 @@ fn register(
     }
 
     let (id, already_attached) = if let Some((id, attached)) = reusable_result? {
+        FactorService::require_combine_inputs_in(tx, id)?;
         let train_end: String = tx.query_row(
             "SELECT train_end_date FROM factor_combine_specs WHERE factor_id=?",
             [id],
@@ -248,7 +286,7 @@ fn register(
                 source: FactorSource::Combine,
                 source_model: None,
                 expr_toml: None,
-                expr_hash: &report.combo_hash,
+                expr_hash: hash,
                 canonical_hash: None,
                 oriented_canonical_hash: None,
                 field_groups_json: None,
@@ -267,8 +305,8 @@ fn register(
                 factor_id, train_universe, train_benchmark, train_min_list_days, train_start_date,
                 train_end_date, combine_config_json, input_factors_json, extra_factors_json,
                 model_blob_sha256, folds_json, feature_importance_json, oos_predicted_cells,
-                base_factor_id, factor_set_id
-             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
+                base_factor_id, factor_set_id, training_plan_json
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
             params![
                 id,
                 config.universe,
@@ -285,6 +323,7 @@ fn register(
                 report.oos_predicted_cells,
                 input.base_factor_id,
                 input.factor_set_id,
+                plan.map(serde_json::to_string).transpose()?,
             ],
         )?;
         (id, false)
@@ -293,7 +332,17 @@ fn register(
         attach(tx, study_id, id, StudyFactorOrigin::Combined)?;
     }
     let factor = record(tx, study_id, id)?;
-    let eval_id = eval::archive_eval(tx, &study, study.current_segment_seq, &factor, &report.eval)?;
+    // Bind the evaluation to the logical model, leaving kernel reports and
+    // previously archived model hashes intact.
+    let mut rebound;
+    let eval = if model_hash.is_some() {
+        rebound = report.eval.clone();
+        rebound.expr_hash = hash.to_owned();
+        &rebound
+    } else {
+        &report.eval
+    };
+    let eval_id = eval::archive_eval(tx, &study, study.current_segment_seq, &factor, eval)?;
     Ok((factor, eval_id))
 }
 
@@ -831,6 +880,17 @@ fn read_segment_combine_model(row: &rusqlite::Row<'_>) -> Result<SegmentCombineM
 
 impl FactorService {
     pub fn save_segment_combine_model(&self, rec: &SegmentCombineModelRecord) -> Result<()> {
+        self.save_segment_combine_with_slices(rec, &[])
+    }
+
+    pub fn save_segment_combine_with_slices(
+        &self,
+        rec: &SegmentCombineModelRecord,
+        slices: &[FactorSetSliceRecord],
+    ) -> Result<()> {
+        let slices_json = (!slices.is_empty())
+            .then(|| serde_json::to_string(slices))
+            .transpose()?;
         validate_sha256(&rec.model_blob_sha256)
             .map_err(|e| FactorServiceError::InvalidInput(e.to_string()))?;
         let inputs_json = serde_json::to_string(&rec.input_factors)?;
@@ -858,14 +918,15 @@ impl FactorService {
             tx.execute(
                 "INSERT INTO factor_combine_segment_models (
                     factor_id, study_id, segment_seq, input_factors_json, extra_factors_json,
-                    model_blob_sha256, folds_json, oos_predicted_cells, created_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                    model_blob_sha256, folds_json, oos_predicted_cells, created_at, continuation_slices_json
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
                  ON CONFLICT(factor_id, study_id, segment_seq) DO UPDATE SET
                     input_factors_json = excluded.input_factors_json,
                     extra_factors_json = excluded.extra_factors_json,
                     model_blob_sha256 = excluded.model_blob_sha256,
                     folds_json = excluded.folds_json,
-                    oos_predicted_cells = excluded.oos_predicted_cells",
+                    oos_predicted_cells = excluded.oos_predicted_cells,
+                    continuation_slices_json = excluded.continuation_slices_json",
                 params![
                     rec.factor_id,
                     rec.study_id,
@@ -876,6 +937,7 @@ impl FactorService {
                     folds_json,
                     rec.oos_predicted_cells,
                     created_at,
+                    slices_json,
                 ],
             )?;
             Ok(())

@@ -238,6 +238,7 @@ struct Plan<'a> {
     study: &'a StudyRecord,
     spec: &'a FactorSetFilterSpec,
     rolling: &'a FactorSetRollingSpec,
+    frozen: Option<&'a CombineRollingPlan>,
     stop: Option<&'a AtomicBool>,
     compiled: Vec<Candidate>,
     ppy: Option<f64>,
@@ -272,7 +273,9 @@ impl Plan<'_> {
         stop: &AtomicBool,
     ) -> Result<()> {
         check_stop(Some(stop))?;
-        let candidates = self.store.rolling_slice_candidates(&scope, self.spec)?;
+        let candidates = self
+            .store
+            .rolling_candidates_for_plan(&scope, self.spec, self.frozen)?;
         if candidates.is_empty() {
             return Ok(());
         }
@@ -491,6 +494,7 @@ pub(super) fn build_rolling_slices_with_backend(
     segment_seq: i32,
     spec: &FactorSetFilterSpec,
     rolling: &FactorSetRollingSpec,
+    frozen: Option<&CombineRollingPlan>,
     prev_slices: &[FactorSetSliceRecord],
     mut task: Option<BuildTask>,
     backend: &mut dyn KernelBackend,
@@ -506,6 +510,7 @@ pub(super) fn build_rolling_slices_with_backend(
         study,
         spec,
         rolling,
+        frozen,
         stop,
         compiled: Vec::new(),
         ppy: (study.market != "cn_a").then(|| {
@@ -614,7 +619,7 @@ pub(super) fn build_rolling_slices_with_backend(
         let mut window_span = tracker.scope.span("window");
         tracker.scope.mark("window_enter");
         let (_, start, end, _) = window;
-        let mut candidates = store.rolling_slice_candidates(&scope(end), spec)?;
+        let mut candidates = store.rolling_candidates_for_plan(&scope(end), spec, frozen)?;
         // A restart must not add newly imported factors to a window already
         // started. Still honor edits to existing expressions and governance.
         let saved = tracker

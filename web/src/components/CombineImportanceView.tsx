@@ -177,6 +177,7 @@ export default function CombineImportanceView({ study, targetModelId, notify, on
     <ErrorText message={models.error} retry={models.retry} />
     <ErrorText message={formulas.error} retry={formulas.retry} />
     <ErrorText message={detail.error} retry={detail.retry} />
+    {detail.data?.input_issue && <div role="alert" className="surface red">{detail.data.input_issue.message}</div>}
     {models.loading ? <Empty>正在加载模型…</Empty> : !list.length ? <section className="surface"><Empty>暂无组合模型，请先在「合成任务」提交训练</Empty></section>
       : modelId != null && (spec ? <ImportanceTable study={study} notify={notify} key={modelId} spec={spec} modelId={modelId} modelSelector={selector}
           inspect={setOpened} metrics={formulas.data ?? new Map()} {...props} />

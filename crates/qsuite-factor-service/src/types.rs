@@ -763,9 +763,24 @@ pub struct RelatedFactorSummary {
 pub struct LgbmInputFactorSnapshot {
     pub id: Option<i64>,
     pub name: String,
+    #[serde(default)]
     pub expr_hash: String,
     pub warmup_days: usize,
+    #[serde(default)]
     pub expr_toml: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CombineInputIssueKind {
+    Mismatch,
+    Unverified,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CombineInputIssue {
+    pub kind: CombineInputIssueKind,
+    pub message: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -849,6 +864,8 @@ pub struct FactorDetail {
     #[serde(default, alias = "segment_evals")]
     pub segment_history: Vec<FactorSegmentEval>,
     pub evals: Vec<FactorEvalSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_issue: Option<CombineInputIssue>,
     pub lgbm_spec: Option<LgbmFactorSpec>,
     #[serde(default)]
     pub gru_spec: Option<FactorGruSpec>,
@@ -875,6 +892,8 @@ pub struct FactorFullDetail {
     #[serde(default, alias = "segment_evals")]
     pub segment_history: Vec<FactorSegmentEval>,
     pub evals: Vec<FactorEvalWithDetail>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_issue: Option<CombineInputIssue>,
     pub lgbm_spec: Option<LgbmFactorSpec>,
     #[serde(default)]
     pub gru_spec: Option<FactorGruSpec>,
@@ -1367,6 +1386,10 @@ controlled_enum!(StudyCombineRunStatus,"snake_case",Queued=>"queued",Running=>"r
 /// establish which rolling slices a training run would use.
 pub trait CombineCalendarSource: fmt::Debug + Send + Sync {
     fn trading_dates(&self, snapshot: Option<&str>) -> Option<Vec<TradeDate>>;
+
+    fn current_snapshot(&self) -> Option<String> {
+        None
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1382,6 +1405,14 @@ pub struct CreateStudyCombineRunInput {
     pub input_factor_ids: Option<Vec<i64>>,
     pub combine_config: CombineConfig,
 }
+/// Resolved in one read snapshot before preparing any worker request.
+pub struct CombineExecution {
+    pub study: StudyRecord,
+    pub factors: Vec<FactorRecord>,
+    pub slices: Vec<FactorSetSliceRecord>,
+    pub reuse: Option<i64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StudyCombineRunRecord {
     pub factor_set_id: Option<i64>,
@@ -1718,6 +1749,15 @@ pub fn net_top5_excess(
         round_trip_cost_bps,
         242.0,
     )
+}
+
+/// Immutable selection inputs. Parent and exclusion set IDs have been
+/// resolved to members, so evaluation never needs a deleted dependency.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CombineRollingPlan {
+    pub spec: FactorSetFilterSpec,
+    pub parent_ids: Option<Vec<i64>>,
+    pub slices: Vec<FactorSetSliceRecord>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Default)]

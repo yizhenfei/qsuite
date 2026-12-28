@@ -677,6 +677,12 @@ pub fn screen_cache_budget_bytes(
 pub type PrefetchCallback<'a> = dyn FnMut(&mut dyn KernelBackend, &AtomicBool) + Send + 'a;
 
 pub trait KernelBackend: AsKernelBackend {
+    /// Resolve the task's data revision before calendar-dependent planning.
+    /// Local sessions already operate on a selected view.
+    fn bind_market_snapshot(&mut self, _stop: &AtomicBool) -> Result<(), ProtoError> {
+        Ok(())
+    }
+
     fn observation(&self) -> crate::observe::Scope {
         Default::default()
     }

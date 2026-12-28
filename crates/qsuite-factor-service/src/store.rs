@@ -328,6 +328,13 @@ pub const FACTOR_MIGRATIONS: &[Migration] = &[
         name: "mining_arena_ic_horizon_and_rank_ic_gates",
         sql: include_str!("schema_v39.sql"),
     },
+    Migration {
+        disable_foreign_keys: false,
+        namespace: NAMESPACE,
+        version: 40,
+        name: "frozen_combine_plans",
+        sql: include_str!("schema_v40.sql"),
+    },
 ];
 
 fn needs_backfill(conn: &Connection) -> Result<bool> {
@@ -1495,6 +1502,7 @@ impl FactorService {
                 check_name(tx, &market, Some(n), id)?;
             }
             if name.is_some() || description.is_some() {
+                lgbm::require_editable(tx, id)?;
                 tx.execute(
                     "UPDATE factors SET name=?, description=?, updated_at=? WHERE id=?",
                     params![
@@ -1592,6 +1600,15 @@ impl FactorService {
         let existing = record(tx, study_id, id)?;
         if input.status.is_some() || input.status_note.is_some() {
             require_phase(&study, production_phase_for_factor(tx, existing.kind, id)?)?;
+        }
+        if matches!(existing.kind, FactorKind::Lgbm | FactorKind::Linear)
+            && (input.name.is_some()
+                || input.description.is_some()
+                || input.status_note.is_some()
+                || (input.status == Some(FactorStatus::Accepted)
+                    && existing.status != FactorStatus::Accepted))
+        {
+            lgbm::require_editable(tx, id)?;
         }
         let status = input.status.unwrap_or(existing.status).to_string();
         if matches!(
