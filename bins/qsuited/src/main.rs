@@ -1,5 +1,6 @@
 mod auth_cli;
 mod config;
+mod maintenance;
 mod storage_cli;
 
 use chrono::{NaiveDate, Utc};
@@ -64,6 +65,7 @@ fn main() -> ExitCode {
     };
     if let Some(command) = args.command.take() {
         return exit(match command {
+            config::Command::Maintenance(command) => maintenance::run(command, args),
             config::Command::Storage(command) => storage_cli::run(command),
             config::Command::Auth(command) => auth_cli::run(command),
         });
@@ -86,63 +88,93 @@ fn exit(result: Result<(), Box<dyn Error>>) -> ExitCode {
 
 async fn run(args: Args) -> Result<(), Box<dyn Error>> {
     let started_at = Utc::now();
-    let (manager, _instance_lock, maintenance, bind, web_dir, auth) =
-        tokio::task::spawn_blocking(move || {
-            let config = Config::load(args)?;
-            if config.auth.is_none() && !config.bind.ip().is_loopback() {
-                tracing::warn!(bind = %config.bind, "listening on a non-loopback address without authentication");
-            }
-            let auth = match config.auth {
-                Some(auth) => AuthService::from_config(auth, &config.jobs.layout.home_dir)?,
-                None => AuthService::disabled(),
-            };
-            config.jobs.layout.check_no_legacy_split_dbs()?;
-            let instance_lock = InstanceLock::acquire(
-                &config.jobs.layout,
-                started_at,
-                env!("CARGO_PKG_VERSION"),
-                config.bind,
-            )?;
-            let storage = config.jobs.storage.clone();
-            let manager = JobManager::new(config.jobs)?;
-            if manager.layout().daemon_file_log_enabled(){enable_daemon_log(&manager.layout().log_dir);}
-            let maintenance = StorageMaintenanceWorker::new(manager.clone(), storage);
-            Ok::<_, qsuite_jobs::JobsError>((
-                manager,
-                instance_lock,
-                maintenance,
-                config.bind,
-                config.web_dir,
-                auth,
-            ))
-        })
-        .await??;
-    let listener = tokio::net::TcpListener::bind(bind).await?;
-    let address = listener.local_addr()?;
-    #[cfg(unix)]
+    let config = Config::load(args)?;
+    config.jobs.layout.check_no_legacy_split_dbs()?;
+    let _instance_lock = InstanceLock::acquire(
+        &config.jobs.layout,
+        started_at,
+        env!("CARGO_PKG_VERSION"),
+        config.bind,
+    )?;
+    let mut control = maintenance::Control::open(&config, started_at)?;
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let signal = async {
-        #[cfg(unix)]
         tokio::select! {
             result = tokio::signal::ctrl_c() => result,
             _ = sigterm.recv() => Ok(()),
         }
-        #[cfg(not(unix))]
-        tokio::signal::ctrl_c().await
     };
+    tokio::pin!(signal);
 
-    tokio::task::spawn_blocking({
-        let manager = manager.clone();
-        move || manager.recover_running_jobs()
+    // Auth can create a key. JobManager opens a writer and recovers tasks in
+    // its constructor. Keep both, and all network listeners, behind this gate.
+    if config.maintenance {
+        tracing::info!("qsuited holding for local maintenance verification");
+        tokio::select! {
+            biased;
+            result = &mut signal => return Ok(result?),
+            result = control.as_mut().expect("armed control").wait(None, || {}) => result?,
+        }
+    }
+    let managed = control.is_some();
+    let bind = config.bind;
+    let mut remote = None;
+    let mut bound = None;
+    if managed {
+        bound = Some(tokio::net::TcpListener::bind(bind).await?);
+        if let Some(addr) = config.jobs.worker_server.as_ref().and_then(|w| w.bind) {
+            remote = Some(tokio::net::TcpListener::bind(addr).await?);
+        }
+    }
+    let (manager, maintenance, web_dir, auth) = tokio::task::spawn_blocking(move || {
+        if config.auth.is_none() && !bind.ip().is_loopback() {
+            tracing::warn!(%bind, "listening on a non-loopback address without authentication");
+        }
+        let auth = match config.auth {
+            Some(auth) => AuthService::from_config(auth, &config.jobs.layout.home_dir)?,
+            None => AuthService::disabled(),
+        };
+        let storage = config.jobs.storage.clone();
+        let manager = JobManager::new(config.jobs)?;
+        if manager.layout().daemon_file_log_enabled() {
+            enable_daemon_log(&manager.layout().log_dir);
+        }
+        let maintenance = StorageMaintenanceWorker::new(manager.clone(), storage);
+        Ok::<_, qsuite_jobs::JobsError>((manager, maintenance, config.web_dir, auth))
     })
     .await??;
+    let listener = match bound {
+        Some(listener) => listener,
+        None => tokio::net::TcpListener::bind(bind).await?,
+    };
+    let address = listener.local_addr()?;
+    if !managed {
+        tokio::task::spawn_blocking({
+            let manager = manager.clone();
+            move || manager.recover_running_jobs()
+        })
+        .await??;
+    }
     let (shutdown, receiver) = watch::channel(false);
     let (http_shutdown, mut server_shutdown) = watch::channel(false);
+    let (ready, started) = tokio::sync::oneshot::channel();
     let mut scheduler = tokio::spawn({
         let manager = manager.clone();
         let receiver = receiver.clone();
-        async move { manager.run_scheduler(receiver).await }
+        async move {
+            if managed {
+                manager
+                    .run_recovered_scheduler(receiver, remote, ready)
+                    .await
+            } else {
+                manager.run_scheduler(receiver).await
+            }
+        }
     });
+    if managed && started.await.is_err() {
+        scheduler.await??;
+        return Err("scheduler exited before readiness".into());
+    }
     let pricing = tokio::spawn({
         let manager = manager.clone();
         let receiver = receiver.clone();
@@ -154,10 +186,25 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
     let mut server = tokio::spawn({
         let manager = manager.clone();
         async move {
+            let mut router = build_router_with_auth(manager, web_dir, auth);
+            if managed {
+                let stop = server_shutdown.clone();
+                router = router.layer(axum::middleware::from_fn(
+                    move |req, next: axum::middleware::Next| {
+                        let closed = *stop.borrow();
+                        async move {
+                            if closed {
+                                Err(axum::http::StatusCode::SERVICE_UNAVAILABLE)
+                            } else {
+                                Ok(next.run(req).await)
+                            }
+                        }
+                    },
+                ));
+            }
             axum::serve(
                 listener,
-                build_router_with_auth(manager, web_dir, auth)
-                    .into_make_service_with_connect_info::<SocketAddr>(),
+                router.into_make_service_with_connect_info::<SocketAddr>(),
             )
             .with_graceful_shutdown(async move {
                 let _ = server_shutdown.wait_for(|stopping| *stopping).await;
@@ -170,13 +217,29 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
     let mut scheduler_result = None;
     let mut maintenance_result = None;
     let mut signal_result = Ok(());
+    let mut control_result = Ok(());
+    let drain = || {
+        http_shutdown.send_replace(true);
+        shutdown.send_replace(true);
+        manager.begin_maintenance_drain();
+    };
     tokio::select! {
         result = &mut server => server_result = Some(result),
         result = &mut scheduler => scheduler_result = Some(result),
         result = &mut maintenance => maintenance_result = Some(result),
-        result = signal => signal_result = result,
+        result = &mut signal => signal_result = result,
+        result = async {
+            match control.as_mut() {
+                Some(control) => control.wait(Some(&manager), drain).await,
+                None => std::future::pending().await,
+            }
+        } => control_result = result,
     }
-    shutdown.send_replace(true);
+    if managed && !*shutdown.borrow() {
+        drain();
+    } else if !managed {
+        shutdown.send_replace(true);
+    }
     tracing::info!(%address, "daemon draining background workers before shutdown");
     let scheduler_result = match scheduler_result {
         Some(result) => result,
@@ -197,6 +260,7 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
     pricing_result?;
     maintenance_result??;
     signal_result?;
+    control_result?;
     server_result??;
     scheduler_result??;
     Ok(())

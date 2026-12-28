@@ -1709,6 +1709,33 @@ impl JobManager {
     }
 
     pub async fn run_scheduler(&self, shutdown: watch::Receiver<bool>) -> Result<()> {
+        self.run_scheduler_inner(shutdown, None, None).await
+    }
+
+    /// Start a freshly constructed daemon whose constructor already recovered
+    /// persisted tasks. Publish readiness only once worker admission is live.
+    pub async fn run_recovered_scheduler(
+        &self,
+        shutdown: watch::Receiver<bool>,
+        remote: Option<tokio::net::TcpListener>,
+        ready: tokio::sync::oneshot::Sender<()>,
+    ) -> Result<()> {
+        self.run_scheduler_inner(shutdown, remote, Some(ready))
+            .await
+    }
+
+    /// Stop autonomous services before waiting for already claimed work.
+    pub fn begin_maintenance_drain(&self) {
+        self.disable_auto_dispatch();
+        self.inner.autoscaler.interrupt();
+    }
+
+    async fn run_scheduler_inner(
+        &self,
+        shutdown: watch::Receiver<bool>,
+        remote: Option<tokio::net::TcpListener>,
+        ready: Option<tokio::sync::oneshot::Sender<()>>,
+    ) -> Result<()> {
         let _guard = self
             .inner
             .scheduler
@@ -1718,8 +1745,20 @@ impl JobManager {
             .daemon
             .store(true, std::sync::atomic::Ordering::Release);
         self.inner.seed_shutdown.send_replace(false);
-        self.blocking(|m| m.recover_running_jobs()).await?;
-        let mut listeners = self.inner.cluster.serve().await?;
+        let mut listeners = if let Some(ready) = ready {
+            let listeners = self
+                .inner
+                .cluster
+                .serve_bound(remote, Some(shutdown.clone()))
+                .await?;
+            ready
+                .send(())
+                .map_err(|_| JobsError::Conflict("daemon startup interrupted".into()))?;
+            listeners
+        } else {
+            self.blocking(|m| m.recover_running_jobs()).await?;
+            self.inner.cluster.serve().await?
+        };
         let mut services = JoinSet::new();
         let observer = self.clone();
         let stop = self.inner.seed_shutdown.subscribe();

@@ -8,6 +8,7 @@ use std::{env, net::SocketAddr};
 use std::os::unix::fs::OpenOptionsExt;
 
 use serde::{Deserialize, Deserializer, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::{PathSource, Result, StorageError, StorageLayout, error::require_path, fs};
 
@@ -432,6 +433,8 @@ impl AutoscalerConfig {
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ConfigFile {
+    /// Temporary startup interlock installed by `qsuited maintenance prepare`.
+    pub maintenance: bool,
     pub autoscaler: AutoscalerConfig,
     pub auth: Option<AuthConfig>,
     pub paths: PathsConfig,
@@ -659,7 +662,8 @@ pub struct SchedulerConfig {
 pub fn load_llm_api_keys(path: &Path) -> Result<BTreeMap<String, String>> {
     let file =
         open_config(path).map_err(|err| StorageError::io("open configuration", path, err))?;
-    Ok(read_config(file, path)?
+    let (config, _) = read_config(file, path)?;
+    Ok(config
         .llm
         .api_keys
         .into_iter()
@@ -671,6 +675,8 @@ pub fn load_llm_api_keys(path: &Path) -> Result<BTreeMap<String, String>> {
 }
 
 pub struct ConfigLocation {
+    /// Digest of the bytes actually parsed from the open file.
+    pub sha256: String,
     path: PathBuf,
     source: PathSource,
 }
@@ -710,7 +716,17 @@ fn load_from(
         let path = std::path::absolute(&path)
             .map_err(|err| StorageError::io("resolve configuration", &path, err))?;
         match open_config(&path) {
-            Ok(file) => return Ok((read_config(file, &path)?, ConfigLocation { path, source })),
+            Ok(file) => {
+                let (config, sha256) = read_config(file, &path)?;
+                return Ok((
+                    config,
+                    ConfigLocation {
+                        path,
+                        source,
+                        sha256,
+                    },
+                ));
+            }
             Err(err) if source == PathSource::Config && err.kind() == io::ErrorKind::NotFound => {
                 continue;
             }
@@ -728,7 +744,7 @@ fn open_config(path: &Path) -> io::Result<File> {
     options.open(path)
 }
 
-fn read_config(mut file: File, path: &Path) -> Result<ConfigFile> {
+fn read_config(mut file: File, path: &Path) -> Result<(ConfigFile, String)> {
     let metadata = file
         .metadata()
         .map_err(|err| StorageError::io("inspect configuration", path, err))?;
@@ -785,7 +801,7 @@ fn read_config(mut file: File, path: &Path) -> Result<ConfigFile> {
             location: " ([worker].compute_threads must be at least 1)".into(),
         });
     }
-    Ok(config)
+    Ok((config, format!("{:x}", Sha256::digest(raw.as_bytes()))))
 }
 
 pub fn resolve_layout(location: ConfigLocation, paths: PathsConfig) -> Result<StorageLayout> {

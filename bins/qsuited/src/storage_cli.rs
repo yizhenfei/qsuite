@@ -108,6 +108,7 @@ pub fn run(Command::Storage(operation): Command) -> Result<()> {
         }
         Operation::Gc { paths, dry_run } => {
             let (file, location) = config::load(paths.config)?;
+            let armed = file.maintenance;
             let settings = file.storage.clone();
             let layout = config::resolve_layout(location, file.paths)?;
             layout.check_no_legacy_split_dbs()?;
@@ -122,6 +123,9 @@ pub fn run(Command::Storage(operation): Command) -> Result<()> {
                     std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
                 )?)
             };
+            if !dry_run && (armed || layout.home_dir.join("qsuited.toml.normal").try_exists()?) {
+                return Err("cannot run offline GC during maintenance".into());
+            }
             let db_path = layout.db_path();
             let sqlite_cfg: sqlite::SqliteConfig = (&settings).into();
             let mut db = sqlite::open_read_only(&db_path, &sqlite_cfg)?;
@@ -383,17 +387,24 @@ type BlobHashes = (
 );
 
 fn check_live_or_closed_database(path: &Path, cfg: &sqlite::SqliteConfig) -> Result<BlobHashes> {
+    with_read_only_database(path, cfg, |db| check_database_connection(db))
+}
+
+pub(crate) fn with_read_only_database<T>(
+    path: &Path,
+    cfg: &sqlite::SqliteConfig,
+    check: impl Fn(&mut Connection) -> Result<T>,
+) -> Result<T> {
     if wal_size(path)? == 0 && !shm_exists(path)? {
-        let result = check_immutable_database(path, cfg);
+        let result = open_immutable_database(path, cfg).and_then(|mut db| check(&mut db));
         if wal_size(path)? == 0 && !shm_exists(path)? {
             return result;
         }
     }
-    let db = sqlite::open_read_only(path, cfg)?;
-    check_database_connection(&db)
+    check(&mut sqlite::open_read_only(path, cfg)?)
 }
 
-fn check_immutable_database(path: &Path, cfg: &sqlite::SqliteConfig) -> Result<BlobHashes> {
+fn open_immutable_database(path: &Path, cfg: &sqlite::SqliteConfig) -> Result<Connection> {
     let mut uri = read_only_uri(path)?;
     uri.push_str("&immutable=1");
     let db = Connection::open_with_flags(
@@ -409,7 +420,7 @@ fn check_immutable_database(path: &Path, cfg: &sqlite::SqliteConfig) -> Result<B
     db.pragma_update(None, "busy_timeout", busy_timeout)?;
     db.pragma_update(None, "cache_size", -cache_size)?;
     db.execute_batch("PRAGMA query_only = ON; PRAGMA temp_store = MEMORY;")?;
-    check_database_connection(&db)
+    Ok(db)
 }
 
 fn check_database_connection(db: &Connection) -> Result<BlobHashes> {

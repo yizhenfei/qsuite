@@ -5,6 +5,9 @@ use std::{net::SocketAddr, path::PathBuf};
 
 #[derive(clap::Subcommand)]
 pub enum Command {
+    /// Manage a local, instance-bound maintenance window (no HTTP endpoint)
+    #[command(subcommand)]
+    Maintenance(crate::maintenance::Command),
     #[command(flatten)]
     Storage(crate::storage_cli::Command),
     #[command(subcommand)]
@@ -25,6 +28,8 @@ pub struct Args {
 }
 
 pub struct Config {
+    pub maintenance: bool,
+    pub loaded_sha256: String,
     pub auth: Option<AuthConfig>,
     pub bind: SocketAddr,
     pub web_dir: PathBuf,
@@ -34,6 +39,7 @@ pub struct Config {
 impl Config {
     pub fn load(args: Args) -> Result<Self, StorageError> {
         let (file, location) = config::load(args.config)?;
+        let loaded_sha256 = location.sha256.clone();
         let layout = config::resolve_layout(location, file.paths)?;
         let mut jobs = JobsConfig::new(layout);
         jobs.storage = file.storage;
@@ -54,6 +60,8 @@ impl Config {
         jobs.seed_defaults = file.scheduler.seed_defaults.unwrap_or(jobs.seed_defaults);
 
         Ok(Self {
+            maintenance: file.maintenance,
+            loaded_sha256,
             auth: file.auth,
             bind: args
                 .bind

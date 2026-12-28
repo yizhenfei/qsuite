@@ -193,21 +193,33 @@ impl CryptoCatalog {
 #[derive(Clone)]
 struct App {
     cluster: Arc<WorkerCluster>,
+    admission_stop: Option<watch::Receiver<bool>>,
     catalog: Arc<tokio::sync::Mutex<Catalog>>,
     crypto_catalog: Arc<tokio::sync::Mutex<CryptoCatalog>>,
 }
 
 impl WorkerCluster {
     pub(crate) async fn serve(self: &Arc<Self>) -> io::Result<JoinSet<io::Result<()>>> {
+        self.serve_bound(None, None).await
+    }
+
+    pub(crate) async fn serve_bound(
+        self: &Arc<Self>,
+        remote: Option<TcpListener>,
+        admission_stop: Option<watch::Receiver<bool>>,
+    ) -> io::Result<JoinSet<io::Result<()>>> {
         self.closing.send_replace(false);
         let local = TcpListener::bind("127.0.0.1:0").await?;
         let mut listeners = vec![local];
-        if let Some(addr) = self.server.bind {
+        if let Some(listener) = remote {
+            listeners.push(listener);
+        } else if let Some(addr) = self.server.bind {
             listeners.push(TcpListener::bind(addr).await?);
         }
         let mut tasks = JoinSet::new();
         let state = App {
             cluster: self.clone(),
+            admission_stop,
             catalog: Default::default(),
             crypto_catalog: Default::default(),
         };
@@ -249,6 +261,13 @@ async fn guard(
     mut req: Request,
     next: Next,
 ) -> Response {
+    // Already admitted work may still need authenticated read-only CAS
+    // fetches to finish its last round. Only fence new worker sessions.
+    if req.uri().path() == "/internal/v1/ws"
+        && app.admission_stop.as_ref().is_some_and(|rx| *rx.borrow())
+    {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
     let headers = req.headers();
     let token = headers
         .get(header::AUTHORIZATION)
@@ -1041,6 +1060,7 @@ async fn historical_cas_manifest_endpoint_serves_archived_snapshot_and_pin_regis
 
     let app = App {
         cluster: cluster.clone(),
+        admission_stop: None,
         catalog: Default::default(),
         crypto_catalog: Default::default(),
     };
