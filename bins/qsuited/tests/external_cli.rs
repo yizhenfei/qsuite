@@ -8,11 +8,15 @@ use qsuite_storage::{
 use qsuited::{auth::AuthService, http::build_router_with_auth};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::{fs, process::Command};
+use std::{fs, path::Path, process::Command, time::Instant};
 use workbench::{build_bin, market_fixture};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn external_cli() {
+    // Nextest retains stderr on timeout, even if the child never returns its output.
+    let start = Instant::now();
+    let stage =
+        |label: &str| eprintln!("[external_cli +{}ms] {label}", start.elapsed().as_millis());
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     let repo = root.join("repo");
@@ -21,8 +25,33 @@ async fn external_cli() {
     layout.ensure_dirs().unwrap();
     let days = market_fixture(&layout, 100, true);
     let mut jobs = JobsConfig::new(layout);
+    // StrategyCompiler sets its own temporary CARGO_TARGET_DIR. An inherited
+    // build-dir would still serialize pushes on the workspace's release lock.
+    #[cfg(unix)]
+    if std::env::var_os("CARGO_BUILD_BUILD_DIR").is_some() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        symlink(
+            std::path::absolute(&jobs.cargo_bin).unwrap(),
+            root.join("cargo"),
+        )
+        .unwrap();
+        jobs.cargo_bin = root.join("strategy-cargo");
+        fs::write(
+            &jobs.cargo_bin,
+            br#"#!/bin/sh
+unset CARGO_BUILD_BUILD_DIR
+exec "${0%/*}/cargo" "$@"
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&jobs.cargo_bin, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    stage("build qworker");
     jobs.qworker_bin = build_bin("qworker");
+    stage("build qsuite");
     let bin = build_bin("qsuite");
+    stage("start server and scheduler");
     let manager = JobManager::new(jobs).unwrap();
     let token = |name: &str, role| ApiTokenConfig {
         name: name.into(),
@@ -68,10 +97,17 @@ async fn external_cli() {
         if let Some(p) = profile_override {
             cmd.args(["--profile", p]);
         }
-        cmd.args(args.split_whitespace())
+        stage(&format!(
+            "qsuite [{}] {args}",
+            profile_override.unwrap_or("default")
+        ));
+        let output = cmd
+            .args(args.split_whitespace())
             .args(["--json", "--poll-ms", "50", "--wait-timeout-secs", "90"])
             .output()
-            .unwrap()
+            .unwrap();
+        stage(&format!("qsuite returned {}", output.status));
+        output
     };
     let cli = |args: &str| -> Value {
         let out = run_cli_raw(args, None);
@@ -125,13 +161,16 @@ async fn external_cli() {
         qsuite_strategy_compiler::sdk_fingerprint()
     );
     assert!(sdk.join("src/stats.rs").is_file());
-    let tested = Command::new(env!("CARGO"))
-        .current_dir(&sdk)
-        .args(["test", "--offline"])
-        .env_remove("CARGO_TARGET_DIR")
-        .env_remove("CARGO_BUILD_BUILD_DIR")
-        .output()
-        .unwrap();
+    let project_cargo = |dir: &Path, action: &str| {
+        stage(&format!("cargo {action} --offline in {}", dir.display()));
+        let mut cmd = Command::new(env!("CARGO"));
+        cmd.current_dir(dir)
+            .args([action, "--offline"])
+            .env_remove("CARGO_TARGET_DIR")
+            .env_remove("CARGO_BUILD_BUILD_DIR");
+        cmd
+    };
+    let tested = project_cargo(&sdk, "test").output().unwrap();
     assert!(
         tested.status.success(),
         "{}",
@@ -257,9 +296,7 @@ async fn external_cli() {
     cli_ro_forbidden(&format!("factor-set tag {set_id} --add ro_bad"));
     cli("strategy init strategies/demo --template blank_skeleton");
     assert!(
-        Command::new(env!("CARGO"))
-            .current_dir(repo.join("strategies/demo"))
-            .args(["check", "--offline"])
+        project_cargo(&repo.join("strategies/demo"), "check")
             .status()
             .unwrap()
             .success()
@@ -310,11 +347,7 @@ async fn external_cli() {
     assert_ne!(source, original);
     fs::write(src, source).unwrap();
     for action in ["check", "test"] {
-        let out = Command::new(env!("CARGO"))
-            .current_dir(repo.join("strategies/demo"))
-            .args([action, "--offline"])
-            .env_remove("CARGO_TARGET_DIR")
-            .env_remove("CARGO_BUILD_BUILD_DIR")
+        let out = project_cargo(&repo.join("strategies/demo"), action)
             .output()
             .unwrap();
         assert!(
@@ -361,9 +394,7 @@ async fn external_cli() {
     }
     cli("strategy init strategies/rolling --template factor_topk_staggered");
     assert!(
-        Command::new(env!("CARGO"))
-            .current_dir(repo.join("strategies/rolling"))
-            .args(["check", "--offline"])
+        project_cargo(&repo.join("strategies/rolling"), "check")
             .status()
             .unwrap()
             .success()
@@ -528,6 +559,7 @@ async fn external_cli() {
     let bt_unarchived = cli("backtest unarchive demo_unique");
     assert!(bt_unarchived["summary"]["archived_at"].is_null());
     cli_ro_forbidden("backtest tag demo_unique --add ro_bad");
+    stage("POST study advance");
     let mut response = ureq::post(format!("{url}/api/studies/signals/advance"))
         .header("Authorization", "Bearer research-key")
         .config()
@@ -538,8 +570,10 @@ async fn external_cli() {
     assert_eq!(response.status(), 403);
     let error: Value = serde_json::from_slice(&response.body_mut().read_to_vec().unwrap()).unwrap();
     assert_eq!(error["error"]["code"], "forbidden_role");
+    stage("stop scheduler");
     stop.send_replace(true);
     scheduler.await.unwrap().unwrap();
+    stage("scheduler stopped");
     let combine_dry = cli(&format!(
         "combine run --factor-set {set_id} --model-type equal_rank --dry-run"
     ));
@@ -583,5 +617,6 @@ async fn external_cli() {
         "0.3"
     );
     assert_eq!(config["sample_filter"]["exclude_entry_limit_up"], true);
+    stage("abort server and clean up");
     server.abort();
 }

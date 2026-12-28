@@ -12,7 +12,7 @@
 
 ## 1. 设计目标、核心原则与架构取舍依据（Design Rationale）
 
-QSuite 常驻服务（`qsuited`）的持久化存储围绕 **冷热分离、跨平台自包含与零孤立堆积** 进行治理，严格遵循以下 6 条核心原则：
+QSuite 常驻服务（`qsuited`）的持久化存储围绕 **冷热分离、跨平台自包含与分类回收** 进行治理，严格遵循以下 6 条核心原则：
 
 1. **四层正交存储形态（消除混杂目录与职责重叠）**：
    - **不可变列式行情快照（`market/`）**：日线行情、复权、指数、行业等继续使用 **Parquet + `manifest.json`**（内容寻址、零浮点定点、离线可复现）；
@@ -35,7 +35,7 @@ QSuite 常驻服务（`qsuited`）的持久化存储围绕 **冷热分离、跨�
    - **禁止 Web 端修改任何 API Key**，所有密钥统一只在 `0600` 权限的 `qsuited.toml` 中手工配置；
    - Web 控制台仅只读展示配置脱敏状态，确保 `db/qsuite.db` 与所有数据库备份天然不含明文密钥。
 5. **全自动无人值守运维与清理**：
-   - 关键文件一律原子落盘；进程级文件锁防止双开；后台低峰期全自动执行 WAL 截断、在线一致性热备与轮转、完整性巡检、磁盘水位巡检、任务日志压缩清理与孤立 Parquet 快照 GC。
+   - 关键文件一律原子落盘；进程级文件锁防止双开；后台低峰期全自动执行 WAL 截断、在线一致性热备与轮转、完整性巡检、磁盘水位巡检、任务日志压缩清理与行情历史清单 GC。
 6. **告警收口至站内控制面**：
    - 本期所有存储与运维异常统一汇入站内维护事件流（`maintenance_events`）、`GET /api/status` 与 `tracing` 结构化日志；外部主动推送留待后续按需扩展，代码层预留清晰事件边界。
 
@@ -234,12 +234,14 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 | **数据库完整性巡检** | 每周一次（默认周日低峰期） | 执行 `PRAGMA quick_check` 校验 B-Tree 与索引完整性。 | 返回非 `"ok"` 时立即生成 `db_integrity_error` 维护事件并记录完整诊断。 |
 | **统一任务日志与守护进程日志压缩清理** | 每日低峰期 | 扫描 `tasks` 表全部终态任务对应的 `<log_dir>/tasks/<task_id>/` 及 `<log_dir>/qsuited.log.YYYY-MM-DD`：超过 `job_log_compress_after_days` 自动压缩为 `.gz`；超过 `job_log_retain_days` 自动删除日志分片，并在 `<task_id>/` 目录腾空后一并删除空目录。 | 单项失败记入日志并继续处理其余文件，不中断主维护循环。 |
 | **孤立 CAS Blobs 与策略构建缓存 GC** | 每日低峰期 | 1. 汇总在线库和保留的 `pre-release-*.db` 的全部 CAS 引用，包括模型、指纹、任务断点与归档，清理 `<home_dir>/blobs/` 中未引用且 `mtime` 超过安全宽限期（1 小时）的孤立 Blob 与空分片目录；<br>2. 汇总 `strategy_builds.source_sha256` 存活集，清理 `<cache_dir>/strategies/` 下过时的 `abi-v*` 目录、已删除策略的孤立动态库及 `<cache_dir>/strategy-build/` 下过时的 `sdk-v*` 目录。 | 任一查询或目录异常中止对应子项 GC 并上报 `storage_alert`。 |
-| **孤立 Parquet 快照 GC** | 每日低峰期 | 收集当前 `manifest.json` + 最近 `market_snapshots_keep` 份 `manifest.history/*.json` 引用的全部 Parquet 文件；自动删除未在引用集合中且 `mtime` 早于 24 小时的孤立 `.parquet` 文件，并裁剪超期历史 manifest。 | 校验 `manifest.json` 异常时中止本次 GC 并生成 `storage_alert` 维护事件，宁可不删也不误删。 |
+| **原始响应封存代** | 每日低峰期统计，离线核验后回收 | 自动维护及 `qsuited storage gc` 仅读元数据，不计可删。离线 `qdata gc` 按[原始响应与日志](research-contracts-and-market-gc.md#原始响应与日志)核验本轮开始前已归档、封存满 30 天的非活动代。 | 归属或完整性无法确认时保留。新归档保留到后续离线维护，在此期间原件继续占盘。 |
+| **行情历史清单 GC** | 每日低峰期 | 保护当前、固定及保留窗口内的历史清单，按原年龄和保留数裁剪本仓过期归档。独立 crypto 仓按自身规则执行。行情 Parquet 和旧 staging 均保留，容量估计须计入[残留文件](research-contracts-and-market-gc.md#跨仓归属与空间)。 | 校验 `manifest.json` 异常时中止本次 GC 并生成 `storage_alert` 维护事件，宁可不删也不误删。 |
 | **磁盘水位巡检** | 每小时一次 | 检查 `home_dir` 与 `backup_dir` 所在挂载点的可用空间与占比，刷新至 `GET /api/status`。 | 低于阈值时生成去重的 `disk_low_space` 维护事件；恢复正常后自动关闭旧事件。 |
 
 #### 热备完成条件与补做
 
-- `storage_maintenance_state.last_daily_date` 记录每日通用维护。备份开始前，同一条设置中持久化日、周各一个到期日，旧设置缺字段时视为无待办。跨日或跨周时合并同档请求，不排队重放历史。补做不重复执行 checkpoint、快检、日志与 GC。
+- `storage_maintenance_state.last_daily_date` 记录每日通用维护。备份开始前，同一条设置中持久化日、周各一个到期日，旧设置缺字段时视为无待办。跨日或跨周时合并同档请求，不排队重放历史。当日通用维护已完成时，单独补备份不会重复执行 checkpoint、快检、日志与 GC。
+- 行情维护在[应用计划前停服](research-contracts-and-market-gc.md#停服与恢复)时，保留已发布的备份及其成功时钟。此时设置行中的完成日期仍为空或上次完成日期，待办仍可包含已发布的档位。重启后按原调度复核各档，已验明属于当期且可恢复的快照沿用原文件和成功时间，归属或依赖读取失败时保留待办并告警。未完成的每日维护在窗口内重新获取行情固定引用并规划，保留原 `storage_alert` 至维护复查。进入应用阶段后完成本轮清理，汇总告警并写入维护状态后退出。
 - 托管备份按顺序独占数据库目录和 `backup_dir/.backup.lock`，单文件导出和在线 CAS 回收共用第一把锁。锁内按 UTC 日期、周日所属 ISO 周和档位辨认目标。跳过前验证普通文件、无 SQLite 旁文件、QSuite 迁移记录、核心表、`quick_check`、外键和所引用的备份 CAS 内容。快照内的 `pending_backups.attempted_at` 提供采集时间。手动托管备份只在临时库内写入本次档位和时间，在线待办留给巡检复核。旧库缺字段时要求在线库的 `storage_last_backup_at` 落在到期当天，已带采集时间的跨期文件无法借用该时钟。原子发布后若进程中断，重启可从已验文件恢复时间。同一采集日的已验日备和周备可互相补齐。无历史快照时使用补做时的实际 UTC 日期和 ISO 周，日志记录原到期日，不把实时数据标为过去的快照。
 - 每次只写一个临时库，校验并同步后原子发布，再处理下一档。成功发布后记录 `storage_last_backup_at`，复用已记账文件不刷新时间。轮转遵循原日、周保留数，失败不预删恢复点。备份 CAS 回收保留日、周库及归档清单的引用。上线前的单库热备依赖在线 CAS，在线和离线回收均需保护这些引用。
 - `qsuited storage backup` 仍可显式刷新当期托管备份。`--dest <FILE>` 单文件导出仍拒绝覆盖，不轮转、不推进备份时钟。部署使用该通道创建迁移前快照，沿用原发布及回滚门槛。
@@ -248,6 +250,7 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 
 - 部署把宿主机的 `<compose_dir>` 挂载到容器的 `/data/qsuite`。以实际加载的 `qsuited.toml` 所在目录和其绑定的在线库定位发布前快照。即使 `home_dir` 为挂载内的 `live/`，快照仍在 `<compose_dir>/backups/`。回滚预留、托管备份、在线维护及离线 `storage gc` 共用该目录、`<home_dir>/backups/` 和配置的 `backup_dir` 中的 `pre-release-*.db`。维护器不向上遍历父目录。当前成功迁移的台账若指定了快照，该文件必须可读。
 - 备份与回收前复核在线库、两侧 CAS、日周备目录及分片的实际身份和包含关系。目录重合、归属不明、发布前库或依赖读取失败时，保留恢复点、关联对象和待办。服务仍可启动并报告 `backup_failed`。每日回收失败另报 `storage_alert`，下次该维护项成功后自动关闭。
+- 恢复日周备时配套使用托管 CAS。恢复发布前单库时保留原在线 CAS。另行保存需要恢复的行情清单和行情数据，历史清单到期后仅凭 Parquet 无法重建。维护前先核对[共用目录的版本兼容限制](../guides/aliyun-deploy.md#生产发布与升级检查)。
 - 在托管临时库或 CAS 副本开始写入前，先在所属日备或周备目录同步一份临时归属记录。正常发布或失败时随临时文件释放。重启后在原有两把锁内、测量写入余量前，核对数据库目录、备份锁、临时目录和文件的设备号与 inode，检查常规文件、链接数及文件系统提供的创建时间。只回收吻合的临时件。缺少归属证据的旧临时件保留，通用 CAS 回收只处理分片匹配的正式哈希对象。
 
 #### 空间预算
@@ -337,6 +340,6 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 ### Phase 3：全自动常驻运维（热备 + 自维护 + 日志/快照 GC + 一次性迁移工具）
 - 实现 `StorageMaintenanceWorker`：定时 `wal_checkpoint(TRUNCATE)`、`optimize`、`quick_check`、`VACUUM INTO` 在线热备与日/周轮转、磁盘水位巡检与站内 `maintenance_events` 去重/自动恢复联动；
 - `qsuited` 接入 `tracing` 结构化日志；实现任务日志滚动、终态 gzip 压缩与超期清理，`GET /api/jobs/{id}/logs` 透明支持 `.gz`；
-- 为 `qsuite-store` 补充 `manifest.history` 留档与孤立 Parquet 快照安全 GC，并接入低峰期全自动清理；
+- 为 `qsuite-store` 补充 `manifest.history` 留档与历史清单安全回收，并接入低峰期全自动清理；
 - 实现显式运维子命令：`qsuited storage migrate`、`qsuited storage backup`、`qsuited storage check`、`qsuited storage gc`。
-- **验收**：离线集成测试验证双旧库合并迁移至单 `db/qsuite.db` 行数与外键/完整性 100% 一致且剔除明文 `api_key`；热备快照可读、WAL 截断生效、孤立 Parquet 自动 GC 不误删活跃与保留快照、日志压缩后 HTTP 接口正常读取。
+- **验收**：离线集成测试验证双旧库合并迁移至单 `db/qsuite.db` 行数与外键/完整性 100% 一致且剔除明文 `api_key`；热备快照可读、WAL 截断生效、行情历史清单 GC 保护活跃与保留快照，并保留所有 Parquet、日志压缩后 HTTP 接口正常读取。

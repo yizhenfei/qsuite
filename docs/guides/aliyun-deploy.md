@@ -40,6 +40,11 @@
 
 发布遵循 [Always-Shippable `main` 发布模型](../design/release-model.md)：所有变更先通过 PR 合入 `main`，再由 `scripts/deploy-prod.sh` 执行机械护航发布。
 
+升级或回退前，核对所有共用存储的实例和离线工具。
+
+- 停用不参与[原始响应目录锁](../design/research-contracts-and-market-gc.md#原始响应与日志)的旧写入端与回收端，包括其他实例的抓取进程、旧守护进程和旧 CLI。旧版行情回收可能跨仓删除分片或覆盖新响应。新版本的在线维护和 `qsuited storage gc` 只统计封存的原始响应，后续离线 `qdata gc` 才能核验并回收符合条件的旧代。预留未回收原件、历史 Parquet 和旧 staging 的占用。
+- 旧版 CAS 回收可能遗漏仅由发布前快照引用的对象。保留数据库和配套对象的独立副本，避免旧版自动维护或旧版 `storage gc` 清理共用目录。在隔离的恢复副本上用对应配置运行 `qsuited storage check`，核对指纹、模型及行情可读，再恢复使用。SQLite `quick_check` 只验证库内结构。
+
 1. **常规发布**：切换到 `origin/main` 目标提交（工作区干净），直接执行 `./scripts/deploy-prod.sh`。脚本会自动完成：
    - 校验目标提交严格位于 `origin/main` 的 `--first-parent` 主线链上（拒绝分支中间提交），且本地 `HEAD` 与目标提交一致；
    - 通过 `gh` 校验该精确提交的 GitHub Actions `push` CI 已 `completed + success`（应急可使用 `--skip-ci-check`，台账记录 `ci_verified=false`）；

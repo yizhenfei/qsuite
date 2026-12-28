@@ -395,19 +395,20 @@ fn gc_protects_current_and_retained_dataset_files() {
         .filter(|path| !after.referenced_paths().contains(path))
         .collect();
     assert_eq!(historical.len(), 4);
-    for dataset in [
+    let orphan_dirs = [
         DAILY_BASIC_DIR,
         MARGIN_TRADING_DIR,
         MONEY_FLOW_DIR,
         DATA_DIR,
-    ] {
+    ];
+    for dataset in orphan_dirs {
         fs::write(store.root().join(dataset).join("orphan.parquet"), []).unwrap();
     }
     assert_eq!(
         gc_unreferenced_parquet(dir.path(), usize::MAX, Duration::ZERO)
             .unwrap()
             .deleted_parquet_files,
-        4
+        0
     );
     assert!(
         historical
@@ -424,12 +425,17 @@ fn gc_protects_current_and_retained_dataset_files() {
         gc_unreferenced_parquet(dir.path(), 0, Duration::ZERO)
             .unwrap()
             .deleted_parquet_files,
-        historical.len()
+        0
     );
     assert!(
         historical
             .iter()
-            .all(|path| !store.root().join(path).exists())
+            .all(|path| store.root().join(path).is_file())
+    );
+    assert!(
+        orphan_dirs
+            .iter()
+            .all(|dir| store.root().join(dir).join("orphan.parquet").is_file())
     );
     assert_eq!(store.verify_manifest_files().unwrap(), after);
     store.verify_all().unwrap();

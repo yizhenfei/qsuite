@@ -18,6 +18,8 @@ pub enum StoreError {
     Core(CoreError),
     /// Another writer currently holds `<data_root>/.lock`.
     LockBusy(PathBuf),
+    /// The caller stopped market GC before the plan was applied.
+    MarketGcCancelled,
     /// Published `schema_version` does not match the version supported by this binary.
     UnsupportedSchemaVersion { found: u32, expected: u32 },
     /// Expected `manifest.json` was not found at `<data_root>`.
@@ -37,6 +39,7 @@ impl fmt::Display for StoreError {
             Self::Arrow(e) => write!(f, "arrow error: {e}"),
             Self::Core(e) => write!(f, "core error: {e}"),
             Self::LockBusy(p) => write!(f, "data store lock busy: {}", p.display()),
+            Self::MarketGcCancelled => f.write_str("market GC cancelled before apply"),
             Self::UnsupportedSchemaVersion { found, expected } => write!(
                 f,
                 "unsupported schema_version {found} (expected {expected}); rebuild dataset"

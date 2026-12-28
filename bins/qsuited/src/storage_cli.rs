@@ -39,7 +39,10 @@ pub enum Operation {
         #[arg(long, value_name = "FILE")]
         dest: Option<PathBuf>,
     },
-    #[command(about = "Clean up old job logs and unreferenced market snapshots")]
+    /// Clean up old job logs and expired market history manifests.
+    ///
+    /// Parquet, old staging and raw generations are retained. Use offline qdata gc
+    /// to verify and reclaim eligible raw generations. They occupy space until then.
     Gc {
         #[command(flatten)]
         paths: Paths,
