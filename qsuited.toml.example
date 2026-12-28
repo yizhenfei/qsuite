@@ -1,4 +1,6 @@
 # 单机示例。按安装位置修改目录和程序路径。启用凭据时将文件权限收紧至 0600。
+# 顶层 maintenance 保留给 qsuited maintenance prepare / drain 临时写入，普通配置请省略。
+# 整目录挂载、放行和原件复原见 docs/guides/aliyun-deploy.md 的兼容版维护交接。
 [server]
 bind = "127.0.0.1:7878"
 web_dir = "/usr/local/share/qsuite/web/dist"

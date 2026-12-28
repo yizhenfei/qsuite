@@ -466,6 +466,9 @@ async fn held_boot_preserves_work_then_recovers_once_and_rearms_after_normal_res
     let mut next = home.start();
     assert_eq!(home.status("held").await["armed"], true);
     assert!(TcpStream::connect(home.http).is_err());
+    let socket = home.server.dir.path().join("qsuited.control");
+    fs::remove_file(&socket).unwrap();
+    fs::write(&socket, "preserve replacement").unwrap();
     assert!(
         Command::new("kill")
             .args(["-TERM", &next.id().unwrap().to_string()])
@@ -474,6 +477,7 @@ async fn held_boot_preserves_work_then_recovers_once_and_rearms_after_normal_res
             .success()
     );
     assert!(exited(&mut next).await);
+    assert_eq!(fs::read_to_string(socket).unwrap(), "preserve replacement");
     assert_eq!(task(home.job), (9, "completed".into()));
 }
 

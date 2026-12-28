@@ -109,11 +109,14 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
     // Auth can create a key. JobManager opens a writer and recovers tasks in
     // its constructor. Keep both, and all network listeners, behind this gate.
     if config.maintenance {
+        let held = control
+            .as_mut()
+            .ok_or("missing local maintenance control")?;
         tracing::info!("qsuited holding for local maintenance verification");
         tokio::select! {
             biased;
             result = &mut signal => return Ok(result?),
-            result = control.as_mut().expect("armed control").wait(None, || {}) => result?,
+            result = held.wait(None, || {}) => result?,
         }
     }
     let managed = control.is_some();

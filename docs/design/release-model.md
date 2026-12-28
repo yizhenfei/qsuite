@@ -207,17 +207,19 @@ flowchart LR
    {
      "status": "ok",
      "build_id": "<QSUITE_BUILD_ID>",
-     "protocol_version": 24
+     "protocol_version": 50
    }
    ```
    - `build_id` 取自 `qsuite_worker_proto::QSUITE_BUILD_ID`（`<short_sha>-linux-x86_64`）；
-   - `protocol_version` 取自 `qsuite_worker_proto::PROTOCOL_VERSION`（当前 `24`）；
+   - `protocol_version` 取自 `qsuite_worker_proto::PROTOCOL_VERSION`。
    - 两者均为非敏感版本元数据，允许在免鉴权的 `/api/health` 返回，便于主节点回环部署脚本无凭据核验。
 
 2. **`GET /api/capabilities`**（`bins/qsuited/src/http/research.rs`）：
    - 在保留现有 `server_version` 字段的基础上，新增 `build_id` 与 `protocol_version`，供 Web 控制台与远程 `qsuite` CLI 展示并比对服务端精确构建版本。
 
 ### 5.2 `scripts/deploy-prod.sh` 升级后的执行流程
+
+下述流程适用于单一常规实例。部署和回退先核对 Compose 项目、服务、挂载、网络、镜像及启动代次，再在关键变更前复核。遇到维护标志、保留容器、独立交接项目或身份变化，强制重发和恢复后切换同样停止。双项目并存期间只走[兼容版维护交接](../guides/aliyun-deploy.md#兼容版维护交接)。维护就绪不满足发布成功条件，须在同实例上完成业务验活、原配置与策略复原、独立核验后再记录实发版本。
 
 1. **发布前硬准入（Pre-flight Gate）**：
    - 默认目标为 `origin/main` 最新 `HEAD`；亦支持通过 `--commit <sha>` 指定 `origin/main` 主线上的历史节点；

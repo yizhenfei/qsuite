@@ -53,7 +53,7 @@ QSUITE_BIN_DIR="${CARGO_TARGET_DIR:-target}/debug" scripts/init-dev-home.sh --so
 - `scripts/qa-check.sh shell-review`：额外报告被掩盖的退出码与 `set -e` 失效风险（仅建议复核）。
 - `scripts/qa-check.sh guards`：包含默认 Shell 检查、架构不变量与离线回归测试。
 
-推送仅触发 CI 流水线；生产发布在本地校验通过后通过 `scripts/deploy-prod.sh` 执行。主节点、网络和扩容配置见[阿里云部署指南](docs/guides/aliyun-deploy.md)。
+推送仅触发 CI 流水线。常规生产发布在校验通过后使用 `scripts/deploy-prod.sh`。维护窗口或有保留容器时按[兼容版维护交接](docs/guides/aliyun-deploy.md#兼容版维护交接)执行。主节点、网络和扩容配置见[阿里云部署指南](docs/guides/aliyun-deploy.md)。
 
 ## 设计索引
 

@@ -61,6 +61,12 @@ pub(super) struct Guard {
 }
 
 impl Guard {
+    fn home(&self) -> Result<File> {
+        Ok(File::open(
+            self.saved.parent().ok_or("missing maintenance directory")?,
+        )?)
+    }
+
     pub fn load(layout: &StorageLayout, armed: bool, loaded_sha256: &str) -> Result<Self> {
         let path = layout.config_path.clone().ok_or("missing configuration")?;
         if path != layout.home_dir.join("qsuited.toml") {
@@ -127,8 +133,8 @@ impl Guard {
                 .map_err(|_| "cannot arm the supplied configuration")?;
             // Never overwrite an existing backup. Between link and replace,
             // even a crash leaves an interlock that plain startup must reject.
+            let dir = self.home()?;
             fs::hard_link(&self.path, &self.saved)?;
-            let dir = File::open(self.saved.parent().unwrap())?;
             dir.sync_all()?;
             atomic_write_file(&self.path, |file| {
                 file.write_all(&bytes)?;
@@ -154,8 +160,9 @@ impl Guard {
 
     pub fn restore(&mut self) -> Result<()> {
         self.verify()?;
+        let dir = self.home()?;
         fs::rename(&self.saved, &self.path)?;
-        File::open(self.saved.parent().unwrap())?.sync_all()?;
+        dir.sync_all()?;
         self.temporary = None;
         self.verify()
     }

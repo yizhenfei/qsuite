@@ -191,6 +191,26 @@ stateDiagram-v2
 
 ## 8. 配置文件与常驻部署（`qsuited.toml` / `systemd` / `launchd`）
 
+### 8.1 维护启动和本机控制
+
+普通配置省略顶层 `maintenance`，仍按原路径自动启动。兼容版的[维护交接](../guides/aliyun-deploy.md#兼容版维护交接)使用同一条 `qsuited --config /data/qsuite/qsuited.toml` 命令。临时覆盖中的 `QSUITE_LOCAL_CONTROL=1` 仅使普通重启后仍能通过本机套接字进入下一次维护，维护状态由挂载目录中的配置决定。
+
+| 操作 | 条件和结果 |
+| --- | --- |
+| `maintenance prepare --build-id BUILD` | 旧服务正常停止，已初始化的 home 独占上锁。只读验证库、行情和程序文件，再原子布防 |
+| `maintenance status` | 同 UID 通过 0600 Unix 套接字复核实例锁、启动代次、构建、协议、依赖和配置摘要。返回 `held` 或 `active` 及下次启动是否受限的 `armed` |
+| `maintenance activate` | 仅允许本次已验的 `held` 进程。先绑定业务及 worker 端口，再初始化鉴权、写连接、任务恢复和后台服务。收到 `activating` 后仍需核对 `active` 和业务健康 |
+| `maintenance finish` | 业务就绪后由交接助手在原代次核重启策略并显式复原。当前进程继续服务，后续普通重启不再等待放行 |
+| `maintenance drain` | 为下次启动布防，停止新请求、新 worker 会话、派发与自动供给。保留已接任务收尾所需的既有会话及鉴权只读行情下载，等待正常退出 |
+
+`held` 期间没有 HTTP、worker、调度器或业务写连接。既不重排持久任务，也不启动同步、价格、计量、维护回收和扩缩容。实例锁和控制套接字只用于本地协调。数据库检查使用已有只读路径，校验迁移序列、校验和与当前版本，实读任务、挖掘、GP 和设置表。还读取行情清单、qworker、Web 入口及显式指定的 LightGBM 库文件。这里只核本地可读性，外部服务不参与验活。普通业务就绪另核 `/api/health` 和 `/api/capabilities`。1 日、5 日挖掘、任务取消、重试和费用结算仍走原逻辑。
+
+布防时先排他保留原文件 `qsuited.toml.normal`，再以同属主、属组和权限原子替换 `qsuited.toml`。临时文件在原字节前加入维护标志和原件身份注释。进程校验实际解析摘要、文件类型、设备、inode、链接数、权限和原件内容。半途退出、缺件、额外硬链接或内容不符均停止。复原时将保留原件移回原路径并复读。不可手改标志、删除原件或将配置原文写入记录。
+
+交接助手仅在同实例复核后调用 `status --issue-for activate|finish|drain`，将一次性凭据通过受控管道交给相应命令的 stdin。命令同时校验 `--instance-id` 和 `--build-id`。凭据仅在当前进程内有效 60 秒，绑定具体操作，重新签发即替换旧值，不能写入参数、日志、终端或报告。过期、断连、取消、重建或启动异常均不会计时自开。
+
+### 8.2 历史部署示例
+
 - **去环境变量化**：所有原通过环境变量读取的配置（数据目录、数据库路径、LLM API Key 等）统一收口至 QSuite 自身配置文件（如 `qsuited.toml`，建议权限 `0600`）。`qsuited` 自身直接读取配置；拉起 `qfactor` / `qdata` / `qbacktest` 子进程时，统一通过命令行参数（`--data-root`、`--db`、`--api-key` 等）显式传入，避免 `systemd` / `launchd` 后台环境缺少 Shell 环境变量的问题。
 - **敏感参数脱敏**：`qsuited` 在落库命令记录或写入调度日志时，自动将 `--api-key` 参数值掩码脱敏为 `***`。
 - **异步非阻塞与常驻保活**：`qsuited` 基于 `tokio` 全异步架构，子进程执行与日志采集均非阻塞，不影响 HTTP API、Web 控制台与报价同步响应。项目同时提供 Linux `systemd` 与 macOS `launchd` 常驻服务模板（`deploy/`），配置 `Restart=always` / `KeepAlive=true`，配合重启自动重入队续挖实现完整的无人值守保活闭环：

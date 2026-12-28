@@ -70,6 +70,8 @@ usage() {
   --defer-terminal-stage    部署切流后保持 current_release.json 为 cutting_over（供自动观察接管）
   -h, --help                显示此帮助信息
 
+维护窗口和保留旧容器期间禁止普通发布、强发及回退。使用 maintenance-handoff.py 核验交接。
+
 环境变量:
   DEPLOY_PRE_RELEASE_BACKUP_KEEP  发版成功后保留的最新 pre-release-*.db 热备份数（默认: 1，亦兼容 PRE_RELEASE_BACKUP_KEEP）
 
@@ -244,6 +246,28 @@ cleanup() {
 trap cleanup EXIT
 
 PROTOCOL_VERSION="$(python3 "${HELPER}" extract-protocol-version "${REPO_ROOT}/crates/qsuite-worker-proto/src/lib.rs")"
+
+DEPLOY_TARGET_PIN="${QSUITE_EXPECTED_DEPLOY_TARGET:-}"
+check_deploy_target() {
+  local pin
+  if ! pin="$({
+      cat "${SCRIPT_DIR}/check_deploy_target.py"
+      printf '\nprint(require_deploy_target(sys.argv[1], sys.argv[2] if len(sys.argv) > 2 else ""))\n'
+    } | ssh "${SSH_OPTS[@]}" "${DEPLOY_SSH_TARGET}" python3 - "${DEPLOY_COMPOSE_DIR}" "${DEPLOY_TARGET_PIN}")" \
+      || [[ ! "${pin}" =~ ^[0-9a-f]{64}$ ]] || [[ -n "${DEPLOY_TARGET_PIN}" && "${DEPLOY_TARGET_PIN}" != "${pin}" ]]; then
+    PROGRESS_ACTIVE=0
+    printf 'PRE_STOP_HALTED: maintenance or unexpected Compose target\n' >&2
+    exit 2
+  fi
+  DEPLOY_TARGET_PIN="${pin}"
+}
+
+# Recheck within the same remote shell before any tag or service operation.
+emit_deploy_target_guard() {
+  printf "set -euo pipefail\npython3 - \"\$1\" \"%s\" <<'TARGET_GUARD' || exit 82\n" "${DEPLOY_TARGET_PIN}"
+  cat "${SCRIPT_DIR}/check_deploy_target.py"
+  printf '\nrequire_deploy_target(sys.argv[1], sys.argv[2])\nTARGET_GUARD\n'
+}
 
 append_remote_ledger() {
   local action="$1"
@@ -1216,6 +1240,7 @@ PY
     log "停服前独立复核通过: 当前运行版本=${live_check_msg}, 台账可写"
   fi
 
+  check_deploy_target
   # 128-bit 随机 nonce（与外层 rollback.py 共享，彻底防伪造哨兵）
   ROLLBACK_STOP_TOKEN="${QSUITE_STOP_SENTINEL_TOKEN:-}"
   if [[ -n "${ROLLBACK_STOP_TOKEN}" ]]; then
@@ -1234,6 +1259,7 @@ PY
   set +e
   rb_remote_err="${TMP_DIR}/rollback-remote.stderr"
   {
+    emit_deploy_target_guard
     registry_repair_and_push_script
     health_check_script
     cat <<'REMOTE_ROLLBACK'
@@ -1331,6 +1357,9 @@ REMOTE_ROLLBACK
   set -e
   if [[ -s "${rb_remote_err}" ]]; then
     cat "${rb_remote_err}" >&2
+  fi
+  if [[ "${rb_ssh_rc}" -eq 82 ]]; then
+    exit 2
   fi
 
   if python3 -c '
@@ -1436,6 +1465,7 @@ if [[ "${BUILD_ONLY}" -ne 1 ]]; then
   fi
 
   # 2.3 读取线上基线并按累计 diff 自适应护航
+  check_deploy_target
   read_remote_baseline
   raw_live="$(resolve_live_sha_from_baseline)"
   if [[ -n "${raw_live}" ]]; then
@@ -1502,6 +1532,7 @@ PY
   else
     RELEASE_ID="$(printf '%s-%s' "${RELEASE_STARTED_AT//[-:]/}" "${BUILD_SHA}")"
   fi
+  check_deploy_target
   PROGRESS_ACTIVE=1
   update_remote_release_progress "preflight"
 
@@ -1585,6 +1616,7 @@ else
 fi
 
 # 4. 同步编排文件并确保远端私有 registry 运行
+check_deploy_target
 log "同步 deploy/docker-compose.master.yml 到 ${DEPLOY_SSH_TARGET}:${DEPLOY_COMPOSE_DIR}/docker-compose.yml"
 scp "${SSH_OPTS[@]}" deploy/docker-compose.master.yml \
   "${DEPLOY_SSH_TARGET}:${DEPLOY_COMPOSE_DIR}/docker-compose.yml"
@@ -1761,6 +1793,7 @@ REMOTE_PACK
 fi
 
 # 6. 迁移前安全点（仅首次 B->C 含新 Schema 变更且线上 qsuited 正在运行时执行；同 SHA 重发沿用既有迁移前备份，绝不以迁移后库覆盖旧热备）
+check_deploy_target
 if [[ "${NEED_PRE_MIGRATION_BACKUP}" -eq 1 ]]; then
   update_remote_release_progress "backing_up"
   BACKUP_DEST="${DEPLOY_COMPOSE_DIR}/backups/pre-release-${LIVE_SHORT:-init}-to-${BUILD_SHA}.db"
@@ -1791,6 +1824,7 @@ fi
 update_remote_release_progress "cutting_over"
 log "在 ${DEPLOY_SSH_TARGET} 上切换 latest 标签、平滑重启 qsuited 并验证版本与健康状态 (timeout=${HEALTH_TIMEOUT}s)..."
 if {
+  emit_deploy_target_guard
   registry_repair_and_push_script
   health_check_script
   cat <<'REMOTE_RESTART'
@@ -1995,6 +2029,11 @@ then
     log "提示: 本次发布涉及协议/HTTP 接口/CLI 变更，请核对 qworker 426 热重连状态（其他研究机请按需升级 qsuite CLI）。"
   fi
 else
+  cutover_rc=$?
+  if [[ "${cutover_rc}" -eq 82 ]]; then
+    PROGRESS_ACTIVE=0
+    exit 2
+  fi
   append_remote_ledger "deploy" "${TARGET_SHA}" "${BUILD_SHA}" "${BUILD_ID}" "${LEDGER_PREV_SHA}" "${FULL_IMAGE}" "${HAS_MIGRATION}" "${BACKUP_PATH}" "${CI_VERIFIED}" "failed" || true
   update_remote_release_progress "halted" "deploy cutover or post-deploy health verification failed"
   PROGRESS_TERMINAL=1

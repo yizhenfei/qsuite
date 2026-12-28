@@ -1208,8 +1208,21 @@ def _verify_live_build_id(
     return doc
 
 
+TARGET_GUARD_ERROR = "PRE_STOP_HALTED: maintenance or unexpected Compose target"
+
+
+def _target_guard_source() -> str:
+    return (REPO_ROOT / "scripts" / "check_deploy_target.py").read_text(encoding="utf-8")
+
+
+def _target_recheck(compose_dir: str, pin: str) -> str:
+    source = _target_guard_source() + "\nrequire_deploy_target(sys.argv[1], sys.argv[2])"
+    return f"python3 -c {shlex.quote(source)} {shlex.quote(compose_dir)} {shlex.quote(pin)}"
+
+
 def _run_deploy_rollback(
     *,
+    target_pin: str,
     repo_root: Path,
     host: str,
     compose_dir: str,
@@ -1249,6 +1262,7 @@ def _run_deploy_rollback(
     marker_file = Path(marker_dir) / "stopped.marker"
     run_env = {
         **os.environ,
+        "QSUITE_EXPECTED_DEPLOY_TARGET": target_pin,
         "QSUITE_STOP_MARKER_FILE": str(marker_file),
         "QSUITE_STOP_SENTINEL_TOKEN": stop_token,
     }
@@ -1282,6 +1296,7 @@ def _run_deploy_rollback(
 
 def _run_direct_restore_to_baseline(
     *,
+    target_pin: str,
     host: str,
     compose_dir: str,
     restore_short: str,
@@ -1456,6 +1471,7 @@ with open(ledger, "a", encoding="utf-8") as fh:
 PY
 echo "direct_restore_ok:${RESTORE_BUILD_ID}"
 """
+    remote_script = _target_recheck(compose_dir, target_pin) + " || exit 2\n" + remote_script
     try:
         proc = _ssh_exec(
             host,
@@ -1515,7 +1531,7 @@ def _step1_preflight_remote(
         "explicit_backup": explicit_backup or "",
     }
     cfg_b64 = base64.b64encode(json.dumps(cfg).encode("utf-8")).decode("ascii")
-    remote_py = r"""
+    remote_py = _target_guard_source() + r"""
 import base64, hashlib, json, os, re, shutil, stat, subprocess, sys, urllib.error, urllib.request
 from pathlib import Path
 
@@ -1525,6 +1541,10 @@ HEX_PREFIX_RE = re.compile(r"^[0-9a-f]{7,64}$")
 cfg = json.loads(base64.b64decode(sys.argv[1]).decode("utf-8"))
 compose_dir = Path(cfg["compose_dir"])
 real_compose = Path(os.path.realpath(str(compose_dir)))
+try:
+    target_pin = deployment_pin(real_compose)
+except Exception:
+    target_pin = ""
 db_relpath = cfg["db_relpath"]
 prev_prefix = cfg["prev_prefix"]
 target_prefix_arg = cfg["target_prefix"]
@@ -2138,6 +2158,7 @@ disk_root = "/data" if os.path.exists("/data") else str(real_compose)
 free_bytes = shutil.disk_usage(disk_root).free
 
 print(json.dumps({
+    "target_pin": target_pin,
     "ledger_sha256": ledger_sha256,
     "ledger_entry_count": ledger_entry_count,
     "ledger_writable": ledger_writable,
@@ -2529,7 +2550,7 @@ def rollback_release(
             stage="halted",
             host=host,
             compose_dir=compose_dir,
-            update_remote_progress=update_remote_progress,
+            update_remote_progress=update_remote_progress and TARGET_GUARD_ERROR not in str(exc),
             progress_file=progress_file,
             release_id=release_id,
             target_sha=prev_sha,
@@ -2549,7 +2570,7 @@ def rollback_release(
         stage=settled_stage,
         host=host,
         compose_dir=compose_dir,
-        update_remote_progress=update_remote_progress,
+        update_remote_progress=update_remote_progress and TARGET_GUARD_ERROR not in result.get("reason", ""),
         progress_file=progress_file,
         release_id=release_id,
         target_sha=result.get("prev_sha") or prev_sha,
@@ -2629,6 +2650,10 @@ def _rollback_release_core(
             explicit_backup=backup_path,
             runner=runner,
         )
+
+        target_pin = pre.get("target_pin")
+        if not isinstance(target_pin, str) or not SHA256_HEX_RE.fullmatch(target_pin):
+            raise _PreStopHaltError(1, TARGET_GUARD_ERROR)
 
         # Unconditional strict schema validation on ALL required Step 1 fields
         # (NEVER short-circuit via CLI flags like --has-migration!).
@@ -2885,6 +2910,7 @@ def _rollback_release_core(
                 if rollback_mode == "ledger_rollback_from_target":
                     # _run_deploy_rollback raises _PreStopHaltError if deploy-prod.sh rejects before stop!
                     switch_out = _run_deploy_rollback(
+                        target_pin=target_pin,
                         repo_root=repo_root,
                         host=host,
                         compose_dir=compose_dir,
@@ -2898,6 +2924,7 @@ def _rollback_release_core(
                     )
                 else:
                     switch_out = _run_direct_restore_to_baseline(
+                        target_pin=target_pin,
                         host=host,
                         compose_dir=compose_dir,
                         restore_short=norm_prev,
@@ -3282,6 +3309,7 @@ def _rollback_release_core(
         current_step = 4
         step4_token = secrets.token_hex(16)
         stop_cmd = (
+            f"{_target_recheck(compose_dir, target_pin)} && "
             f"cd {shlex.quote(compose_dir)} && "
             f"printf '\\nQSUITE_STOP_SERVICE_BEGIN:%s\\n' {shlex.quote(step4_token)} >&2 && "
             "docker compose -f docker-compose.yml stop qsuited"
@@ -3311,6 +3339,7 @@ def _rollback_release_core(
         current_step = 5
         restore_b64 = base64.b64encode(CONTAINER_RESTORE_PY.encode("utf-8")).decode("ascii")
         step5_cmd = (
+            f"{_target_recheck(compose_dir, target_pin)} && "
             f"docker run --rm -v {shlex.quote(compose_dir)}:/data/qsuite "
             f"--entrypoint python3 {shlex.quote(prev_image)} "
             f"-c \"import base64; exec(base64.b64decode('{restore_b64}').decode())\" "
@@ -3419,6 +3448,7 @@ def _rollback_release_core(
         current_step = 6
         if rollback_mode == "ledger_rollback_from_target":
             switch_out = _run_deploy_rollback(
+                target_pin=target_pin,
                 repo_root=repo_root,
                 host=host,
                 compose_dir=compose_dir,
@@ -3433,6 +3463,7 @@ def _rollback_release_core(
             )
         else:
             switch_out = _run_direct_restore_to_baseline(
+                target_pin=target_pin,
                 host=host,
                 compose_dir=compose_dir,
                 restore_short=norm_prev,

@@ -101,6 +101,7 @@ def _preflight_payload(
         live_health_build_id = f"{target_short}-linux-x86_64" if live_health_reachable else ""
     return {
         "ledger_sha256": ledger_sha256,
+        "target_pin": "f" * 64,
         "ledger_entry_count": 2,
         "ledger_writable": ledger_writable,
         "ledger_write_error": ledger_write_error,
@@ -2288,6 +2289,9 @@ def test_r8_item1_out_of_band_marker_nonce_handles_no_newline_pull_and_3line_spo
     )
     os.chmod(helper_copy, 0o755)
 
+    guard = Path("scripts/check_deploy_target.py")
+    (sandbox_repo / guard).write_bytes((rollback.REPO_ROOT / guard).read_bytes())
+
     # Case A: 3-line spoofed build_id with middle line == "QSUITE_STOP_SERVICE_BEGIN" ->
     #   ZERO up calls, ZERO failed ledger appends, marker file NOT written, rollback returns halted/2/False!
     fake_bin = tmp_path / "fakebin_r8"
@@ -2333,6 +2337,9 @@ __LEDGER_WRITABLE_START__
 __LEDGER_WRITABLE_END__
 EOF
     elif [[ "$call_n" -eq 2 ]]; then
+      cat >/dev/null
+      echo "$QSUITE_EXPECTED_DEPLOY_TARGET"
+    elif [[ "$call_n" -eq 3 ]]; then
       # Extract 9th positional arg (STOP_SENTINEL_TOKEN) passed after bash -s --
       tok="${*: -1}"
       # Simulate docker compose pull writing progress WITHOUT trailing newline, then nonce sentinel, then up failing!
@@ -2341,7 +2348,7 @@ EOF
       echo 'up failed after stop' >&2
       exit 1
     else
-      # 3rd SSH call is append_remote_ledger(result="failed")!
+      # 4th SSH call is append_remote_ledger(result="failed")!
       echo "ledger_appended" >> "$FAKE_LEDGER_APPEND_LOG"
       exit 0
     fi

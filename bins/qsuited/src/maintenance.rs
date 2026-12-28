@@ -180,7 +180,7 @@ fn dependencies(
 
 pub struct Control {
     listener: UnixListener,
-    owner: u32,
+    socket: fs::Metadata,
     jobs: JobsConfig,
     web_dir: PathBuf,
     instance_id: String,
@@ -192,7 +192,13 @@ pub struct Control {
 
 impl Drop for Control {
     fn drop(&mut self) {
-        let _ = fs::remove_file(self.jobs.layout.home_dir.join(SOCKET));
+        let path = self.jobs.layout.home_dir.join(SOCKET);
+        if path
+            .symlink_metadata()
+            .is_ok_and(|m| m.dev() == self.socket.dev() && m.ino() == self.socket.ino())
+        {
+            let _ = fs::remove_file(path);
+        }
     }
 }
 
@@ -216,7 +222,7 @@ impl Control {
         }
         let listener = UnixListener::bind(&path)?;
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
-        let owner = fs::metadata(&path)?.uid();
+        let socket = fs::symlink_metadata(&path)?;
         // This public identifier travels as a separate CLI value. Both clap
         // and argparse can interpret a leading '-' as another option.
         let mut instance_id = nonce()?;
@@ -225,7 +231,7 @@ impl Control {
         }
         Ok(Some(Self {
             listener,
-            owner,
+            socket,
             jobs: config.jobs.clone(),
             web_dir: config.web_dir.clone(),
             instance_id,
@@ -303,7 +309,7 @@ impl Control {
     pub async fn wait(&mut self, manager: Option<&JobManager>, on_drain: impl Fn()) -> Result<()> {
         loop {
             let (mut stream, _) = self.listener.accept().await?;
-            if stream.peer_cred()?.uid() != self.owner {
+            if stream.peer_cred()?.uid() != self.socket.uid() {
                 continue;
             }
             let mut buf = Vec::new();
