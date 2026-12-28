@@ -370,7 +370,10 @@ pub(super) async fn start_loopback_ecs() -> (String, Arc<Mutex<LoopbackEcs>>) {
         _method: Method,
         headers: HeaderMap,
         Query(p): Query<HashMap<String, String>>,
+        body: String,
     ) -> (StatusCode, Json<Value>) {
+        // Read even the empty POST's final chunk before replying so Hyper can reuse the connection.
+        assert!(body.is_empty());
         let mut ecs = mock.lock().unwrap();
         match headers["x-acs-action"].to_str().unwrap() {
             "DescribeInstances" => {
