@@ -61,6 +61,9 @@ pub enum ProtoError {
     Config(String),
     #[error("{0}")]
     Storage(String),
+    /// Local admission failure before a worker request exists. Never sent on the wire.
+    #[error("market snapshot binding timed out after {0}s (data store lock busy)")]
+    MarketLockTimeout(u64),
     #[error("InsufficientMemory: {0}")]
     InsufficientMemory(String),
     #[error("ResourceBusy: {0}")]

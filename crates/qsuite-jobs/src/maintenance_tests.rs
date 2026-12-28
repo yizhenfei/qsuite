@@ -566,7 +566,7 @@ fn market_gc_waits_for_a_valid_manifest_and_resolves_the_alert_after_recovery() 
     write_valid_manifest(&manifest);
     worker.run_at(at(5, 19));
     assert!(alert(&worker, STORAGE_ALERT.kind).is_none());
-    assert!(!orphan.exists());
+    assert!(orphan.is_file());
 }
 
 #[test]
@@ -1065,7 +1065,7 @@ fn market_gc_preserves_persistently_pinned_manifest_until_terminal() {
     assert!(orphan.is_file());
     assert!(v1_parquet.is_file());
 
-    // Restore v1: with keep=0, paused pin keeps v1 alive while orphan is removed.
+    // Restore v1: with keep=0, the paused pin keeps v1 alive. Unclaimed Parquet stays in place.
     fs::write(&v1_hist, &v1_original_bytes).unwrap();
     File::open(&v1_hist)
         .unwrap()
@@ -1073,11 +1073,11 @@ fn market_gc_preserves_persistently_pinned_manifest_until_terminal() {
         .unwrap();
     worker.run_at(at(5, 19));
     assert!(alert(&worker, STORAGE_ALERT.kind).is_none());
-    assert!(!orphan.exists());
+    assert!(orphan.is_file());
     assert!(v1_hist.is_file());
     assert!(v1_parquet.is_file());
 
-    // Cancel task: pin protection is released and v1 is reclaimed on next GC.
+    // Cancel task: pin protection is released and only the v1 manifest expires.
     worker
         .manager
         .db_pool()
@@ -1096,7 +1096,7 @@ fn market_gc_preserves_persistently_pinned_manifest_until_terminal() {
     worker.run_at(at(6, 19));
     assert!(alert(&worker, STORAGE_ALERT.kind).is_none());
     assert!(!v1_hist.exists());
-    assert!(!v1_parquet.exists());
+    assert!(v1_parquet.is_file());
 }
 
 #[test]

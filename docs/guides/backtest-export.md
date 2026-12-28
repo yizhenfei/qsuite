@@ -20,6 +20,8 @@ qsuite backtest export 8 --out reports/run-8 --include-positions --include-logs 
 | avg_cost、close_price | 账本平均成本与日终盯市价，停牌沿用账本估值 |
 | market_value | 精确十进制持仓市值，按日合计与权益曲线一致 |
 | weight | 市值除以当日总权益，四舍五入至最多 12 位小数，总权益非正时留空 |
-| sector_code、sector_name | `cn_a` 交易日当日可见的 PIT 申万一级行业（2021 版）代码与名称，与 `export.json["summary"]["holdings_attribution"]` 同源；行业表未登记或无行业映射的股票、ETF、股指期货留空（若已登记行业表损坏或不可读则导出直接报错，不静默输出空列） |
+| sector_code、sector_name | `cn_a` 按交易日匹配的申万一级行业代码与名称，与 `export.json["summary"]["holdings_attribution"]` 同源。行业表未登记、当日缺少映射、ETF 或股指期货留空。已登记的行业表损坏或不可读时导出失败 |
+
+行业名称按 2021 版字典映射。首次有日期的申万成员记录之前，行业列可能来自静态回填。核实历史归属时请查[行业来源与构建审计](../design/qdata.md#5-securityindustry证券申万行业分类)。
 
 早期回测未保存日终快照时，请去掉持仓开关。成交记录无法完整还原送转、退市和可卖数量。缺少独立日志归档的早期回测导出空日志并提示。已归档材料损坏时导出失败，请保留服务端原件排查。

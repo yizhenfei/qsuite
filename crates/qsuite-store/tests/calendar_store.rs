@@ -141,7 +141,7 @@ fn route_b_atomic_abort_preservation_and_gc() {
         p1_rel
     );
 
-    // Publishing v2 preserves v1 file on disk for lock-free concurrent readers until GC runs.
+    // Publishing v2 preserves the v1 file for lock-free readers.
     let c2 = cal(&["1990-12-19", "1990-12-20", "1990-12-21"]);
     let m2 = store.publish_trading_calendar(&c2).unwrap();
     let p2_rel = m2.tables.trading_calendar.as_ref().unwrap().path.clone();
@@ -150,15 +150,20 @@ fn route_b_atomic_abort_preservation_and_gc() {
     assert!(tmp.path().join(&p2_rel).is_file());
     assert_eq!(store.verify_trading_calendar().unwrap(), c2);
 
-    // Age gate protects recent unreferenced files; zero min_age reclaims v1 immediately.
+    // Age gates the archive only. Even zero minimum age must preserve the data.
     let skipped = gc_unreferenced_parquet(store.root(), 0, Duration::from_secs(3600)).unwrap();
     assert_eq!(skipped.deleted_parquet_files, 0);
     assert!(tmp.path().join(&p1_rel).is_file());
 
     let cleaned = gc_unreferenced_parquet(store.root(), 0, Duration::ZERO).unwrap();
-    assert_eq!(cleaned.deleted_parquet_files, 1);
-    assert!(cleaned.freed_bytes > 0);
-    assert!(!tmp.path().join(&p1_rel).exists());
+    assert_eq!(skipped.pruned_manifests, 0);
+    assert_eq!(cleaned.pruned_manifests, 1);
+    assert_eq!(cleaned.deleted_parquet_files, 0);
+    assert_eq!(cleaned.freed_bytes, 0);
+    assert_eq!(
+        read_trading_calendar_parquet(&tmp.path().join(&p1_rel)).unwrap(),
+        c1
+    );
     assert!(tmp.path().join(&p2_rel).is_file());
     assert_eq!(store.verify_trading_calendar().unwrap(), c2);
 }

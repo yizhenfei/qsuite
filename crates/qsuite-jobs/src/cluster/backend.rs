@@ -15,6 +15,8 @@ use std::ops::Range;
 mod study;
 
 pub(super) mod accounting;
+#[cfg(test)]
+mod market_lock_tests;
 use accounting::{Outcome, RequestMetrics, TaskMetrics};
 
 struct ChunkLease {
@@ -1155,17 +1157,13 @@ impl Dispatch {
         let (response, stats) = match result {
             Err(_) => {
                 accounting.add(request, Outcome::Timeout, None);
-                let still_pending = if let Some(n) =
-                    self.cluster.nodes.lock().unwrap().get_mut(&a.worker)
-                    && n.hello.session_id == a.session_id
-                    && let Some(p) = n.pending.get_mut(&a.req_id)
-                {
-                    p.progress_tx = None;
-                    n.send(MasterToWorker::Cancel { req_id: a.req_id });
-                    true
-                } else {
-                    false
-                };
+                let still_pending = self
+                    .cluster
+                    .nodes
+                    .lock()
+                    .unwrap()
+                    .get_mut(&a.worker)
+                    .is_some_and(|n| n.cancel_pending(&a.session_id, a.req_id));
                 return self.retry(
                     a,
                     ProtoError::Storage("worker chunk timeout".into()),
@@ -2245,6 +2243,7 @@ impl ClusterComputeBackend {
             n.pending.insert(
                 req_id,
                 Pending {
+                    cancel_requested: false,
                     sampled: false,
                     workload: self.dispatch.workload,
                     progress_tx: None,
@@ -2460,7 +2459,7 @@ impl ClusterComputeBackend {
             self.telemetry = n.telemetry.clone()
         }
     }
-    fn ensure_manifest_pinned(&mut self) -> Result<(), ProtoError> {
+    fn ensure_manifest_pinned(&mut self, stop: &AtomicBool) -> Result<(), ProtoError> {
         if self.dispatch.manifest_pin.is_some() {
             if self.dispatch.observed() {
                 self.dispatch.scope().mark("pin_reused");
@@ -2487,40 +2486,19 @@ impl ClusterComputeBackend {
             .dispatch
             .observed()
             .then(|| self.dispatch.scope().span("snapshot"));
-        let existing: Option<String> = cluster
-            .pool
-            .read()
-            .query_row(
-                "SELECT snapshot_ref FROM task_checkpoints WHERE task_id = ?1",
-                [task_id],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(|e| ProtoError::Storage(e.to_string()))?
-            .flatten();
-        if let Some(raw) = existing {
-            let id = qsuite_store::normalize_manifest_id(&raw)
-                .map_err(|e| ProtoError::ManifestMismatch(e.to_string()))?;
-            store
-                .resolve_manifest_bytes(&id)
-                .map_err(|e| ProtoError::ManifestMismatch(e.to_string()))?;
-            let pin = cluster.pin_manifest(id.clone());
-            self.dispatch.manifest = Some(id);
-            self.dispatch.manifest_pin = Some(Arc::new(pin));
-            if let Some(b) = &mut binding {
-                b.status = "reused";
-            }
-            return Ok(());
-        }
         let bind_tx = std::cell::Cell::new(None);
         let bind_stamp = std::cell::Cell::new(None);
         let bind_commit = std::cell::Cell::new(None);
-        let bound: Result<Option<(String, ManifestPin)>, ProtoError> = store
-            .with_market_read_lock(|| -> std::result::Result<Result<Option<(String, ManifestPin)>, ProtoError>, qsuite_store::StoreError> {
-                let Some(current_id) = store.current_manifest_id()? else {
-                    return Ok(Ok(None));
+        let bind = || {
+            // Same order as GC. Both guards are gone before a retry sleeps.
+            let _coord = cluster.lock_market_pin_coord();
+            store.with_market_read_lock(|| {
+                let current_id = match store.open_snapshot(None) {
+                    Ok((id, _)) => id,
+                    Err(qsuite_store::StoreError::ManifestNotFound(_)) => return Ok(Ok(None)),
+                    Err(error) => return Err(error),
                 };
-                let mut pin = cluster.pin_manifest(current_id.clone());
+                let mut pin = cluster.pin_manifest_coordinated(current_id.clone());
                 bind_tx.set(binding.as_ref().map(|_| Instant::now()));
                 let result = cluster.pool.write_tx(|tx| -> Result<String, JobsError> {
                     let task = TaskStore::get_task_in(tx, task_id)?
@@ -2529,7 +2507,10 @@ impl ClusterComputeBackend {
                         return Err(qsuite_storage::StorageError::TaskConflict(task_id).into());
                     }
                     let existing_cp = TaskStore::get_checkpoint_in(tx, task_id)?;
-                    if let Some(raw) = existing_cp.as_ref().and_then(|cp| cp.snapshot_ref.as_deref()) {
+                    if let Some(raw) = existing_cp
+                        .as_ref()
+                        .and_then(|cp| cp.snapshot_ref.as_deref())
+                    {
                         return Ok(raw.to_owned());
                     }
                     let cursor = if existing_cp.is_some() {
@@ -2548,7 +2529,12 @@ impl ClusterComputeBackend {
                         &now,
                     )?)
                 });
-                bind_commit.set(binding.as_ref().filter(|_|result.is_ok()).map(|_| Instant::now()));
+                bind_commit.set(
+                    binding
+                        .as_ref()
+                        .filter(|_| result.is_ok())
+                        .map(|_| Instant::now()),
+                );
                 let bound_raw = match result {
                     Ok(id) => id,
                     Err(e) => return Ok(Err(ProtoError::Storage(e.to_string()))),
@@ -2561,11 +2547,62 @@ impl ClusterComputeBackend {
                     if let Err(e) = store.resolve_manifest_bytes(&bound_id) {
                         return Ok(Err(ProtoError::ManifestMismatch(e.to_string())));
                     }
-                    pin = cluster.pin_manifest(bound_id.clone());
+                    pin = cluster.pin_manifest_coordinated(bound_id.clone());
                 }
                 Ok(Ok(Some((bound_id, pin))))
             })
-            .map_err(|e| ProtoError::Storage(e.to_string()))?;
+        };
+        let mut waiting = None;
+        let bound = loop {
+            // A sibling may have committed the binding while this dispatcher
+            // was asleep. Never make an existing pin wait for a current one.
+            let existing: Option<String> = cluster
+                .pool
+                .read()
+                .query_row(
+                    "SELECT c.snapshot_ref FROM tasks t
+                     LEFT JOIN task_checkpoints c USING(task_id)
+                     WHERE t.task_id=?1 AND t.run_epoch=?2 AND t.status='running'",
+                    [task_id, run_epoch],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| ProtoError::Storage(e.to_string()))?
+                .ok_or(ProtoError::Cancelled)?;
+            if let Some(raw) = existing {
+                let id = qsuite_store::normalize_manifest_id(&raw)
+                    .map_err(|e| ProtoError::ManifestMismatch(e.to_string()))?;
+                store
+                    .resolve_manifest_bytes(&id)
+                    .map_err(|e| ProtoError::ManifestMismatch(e.to_string()))?;
+                let pin = cluster.pin_manifest(id.clone());
+                self.dispatch.manifest = Some(id);
+                self.dispatch.manifest_pin = Some(Arc::new(pin));
+                if let Some(b) = &mut binding {
+                    b.status = "reused";
+                }
+                return Ok(());
+            }
+            match bind() {
+                Ok(result) => break result,
+                Err(qsuite_store::StoreError::LockBusy(_)) => {
+                    let waiter = match &mut waiting {
+                        Some(waiter) => waiter,
+                        None => waiting.insert(market_lock::BindingWait::begin(
+                            &cluster,
+                            (task_id, run_epoch),
+                        )?),
+                    };
+                    let handle = self
+                        .runtime
+                        .clone()
+                        .unwrap_or_else(tokio::runtime::Handle::current);
+                    handle.block_on(waiter.pause(&mut self.cancel, stop, &self.dispatch.drain))?;
+                }
+                Err(err) => return Err(ProtoError::Storage(err.to_string())),
+            }
+        };
+        drop(waiting);
         if binding.is_some() {
             observe::event(
                 "bind_tx",
@@ -2711,7 +2748,7 @@ impl ClusterComputeBackend {
         if stop.load(Ordering::Acquire) || *self.cancel.borrow() {
             return Err(ProtoError::Cancelled);
         }
-        self.ensure_manifest_pinned()?;
+        self.ensure_manifest_pinned(stop)?;
         if self.finalized {
             self.finalized = false;
             self.touched.clear();
@@ -2886,7 +2923,7 @@ impl ClusterComputeBackend {
             return Err(ProtoError::Cancelled);
         }
         if !matches!(req, ComputeRequest::FinalizeRound(_)) {
-            self.ensure_manifest_pinned()?;
+            self.ensure_manifest_pinned(stop)?;
         }
         let entry = (matches!(
             &req,
@@ -3139,7 +3176,7 @@ impl KernelBackend for ClusterComputeBackend {
         feed: &mut ExactFeed<'_>,
     ) -> Result<(), ProtoError> {
         use std::collections::VecDeque;
-        self.ensure_manifest_pinned()?;
+        self.ensure_manifest_pinned(stop)?;
         self.dispatch.epoch = Some(self.dispatch.context()?.0);
         let handle = self
             .runtime
@@ -3236,7 +3273,7 @@ impl KernelBackend for ClusterComputeBackend {
         if stop.load(Ordering::Acquire) || *self.cancel.borrow() {
             return Err(ProtoError::Cancelled);
         }
-        self.ensure_manifest_pinned()?;
+        self.ensure_manifest_pinned(stop)?;
         if self.finalized {
             self.finalized = false;
             self.touched.clear();
@@ -3978,7 +4015,7 @@ impl KernelBackend for ClusterComputeBackend {
                     let _ = on_chunk(self, 0..len.unwrap_or(1), out)?;
                     return Ok(());
                 };
-                self.ensure_manifest_pinned()?;
+                self.ensure_manifest_pinned(stop)?;
                 let input = Input::with_max_chunk_items(
                     req,
                     self.dispatch.manifest.clone(),

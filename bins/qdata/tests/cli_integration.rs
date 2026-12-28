@@ -163,9 +163,12 @@ fn offline_fetch_build_verify_status_gc_and_sync() {
     assert!(
         run(&["gc"])
             .split_whitespace()
-            .any(|s| s == "removed_files=1")
+            .any(|s| s == "removed_files=0")
     );
-    assert!(!orphan.exists());
+    assert_eq!(
+        fs::read(orphan).unwrap(),
+        fs::read(&prior_calendar_path).unwrap()
+    );
     assert!(prior_calendar_path.is_file());
     let sync_out = run(&["sync", "--only", "calendar", "--until", "1990-12-21"]);
     assert!(sync_out.contains("fetched=2 skipped_frozen=1 rows=3 latest_trade_date=1990-12-21"));

@@ -33,6 +33,8 @@ pub enum FactorServiceError {
         expected: String,
         found: String,
     },
+    /// The task exhausted its separate snapshot binding wait.
+    MarketLockTimeout(String),
     Storage(String),
 }
 
@@ -52,6 +54,7 @@ impl FactorServiceError {
             | Self::DuplicateName { .. } => 2,
             Self::UnsupportedVersion { .. }
             | Self::MigrationChecksumMismatch { .. }
+            | Self::MarketLockTimeout(_)
             | Self::Storage(_) => 3,
         }
     }
@@ -66,6 +69,7 @@ impl fmt::Display for FactorServiceError {
             | Self::Conflict(s)
             | Self::InvalidInput(s)
             | Self::InvalidStatusTransition(s)
+            | Self::MarketLockTimeout(s)
             | Self::Storage(s) => f.write_str(s),
             Self::NotFound(s) => write!(f, "factor {s:?} not found"),
             Self::Factor(e) => e.fmt(f),

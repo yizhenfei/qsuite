@@ -1,4 +1,5 @@
 use super::*;
+use crate::cluster::market_lock::{self, MarketGate};
 use TaskStatus::*;
 use qsuite_storage::{
     StorageError,
@@ -97,7 +98,7 @@ fn now() -> String {
 fn conflict(id: i64) -> JobsError {
     StorageError::TaskConflict(id).into()
 }
-fn current(tx: &Transaction<'_>, id: i64) -> Result<TaskRecord> {
+pub(super) fn current(tx: &Transaction<'_>, id: i64) -> Result<TaskRecord> {
     TaskStore::get_task_in(tx, id)?.ok_or(JobsError::NotFound("task"))
 }
 impl TaskContext {
@@ -1104,16 +1105,25 @@ impl TaskManager {
         self.inner.cluster.changed();
     }
     pub(super) fn signal_cancel_and_finalize_inactive(&self, task: &TaskRecord) -> Result<bool> {
+        if task.status != Cancelling {
+            return Ok(false);
+        }
+        let latest = self.task(task.task_id)?;
+        if latest.run_epoch != task.run_epoch {
+            return Err(conflict(task.task_id));
+        }
+        if latest.status != Cancelling {
+            return Ok(latest.status == Cancelled);
+        }
         self.signal(task.task_id, ControlSignal::Cancel);
         let inactive = {
             let _claim_guard = self.inner.claim_guard.lock().unwrap();
-            task.status == Cancelling
-                && !self
-                    .inner
-                    .active
-                    .lock()
-                    .unwrap()
-                    .contains_key(&task.task_id)
+            !self
+                .inner
+                .active
+                .lock()
+                .unwrap()
+                .contains_key(&task.task_id)
         };
         if inactive {
             self.finish(task, TaskOutcome::Interrupted, 0)?;
@@ -1219,6 +1229,9 @@ impl TaskManager {
                 )?;
             }
             let updated = TaskStore::transition_task_state_in(tx, id, version, next, &stamp)?;
+            if task.kind == TaskKind::Mining && matches!(next, Cancelled | Cancelling) {
+                FactorService::stop_cancelled_mining_run_in(tx, id, task.run_epoch)?;
+            }
             if next == Cancelled {
                 match task.kind {
                     TaskKind::Curation => {
@@ -1297,6 +1310,13 @@ impl TaskManager {
                 tx,
                 "interrupted by restart",
             )?;
+            let mut cancelling = tx.prepare(
+                "SELECT task_id, run_epoch FROM tasks WHERE kind='mining' AND status='cancelling'",
+            )?;
+            for row in cancelling.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))? {
+                let (id, epoch) = row?;
+                FactorService::stop_cancelled_mining_run_in(tx, id, epoch)?;
+            }
             tx.execute("UPDATE tasks SET run_epoch=run_epoch+1,state_version=state_version+1,updated_at=?1,wait_reason=NULL,wait_started_at=NULL,
                stage=CASE status WHEN 'pausing' THEN '已暂停' ELSE stage END,
                finished_at=CASE WHEN status='cancelling' THEN ?1 END,
@@ -1305,7 +1325,13 @@ impl TaskManager {
             Ok(paths)
         })
     }
-    fn claim(&self, shutdown: &watch::Receiver<bool>) -> Result<Option<ClaimedTask>> {
+    fn claim(
+        &self,
+        gate: &mut MarketGate,
+        shutdown: &watch::Receiver<bool>,
+    ) -> Result<Option<ClaimedTask>> {
+        // No market I/O under the registration guard, runtime lock or writer.
+        let record_waits = gate.probe(&self.inner.cluster);
         let claim_start = observe::now();
         let claim_guard = self.inner.claim_guard.lock().unwrap();
         let runtime = self.inner.runtime.read().unwrap();
@@ -1316,7 +1342,17 @@ impl TaskManager {
                 return Ok(None);
             }
             reconcile_seed_curation_prereqs_in(tx)?;
-            let task = TaskStore::claim_next_task_in(tx, runtime.max_active_tasks, &now())?;
+            let stamp = now();
+            if record_waits && !TaskStore::record_market_waits_in(tx, &stamp)? {
+                // A standalone scheduler has no market work left to wake for.
+                *gate = MarketGate::default();
+            }
+            let task = TaskStore::claim_ready_task_in(
+                tx,
+                runtime.max_active_tasks,
+                &stamp,
+                gate.cutoff().as_deref(),
+            )?;
             if let Some(task) = &task {
                 resume_resource_waits(tx, task.task_id, task.run_epoch)?;
             }
@@ -1383,21 +1419,29 @@ impl TaskManager {
         standalone: bool,
     ) -> Result<()> {
         let mut tasks = JoinSet::new();
+        let mut gate = MarketGate::default();
         let result: Result<()> = 'scheduler: loop {
             while !shutting_down(&shutdown) {
                 let stop = shutdown.clone();
-                let ClaimedTask { task, send, rx } =
-                    match self.blocking(move |m| m.claim(&stop)).await {
-                        Ok(Some(claimed)) => claimed,
-                        Ok(None) => break,
-                        Err(e) => {
-                            tracing::error!(%e,"failed to claim task");
-                            tokio::select! {
-                                _=shutdown_requested(&mut shutdown)=>break 'scheduler Ok(()),
-                                _=sleep(Duration::from_secs(1))=>continue,
-                            }
+                let (claimed, updated) = match self
+                    .blocking(move |m| Ok((m.claim(&mut gate, &stop)?, gate)))
+                    .await
+                {
+                    Ok(result) => result,
+                    Err(e) => {
+                        tracing::error!(%e,"failed to claim task");
+                        tokio::select! {
+                            _=shutdown_requested(&mut shutdown)=>break 'scheduler Ok(()),
+                            _=sleep(Duration::from_secs(1))=>continue,
                         }
-                    };
+                    }
+                };
+                gate = updated;
+                let Some(ClaimedTask { task, send, rx }) = claimed else {
+                    break;
+                };
+                let check_expiry = gate.retry_at.is_some()
+                    && matches!(task.kind, TaskKind::Backtest | TaskKind::FactorEval);
                 let id = task.task_id;
                 // Re-read status after registering signal to close claim-to-register race.
                 let epoch = task.run_epoch;
@@ -1436,7 +1480,7 @@ impl TaskManager {
                         if let Some(s) = scope {
                             s.mark("execute");
                         }
-                        let outcome = ctx.execute().await;
+                        let outcome = ctx.execute(check_expiry).await;
                         if let Some(s) = scope {
                             s.mark("execute_return");
                         }
@@ -1448,6 +1492,8 @@ impl TaskManager {
                     if let Some(s) = scope {
                         s.mark("finish_queued");
                     }
+                    let interrupted = matches!(outcome, TaskOutcome::Interrupted);
+                    let epoch = task.run_epoch;
                     if let Err(e) = manager
                         .blocking(move |m| {
                             m.finish_measured(&task, outcome, elapsed, prior_wall_ms)
@@ -1456,7 +1502,9 @@ impl TaskManager {
                     {
                         tracing::error!(%e,id,"task finalization failed");
                     }
-                    manager.inner.active.lock().unwrap().remove(&id);
+                    if let Err(e) = manager.unregister(id, epoch, &send, interrupted).await {
+                        tracing::error!(%e,id,"drained task cancellation failed");
+                    }
                     manager.inner.combine_changed.notify_waiters();
                     manager.inner.bt_changes.send_replace(());
                     manager.inner.wake.notify_one();
@@ -1466,7 +1514,7 @@ impl TaskManager {
             if shutting_down(&shutdown) {
                 break Ok(());
             }
-            if standalone && tasks.is_empty() {
+            if standalone && tasks.is_empty() && gate.retry_at.is_none() {
                 break Ok(());
             }
             let poll = if tasks.is_empty() {
@@ -1478,6 +1526,7 @@ impl TaskManager {
                 _=shutdown_requested(&mut shutdown)=>break Ok(()),
                 _=self.inner.wake.notified()=>{},
                 Some(result)=tasks.join_next()=>report_task(result),
+                _=wait_deadline(gate.retry_at), if gate.retry_at.is_some()=>{},
                 _=sleep(poll)=>{
                     if !tasks.is_empty() {
                         let _ = self.blocking(|m| m.sync_active_control_signals()).await;
@@ -1508,6 +1557,35 @@ impl TaskManager {
         }
         Ok(())
     }
+    async fn unregister(
+        &self,
+        id: i64,
+        epoch: i64,
+        sender: &watch::Sender<ControlSignal>,
+        interrupted: bool,
+    ) -> Result<()> {
+        {
+            let mut active = self.inner.active.lock().unwrap();
+            if !active.get(&id).is_some_and(|s| s.same_channel(sender)) {
+                return Ok(());
+            }
+            active.remove(&id);
+        }
+        // A cancel committed after an interrupted finish but before removal
+        // still found this sender. Later cancels see an inactive task.
+        if interrupted && *sender.borrow() == ControlSignal::Cancel {
+            self.blocking(move |m| {
+                let task = m.task(id)?;
+                if task.run_epoch == epoch && task.status == Cancelling {
+                    m.finish(&task, TaskOutcome::Interrupted, 0)?;
+                }
+                Ok(())
+            })
+            .await?;
+        }
+        Ok(())
+    }
+
     fn finish(&self, task: &TaskRecord, outcome: TaskOutcome, elapsed: i64) -> Result<()> {
         self.finish_measured(task, outcome, elapsed, None)
     }
@@ -1585,6 +1663,9 @@ impl TaskManager {
                 tx.execute("DELETE FROM task_resource_waits WHERE task_id=?", [id])?;
             }
             match (task.kind, next) {
+                (TaskKind::Mining, Cancelled) => {
+                    FactorService::stop_cancelled_mining_run_in(tx, id, task.run_epoch)?;
+                }
                 (TaskKind::Curation, Paused) => {
                     tx.execute(
                         "UPDATE tasks SET stage='已暂停', updated_at=?1 WHERE task_id=?2",
@@ -1620,7 +1701,7 @@ impl TaskManager {
     }
 }
 impl TaskContext {
-    async fn execute(self) -> TaskOutcome {
+    async fn execute(self, check_expiry: bool) -> TaskOutcome {
         let id = self.task.task_id;
         let cp=self.manager.blocking(move|m|{
             let state=m.task(id)?;
@@ -1634,6 +1715,14 @@ impl TaskContext {
             }
             if state.kind==TaskKind::Mining && db.prepare("SELECT 1 FROM mining_requests WHERE task_id=? AND response_json IS NULL AND reconcile_status='pending'")?.exists([id])?{
                 return Err(JobsError::Conflict("unconfirmed LLM request requires manual reconciliation".into()))
+            }
+            drop(db);
+            // Only an existing pin or an expired wait can pass the busy gate.
+            // Verify contention once more before any compilation or dispatch.
+            if check_expiry && cp.as_ref().is_none_or(|c| c.snapshot_ref.is_none())
+                && market_lock::busy(&m.inner.cluster)
+            {
+                return Err(JobsError::External(market_lock::timeout().to_string()));
             }
             Ok(cp)
         }).await;
@@ -1897,6 +1986,7 @@ impl TaskManager {
                          WHERE task_id = ?2 AND state_version = ?3",
                         params![stamp, task_id, task.state_version],
                     )?;
+                    FactorService::stop_cancelled_mining_run_in(tx, task_id, task.run_epoch)?;
                     tx.execute(
                         "INSERT INTO task_events(task_id, run_epoch, event_kind, from_status, to_status, created_at)
                          VALUES (?1, ?2, 'llm_reconcile_abort', ?3, 'cancelled', ?4)",
@@ -2452,6 +2542,9 @@ fn reconcile_seed_curation_prereqs_in(tx: &Transaction<'_>) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod drained_cancel_tests;
 
 #[cfg(test)]
 mod gp_drain_tests;

@@ -1,5 +1,7 @@
+mod dcg;
 mod ffi;
 
+use dcg::Operation;
 use std::ffi::{CStr, CString, c_int, c_void};
 use std::fmt;
 use std::path::Path;
@@ -401,12 +403,14 @@ impl Booster {
         let native_params = native_params(params)?;
         let higher_is_better = params.objective.is_ranking();
         let mut handle = ptr::null_mut();
-        check_native(api, unsafe {
-            (api.booster_create)(
-                train_ds.handle.as_ptr(),
-                native_params.as_ptr(),
-                &mut handle,
-            )
+        Operation::Initialize.run(params.objective, &stopped, || {
+            check_native(api, unsafe {
+                (api.booster_create)(
+                    train_ds.handle.as_ptr(),
+                    native_params.as_ptr(),
+                    &mut handle,
+                )
+            })
         })?;
         let handle = NonNull::new(handle)
             .ok_or_else(|| LgbmError::Native("booster handle is null".into()))?;
@@ -417,11 +421,13 @@ impl Booster {
             valid_ds,
         };
         if let Some(dataset) = &booster.valid_ds {
-            check_native(&booster.api, unsafe {
-                (booster.api.booster_add_valid_data)(
-                    booster.handle.as_ptr(),
-                    dataset.handle.as_ptr(),
-                )
+            Operation::Initialize.run(params.objective, &stopped, || {
+                check_native(&booster.api, unsafe {
+                    (booster.api.booster_add_valid_data)(
+                        booster.handle.as_ptr(),
+                        dataset.handle.as_ptr(),
+                    )
+                })
             })?;
         }
 
@@ -434,10 +440,12 @@ impl Booster {
             if stopped() {
                 return Err(LgbmError::Cancelled);
             }
-            let finished = booster.update_one_iter()?;
+            let finished = Operation::Gradient
+                .run(params.objective, &stopped, || booster.update_one_iter())?;
             summary.iterations_run = iteration;
             if booster.valid_ds.is_some() {
-                let metric = booster.get_eval(1)?;
+                let metric =
+                    Operation::Evaluate.run(params.objective, &stopped, || booster.get_eval(1))?;
                 let improved = summary.best_valid_loss.is_none_or(|best| {
                     if higher_is_better {
                         metric > best

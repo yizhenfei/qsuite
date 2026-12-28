@@ -188,23 +188,41 @@ fn vote_history_fallback_and_gaps() {
         .unwrap();
     let rows =
         reconcile_security_industry(&refs, &inputs, d("2024-01-01"), Some(&mut audit)).unwrap();
-    assert_eq!(rows.len(), 5);
-    let segments: Vec<_> = rows.iter().filter(|r| r.security_id == id).collect();
+    assert_eq!(rows.len(), 6);
+    // Before the first SW observation the two static sector votes conflict,
+    // but the static city-bank industry still identifies its parent sector.
+    let segments: Vec<_> = rows
+        .iter()
+        .filter(|r| r.security_id == id)
+        .map(|r| {
+            (
+                r.in_date,
+                r.out_date,
+                r.sector.as_str(),
+                r.industry.as_str(),
+                r.subindustry.as_str(),
+            )
+        })
+        .collect();
     assert_eq!(
-        (
-            segments[0].in_date,
-            segments[0].out_date,
-            segments[0].industry.as_str()
-        ),
-        (d("1991-01-01"), Some(d("1993-01-01")), "普钢")
-    );
-    assert_eq!(
-        (
-            segments[1].in_date,
-            segments[1].out_date,
-            segments[1].industry.as_str()
-        ),
-        (d("1993-01-01"), None, "股份制银行")
+        segments,
+        [
+            (
+                refs[0].list_date,
+                Some(d("1991-01-01")),
+                "银行",
+                "城商行",
+                "城商行"
+            ),
+            (
+                d("1991-01-01"),
+                Some(d("1993-01-01")),
+                "钢铁",
+                "普钢",
+                "普钢"
+            ),
+            (d("1993-01-01"), None, "银行", "股份制银行", "股份制银行"),
+        ]
     );
     for (s, sector, industry) in [
         (1, "钢铁", "普钢"),
@@ -226,8 +244,9 @@ fn vote_history_fallback_and_gaps() {
         );
     }
     let log = fs::read_to_string(audit.path()).unwrap();
-    assert_eq!(log.matches("discrepancy_resolved").count(), 2);
-    assert_eq!(log.matches("industry_unassigned").count(), 2);
+    assert_eq!(log.matches("discrepancy_resolved").count(), 8);
+    assert_eq!(log.matches("quorum_error").count(), 1);
+    assert_eq!(log.matches("industry_unassigned").count(), 1);
     assert!(log.contains("000004.SZ") && log.contains("single_source_fallback"));
 }
 #[test]

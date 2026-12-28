@@ -239,7 +239,7 @@ impl JobManager {
                         id,
                         backend,
                         Some(&stop),
-                    )?)
+                    ))
                 })
             }
         });
@@ -260,14 +260,24 @@ impl JobManager {
         if shutting_down(shutdown) || *control.borrow() != ControlSignal::Run {
             return Ok(None);
         }
-        let Err(error) = result else { return Ok(None) };
+        let (error, expired) = match result {
+            Ok(Ok(_)) => return Ok(None),
+            Ok(Err(error)) => {
+                let expired = matches!(error, FactorServiceError::MarketLockTimeout(_));
+                (error.into(), expired)
+            }
+            Err(error) => (error, false),
+        };
         self.blocking(move |m| {
             let store = m.factor_service();
             let current = store.get_study_seed_run(id)?;
             if current.status != Status::Running {
                 return Ok(None);
             }
-            let delay = RETRY_SECONDS.get(current.consecutive_failures).copied();
+            let delay = RETRY_SECONDS
+                .get(current.consecutive_failures)
+                .copied()
+                .filter(|_| !expired);
             let saved =
                 store.record_study_seed_run_failure(id, &error.to_string(), delay.is_none())?;
             Ok(delay
