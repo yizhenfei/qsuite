@@ -6,9 +6,14 @@ fn calendar_start() -> TradeDate {
 }
 
 pub fn fixture(path: &Path, stocks: usize) -> DataStore {
+    fixture_days(path, stocks, 24)
+}
+
+pub fn fixture_days(path: &Path, stocks: usize, days: i32) -> DataStore {
     let store = DataStore::new(path);
-    let dates = (1..=24)
-        .map(|day| format!("2024-01-{day:02}").parse::<TradeDate>().unwrap())
+    let first = TradeDate::from_ymd(2024, 1, 1).unwrap().days_since_epoch();
+    let dates = (0..days)
+        .map(|day| TradeDate::from_days_since_epoch(first + day).unwrap())
         .collect::<Vec<_>>();
     let mut calendar = vec![calendar_start()];
     calendar.extend_from_slice(&dates);

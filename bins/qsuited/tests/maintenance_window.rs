@@ -44,6 +44,9 @@ impl Home {
     async fn new() -> Self {
         let server = Server::new(0).await;
         let root = server.path.parent().unwrap();
+        // Give the GP training/holdout split a full year, including the
+        // 45-day minimum for its independent validation interval.
+        fixture::market::fixture_days(&root.join("market-year"), 10, 366);
         let config = root.join("qsuited.toml");
         let http = TcpListener::bind("127.0.0.1:0").unwrap();
         let rpc = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -68,6 +71,7 @@ impl Home {
         let data = format!(
             r#"[paths]
 home_dir = '{}'
+market_dir = 'market-year'
 [server]
 bind = '{http}'
 web_dir = '{}'
@@ -134,12 +138,13 @@ vswitch_ids = ['vsw-a']
             })
             .unwrap()
             .id;
+        let gp_arena = seed_range(&factors, "long-history", "2024-01-05", "2024-12-31");
         let mut gp_run = StartGpRun::default();
         gp_run.config.name = "recovery".into();
         gp_run.config.evolution.population_size = 12;
         gp_run.config.evolution.generations = 2;
         let gp = manager
-            .start_range_gp_run_for_actor(&TaskActor::Admin, arena.name, gp_run)
+            .start_range_gp_run_for_actor(&TaskActor::Admin, gp_arena.name, gp_run)
             .await
             .unwrap()
             .task_id;
@@ -406,14 +411,24 @@ async fn held_boot_preserves_work_then_recovers_once_and_rearms_after_normal_res
         .unwrap()
     };
     timeout(Duration::from_secs(30), async {
-        while task(home.job).1 == "running" || task(home.gp).0 < 9 {
+        while task(home.job).1 == "running" || task(home.gp).0 < 9 || task(home.gp).1 == "running" {
             sleep(Duration::from_millis(50)).await;
         }
     })
     .await
     .unwrap();
     assert_eq!(task(home.job), (9, "completed".into()));
-    assert_eq!(task(home.gp).0, 9);
+    assert_eq!(
+        task(home.gp),
+        (9, "completed".into()),
+        "{:?}",
+        db.query_row(
+            "SELECT error_message FROM tasks WHERE task_id=?",
+            [home.gp],
+            |row| row.get::<_, Option<String>>(0)
+        )
+        .unwrap()
+    );
     assert_eq!(
         db.query_row(
             "SELECT COUNT(*) FROM mining_round_metrics WHERE job_id=?",
@@ -557,4 +572,162 @@ async fn reverse_drain_stops_admission_and_settles_an_accepted_round() {
     home.isolated_after_drain(&data).await;
     assert_eq!(count(), 1);
     held.kill().await.unwrap();
+}
+
+#[tokio::test]
+async fn plain_start_still_runs_without_the_control_socket_and_honors_auth_and_logs() {
+    let home = Home::new().await;
+    let root = home.server.dir.path();
+    let original = fs::read_to_string(&home.config).unwrap();
+    let cfg = format!(
+        "{}\n[[auth.api_tokens]]\nname='read'\nrole='readonly'\ntoken_hash='sha256:{}'\n",
+        original.replace("[paths]", "[paths]\nlog_dir='service-logs'"),
+        "a".repeat(64)
+    );
+    atomic_write_str(&home.config, &cfg).unwrap();
+    let mut ordinary = tokio::process::Command::new(BIN)
+        .env_remove("QSUITE_LOCAL_CONTROL")
+        .env("RUST_LOG", "info")
+        .arg("--config")
+        .arg(&home.config)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    timeout(Duration::from_secs(10), async {
+        while TcpStream::connect(home.http).is_err() {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(get(home.http, "/api/health")["build_id"], QSUITE_BUILD_ID);
+    assert!(http_response(home.http, "/api/workers").starts_with("HTTP/1.1 401"));
+    assert!(root.join("auth_session.key").is_file());
+    assert!(!root.join("qsuited.control").exists());
+    assert!(!home.ctl(&["status"], &[]).status.success());
+    assert!(
+        Command::new("kill")
+            .args(["-TERM", &ordinary.id().unwrap().to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(exited(&mut ordinary).await);
+    assert!(fs::read_dir(root.join("service-logs")).unwrap().any(|e| {
+        e.unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with("qsuited.log.")
+    }));
+    assert_eq!(fs::read_to_string(&home.config).unwrap(), cfg);
+}
+
+#[tokio::test]
+async fn prepare_rejects_wrong_version_uninitialized_store_and_invalid_dependencies() {
+    let home = Home::new().await;
+    let root = home.server.dir.path();
+    let prepare = ["prepare", "--build-id", QSUITE_BUILD_ID];
+    assert!(
+        !home
+            .ctl(&["prepare", "--build-id", "wrong-build"], &[])
+            .status
+            .success()
+    );
+    let original = fs::read_to_string(&home.config).unwrap();
+    let other = root.join("other.toml");
+    atomic_write_str(&other, &original).unwrap();
+    assert!(
+        !Command::new(BIN)
+            .arg("--config")
+            .arg(other)
+            .arg("maintenance")
+            .args(prepare)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let invalid = original.replace(
+        &worker::binary().display().to_string(),
+        &root.join("index.html").display().to_string(),
+    );
+    atomic_write_str(&home.config, &invalid).unwrap();
+    assert!(!home.ctl(&prepare, &[]).status.success());
+    atomic_write_str(
+        &home.config,
+        &format!(
+            "{original}\n[lightgbm]\nlibrary_path='{}'\n",
+            root.join("missing.so").display()
+        ),
+    )
+    .unwrap();
+    assert!(!home.ctl(&prepare, &[]).status.success());
+    let empty = root.join("empty");
+    fs::create_dir(&empty).unwrap();
+    atomic_write_str(
+        &home.config,
+        &format!("[paths]\nhome_dir='{}'\n", root.display()),
+    )
+    .unwrap();
+    let old_db = root.join("db");
+    fs::rename(&old_db, empty.join("db")).unwrap();
+    fs::create_dir(&old_db).unwrap();
+    fs::write(&home.db, []).unwrap();
+    assert!(!home.ctl(&prepare, &[]).status.success());
+    assert_eq!(fs::metadata(&home.db).unwrap().len(), 0);
+    assert!(!root.join("qsuited.toml.normal").exists());
+}
+
+#[tokio::test]
+async fn tamper_missing_configuration_and_invalid_socket_input_cannot_open_admission() {
+    use std::os::unix::net::UnixStream;
+    let home = Home::new().await;
+    let data = home.snapshot();
+    let root = home.server.dir.path();
+    let saved = root.join("qsuited.toml.normal");
+    fs::copy(&home.config, &saved).unwrap();
+    assert!(!exited(&mut home.start()).await);
+    fs::remove_file(&saved).unwrap();
+    home.arm();
+    let mut daemon = home.start();
+    let held = home.status("held").await;
+    assert!(
+        !home
+            .apply("finish", &held, &home.proof("finish"))
+            .status
+            .success()
+    );
+    let lock = root.join("qsuited.lock");
+    let owner = fs::read(&lock).unwrap();
+    fs::write(&lock, b"{}").unwrap();
+    assert!(!home.ctl(&["status"], &[]).status.success());
+    fs::write(&lock, owner).unwrap();
+    for raw in [
+        br#"{"Prepare":{"build_id":"offline"}}"#.as_slice(),
+        &[b'x'; 8192],
+    ] {
+        let mut socket = UnixStream::connect(root.join("qsuited.control")).unwrap();
+        socket.write_all(raw).unwrap();
+        socket.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut reply = String::new();
+        socket.read_to_string(&mut reply).unwrap();
+        assert!(reply.is_empty() || reply.contains("rejected"));
+    }
+    let temporary = fs::read(&home.config).unwrap();
+    fs::write(
+        &home.config,
+        [temporary.as_slice(), b"\n# changed"].concat(),
+    )
+    .unwrap();
+    assert!(!home.ctl(&["status"], &[]).status.success());
+    daemon.kill().await.unwrap();
+    assert!(!exited(&mut home.start()).await);
+    fs::write(&home.config, &temporary).unwrap();
+    let old = root.join("held-original");
+    fs::rename(&saved, &old).unwrap();
+    fs::copy(&old, &saved).unwrap();
+    assert_ne!(inode(&saved), inode(&old));
+    assert!(!exited(&mut home.start()).await);
+    fs::remove_file(&home.config).unwrap();
+    assert!(!exited(&mut home.start()).await);
+    home.isolated(&data).await;
 }

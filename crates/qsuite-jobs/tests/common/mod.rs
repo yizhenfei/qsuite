@@ -1,4 +1,4 @@
-mod market;
+pub mod market;
 use serde_json::{Value, json};
 use std::{path::PathBuf, time::Duration};
 use tokio::{
