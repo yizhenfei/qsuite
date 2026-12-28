@@ -7,7 +7,7 @@ pub use engine::{
     combine_fields_with_extra, combine_inference_warmup, combine_inference_warmup_for_projection,
     fill_forward_label_row, resolve_ts_zscore_col_indices, schedule_strict,
 };
-pub use linear::{predict_linear_matrix, predict_linear_row};
+pub use linear::{predict_linear_matrix, predict_linear_row, predict_linear_row_f64};
 pub use preprocess::{
     preprocess_section, rank, standardize, ts_zscore_column, vol_scaled_forward_labels, zscore,
 };
@@ -21,12 +21,13 @@ pub use engine::{
     estimate_combine_window_bytes, finalize_combine_shards, finalize_combine_shards_with_extra,
     predict_combo_signals, predict_combo_signals_cancellable, predict_combo_signals_with_threads,
     predict_on_view, predict_on_view_with_progress, predict_on_view_with_runtime,
-    prepare_combine_schedule, prepare_combine_schedule_with_extra, probe_scratch_volume,
-    run_combine, run_combine_shard_with_extra_options, run_combine_shard_with_options,
+    predict_precomputed_legs_on_view, prepare_combine_schedule,
+    prepare_combine_schedule_with_extra, probe_scratch_volume, run_combine,
+    run_combine_shard_with_extra_options, run_combine_shard_with_options,
     run_combine_with_extra_options, run_combine_with_hooks, run_combine_with_lease,
     run_combine_with_lease_and_scratch, run_combine_with_library, run_combine_with_options,
-    run_combine_with_progress, run_combine_with_runtime, run_time_series_combine,
-    scratch_reserve_bytes, select_fold_index, signal_matrix,
+    run_combine_with_progress, run_combine_with_runtime, run_precomputed_fixed_weights,
+    run_time_series_combine, scratch_reserve_bytes, select_fold_index, signal_matrix,
 };
 pub use qsuite_factor_types::combine::*;
 

@@ -1,4 +1,8 @@
 mod common;
+#[path = "factor_set_explicit/connections.rs"]
+mod connections;
+#[path = "factor_set_explicit/numeric.rs"]
+mod numeric;
 
 use common::factor_set_builds;
 use qsuite_factor_service::{
@@ -60,6 +64,13 @@ struct Fixture {
 
 impl Fixture {
     async fn new() -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        Self::with_listener(listener).await
+    }
+
+    async fn with_listener(
+        listener: impl axum::serve::Listener<Addr = std::net::SocketAddr>,
+    ) -> Self {
         let (tmp, manager, _) = common::fixture(None);
         seed(&manager);
         let token = |name: &str, role| ApiTokenConfig {
@@ -82,7 +93,6 @@ impl Fixture {
         .unwrap();
         let store = manager.factor_service();
         let router = build_router_with_auth(manager.clone(), tmp.path().join("web"), auth);
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (stop, shutdown) = tokio::sync::oneshot::channel();
         let server = tokio::spawn(async move {
@@ -115,13 +125,17 @@ impl Fixture {
     }
 
     fn post(&self, path: &str, role: &str, body: &Value, expected: u16) -> Value {
+        self.post_raw(path, role, &body.to_string(), expected)
+    }
+
+    fn post_raw(&self, path: &str, role: &str, body: &str, expected: u16) -> Value {
         let mut response = self
             .http
             .post(format!("{}{path}", self.url))
             .header("Authorization", format!("Bearer {role}"))
             .header("Content-Type", "application/json")
-            .send(body.to_string())
-            .unwrap();
+            .send(body.as_bytes())
+            .unwrap_or_else(|err| panic!("POST {}{path} expected {expected}: {err:?}", self.url));
         let result: Value =
             serde_json::from_slice(&response.body_mut().read_to_vec().unwrap()).unwrap();
         assert_eq!(response.status(), expected, "{path} {body} -> {result}");
@@ -146,6 +160,9 @@ impl Fixture {
             "study_factor_set_slices",
             "task_checkpoints",
             "task_events",
+            "task_stats",
+            "compute_cost_stats",
+            "worker_metrics",
             "study_factors",
             "factor_evals",
             "study_segment_evals",

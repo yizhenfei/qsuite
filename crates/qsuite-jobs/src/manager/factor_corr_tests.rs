@@ -187,6 +187,7 @@ fn build_factor_specs(
                     feature_scales: vec![1.0, 1.0],
                     selected_alpha: 0.0,
                     min_valid_feature_ratio: 0.5,
+                    missing_policy: Default::default(),
                 }),
                 active_input_indices: None,
             }];
@@ -213,6 +214,7 @@ fn build_factor_specs(
                 extra_exprs: vec![],
                 ts_norm_window: None,
                 ts_zscore_col_indices: vec![],
+                leg_sources: vec![],
                 model_blob_sha256: BlobSha256::new(sha).unwrap(),
             }
         } else {
@@ -509,6 +511,7 @@ fn factor_corr_blocks_validate_malformed_responses_and_lgbm_capability() {
                 extra_exprs: vec![],
                 ts_norm_window: None,
                 ts_zscore_col_indices: vec![],
+                leg_sources: vec![],
                 model_sha256: "a".repeat(64),
                 model_blob: BlobRef { offset: 0, len: 0 },
             },

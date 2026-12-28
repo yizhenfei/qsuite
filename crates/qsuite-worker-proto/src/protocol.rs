@@ -503,39 +503,40 @@ impl ComputeRequest {
     }
     pub fn requires_lightgbm(&self) -> bool {
         use qsuite_factor_types::combine::CombineModelKind;
-        let source_needs_lgbm = |s: &WireFactorSource| {
-            matches!(
-                s,
-                WireFactorSource::Combine {
-                    model_kind: CombineModelKind::Lgbm,
-                    ..
-                }
-            )
-        };
         match self {
-            Self::PrepareCombine(r) | Self::RunCombine(r) => !r.combine_config.is_linear(),
+            Self::PrepareCombine(r) | Self::RunCombine(r) => {
+                !r.combine_config.is_linear()
+                    || r.leg_sources
+                        .iter()
+                        .any(|leg| leg.source.requires_lightgbm())
+            }
             Self::RunCombineShard(r) => !r.combine_config.is_linear(),
             Self::FinalizeCombine(r) => !r.combine_config.is_linear(),
             Self::RunCryptoCombine(r) => !r.combine_config.is_linear(),
-            Self::EvalCombine(r) => r.model_kind == CombineModelKind::Lgbm,
+            Self::EvalCombine(r) => {
+                r.model_kind == CombineModelKind::Lgbm
+                    || r.leg_sources
+                        .iter()
+                        .any(WireFactorSource::requires_lightgbm)
+            }
             Self::EvalGru(r) => match &r.task {
                 GruEvalTask::Screen { history, .. } => history.iter().any(
-                    |(_, item)| matches!(item, GruReference::Source(s) if source_needs_lgbm(s)),
+                    |(_, item)| matches!(item, GruReference::Source(s) if s.requires_lightgbm()),
                 ),
                 GruEvalTask::Exact { history, .. } => {
-                    history.iter().any(|(_, s)| source_needs_lgbm(s))
+                    history.iter().any(|(_, s)| s.requires_lightgbm())
                 }
                 GruEvalTask::CorrMatrix { queries, targets } => queries
                     .iter()
                     .chain(targets.iter())
-                    .any(|(_, s)| source_needs_lgbm(s)),
+                    .any(|(_, s)| s.requires_lightgbm()),
                 _ => false,
             },
             Self::RunBacktest(b) => b
                 .mounted_factors
                 .iter()
-                .any(|f| source_needs_lgbm(&f.source)),
-            Self::ExportFactorScores(r) => source_needs_lgbm(&r.source),
+                .any(|f| f.source.requires_lightgbm()),
+            Self::ExportFactorScores(r) => r.source.requires_lightgbm(),
             _ => false,
         }
     }
@@ -577,6 +578,9 @@ impl ComputeRequest {
                     .saturating_mul(seeds)
             }
             Self::RunCombine(b) => {
+                if b.combine_config.is_zero_param_linear() {
+                    return 1;
+                }
                 let step = b.combine_config.retrain_every.max(1);
                 let seeds = b
                     .combine_config
@@ -793,6 +797,14 @@ pub struct WireFactorSetSlice {
     pub factor_ids: Vec<i64>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WireCombineLeg {
+    pub factor_id: i64,
+    pub name: String,
+    pub expr_hash: String,
+    pub warmup_days: usize,
+    pub source: WireFactorSource,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunCombineRequest {
     pub segment_start: TradeDate,
     #[serde(default)]
@@ -806,6 +818,10 @@ pub struct RunCombineRequest {
     pub factor_set_slices: Vec<WireFactorSetSlice>,
     #[serde(default)]
     pub fold_index_offset: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub leg_sources: Vec<WireCombineLeg>,
+    #[serde(skip)]
+    pub blobs: Vec<u8>,
 }
 pub type PrepareCombineRequest = RunCombineRequest;
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -927,6 +943,8 @@ pub struct EvalCombineRequest {
     pub inputs: Vec<WireCombineInputFactor>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_inputs: Vec<WireCombineInputFactor>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub leg_sources: Vec<WireFactorSource>,
     pub fold_count: Option<usize>,
     pub model_sha256: String,
     pub model_blob: BlobRef,
@@ -945,6 +963,16 @@ impl EvalCombineRequest {
                 .is_some_and(|p| p.validate().is_err())
         {
             return Err(ProtoError::Invalid("invalid combine projection"));
+        }
+        for leg in &self.leg_sources {
+            if leg.max_combine_depth().saturating_add(1)
+                > qsuite_factor_types::combine::MAX_COMBINE_DEPTH
+            {
+                return Err(ProtoError::Invalid(
+                    "meta-combine nesting depth exceeds MAX_COMBINE_DEPTH",
+                ));
+            }
+            leg.validate_combine_projection()?;
         }
         Ok(())
     }
@@ -1430,6 +1458,10 @@ impl MasterToWorker {
                 ..
             } => Some(&mut batch.blobs),
             Self::Request {
+                payload: ComputeRequest::RunCombine(req),
+                ..
+            } => Some(&mut req.blobs),
+            Self::Request {
                 payload: ComputeRequest::EvalCombine(req),
                 ..
             } => Some(&mut req.blobs),
@@ -1845,30 +1877,378 @@ pub enum WireFactorSource {
         ts_norm_window: Option<usize>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         ts_zscore_col_indices: Vec<usize>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        leg_sources: Vec<WireFactorSource>,
         model_sha256: String,
         model_blob: BlobRef,
     },
 }
 impl WireFactorSource {
+    pub fn max_combine_depth(&self) -> usize {
+        match self {
+            Self::Expr { .. } | Self::Gru { .. } => 0,
+            Self::Combine { leg_sources, .. } => {
+                if leg_sources.is_empty() {
+                    0
+                } else {
+                    1 + leg_sources
+                        .iter()
+                        .map(Self::max_combine_depth)
+                        .max()
+                        .unwrap_or(0)
+                }
+            }
+        }
+    }
+
+    pub fn requires_lightgbm(&self) -> bool {
+        match self {
+            Self::Expr { .. } | Self::Gru { .. } => false,
+            Self::Combine {
+                model_kind,
+                leg_sources,
+                ..
+            } => {
+                *model_kind == qsuite_factor_types::combine::CombineModelKind::Lgbm
+                    || leg_sources.iter().any(Self::requires_lightgbm)
+            }
+        }
+    }
+
+    pub fn has_gru(&self) -> bool {
+        match self {
+            Self::Gru { .. } => true,
+            Self::Expr { .. } => false,
+            Self::Combine { leg_sources, .. } => leg_sources.iter().any(Self::has_gru),
+        }
+    }
+
+    pub fn collect_model_blobs(&self, out: &mut impl FnMut(&str, BlobRef)) {
+        match self {
+            Self::Expr { .. } => {}
+            Self::Gru {
+                model_sha256,
+                model_blob,
+                ..
+            } => out(model_sha256, *model_blob),
+            Self::Combine {
+                leg_sources,
+                model_sha256,
+                model_blob,
+                ..
+            } => {
+                out(model_sha256, *model_blob);
+                for leg in leg_sources {
+                    leg.collect_model_blobs(out);
+                }
+            }
+        }
+    }
+
+    pub fn rebase_blobs(
+        &self,
+        src_blobs: &[u8],
+        dst_blobs: &mut Vec<u8>,
+        dst_index: &mut std::collections::HashMap<String, BlobRef>,
+    ) -> Result<Self, ProtoError> {
+        match self {
+            Self::Expr { expr_toml } => Ok(Self::Expr {
+                expr_toml: expr_toml.clone(),
+            }),
+            Self::Gru {
+                spec_hash,
+                train_universe,
+                train_benchmark,
+                train_min_list_days,
+                gru_config,
+                extra_factors,
+                model_sha256,
+                model_blob,
+            } => {
+                let bytes = model_blob.bytes(src_blobs)?;
+                let new_ref = crate::attach_dedup_blob(dst_blobs, dst_index, model_sha256, bytes)?;
+                Ok(Self::Gru {
+                    spec_hash: spec_hash.clone(),
+                    train_universe: train_universe.clone(),
+                    train_benchmark: *train_benchmark,
+                    train_min_list_days: *train_min_list_days,
+                    gru_config: gru_config.clone(),
+                    extra_factors: extra_factors.clone(),
+                    model_sha256: model_sha256.clone(),
+                    model_blob: new_ref,
+                })
+            }
+            Self::Combine {
+                model_kind,
+                preprocess,
+                sampling,
+                signal_ema_halflife,
+                post_neutralize,
+                winsor_clip_sigma,
+                train_universe,
+                train_benchmark,
+                train_min_list_days,
+                input_exprs,
+                extra_exprs,
+                ts_norm_window,
+                ts_zscore_col_indices,
+                leg_sources,
+                model_sha256,
+                model_blob,
+            } => {
+                let rebased_legs = leg_sources
+                    .iter()
+                    .map(|leg| leg.rebase_blobs(src_blobs, dst_blobs, dst_index))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let bytes = model_blob.bytes(src_blobs)?;
+                let new_ref = crate::attach_dedup_blob(dst_blobs, dst_index, model_sha256, bytes)?;
+                Ok(Self::Combine {
+                    model_kind: *model_kind,
+                    preprocess: *preprocess,
+                    sampling: sampling.clone(),
+                    signal_ema_halflife: *signal_ema_halflife,
+                    post_neutralize: post_neutralize.clone(),
+                    winsor_clip_sigma: *winsor_clip_sigma,
+                    train_universe: train_universe.clone(),
+                    train_benchmark: *train_benchmark,
+                    train_min_list_days: *train_min_list_days,
+                    input_exprs: input_exprs.clone(),
+                    extra_exprs: extra_exprs.clone(),
+                    ts_norm_window: *ts_norm_window,
+                    ts_zscore_col_indices: ts_zscore_col_indices.clone(),
+                    leg_sources: rebased_legs,
+                    model_sha256: model_sha256.clone(),
+                    model_blob: new_ref,
+                })
+            }
+        }
+    }
+
+    pub fn verify_attachments(&self, blobs: &[u8]) -> Result<(), ProtoError> {
+        self.verify_attachments_depth(blobs, 0)
+    }
+
+    fn verify_attachments_depth(&self, blobs: &[u8], depth: usize) -> Result<(), ProtoError> {
+        if depth > qsuite_factor_types::combine::MAX_COMBINE_DEPTH {
+            return Err(ProtoError::Invalid(
+                "meta-combine nesting depth exceeds MAX_COMBINE_DEPTH",
+            ));
+        }
+        match self {
+            Self::Expr { .. } => Ok(()),
+            Self::Gru {
+                model_sha256,
+                model_blob,
+                ..
+            } => {
+                let bytes = model_blob.bytes(blobs)?;
+                crate::verify_blob_sha256(bytes, model_sha256)
+            }
+            Self::Combine {
+                leg_sources,
+                model_sha256,
+                model_blob,
+                ..
+            } => {
+                let bytes = model_blob.bytes(blobs)?;
+                crate::verify_blob_sha256(bytes, model_sha256)?;
+                for leg in leg_sources {
+                    leg.verify_attachments_depth(blobs, depth + 1)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
     pub fn validate_combine_projection(&self) -> Result<(), ProtoError> {
+        if self.max_combine_depth() > qsuite_factor_types::combine::MAX_COMBINE_DEPTH {
+            return Err(ProtoError::Invalid(
+                "meta-combine nesting depth exceeds MAX_COMBINE_DEPTH",
+            ));
+        }
         if let Self::Combine {
             preprocess,
             signal_ema_halflife,
             post_neutralize,
             winsor_clip_sigma,
+            leg_sources,
             ..
         } = self
-            && (*preprocess == FeaturePreprocess::TsZscore
+        {
+            if *preprocess == FeaturePreprocess::TsZscore
                 || [signal_ema_halflife, winsor_clip_sigma]
                     .into_iter()
                     .any(|v| v.is_some_and(|x| !x.is_finite() || x <= 0.0))
                 || post_neutralize
                     .as_ref()
-                    .is_some_and(|p| p.validate().is_err()))
-        {
-            return Err(ProtoError::Invalid("invalid combine projection"));
+                    .is_some_and(|p| p.validate().is_err())
+            {
+                return Err(ProtoError::Invalid("invalid combine projection"));
+            }
+            for leg in leg_sources {
+                leg.validate_combine_projection()?;
+            }
         }
         Ok(())
+    }
+
+    pub fn feed_identity(
+        &self,
+        h: &mut sha2::Sha256,
+        study_universe: &UniverseSpec,
+        study_benchmark: Option<SecurityId>,
+        study_min_list_days: i32,
+    ) {
+        use sha2::Digest;
+        let feed = |h: &mut sha2::Sha256, bytes: &[u8]| {
+            h.update((bytes.len() as u64).to_le_bytes());
+            h.update(bytes);
+        };
+        match self {
+            Self::Expr { expr_toml } => {
+                feed(h, b"expr");
+                feed(h, expr_toml.as_bytes());
+                feed(
+                    h,
+                    serde_json::to_string(study_universe)
+                        .unwrap_or_default()
+                        .as_bytes(),
+                );
+                feed(
+                    h,
+                    study_benchmark
+                        .map(|b| b.to_string())
+                        .unwrap_or_default()
+                        .as_bytes(),
+                );
+                feed(h, &study_min_list_days.to_le_bytes());
+            }
+            Self::Combine {
+                model_kind,
+                preprocess,
+                sampling,
+                signal_ema_halflife,
+                post_neutralize,
+                winsor_clip_sigma,
+                train_universe,
+                train_benchmark,
+                train_min_list_days,
+                input_exprs,
+                extra_exprs,
+                ts_norm_window,
+                ts_zscore_col_indices,
+                leg_sources,
+                model_sha256,
+                ..
+            } => {
+                feed(h, b"combine");
+                feed(h, model_kind.to_string().as_bytes());
+                feed(
+                    h,
+                    serde_json::to_string(preprocess)
+                        .unwrap_or_default()
+                        .as_bytes(),
+                );
+                feed(
+                    h,
+                    serde_json::to_string(sampling)
+                        .unwrap_or_default()
+                        .as_bytes(),
+                );
+                feed(
+                    h,
+                    &signal_ema_halflife
+                        .map(f64::to_bits)
+                        .unwrap_or(u64::MAX)
+                        .to_le_bytes(),
+                );
+                feed(
+                    h,
+                    &winsor_clip_sigma
+                        .map(f64::to_bits)
+                        .unwrap_or(u64::MAX)
+                        .to_le_bytes(),
+                );
+                if let Some(pn) = post_neutralize {
+                    feed(h, b"post_neutralize");
+                    feed(h, pn.style.to_string().as_bytes());
+                    feed(h, &(pn.lookback_days as u64).to_le_bytes());
+                    feed(h, &pn.strength.to_bits().to_le_bytes());
+                    feed(h, pn.controls.to_string().as_bytes());
+                }
+                feed(
+                    h,
+                    serde_json::to_string(train_universe)
+                        .unwrap_or_default()
+                        .as_bytes(),
+                );
+                feed(h, train_benchmark.to_string().as_bytes());
+                feed(h, &train_min_list_days.to_le_bytes());
+                for e in input_exprs {
+                    feed(h, e.as_bytes());
+                }
+                if !extra_exprs.is_empty() {
+                    feed(h, b"extra");
+                    h.update((extra_exprs.len() as u64).to_le_bytes());
+                    for e in extra_exprs {
+                        feed(h, e.as_bytes());
+                    }
+                }
+                if !ts_zscore_col_indices.is_empty() {
+                    feed(h, b"ts_zscore");
+                    h.update((ts_norm_window.unwrap_or(0) as u64).to_le_bytes());
+                    h.update((ts_zscore_col_indices.len() as u64).to_le_bytes());
+                    for &idx in ts_zscore_col_indices {
+                        h.update((idx as u64).to_le_bytes());
+                    }
+                }
+                if !leg_sources.is_empty() {
+                    feed(h, b"leg_sources");
+                    h.update((leg_sources.len() as u64).to_le_bytes());
+                    for leg in leg_sources {
+                        leg.feed_identity(
+                            h,
+                            train_universe,
+                            Some(*train_benchmark),
+                            *train_min_list_days,
+                        );
+                    }
+                }
+                feed(h, model_sha256.to_ascii_lowercase().as_bytes());
+            }
+            Self::Gru {
+                spec_hash,
+                train_universe,
+                train_benchmark,
+                train_min_list_days,
+                gru_config,
+                extra_factors,
+                model_sha256,
+                ..
+            } => {
+                feed(h, b"gru");
+                feed(h, spec_hash.as_bytes());
+                feed(
+                    h,
+                    serde_json::to_string(train_universe)
+                        .unwrap_or_default()
+                        .as_bytes(),
+                );
+                feed(h, train_benchmark.to_string().as_bytes());
+                feed(h, &train_min_list_days.to_le_bytes());
+                feed(
+                    h,
+                    serde_json::to_string(gru_config)
+                        .unwrap_or_default()
+                        .as_bytes(),
+                );
+                for f in extra_factors {
+                    feed(h, &f.id.unwrap_or(-1).to_le_bytes());
+                    feed(h, f.expr_toml.as_bytes());
+                }
+                feed(h, model_sha256.to_ascii_lowercase().as_bytes());
+            }
+        }
     }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2090,6 +2470,7 @@ fn signal_affinity_scope(
             extra_exprs,
             ts_norm_window,
             ts_zscore_col_indices,
+            leg_sources,
             model_sha256,
             ..
         } => {
@@ -2152,6 +2533,18 @@ fn signal_affinity_scope(
                 h.update((ts_zscore_col_indices.len() as u64).to_le_bytes());
                 for &idx in ts_zscore_col_indices {
                     h.update((idx as u64).to_le_bytes());
+                }
+            }
+            if !leg_sources.is_empty() {
+                feed(&mut h, b"leg_sources");
+                h.update((leg_sources.len() as u64).to_le_bytes());
+                for leg in leg_sources {
+                    leg.feed_identity(
+                        &mut h,
+                        train_universe,
+                        Some(*train_benchmark),
+                        *train_min_list_days,
+                    );
                 }
             }
             feed(&mut h, model_sha256.as_bytes());
@@ -2378,6 +2771,7 @@ impl RunBacktestRequest {
                 extra_exprs,
                 ts_norm_window,
                 ts_zscore_col_indices,
+                leg_sources,
                 model_sha256,
                 model_blob: _,
             } => {
@@ -2431,6 +2825,18 @@ impl RunBacktestRequest {
                 h.update((ts_zscore_col_indices.len() as u64).to_le_bytes());
                 for &idx in ts_zscore_col_indices {
                     h.update((idx as u64).to_le_bytes());
+                }
+                if !leg_sources.is_empty() {
+                    feed(&mut h, b"leg_sources");
+                    h.update((leg_sources.len() as u64).to_le_bytes());
+                    for leg in leg_sources {
+                        leg.feed_identity(
+                            &mut h,
+                            train_universe,
+                            Some(*train_benchmark),
+                            *train_min_list_days,
+                        );
+                    }
                 }
                 feed(&mut h, model_sha256.to_ascii_lowercase().as_bytes());
             }
@@ -2920,6 +3326,7 @@ fn gru_device_and_lightgbm_requirements() {
                     extra_exprs: vec![],
                     ts_norm_window: None,
                     ts_zscore_col_indices: vec![],
+                    leg_sources: vec![],
                     model_sha256: "0".repeat(64),
                     model_blob: BlobRef { offset: 0, len: 0 },
                 },
@@ -3086,6 +3493,7 @@ fn affinity_model() -> WireBacktestFactor {
             extra_exprs: vec![],
             ts_norm_window: None,
             ts_zscore_col_indices: vec![],
+            leg_sources: vec![],
             model_sha256: "ab".repeat(32),
             model_blob: BlobRef { offset: 0, len: 0 },
         },
@@ -3193,6 +3601,7 @@ fn model_attachments_omit_inline_payloads_and_hash_content_not_offset() {
         ts_zscore_col_indices: vec![],
         inputs: vec![],
         extra_inputs: vec![],
+        leg_sources: vec![],
         fold_count: None,
         model_sha256: lgbm_sha.clone(),
         model_blob: BlobRef { offset: 0, len: 0 },
@@ -3297,6 +3706,7 @@ fn model_attachments_omit_inline_payloads_and_hash_content_not_offset() {
                         extra_exprs: vec![],
                         ts_norm_window: None,
                         ts_zscore_col_indices: vec![],
+                        leg_sources: vec![],
                         model_sha256: lgbm_sha.clone(),
                         model_blob: b_lgbm,
                     },
@@ -3698,6 +4108,7 @@ fn combine_affinity_scope_tracks_winsor_clip_sigma() {
         extra_exprs: vec![],
         ts_norm_window: None,
         ts_zscore_col_indices: vec![],
+        leg_sources: vec![],
         model_sha256: "sha-1".into(),
         model_blob: BlobRef { offset: 0, len: 0 },
     };

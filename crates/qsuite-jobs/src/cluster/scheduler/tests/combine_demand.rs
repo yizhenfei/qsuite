@@ -66,6 +66,8 @@ fn training_batch(shard: bool) -> ComputeBatch {
                 extra_inputs: vec![],
                 factor_set_slices: vec![],
                 fold_index_offset: 0,
+                leg_sources: vec![],
+                blobs: vec![],
             }),
             None,
         )

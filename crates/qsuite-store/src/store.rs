@@ -223,7 +223,23 @@ pub(crate) fn verify_path_integrity_with_check(
             detail: "file missing".into(),
         });
     }
-    let (actual_size, actual_sha256) = crate::manifest::hash_and_size_file_with_check(abs, check)?;
+    verify_open_file_integrity(
+        File::open(abs)?,
+        rel_path,
+        expected_size,
+        expected_sha256,
+        check,
+    )
+}
+
+pub(crate) fn verify_open_file_integrity(
+    file: File,
+    rel_path: &str,
+    expected_size: u64,
+    expected_sha256: &str,
+    check: impl Fn() -> Result<(), StoreError>,
+) -> Result<(), StoreError> {
+    let (actual_size, actual_sha256) = crate::manifest::hash_and_size_file_with_check(file, check)?;
     if actual_size != expected_size {
         return Err(StoreError::IntegrityMismatch {
             path: rel_path.to_owned(),

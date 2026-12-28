@@ -91,7 +91,7 @@ async fn mining_arena_5d_http_rbac_capabilities_and_pipeline_inheritance() {
     .unwrap();
     let router = build_router_with_auth(manager.clone(), tmp.path().join("web"), auth);
 
-    // 1. GET /api/capabilities exposes mining_arenas metadata cleanly.
+    // 1. GET /api/capabilities exposes mining_arenas metadata cleanly alongside current protocol_version.
     let (st, caps) = send(
         &router,
         Method::GET,

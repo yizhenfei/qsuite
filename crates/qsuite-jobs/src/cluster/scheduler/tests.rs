@@ -441,6 +441,8 @@ async fn typed_errors_and_lightgbm_filter() {
         extra_inputs: vec![],
         factor_set_slices: vec![],
         fold_index_offset: 0,
+        leg_sources: vec![],
+        blobs: vec![],
     });
     assert!(matches!(
         backend.compute(req, None).await,
@@ -2685,6 +2687,8 @@ fn long_indivisible_compute_deadlines_exceed_300s_and_run_gru_is_serial() {
         extra_inputs: vec![],
         factor_set_slices: vec![],
         fold_index_offset: 0,
+        leg_sources: vec![],
+        blobs: vec![],
     });
     let comb_in = Arc::new(Input::new(comb_req, None).unwrap());
     assert!(comb_in.work_units > 1);
@@ -4699,6 +4703,8 @@ fn linear_combine_routes_without_lightgbm_and_uses_separate_cost_bucket() {
         extra_inputs: vec![],
         factor_set_slices: vec![],
         fold_index_offset: 0,
+        leg_sources: vec![],
+        blobs: vec![],
     });
     let req_lgbm = ComputeRequest::RunCombine(RunCombineRequest {
         segment_start: day,
@@ -4709,6 +4715,8 @@ fn linear_combine_routes_without_lightgbm_and_uses_separate_cost_bucket() {
         extra_inputs: vec![],
         factor_set_slices: vec![],
         fold_index_offset: 0,
+        leg_sources: vec![],
+        blobs: vec![],
     });
     assert!(!req_linear.requires_lightgbm());
     assert!(req_lgbm.requires_lightgbm());
@@ -4731,6 +4739,7 @@ fn linear_combine_routes_without_lightgbm_and_uses_separate_cost_bucket() {
         ts_zscore_col_indices: vec![],
         inputs: vec![],
         extra_inputs: vec![],
+        leg_sources: vec![],
         fold_count: Some(4),
         model_sha256: "0".repeat(64),
         model_blob: BlobRef { offset: 0, len: 0 },
@@ -5195,6 +5204,7 @@ fn heavy_mounted_factors() -> Vec<WireBacktestFactor> {
                 extra_exprs: vec![],
                 ts_norm_window: None,
                 ts_zscore_col_indices: vec![],
+                leg_sources: vec![],
                 model_sha256: "2".repeat(64),
                 model_blob: BlobRef { offset: 0, len: 0 },
             },

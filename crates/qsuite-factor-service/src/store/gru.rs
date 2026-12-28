@@ -338,6 +338,38 @@ impl FactorService {
                     id
                 } else {
                     check_name(tx, &study.market, input.name, 0)?;
+                    let mut parents = BTreeSet::new();
+                    let mut max_discovery_end: Option<qsuite_core::TradeDate> = None;
+                    for extra in input.extra_factors {
+                        if let Some(parent) = extra.id {
+                            const CHECK_PARENT: &str =
+                                "SELECT f.discovery_end_date FROM factors f
+                                 JOIN study_factors sf ON sf.factor_id=f.id
+                                 WHERE f.id=? AND f.kind='expr' AND f.expr_hash=? AND sf.study_id=?";
+                            let raw_end: Option<Option<String>> = tx
+                                .query_row(
+                                    CHECK_PARENT,
+                                    params![parent, extra.expr_hash, sid],
+                                    |r| r.get(0),
+                                )
+                                .optional()?;
+                            let Some(raw_end) = raw_end else {
+                                return Err(InvalidInput(format!("invalid GRU parent #{parent}")));
+                            };
+                            if let Some(raw_end) = raw_end {
+                                let parsed =
+                                    raw_end.parse::<qsuite_core::TradeDate>().map_err(|_| {
+                                        FactorServiceError::Storage(format!(
+                                            "invalid discovery_end_date '{raw_end}' on factor #{parent}"
+                                        ))
+                                    })?;
+                                max_discovery_end =
+                                    Some(max_discovery_end.map_or(parsed, |cur| cur.max(parsed)));
+                            }
+                            parents.insert(parent);
+                        }
+                    }
+                    let discovery_end_date_str = max_discovery_end.map(|d| d.to_string());
                     let id = register::insert_factor_row_in(
                         tx,
                         register::RawFactorInsert {
@@ -352,29 +384,14 @@ impl FactorService {
                             canonical_hash: None,
                             oriented_canonical_hash: None,
                             field_groups_json: None,
-                            discovery_end_date: None,
+                            discovery_end_date: discovery_end_date_str.as_deref(),
                         },
                     )?;
-                    let mut parents = BTreeSet::new();
-                    for extra in input.extra_factors {
-                        if let Some(parent) = extra.id {
-                            const CHECK_PARENT: &str =
-                                "SELECT 1 FROM factors f JOIN study_factors sf ON sf.factor_id=f.id
-                                 WHERE f.id=? AND f.kind='expr' AND f.expr_hash=? AND sf.study_id=?";
-                            if !tx.prepare(CHECK_PARENT)?.exists(params![
-                                parent,
-                                extra.expr_hash,
-                                sid
-                            ])? {
-                                return Err(InvalidInput(format!("invalid GRU parent #{parent}")));
-                            }
-                            if parents.insert(parent) {
-                                tx.execute(
-                                    "INSERT INTO factor_parents(child_id,parent_id) VALUES(?,?)",
-                                    [id, parent],
-                                )?;
-                            }
-                        }
+                    for parent in parents {
+                        tx.execute(
+                            "INSERT INTO factor_parents(child_id,parent_id) VALUES(?,?)",
+                            [id, parent],
+                        )?;
                     }
                     tx.execute(
                         "INSERT INTO factor_gru_specs(factor_id, train_universe, train_benchmark,

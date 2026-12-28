@@ -163,6 +163,20 @@ pub(super) fn corr_panel_cache_key(
     source: &WireFactorSource,
     blobs: &[u8],
 ) -> Result<String, ProtoError> {
+    corr_panel_cache_key_inner(source, blobs, 0)
+}
+
+fn corr_panel_cache_key_inner(
+    source: &WireFactorSource,
+    blobs: &[u8],
+    depth: usize,
+) -> Result<String, ProtoError> {
+    if depth > qsuite_combine::MAX_COMBINE_DEPTH {
+        return Err(ProtoError::Parse(format!(
+            "meta-combine nesting depth exceeds maximum supported depth ({})",
+            qsuite_combine::MAX_COMBINE_DEPTH
+        )));
+    }
     match source {
         WireFactorSource::Expr { expr_toml } => Ok(expr_toml.clone()),
         WireFactorSource::Combine {
@@ -179,11 +193,16 @@ pub(super) fn corr_panel_cache_key(
             extra_exprs,
             ts_norm_window,
             ts_zscore_col_indices,
+            leg_sources,
             model_sha256,
             model_blob,
         } => {
             let model_bytes = model_blob.bytes(blobs)?;
             verify_blob_sha256(model_bytes, model_sha256)?;
+            let mut leg_keys = Vec::with_capacity(leg_sources.len());
+            for leg in leg_sources {
+                leg_keys.push(corr_panel_cache_key_inner(leg, blobs, depth + 1)?);
+            }
             let raw = serde_json::to_vec(&(
                 model_kind,
                 preprocess,
@@ -198,6 +217,7 @@ pub(super) fn corr_panel_cache_key(
                 extra_exprs,
                 ts_norm_window,
                 ts_zscore_col_indices,
+                &leg_keys,
                 model_sha256,
             ))?;
             Ok(format!("combine_v1:{}", sha256_hex(&raw)))
@@ -267,6 +287,7 @@ fn project_source<T>(
             extra_exprs,
             ts_norm_window,
             ts_zscore_col_indices,
+            leg_sources,
             model_sha256,
             model_blob,
             ..
@@ -276,23 +297,6 @@ fn project_source<T>(
             verify_blob_sha256(model_bytes, model_sha256)?;
             let fold_models = qsuite_combine::decode_fold_models_blob(model_bytes)
                 .map_err(|e| ProtoError::Parse(e.to_string()))?;
-            let mut unified_checked = input_exprs
-                .iter()
-                .chain(extra_exprs.iter())
-                .map(|s| check_factor(&FactorSpec::parse_toml(s)?))
-                .collect::<Result<Vec<_>, _>>()?;
-            let warmup = qsuite_combine::combine_inference_warmup_for_projection(
-                &unified_checked,
-                ts_zscore_col_indices,
-                *ts_norm_window,
-                post_neutralize.as_ref(),
-            );
-            let fields = qsuite_combine::combine_fields_for_projection(
-                &unified_checked,
-                post_neutralize.as_ref(),
-            );
-            let mut pred_engine = data.fork_admitted_session();
-            let ctx = EvalContext::prepare(data, eval, warmup, fields.clone())?;
             let earliest = fold_models
                 .iter()
                 .map(|m| m.pred_start)
@@ -307,40 +311,125 @@ fn project_source<T>(
                 ts_norm_window: *ts_norm_window,
                 ts_zscore_col_indices: ts_zscore_col_indices.clone(),
             };
-            let mut signals = if signal_ema_halflife.is_some()
-                && ctx.obs_dates().first().is_some_and(|&d| earliest < d)
-            {
-                let mut pred_eval = eval.clone();
-                pred_eval.start = earliest;
-                let pred_ctx = EvalContext::prepare(&mut pred_engine, &pred_eval, warmup, fields)?;
-                qsuite_combine::predict_on_view_with_progress(
-                    pred_ctx.0,
-                    projection,
-                    &unified_checked,
-                    &fold_models,
-                    library,
-                    Some(1),
-                    || stop.load(Ordering::Acquire),
-                    None,
-                )?
+            if !leg_sources.is_empty() {
+                let warmup =
+                    super::combine::wire_legs_warmup_days(leg_sources, post_neutralize.as_ref())?;
+                let fields =
+                    qsuite_combine::combine_fields_for_projection(&[], post_neutralize.as_ref());
+                let mut pred_engine = data.fork_admitted_session();
+                let ctx = EvalContext::prepare(data, eval, warmup, fields.clone())?;
+                let obs_start = ctx.obs_dates().first().copied().unwrap_or(eval.start);
+                let obs_end = ctx
+                    .obs_dates()
+                    .last()
+                    .copied()
+                    .or(eval.end)
+                    .unwrap_or(eval.start);
+                let extend_for_ema = signal_ema_halflife.is_some()
+                    && ctx.obs_dates().first().is_some_and(|&d| earliest < d);
+                let mut leg_eval = eval.clone();
+                leg_eval.start = if extend_for_ema { earliest } else { obs_start };
+                leg_eval.end = Some(obs_end);
+                let mut leg_outputs = Vec::with_capacity(leg_sources.len());
+                for leg in leg_sources {
+                    leg_outputs.push(super::combine::compute_wire_source_signals_on_eval(
+                        &mut pred_engine,
+                        &leg_eval,
+                        leg,
+                        blobs,
+                        library,
+                        1,
+                        stop,
+                        1,
+                    )?);
+                }
+                let leg_refs: Vec<&_> = leg_outputs.iter().collect();
+                let mut signals = if extend_for_ema {
+                    let pred_view = pred_engine.prepare(&qsuite_data_engine::DataRequest {
+                        eval_start: earliest,
+                        eval_end: Some(obs_end),
+                        warmup_days: warmup,
+                        universe: eval.universe.clone(),
+                        benchmark: eval.benchmark,
+                        min_list_days: eval.min_list_days,
+                        fields,
+                        sim_context: None,
+                    })?;
+                    qsuite_combine::predict_precomputed_legs_on_view(
+                        pred_view,
+                        projection,
+                        &leg_refs,
+                        &fold_models,
+                        || stop.load(Ordering::Acquire),
+                    )?
+                } else {
+                    qsuite_combine::predict_precomputed_legs_on_view(
+                        ctx.0,
+                        projection,
+                        &leg_refs,
+                        &fold_models,
+                        || stop.load(Ordering::Acquire),
+                    )?
+                };
+                if clip_pre_fold {
+                    signals.retain(|&date, _| date >= earliest);
+                }
+                let values = signal_matrix(&ctx, signals);
+                (ctx, values)
             } else {
-                qsuite_combine::predict_on_view_with_progress(
-                    ctx.0,
-                    projection,
+                let mut unified_checked = input_exprs
+                    .iter()
+                    .chain(extra_exprs.iter())
+                    .map(|s| check_factor(&FactorSpec::parse_toml(s)?))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let warmup = qsuite_combine::combine_inference_warmup_for_projection(
                     &unified_checked,
-                    &fold_models,
-                    library,
-                    Some(1),
-                    || stop.load(Ordering::Acquire),
-                    None,
-                )?
-            };
-            let _ = &mut unified_checked;
-            if clip_pre_fold {
-                signals.retain(|&date, _| date >= earliest);
+                    ts_zscore_col_indices,
+                    *ts_norm_window,
+                    post_neutralize.as_ref(),
+                );
+                let fields = qsuite_combine::combine_fields_for_projection(
+                    &unified_checked,
+                    post_neutralize.as_ref(),
+                );
+                let mut pred_engine = data.fork_admitted_session();
+                let ctx = EvalContext::prepare(data, eval, warmup, fields.clone())?;
+                let mut signals = if signal_ema_halflife.is_some()
+                    && ctx.obs_dates().first().is_some_and(|&d| earliest < d)
+                {
+                    let mut pred_eval = eval.clone();
+                    pred_eval.start = earliest;
+                    let pred_ctx =
+                        EvalContext::prepare(&mut pred_engine, &pred_eval, warmup, fields)?;
+                    qsuite_combine::predict_on_view_with_progress(
+                        pred_ctx.0,
+                        projection,
+                        &unified_checked,
+                        &fold_models,
+                        library,
+                        Some(1),
+                        || stop.load(Ordering::Acquire),
+                        None,
+                    )?
+                } else {
+                    qsuite_combine::predict_on_view_with_progress(
+                        ctx.0,
+                        projection,
+                        &unified_checked,
+                        &fold_models,
+                        library,
+                        Some(1),
+                        || stop.load(Ordering::Acquire),
+                        None,
+                    )?
+                };
+                let _ = &mut unified_checked;
+                if clip_pre_fold {
+                    signals.retain(|&date, _| date >= earliest);
+                }
+                let values = signal_matrix(&ctx, signals);
+                (ctx, values)
             }
-            let values = signal_matrix(&ctx, signals);
-            (ctx, values)
         }
         WireFactorSource::Gru { .. } => {
             let (ctx, values, _) = gru_signals(data, eval, source, blobs, stop)?;
@@ -1418,6 +1507,7 @@ fn corr_matrix_exact_and_screen_reject_invalid_combine_post_neutralize() {
             feature_scales: vec![1.0, 1.0],
             selected_alpha: 0.0,
             min_valid_feature_ratio: 0.5,
+            missing_policy: qsuite_factor_types::combine::MissingLegPolicy::ZeroFill,
         }),
         active_input_indices: None,
     }];
@@ -1483,6 +1573,7 @@ fn corr_matrix_exact_and_screen_reject_invalid_combine_post_neutralize() {
         extra_exprs: vec![],
         ts_norm_window: None,
         ts_zscore_col_indices: vec![],
+        leg_sources: vec![],
         model_sha256: model_sha.clone(),
         model_blob,
     };

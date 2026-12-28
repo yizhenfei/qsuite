@@ -336,7 +336,8 @@ export interface SampleOptions {
 }
 
 export type CombineModelKind = 'lgbm' | 'linear';
-export type LinearMethod = 'regularized' | 'equal_rank' | 'winsor_zscore' | 'ic_ir_linear';
+export type LinearMethod = 'regularized' | 'equal_rank' | 'winsor_zscore' | 'ic_ir_linear' | 'fixed_weights';
+export type MissingLegPolicy = 'zero_fill' | 'renormalize';
 export type LinearLoss = 'squared' | 'huber';
 export type LinearValidMetric = 'rank_ic' | 'loss';
 
@@ -354,6 +355,8 @@ export interface LinearTrainParams {
   time_decay_halflife?: number | null;
   clip_sigma?: number | null;
   shrinkage?: number | null;
+  weights?: Record<string, number> | null;
+  missing_policy?: MissingLegPolicy;
   min_valid_feature_ratio: number;
   max_iter: number;
   tol: number;

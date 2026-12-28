@@ -1778,12 +1778,25 @@ pub enum Combine {
         run_id: i64,
     },
     Run {
-        #[arg(long)]
-        factor_set: i64,
+        /// Study factor set ID (required for all modes except fixed_weights)
+        #[arg(long, conflicts_with = "factors")]
+        factor_set: Option<i64>,
+        /// Comma-separated study factor/model IDs for fixed_weights multi-leg meta-combine (expr/lgbm/linear/gru)
+        #[arg(long, value_delimiter = ',', conflicts_with = "factor_set")]
+        factors: Vec<i64>,
+        /// Comma-separated positive weights aligned 1:1 with --factors (auto-normalized to sum to 1)
+        #[arg(long, value_delimiter = ',', requires = "factors")]
+        weights: Vec<f64>,
+        /// Cross-sectional leg preprocessing for fixed_weights: cs_zscore (default) or cs_rank
+        #[arg(long, value_parser = ["cs_zscore", "cs_rank"])]
+        preprocess: Option<String>,
+        /// Missing leg handling for fixed_weights: zero_fill (default) or renormalize
+        #[arg(long, value_parser = ["zero_fill", "renormalize"])]
+        missing_policy: Option<String>,
         /// Target result factor name (overrides auto-naming)
         #[arg(long, value_name = "TARGET_NAME")]
         name: Option<String>,
-        /// Shortcut for model family: lgbm, ridge, elastic_net, huber, equal_rank, winsor_zscore, ic_ir_linear
+        /// Shortcut for model family: lgbm, ridge, elastic_net, huber, equal_rank, winsor_zscore, ic_ir_linear, fixed_weights
         #[arg(
             long,
             value_parser = [
@@ -1793,7 +1806,8 @@ pub enum Combine {
                 "huber",
                 "equal_rank",
                 "winsor_zscore",
-                "ic_ir_linear"
+                "ic_ir_linear",
+                "fixed_weights"
             ]
         )]
         model_type: Option<String>,
@@ -1877,6 +1891,10 @@ impl Combine {
             ),
             Self::Run {
                 factor_set,
+                factors,
+                weights,
+                preprocess,
+                missing_policy,
                 name,
                 model_type,
                 no_wait,
@@ -1921,12 +1939,149 @@ impl Combine {
                         fields.insert("description".into(), json!(note));
                     }
                 }
+                let effective_model_type = if !factors.is_empty() {
+                    if let Some(mt) = model_type.as_deref()
+                        && mt != "fixed_weights"
+                    {
+                        return Err(CliError::invalid_argument(format!(
+                            "--factors is only valid with --model-type fixed_weights (got {mt})"
+                        ))
+                        .into());
+                    }
+                    Some("fixed_weights")
+                } else {
+                    model_type.as_deref()
+                };
                 let mut body = normalize_combine_payload(&mut parsed, factor_set)?;
+                validate_override_weights_unique_ids(&body)?;
+                let is_fw_override = body
+                    .pointer("/combine_config/linear/method")
+                    .and_then(Value::as_str)
+                    == Some("fixed_weights");
+                let is_fixed_weights =
+                    effective_model_type == Some("fixed_weights") || is_fw_override;
+                if is_fixed_weights {
+                    if factor_set.is_some() {
+                        return Err(CliError::invalid_argument(
+                            "--factor-set cannot be used with fixed_weights; pass --factors and --weights",
+                        )
+                        .into());
+                    }
+                    if !factors.is_empty() {
+                        if factors.len() < 2 {
+                            return Err(CliError::invalid_argument(
+                                "--factors requires at least 2 factor IDs",
+                            )
+                            .into());
+                        }
+                        if weights.len() != factors.len() {
+                            return Err(CliError::invalid_argument(format!(
+                                "--weights length ({}) must equal --factors length ({})",
+                                weights.len(),
+                                factors.len()
+                            ))
+                            .into());
+                        }
+                        let mut seen = std::collections::HashSet::with_capacity(factors.len());
+                        let mut weight_map = serde_json::Map::new();
+                        for (&fid, &w) in factors.iter().zip(&weights) {
+                            if fid <= 0 {
+                                return Err(CliError::invalid_argument(
+                                    "--factors must contain only positive factor IDs",
+                                )
+                                .into());
+                            }
+                            if !seen.insert(fid) {
+                                return Err(CliError::invalid_argument(format!(
+                                    "duplicate factor id {fid} in --factors"
+                                ))
+                                .into());
+                            }
+                            if !(w.is_finite() && w > 0.0) {
+                                return Err(CliError::invalid_argument(format!(
+                                    "weight for factor #{fid} must be finite and positive"
+                                ))
+                                .into());
+                            }
+                            let num = serde_json::Number::from_f64(w).ok_or_else(|| {
+                                CliError::invalid_argument(format!(
+                                    "weight for factor #{fid} is not a valid JSON number"
+                                ))
+                            })?;
+                            weight_map.insert(fid.to_string(), Value::Number(num));
+                        }
+                        let body_obj = body.as_object_mut().expect("body is object");
+                        if body_obj
+                            .get("input_factor_ids")
+                            .is_some_and(|v| !v.is_null())
+                        {
+                            return Err(CliError::invalid_argument(
+                                "cannot specify both --factors and overrides.input_factor_ids",
+                            )
+                            .into());
+                        }
+                        body_obj.insert("input_factor_ids".into(), json!(factors));
+                        let settings = body_obj
+                            .get_mut("combine_config")
+                            .and_then(Value::as_object_mut)
+                            .expect("combine_config is object");
+                        let lin_val = settings.entry("linear").or_insert_with(|| json!({}));
+                        if lin_val.is_null() {
+                            *lin_val = json!({});
+                        }
+                        let lin_obj = lin_val
+                            .as_object_mut()
+                            .ok_or("combine_config.linear must be an object")?;
+                        if lin_obj.get("weights").is_some_and(|v| !v.is_null()) {
+                            return Err(CliError::invalid_argument(
+                                "cannot specify both --weights and overrides.linear.weights",
+                            )
+                            .into());
+                        }
+                        lin_obj.insert("weights".into(), Value::Object(weight_map));
+                    }
+                } else if factor_set.is_none()
+                    && body.get("factor_set_id").is_none_or(Value::is_null)
+                {
+                    return Err(CliError::invalid_argument(
+                        "--factor-set is required unless using --model-type fixed_weights / --factors",
+                    )
+                    .into());
+                }
                 if let Some(settings) = body
                     .get_mut("combine_config")
                     .and_then(Value::as_object_mut)
                 {
-                    apply_combine_model_type(settings, model_type.as_deref())?;
+                    apply_combine_model_type(settings, effective_model_type)?;
+                    if let Some(pp) = preprocess {
+                        if settings.get("preprocess").is_some_and(|v| !v.is_null()) {
+                            return Err(CliError::invalid_argument(
+                                "cannot specify both --preprocess and overrides.preprocess",
+                            )
+                            .into());
+                        }
+                        settings.insert("preprocess".into(), json!(pp));
+                    }
+                    if let Some(mp) = missing_policy {
+                        if !is_fixed_weights {
+                            return Err(CliError::invalid_argument(
+                                "--missing-policy is only valid with --model-type fixed_weights",
+                            )
+                            .into());
+                        }
+                        let lin = settings
+                            .entry("linear")
+                            .or_insert_with(|| json!({}))
+                            .as_object_mut()
+                            .ok_or("combine_config.linear must be an object")?;
+                        if lin.get("missing_policy").is_some_and(|v| !v.is_null()) {
+                            return Err(CliError::invalid_argument(
+                                "cannot specify both --missing-policy and overrides.linear.missing_policy",
+                            )
+                            .into());
+                        }
+                        lin.insert("missing_policy".into(), json!(mp));
+                    }
                 }
                 if dry_run {
                     return c.post(&format!("{path}/dry-run"), body);
@@ -2021,6 +2176,9 @@ fn apply_combine_model_type(
                 settings.insert("valid_window".into(), json!(0));
             }
         }
+        "fixed_weights" => {
+            enforce_str(linear, "method", "fixed_weights")?;
+        }
         other => {
             return Err(format!("unsupported --model-type {other}").into());
         }
@@ -2064,11 +2222,13 @@ const COMBINE_REQUEST_KEYS: &[&str] = &[
     "combine_config",
 ];
 
-fn normalize_combine_payload(overrides: &mut Value, factor_set: i64) -> Result<Value> {
+fn normalize_combine_payload(overrides: &mut Value, factor_set: Option<i64>) -> Result<Value> {
     let fields = overrides
         .as_object_mut()
         .ok_or_else(|| CliError::invalid_argument("--overrides must contain a JSON object"))?;
-    fields.insert("factor_set_id".into(), json!(factor_set));
+    if let Some(set_id) = factor_set {
+        fields.insert("factor_set_id".into(), json!(set_id));
+    }
     let has_explicit_config = fields.contains_key("combine_config");
     let mut config = fields.remove("combine_config").unwrap_or_else(|| json!({}));
     let settings = config
@@ -2094,7 +2254,267 @@ fn normalize_combine_payload(overrides: &mut Value, factor_set: i64) -> Result<V
     Ok(overrides.clone())
 }
 
+fn validate_override_weights_unique_ids(body: &Value) -> Result<()> {
+    let Some(weights) = body
+        .pointer("/combine_config/linear/weights")
+        .and_then(Value::as_object)
+    else {
+        return Ok(());
+    };
+    let mut seen = std::collections::HashSet::with_capacity(weights.len());
+    for key in weights.keys() {
+        if let Ok(id) = key.parse::<i64>()
+            && !seen.insert(id)
+        {
+            return Err(CliError::invalid_argument(format!(
+                "duplicate factor id {id} in combine_config.linear.weights"
+            ))
+            .into());
+        }
+    }
+    Ok(())
+}
+
 const MAX_JSON_FILE_BYTES: u64 = 1024 * 1024;
+const MAX_JSON_DEPTH: usize = 128;
+
+/// Strict RFC 8259 JSON parser that constructs `serde_json::Value` directly from
+/// lexical grammar tokens without routing through `deserialize_any`.
+///
+/// Why not `serde::Deserialize` via `deserialize_any`: when workspace feature
+/// unification enables `serde_json/arbitrary_precision` (e.g. via `qsuite-ingest`
+/// in release builds), `serde_json`'s `deserialize_any` emits decimal/exponent
+/// numbers through `visit_map` with synthetic key `"$serde_json::private::Number"`.
+/// Dispatching directly on RFC 8259 syntax keeps real objects (even with that
+/// literal key) as `Value::Object`, keeps numeric strings as `Value::String`,
+/// preserves exact `serde_json::Number` representation (including arbitrary
+/// precision when enabled, with zero `f64` down-conversion), and rejects
+/// duplicate object keys before insertion.
+struct StrictJsonParser<'a> {
+    src: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+    depth: usize,
+}
+
+impl<'a> StrictJsonParser<'a> {
+    fn new(src: &'a str) -> Self {
+        Self {
+            src,
+            bytes: src.as_bytes(),
+            pos: 0,
+            depth: 0,
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn skip_ws(&mut self) {
+        while matches!(self.peek(), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+            self.pos += 1;
+        }
+    }
+
+    fn err_at(&self, offset: usize, msg: impl std::fmt::Display) -> String {
+        let mut line = 1usize;
+        let mut col = 0usize;
+        for &b in &self.bytes[..offset.min(self.bytes.len())] {
+            if b == b'\n' {
+                line += 1;
+                col = 0;
+            } else {
+                col += 1;
+            }
+        }
+        format!("{msg} at line {line} column {col}")
+    }
+
+    fn parse_document(mut self) -> std::result::Result<Value, String> {
+        self.skip_ws();
+        let value = self.parse_value()?;
+        self.skip_ws();
+        if self.pos != self.bytes.len() {
+            return Err(self.err_at(self.pos, "trailing characters"));
+        }
+        Ok(value)
+    }
+
+    fn parse_value(&mut self) -> std::result::Result<Value, String> {
+        self.skip_ws();
+        match self.peek() {
+            Some(b'{') => self.parse_object(),
+            Some(b'[') => self.parse_array(),
+            Some(b'"') => self.parse_string().map(Value::String),
+            Some(b't') => self.expect_literal(b"true", Value::Bool(true)),
+            Some(b'f') => self.expect_literal(b"false", Value::Bool(false)),
+            Some(b'n') => self.expect_literal(b"null", Value::Null),
+            Some(b'-' | b'0'..=b'9') => self.parse_number().map(Value::Number),
+            None => Err(self.err_at(self.pos, "EOF while parsing a value")),
+            Some(_) => Err(self.err_at(self.pos, "expected value")),
+        }
+    }
+
+    fn expect_literal(&mut self, lit: &[u8], val: Value) -> std::result::Result<Value, String> {
+        if self.bytes[self.pos..].starts_with(lit) {
+            self.pos += lit.len();
+            Ok(val)
+        } else {
+            Err(self.err_at(self.pos, "expected ident"))
+        }
+    }
+
+    fn parse_object(&mut self) -> std::result::Result<Value, String> {
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err(self.err_at(self.pos, "recursion limit exceeded"));
+        }
+        self.depth += 1;
+        self.pos += 1;
+        self.skip_ws();
+        let mut map = serde_json::Map::new();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            self.depth -= 1;
+            return Ok(Value::Object(map));
+        }
+        loop {
+            self.skip_ws();
+            if self.peek() != Some(b'"') {
+                return Err(self.err_at(self.pos, "key must be a string"));
+            }
+            let key_pos = self.pos;
+            let key = self.parse_string()?;
+            self.skip_ws();
+            if self.peek() != Some(b':') {
+                return Err(self.err_at(self.pos, "expected `:`"));
+            }
+            self.pos += 1;
+            let val = self.parse_value()?;
+            if map.insert(key.clone(), val).is_some() {
+                return Err(self.err_at(key_pos, format!("duplicate JSON key {key:?}")));
+            }
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b'}') => {
+                    self.pos += 1;
+                    self.depth -= 1;
+                    return Ok(Value::Object(map));
+                }
+                None => return Err(self.err_at(self.pos, "EOF while parsing an object")),
+                Some(_) => return Err(self.err_at(self.pos, "expected `,` or `}`")),
+            }
+        }
+    }
+
+    fn parse_array(&mut self) -> std::result::Result<Value, String> {
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err(self.err_at(self.pos, "recursion limit exceeded"));
+        }
+        self.depth += 1;
+        self.pos += 1;
+        self.skip_ws();
+        let mut vec = Vec::new();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            self.depth -= 1;
+            return Ok(Value::Array(vec));
+        }
+        loop {
+            vec.push(self.parse_value()?);
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b']') => {
+                    self.pos += 1;
+                    self.depth -= 1;
+                    return Ok(Value::Array(vec));
+                }
+                None => return Err(self.err_at(self.pos, "EOF while parsing a list")),
+                Some(_) => return Err(self.err_at(self.pos, "expected `,` or `]`")),
+            }
+        }
+    }
+
+    fn parse_string(&mut self) -> std::result::Result<String, String> {
+        let start = self.pos;
+        self.pos += 1;
+        while self.pos < self.bytes.len() {
+            match self.bytes[self.pos] {
+                b'"' => {
+                    self.pos += 1;
+                    let slice = &self.src[start..self.pos];
+                    return serde_json::from_str::<String>(slice)
+                        .map_err(|e| self.err_at(start, e));
+                }
+                b'\\' => {
+                    self.pos += 1;
+                    let Some(ch) = self.src[self.pos..].chars().next() else {
+                        return Err(self.err_at(self.pos, "EOF while parsing a string"));
+                    };
+                    self.pos += ch.len_utf8();
+                }
+                0x00..=0x1F => {
+                    return Err(
+                        self.err_at(self.pos, "control character found while parsing a string")
+                    );
+                }
+                _ => self.pos += 1,
+            }
+        }
+        Err(self.err_at(self.pos, "EOF while parsing a string"))
+    }
+
+    fn parse_number(&mut self) -> std::result::Result<serde_json::Number, String> {
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        match self.peek() {
+            Some(b'0') => {
+                self.pos += 1;
+                if matches!(self.peek(), Some(b'0'..=b'9')) {
+                    return Err(self.err_at(self.pos, "invalid number"));
+                }
+            }
+            Some(b'1'..=b'9') => {
+                self.pos += 1;
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.pos += 1;
+                }
+            }
+            _ => return Err(self.err_at(self.pos, "invalid number")),
+        }
+        if self.peek() == Some(b'.') {
+            self.pos += 1;
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err(self.err_at(self.pos, "invalid number"));
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err(self.err_at(self.pos, "invalid number"));
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        let slice = &self.src[start..self.pos];
+        serde_json::from_str::<serde_json::Number>(slice).map_err(|e| self.err_at(start, e))
+    }
+}
+
+fn parse_json_strict(raw: &str) -> std::result::Result<Value, String> {
+    StrictJsonParser::new(raw).parse_document()
+}
 
 pub(crate) fn load_json_file(path: &Path) -> Result<Value> {
     use std::io::Read;
@@ -2119,25 +2539,29 @@ pub(crate) fn load_json_file(path: &Path) -> Result<Value> {
         ))
         .into());
     }
-    serde_json::from_str(&buf).map_err(|e| {
+    parse_json_strict(&buf).map_err(|e| {
         CliError::invalid_argument(format!("invalid JSON in {}: {e}", path.display())).into()
     })
 }
 
 pub(crate) fn parse_json_arg(raw: &str) -> Result<Value> {
+    use std::io::Read;
     if let Some(target) = raw.strip_prefix('@') {
         if target == "-" {
-            let content = std::io::read_to_string(std::io::stdin())?;
+            let mut content = String::new();
+            std::io::stdin()
+                .take(MAX_JSON_FILE_BYTES + 1)
+                .read_to_string(&mut content)?;
             if content.len() as u64 > MAX_JSON_FILE_BYTES {
                 return Err(CliError::invalid_argument("JSON stdin exceeds 1 MiB limit").into());
             }
-            return serde_json::from_str(&content).map_err(|e| {
+            return parse_json_strict(&content).map_err(|e| {
                 CliError::invalid_argument(format!("invalid JSON from stdin: {e}")).into()
             });
         }
         return load_json_file(Path::new(target));
     }
-    serde_json::from_str(raw)
+    parse_json_strict(raw)
         .map_err(|e| CliError::invalid_argument(format!("invalid JSON argument: {e}")).into())
 }
 
@@ -2603,23 +3027,23 @@ mod tests {
             .clone();
         assert!(apply_combine_model_type(&mut method_conflict, Some("equal_rank")).is_err());
 
-        assert!(normalize_combine_payload(&mut json!([]), 1).is_err());
-        assert!(normalize_combine_payload(&mut json!({"combine_config": 123}), 1).is_err());
+        assert!(normalize_combine_payload(&mut json!([]), Some(1)).is_err());
+        assert!(normalize_combine_payload(&mut json!({"combine_config": 123}), Some(1)).is_err());
         assert!(
             normalize_combine_payload(
                 &mut json!({"window_mode": "expanding", "combine_config": {"window_mode": "rolling"}}),
-                1
+                Some(1)
             )
             .is_err()
         );
-        let routed =
-            normalize_combine_payload(&mut json!({"max_depht": 3}), 7).expect("routed cleanly");
+        let routed = normalize_combine_payload(&mut json!({"max_depht": 3}), Some(7))
+            .expect("routed cleanly");
         assert_eq!(routed["factor_set_id"], 7);
         assert_eq!(routed["combine_config"]["max_depht"], 3);
 
         let pn_flat = normalize_combine_payload(
             &mut json!({"post_neutralize": {"style": "vol", "strength": 0.5}}),
-            7,
+            Some(7),
         )
         .expect("flat post_neutralize routed");
         assert_eq!(
@@ -2632,7 +3056,7 @@ mod tests {
                     "post_neutralize": {"style": "vol", "strength": 0.5},
                     "combine_config": {"post_neutralize": {"style": "vol", "strength": 0.6}}
                 }),
-                7,
+                Some(7),
             )
             .is_err()
         );
@@ -2666,7 +3090,7 @@ mod tests {
                 overrides,
                 ..
             }) => {
-                assert_eq!(factor_set, 7);
+                assert_eq!(factor_set, Some(7));
                 let overrides: Value = serde_json::from_str(&overrides).unwrap();
                 assert_eq!(overrides["extra_factor_ids"], json!([11, 12]));
                 assert_eq!(overrides["ts_zscore_factor_ids"], json!([11]));
@@ -2695,7 +3119,7 @@ mod tests {
                 model_type,
                 ..
             }) => {
-                assert_eq!(factor_set, 7);
+                assert_eq!(factor_set, Some(7));
                 assert_eq!(name.as_deref(), Some("ridge_custom_v1"));
                 assert_eq!(model_type.as_deref(), Some("ridge"));
             }

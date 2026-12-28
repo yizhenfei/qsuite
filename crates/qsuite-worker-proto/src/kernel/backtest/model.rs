@@ -79,12 +79,13 @@ impl ModelContext<'_> {
                 extra_exprs,
                 ts_norm_window,
                 ts_zscore_col_indices,
+                leg_sources,
                 model_sha256,
                 model_blob,
             } => {
                 source.validate_combine_projection()?;
+                source.verify_attachments(self.attachments)?;
                 let model_bytes = model_blob.bytes(self.attachments)?;
-                verify_blob_sha256(model_bytes, model_sha256)?;
                 let identity = CombineSource {
                     model_kind: *model_kind,
                     preprocess: *preprocess,
@@ -99,10 +100,140 @@ impl ModelContext<'_> {
                     extra_exprs,
                     ts_norm_window: *ts_norm_window,
                     ts_zscore_col_indices,
+                    leg_sources,
                     model_sha256,
                 };
                 let digest = identity.digest();
                 if let Some((table, origin)) = self.lookup(digest)? {
+                    return Ok(("lgbm", table, origin));
+                }
+                if !leg_sources.is_empty() {
+                    let key = BacktestSignalKey::for_combine_with_legs(
+                        self.manifest_id.to_owned(),
+                        self.exact.0,
+                        self.exact.1,
+                        *model_kind,
+                        *preprocess,
+                        sampling.as_ref(),
+                        *signal_ema_halflife,
+                        post_neutralize.as_ref(),
+                        *winsor_clip_sigma,
+                        train_universe,
+                        *train_benchmark,
+                        *train_min_list_days,
+                        leg_sources,
+                        model_sha256,
+                    )
+                    .with_model_hint(digest, false);
+                    let sig_end = key.end_date;
+                    let (table, origin) = self.cache.get_or_load_prepared(
+                        key,
+                        self.admission,
+                        stop,
+                        |key| {
+                            let start = key.start_date;
+                            let held = self.reserve(source, start, sig_end)?;
+                            let folds = decode_fold_models_blob(model_bytes)
+                                .map_err(|e| ProtoError::Parse(e.to_string()))?;
+                            if signal_ema_halflife.is_some() {
+                                let earliest = folds
+                                    .iter()
+                                    .map(|m| m.pred_start)
+                                    .min()
+                                    .expect("validated folds");
+                                key.anchor_ema(
+                                    earliest,
+                                    !matches!(train_universe, UniverseSpec::Index(_)),
+                                );
+                            }
+                            Ok((folds, held, start, key.start_date))
+                        },
+                        |(folds, _held, start, eval_start)| {
+                            let _history = if eval_start < start {
+                                let full = self.estimate(source, eval_start, sig_end);
+                                let extra =
+                                    full.saturating_sub(self.estimate(source, start, sig_end));
+                                self.admission
+                                    .filter(|_| extra > 0)
+                                    .map(|a| a.reserve_private(extra))
+                                    .transpose()?
+                            } else {
+                                None
+                            };
+                            if folds.iter().any(|fold| {
+                                fold.linear.is_none()
+                                    || fold
+                                        .linear
+                                        .as_ref()
+                                        .is_some_and(|l| l.weights.len() != leg_sources.len())
+                            }) {
+                                return Err(ProtoError::Invalid(
+                                    "multi-leg combine model kind or leg dimension mismatch",
+                                ));
+                            }
+                            let lease = session.lease_external(session.pool.num_threads(), stop)?;
+                            let threads = lease.as_ref().map_or_else(
+                                || session.pool.num_threads(),
+                                ExternalThreadLease::threads,
+                            );
+                            let mut leg_eval = EvalConfig::new(eval_start);
+                            leg_eval.end = Some(sig_end);
+                            leg_eval.universe = train_universe.clone();
+                            leg_eval.benchmark = Some(*train_benchmark);
+                            leg_eval.min_list_days = *train_min_list_days;
+                            let mut data = session.data.fork_admitted_session();
+                            let mut leg_outputs = Vec::with_capacity(leg_sources.len());
+                            for (i, leg) in leg_sources.iter().enumerate() {
+                                leg_outputs.push(
+                                    super::super::combine::compute_wire_source_signals_on_eval(
+                                        &mut data,
+                                        &leg_eval,
+                                        leg,
+                                        self.attachments,
+                                        self.library,
+                                        threads,
+                                        stop,
+                                        1,
+                                    )?,
+                                );
+                                fold_cb(i + 1, leg_sources.len());
+                            }
+                            let leg_refs: Vec<&_> = leg_outputs.iter().collect();
+                            let warmup = post_neutralize.as_ref().map_or(0, |p| p.lookback_days);
+                            let view = data.prepare(&DataRequest {
+                                eval_start,
+                                eval_end: Some(sig_end),
+                                warmup_days: warmup,
+                                universe: train_universe.clone(),
+                                benchmark: Some(*train_benchmark),
+                                min_list_days: *train_min_list_days,
+                                fields: qsuite_combine::combine_fields_for_projection(
+                                    &[],
+                                    post_neutralize.as_ref(),
+                                ),
+                                sim_context: None,
+                            })?;
+                            self.verify_view(view)?;
+                            let rows = qsuite_combine::predict_precomputed_legs_on_view(
+                                view,
+                                qsuite_combine::Projection {
+                                    preprocess: *preprocess,
+                                    sampling: sampling.clone(),
+                                    signal_ema_halflife: *signal_ema_halflife,
+                                    post_neutralize: post_neutralize.clone(),
+                                    winsor_clip_sigma: *winsor_clip_sigma,
+                                    ts_norm_window: *ts_norm_window,
+                                    ts_zscore_col_indices: ts_zscore_col_indices.clone(),
+                                },
+                                &leg_refs,
+                                &folds,
+                                || stop.load(Ordering::Acquire),
+                            )
+                            .map_err(map_combine_error)?;
+                            drop(lease);
+                            Ok(Arc::new(DailyFactorTable::from_daily_rows(rows)))
+                        },
+                    )?;
                     return Ok(("lgbm", table, origin));
                 }
                 let checked = input_exprs

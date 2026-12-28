@@ -114,6 +114,7 @@ pub(super) struct CombineSource<'a> {
     pub extra_exprs: &'a [String],
     pub ts_norm_window: Option<usize>,
     pub ts_zscore_col_indices: &'a [usize],
+    pub leg_sources: &'a [crate::WireFactorSource],
     pub model_sha256: &'a str,
 }
 
@@ -152,6 +153,18 @@ impl CombineSource<'_> {
         }
         feed_json(&mut h, &self.ts_norm_window);
         feed_json(&mut h, self.ts_zscore_col_indices);
+        if !self.leg_sources.is_empty() {
+            feed_bytes(&mut h, b"leg_sources");
+            h.update((self.leg_sources.len() as u64).to_le_bytes());
+            for leg in self.leg_sources {
+                leg.feed_identity(
+                    &mut h,
+                    self.train_universe,
+                    Some(self.train_benchmark),
+                    self.train_min_list_days,
+                );
+            }
+        }
         feed_bytes(&mut h, self.model_sha256.to_ascii_lowercase().as_bytes());
         h.finalize().into()
     }
@@ -271,6 +284,7 @@ impl BacktestSignalKey {
             extra_exprs,
             ts_norm_window,
             ts_zscore_col_indices,
+            leg_sources: &[],
             model_sha256,
         };
         source.key(
@@ -280,6 +294,53 @@ impl BacktestSignalKey {
             checked_inputs,
             extra_checked,
         )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "constructs cache key for multi-leg combine source"
+    )]
+    pub fn for_combine_with_legs(
+        manifest_id: String,
+        start_date: TradeDate,
+        end_date: TradeDate,
+        model_kind: qsuite_factor_types::combine::CombineModelKind,
+        preprocess: FeaturePreprocess,
+        sampling: Option<&qsuite_combine::Sampling>,
+        signal_ema_halflife: Option<f64>,
+        post_neutralize: Option<&qsuite_factor_types::combine::PostNeutralizeConfig>,
+        winsor_clip_sigma: Option<f64>,
+        train_universe: &UniverseSpec,
+        train_benchmark: SecurityId,
+        train_min_list_days: i32,
+        leg_sources: &[crate::WireFactorSource],
+        model_sha256: &str,
+    ) -> Self {
+        let source = CombineSource {
+            model_kind,
+            preprocess,
+            sampling,
+            signal_ema_halflife,
+            post_neutralize,
+            winsor_clip_sigma,
+            train_universe,
+            train_benchmark,
+            train_min_list_days,
+            input_exprs: &[],
+            extra_exprs: &[],
+            ts_norm_window: None,
+            ts_zscore_col_indices: &[],
+            leg_sources,
+            model_sha256,
+        };
+        Self {
+            manifest_id,
+            start_date,
+            end_date,
+            model_hint: None,
+            reuse: SignalReuse::Exact,
+            source_digest: source.digest(),
+        }
     }
 
     pub(super) fn with_model_hint(mut self, digest: [u8; 32], align: bool) -> Self {
