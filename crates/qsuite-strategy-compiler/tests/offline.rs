@@ -1,16 +1,17 @@
+#[path = "support/qworker.rs"]
+mod qworker;
 use qsuite_storage::{PathSource, StorageLayout};
 use qsuite_strategy_compiler::{
     CompileOutcome, StrategyCacheGcPolicy, StrategyCacheGcReport, StrategyCompiler,
     WorkerTargetAbi, builtin_strategy_templates, current_abi_cache_key,
 };
 use qsuite_strategy_sdk::ABI_VERSION;
+use qworker::build_qworker;
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
     env::consts::DLL_SUFFIX,
     fs,
-    path::PathBuf,
-    process::Command,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -20,44 +21,6 @@ fn compiler(dir: &tempfile::TempDir) -> StrategyCompiler {
         env!("CARGO"),
         "qworker",
     )
-}
-
-fn build_qworker() -> PathBuf {
-    if let Some(path) = option_env!("CARGO_BIN_EXE_qworker") {
-        return PathBuf::from(path);
-    }
-    let workspace = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let mut cmd = Command::new(env!("CARGO"));
-    cmd.current_dir(workspace).args([
-        "build",
-        "--offline",
-        "--message-format=json",
-        "-p",
-        "qworker",
-        "--bin",
-        "qworker",
-    ]);
-    if !cfg!(debug_assertions) {
-        cmd.arg("--release");
-    }
-    let output = cmd.output().unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8(output.stdout)
-        .unwrap()
-        .lines()
-        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-        .find_map(|v| {
-            if v["target"]["name"] == "qworker" {
-                v["executable"].as_str().map(PathBuf::from)
-            } else {
-                None
-            }
-        })
-        .expect("qworker executable")
 }
 
 #[test]
