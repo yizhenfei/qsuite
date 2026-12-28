@@ -1,6 +1,8 @@
 use super::*;
 use qsuite_storage::tasks::TaskStore;
 
+mod publication_tests;
+
 const NOW: &str = "2024-02-07T00:00:00Z";
 const MANIFEST: &str = "abababababababababababababababababababababababababababababababab";
 
@@ -342,6 +344,7 @@ fn bisected_pit_and_backfill_requests_forecast_only_once_per_stream() {
     let compiled = compile_non_empty_candidates(&plan.candidates, &HashSet::new(), None).unwrap();
     backfill(
         &build.store,
+        &plan,
         backend,
         &prepared,
         &compiled.iter().collect::<Vec<_>>(),

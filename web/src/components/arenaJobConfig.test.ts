@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { parse } from 'smol-toml';
+import './FactorDrawer.test.ts';
 
 import type { FactorEvalWithDetail, MiningArenaRecord } from '../api/types.ts';
 import {

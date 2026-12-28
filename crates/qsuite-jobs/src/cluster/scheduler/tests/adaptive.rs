@@ -692,6 +692,7 @@ fn ordered_correlations_use_surplus_while_backtests_hold_the_retained_window() {
         local.pending.insert(
             req,
             Pending {
+                cancel_requested: false,
                 sampled: false,
                 workload: WorkloadId::BacktestTask(req as i64),
                 reply,

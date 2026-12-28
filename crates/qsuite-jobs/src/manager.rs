@@ -30,7 +30,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 use tokio::{
-    sync::{Notify, broadcast, watch},
+    sync::{Notify, broadcast, oneshot, watch},
     task::JoinSet,
     time::{Instant, sleep, sleep_until},
 };
@@ -254,6 +254,7 @@ struct Inner {
     sync_lock: Mutex<()>,
     codex_probe_cache: Mutex<HashMap<String, (std::time::Instant, CodexLoginProbe)>>,
     market_data: DataStore,
+    combine_calendar: Arc<combine_runs::CombineCalendar>,
     pit_sector_cache:
         Mutex<std::collections::VecDeque<(String, Arc<backtests::archive::PitSectorLookup>)>>,
     calendar: Mutex<CalendarCache>,
@@ -639,6 +640,7 @@ impl JobManager {
                 seed_shutdown: watch::channel(false).0,
                 retry_signal: broadcast::channel(256).0,
                 sync_lock: Mutex::new(()),
+                combine_calendar: Arc::new(combine_runs::CombineCalendar(market_data.clone())),
                 market_data,
                 pit_sector_cache: Mutex::default(),
                 calendar: Mutex::new(CalendarCache::default()),
@@ -665,7 +667,9 @@ impl JobManager {
     }
 
     pub fn factor_service(&self) -> FactorService {
-        FactorService::from_pool(self.db_pool().clone()).with_blobs_dir(self.layout().blobs_dir())
+        FactorService::from_pool(self.db_pool().clone())
+            .with_blobs_dir(self.layout().blobs_dir())
+            .with_combine_calendar(self.inner.combine_calendar.clone())
     }
 
     /// Prevents `wake_tasks()` from spawning detached background dispatch loops.
@@ -674,7 +678,8 @@ impl JobManager {
         self.inner.seed_shutdown.send_replace(true);
     }
 
-    /// Returns `true` once `run_scheduler()` has acquired the scheduler lock and marked the daemon live.
+    /// True while the daemon owns dispatch, including during recovery.
+    /// Use [`Self::run_scheduler_with_ready`] to wait for startup to finish.
     pub fn is_scheduler_running(&self) -> bool {
         self.inner.daemon.load(std::sync::atomic::Ordering::Acquire)
     }
@@ -1372,11 +1377,20 @@ impl JobManager {
         target: &str,
         input: UpdateMiningArenaInput<'_>,
     ) -> std::result::Result<MiningArenaDetail, FactorServiceError> {
-        let (id, cancelled) = self
-            .db_pool()
-            .write_tx(|tx| FactorService::update_mining_arena_in(tx, target, input))?;
-        for tid in cancelled {
-            self.signal(tid, ControlSignal::Cancel);
+        let (id, cancelled) = self.db_pool().write_tx(|tx| {
+            let (id, ids) = FactorService::update_mining_arena_in(tx, target, input)?;
+            // Carry the cancelled epochs across commit, even if the scheduler
+            // has already drained while maintenance keeps HTTP available.
+            let tasks = ids
+                .into_iter()
+                .map(|tid| tasks::current(tx, tid))
+                .collect::<Result<Vec<_>>>()
+                .map_err(jobs_err_to_factor_store_err)?;
+            Ok::<_, FactorServiceError>((id, tasks))
+        })?;
+        for task in cancelled {
+            self.signal_cancel_and_finalize_inactive(&task)
+                .map_err(jobs_err_to_factor_store_err)?;
         }
         self.factor_service().get_mining_arena(&id.to_string())
     }
@@ -1583,11 +1597,14 @@ impl JobManager {
     }
 
     pub fn cancel_arena_jobs(&self, mining_arena_id: i64) -> Result<Vec<Job>> {
-        let jobs = self.store().cancel_arena_jobs(mining_arena_id)?;
-        for job in &jobs {
-            self.signal(job.id, ControlSignal::Cancel);
-        }
-        Ok(jobs)
+        let cancelled = self.store().cancel_arena_jobs(mining_arena_id)?;
+        cancelled
+            .into_iter()
+            .map(|task| {
+                self.signal_cancel_and_finalize_inactive(&task)?;
+                self.store().get_job(task.task_id)
+            })
+            .collect()
     }
 
     pub fn cancel_job(&self, id: i64) -> Result<Job> {
@@ -1668,6 +1685,7 @@ impl JobManager {
     }
 
     pub fn recover_running_jobs(&self) -> Result<usize> {
+        self.recover_backtest_archives()?;
         let paths = self.recover_tasks()?;
         for id in &paths {
             let path = self.layout().task_log_path(*id);
@@ -1709,6 +1727,16 @@ impl JobManager {
     }
 
     pub async fn run_scheduler(&self, shutdown: watch::Receiver<bool>) -> Result<()> {
+        self.run_scheduler_with_ready(shutdown, None).await
+    }
+
+    /// Signals readiness after recovery and worker listener setup, while holding
+    /// the dispatch lock. On startup failure the sender closes without a signal.
+    pub async fn run_scheduler_with_ready(
+        &self,
+        shutdown: watch::Receiver<bool>,
+        ready: Option<oneshot::Sender<()>>,
+    ) -> Result<()> {
         let _guard = self
             .inner
             .scheduler
@@ -1717,6 +1745,18 @@ impl JobManager {
         self.inner
             .daemon
             .store(true, std::sync::atomic::Ordering::Release);
+        let result = self.run_scheduler_locked(shutdown, ready).await;
+        self.inner
+            .daemon
+            .store(false, std::sync::atomic::Ordering::Release);
+        result
+    }
+
+    async fn run_scheduler_locked(
+        &self,
+        shutdown: watch::Receiver<bool>,
+        ready: Option<oneshot::Sender<()>>,
+    ) -> Result<()> {
         self.inner.seed_shutdown.send_replace(false);
         self.blocking(|m| m.recover_running_jobs()).await?;
         let mut listeners = self.inner.cluster.serve().await?;
@@ -1729,6 +1769,9 @@ impl JobManager {
             let stop = self.inner.seed_shutdown.subscribe();
             services.spawn(async move { manager.autoscaler_loop(stop).await });
         }
+        if let Some(ready) = ready {
+            let _ = ready.send(());
+        }
         let result = self.dispatch(shutdown, false).await;
         self.inner.seed_shutdown.send_replace(true);
         self.inner.autoscaler.interrupt();
@@ -1738,9 +1781,6 @@ impl JobManager {
         }
         self.inner.cluster.shutdown().await;
         listeners.shutdown().await;
-        self.inner
-            .daemon
-            .store(false, std::sync::atomic::Ordering::Release);
         result
     }
     async fn run_job_inner(
@@ -1758,6 +1798,11 @@ impl JobManager {
         let mut manual_retry = false;
         loop {
             let job = self.execution_state(id).await?;
+            // An accepted cancellation already closed the current run.
+            // TaskManager::finish owns the final transition in this epoch.
+            if *signal.borrow() == ControlSignal::Cancel {
+                return Ok(());
+            }
             if job.stop_reason.is_some() || *signal.borrow() != ControlSignal::Run {
                 let reconcile_job = job.clone();
                 self.blocking(move |manager| {
@@ -1811,6 +1856,9 @@ impl JobManager {
                 .run_wave(&job, &wave, &log, shutdown.clone(), ctx, reset_parse_errors)
                 .await?;
             let job = self.execution_state(id).await?;
+            if *signal.borrow() == ControlSignal::Cancel {
+                return Ok(());
+            }
             if job.stop_reason.is_some() || *signal.borrow() != ControlSignal::Run {
                 let reconcile_job = job.clone();
                 self.blocking(move |manager| {
@@ -1826,7 +1874,7 @@ impl JobManager {
             if exit.code == 0 && !exit.interrupted {
                 let reason = exit.stop_reason.clone();
                 let reached_max_waves = self
-                    .blocking(move |manager| manager.store().complete_wave(id, reason.as_deref()))
+                    .blocking(move |manager| manager.store().complete_wave(&job, reason.as_deref()))
                     .await?;
                 if reached_max_waves {
                     return self.stop_job(id, None).await;

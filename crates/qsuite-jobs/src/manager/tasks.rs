@@ -1,4 +1,5 @@
 use super::*;
+use crate::cluster::market_lock::{self, MarketGate};
 use TaskStatus::*;
 use qsuite_storage::{
     StorageError,
@@ -6,6 +7,9 @@ use qsuite_storage::{
 };
 use qsuite_worker_proto::observe;
 use rusqlite::{OptionalExtension, Transaction, params};
+
+#[cfg(test)]
+mod factor_set_wall_tests;
 
 fn observed_task(task: &TaskRecord) -> Option<observe::Scope> {
     (matches!(
@@ -86,6 +90,7 @@ pub struct TaskContext {
     pub task: TaskRecord,
     pub(super) manager: TaskManager,
     shutdown: watch::Receiver<bool>,
+    pub(super) started: std::time::Instant,
 }
 fn now() -> String {
     timestamp(Utc::now())
@@ -93,7 +98,7 @@ fn now() -> String {
 fn conflict(id: i64) -> JobsError {
     StorageError::TaskConflict(id).into()
 }
-fn current(tx: &Transaction<'_>, id: i64) -> Result<TaskRecord> {
+pub(super) fn current(tx: &Transaction<'_>, id: i64) -> Result<TaskRecord> {
     TaskStore::get_task_in(tx, id)?.ok_or(JobsError::NotFound("task"))
 }
 impl TaskContext {
@@ -272,6 +277,7 @@ fn validate_task_checkpoint(
     task_id: i64,
     cp: &TaskCheckpoint,
 ) -> Result<()> {
+    validate_checkpoint(manager.layout(), kind, cp)?;
     match kind {
         TaskKind::Mining => MiningExecutor.validate_checkpoint(db, manager, task_id, cp),
         TaskKind::Curation => CurationExecutor.validate_checkpoint(db, manager, task_id, cp),
@@ -424,12 +430,7 @@ impl TaskExecutor for SeedExecutor {
         task_id: i64,
         cp: &TaskCheckpoint,
     ) -> Result<()> {
-        let expected: String = db.query_row(
-            "SELECT json_object('segment',r.segment_seq,'phase',t.stage,'evaluated',t.progress_done,'total',coalesce(t.progress_total,0)) FROM study_seed_runs r JOIN tasks t USING(task_id) WHERE r.task_id=?",
-            [task_id],
-            |r| r.get(0),
-        )?;
-        validate_json_cursor(self.kind(), cp, &expected)
+        Ok(FactorService::validate_seed_checkpoint_in(db, task_id, cp)?)
     }
     async fn run(&self, ctx: TaskContext, checkpoint: Option<TaskCheckpoint>) -> TaskOutcome {
         let manager = &ctx.manager;
@@ -550,12 +551,12 @@ impl TaskExecutor for GpExecutor {
     }
     fn validate_checkpoint(
         &self,
-        _db: &rusqlite::Connection,
+        db: &rusqlite::Connection,
         _manager: &TaskManager,
-        _task_id: i64,
-        _cp: &TaskCheckpoint,
+        task_id: i64,
+        cp: &TaskCheckpoint,
     ) -> Result<()> {
-        Ok(())
+        super::gp::validate_gp_checkpoint(db, task_id, cp)
     }
     async fn run(&self, ctx: TaskContext, checkpoint: Option<TaskCheckpoint>) -> TaskOutcome {
         let mut shutdown = ctx.shutdown.clone();
@@ -660,6 +661,20 @@ impl TaskExecutor for FactorSetExecutor {
         let id = ctx.task.task_id;
         let mut shutdown = ctx.shutdown.clone();
         let res = async {
+            // Verify old publications before creating any missing checkpoint.
+            let epoch = ctx.task.run_epoch;
+            let started = ctx.started;
+            if (epoch > 1 || ctx.task.source_task_id.is_some())
+                && manager
+                    .blocking(move |m| {
+                        Ok(m.factor_service()
+                            .with_factor_set_clock(id, epoch, started)
+                            .finish_saved_static_factor_set(id, epoch)?)
+                    })
+                    .await?
+            {
+                return Ok(());
+            }
             if checkpoint.is_none() {
                 let (stage, unit) = if ctx.task.progress_unit.as_deref() == Some("切片") {
                     (qsuite_factor_service::ROLLING_STAGE, "切片")
@@ -935,6 +950,19 @@ pub(super) fn is_research_owned_auto_approved_mining_task_in(
 }
 
 impl TaskManager {
+    // Read the baseline before execution. A later finish can then reconcile
+    // the same invocation against the exact total even if publication already
+    // persisted most of it. A stale claim must never inherit a newer baseline.
+    fn claimed_status(&self, id: i64, epoch: i64) -> Result<(TaskStatus, Option<i64>)> {
+        Ok(self.db_pool().read().query_row(
+            "SELECT status, CASE WHEN kind='factor_set' AND run_epoch=?2 THEN
+                (SELECT total_wall_ms FROM task_stats WHERE task_id=?1 AND last_run_epoch=?2)
+             END FROM tasks WHERE task_id=?1",
+            [id, epoch],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?)
+    }
+
     pub fn task(&self, id: i64) -> Result<TaskRecord> {
         self.db_pool()
             .read()
@@ -1077,16 +1105,25 @@ impl TaskManager {
         self.inner.cluster.changed();
     }
     pub(super) fn signal_cancel_and_finalize_inactive(&self, task: &TaskRecord) -> Result<bool> {
+        if task.status != Cancelling {
+            return Ok(false);
+        }
+        let latest = self.task(task.task_id)?;
+        if latest.run_epoch != task.run_epoch {
+            return Err(conflict(task.task_id));
+        }
+        if latest.status != Cancelling {
+            return Ok(latest.status == Cancelled);
+        }
         self.signal(task.task_id, ControlSignal::Cancel);
         let inactive = {
             let _claim_guard = self.inner.claim_guard.lock().unwrap();
-            task.status == Cancelling
-                && !self
-                    .inner
-                    .active
-                    .lock()
-                    .unwrap()
-                    .contains_key(&task.task_id)
+            !self
+                .inner
+                .active
+                .lock()
+                .unwrap()
+                .contains_key(&task.task_id)
         };
         if inactive {
             self.finish(task, TaskOutcome::Interrupted, 0)?;
@@ -1192,6 +1229,9 @@ impl TaskManager {
                 )?;
             }
             let updated = TaskStore::transition_task_state_in(tx, id, version, next, &stamp)?;
+            if task.kind == TaskKind::Mining && matches!(next, Cancelled | Cancelling) {
+                FactorService::stop_cancelled_mining_run_in(tx, id, task.run_epoch)?;
+            }
             if next == Cancelled {
                 match task.kind {
                     TaskKind::Curation => {
@@ -1270,6 +1310,13 @@ impl TaskManager {
                 tx,
                 "interrupted by restart",
             )?;
+            let mut cancelling = tx.prepare(
+                "SELECT task_id, run_epoch FROM tasks WHERE kind='mining' AND status='cancelling'",
+            )?;
+            for row in cancelling.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))? {
+                let (id, epoch) = row?;
+                FactorService::stop_cancelled_mining_run_in(tx, id, epoch)?;
+            }
             tx.execute("UPDATE tasks SET run_epoch=run_epoch+1,state_version=state_version+1,updated_at=?1,wait_reason=NULL,wait_started_at=NULL,
                stage=CASE status WHEN 'pausing' THEN '已暂停' ELSE stage END,
                finished_at=CASE WHEN status='cancelling' THEN ?1 END,
@@ -1278,13 +1325,34 @@ impl TaskManager {
             Ok(paths)
         })
     }
-    fn claim(&self) -> Result<Option<ClaimedTask>> {
+    fn claim(
+        &self,
+        gate: &mut MarketGate,
+        shutdown: &watch::Receiver<bool>,
+    ) -> Result<Option<ClaimedTask>> {
+        // No market I/O under the registration guard, runtime lock or writer.
+        let record_waits = gate.probe(&self.inner.cluster);
         let claim_start = observe::now();
         let claim_guard = self.inner.claim_guard.lock().unwrap();
         let runtime = self.inner.runtime.read().unwrap();
         let claimed = self.db_pool().write_tx(|tx| {
+            // The blocking claim can wait behind a submission. Once we hold the
+            // writer, later submissions cannot enter this claim's candidate set.
+            if shutting_down(shutdown) {
+                return Ok(None);
+            }
             reconcile_seed_curation_prereqs_in(tx)?;
-            let task = TaskStore::claim_next_task_in(tx, runtime.max_active_tasks, &now())?;
+            let stamp = now();
+            if record_waits && !TaskStore::record_market_waits_in(tx, &stamp)? {
+                // A standalone scheduler has no market work left to wake for.
+                *gate = MarketGate::default();
+            }
+            let task = TaskStore::claim_ready_task_in(
+                tx,
+                runtime.max_active_tasks,
+                &stamp,
+                gate.cutoff().as_deref(),
+            )?;
             if let Some(task) = &task {
                 resume_resource_waits(tx, task.task_id, task.run_epoch)?;
             }
@@ -1351,11 +1419,15 @@ impl TaskManager {
         standalone: bool,
     ) -> Result<()> {
         let mut tasks = JoinSet::new();
+        let mut gate = MarketGate::default();
         let result: Result<()> = 'scheduler: loop {
             while !shutting_down(&shutdown) {
-                let ClaimedTask { task, send, rx } = match self.blocking(|m| m.claim()).await {
-                    Ok(Some(claimed)) => claimed,
-                    Ok(None) => break,
+                let stop = shutdown.clone();
+                let (claimed, updated) = match self
+                    .blocking(move |m| Ok((m.claim(&mut gate, &stop)?, gate)))
+                    .await
+                {
+                    Ok(result) => result,
                     Err(e) => {
                         tracing::error!(%e,"failed to claim task");
                         tokio::select! {
@@ -1364,12 +1436,19 @@ impl TaskManager {
                         }
                     }
                 };
+                gate = updated;
+                let Some(ClaimedTask { task, send, rx }) = claimed else {
+                    break;
+                };
+                let check_expiry = gate.retry_at.is_some()
+                    && matches!(task.kind, TaskKind::Backtest | TaskKind::FactorEval);
                 let id = task.task_id;
                 // Re-read status after registering signal to close claim-to-register race.
-                let post_claim_status = self
-                    .blocking(move |m| Ok(m.task(id)?.status))
+                let epoch = task.run_epoch;
+                let (post_claim_status, prior_wall_ms) = self
+                    .blocking(move |m| m.claimed_status(id, epoch))
                     .await
-                    .unwrap_or(task.status);
+                    .unwrap_or((task.status, None));
                 match post_claim_status {
                     Cancelling | Cancelled => {
                         send.send_replace(ControlSignal::Cancel);
@@ -1385,20 +1464,23 @@ impl TaskManager {
                     control: Some(rx),
                     observation_claim: Some((id, task.run_epoch)),
                 };
-                let ctx = TaskContext {
-                    task: task.clone(),
-                    manager: scoped,
-                    shutdown: shutdown.clone(),
-                };
+                let task_shutdown = shutdown.clone();
+                let running = task.clone();
                 let manager = self.clone();
                 tasks.spawn(async move {
                     let start = Instant::now();
+                    let ctx = TaskContext {
+                        task: running,
+                        manager: scoped,
+                        shutdown: task_shutdown,
+                        started: start.into_std(),
+                    };
                     let scope = observed_task(&task);
                     let outcome = tokio::spawn(async move {
                         if let Some(s) = scope {
                             s.mark("execute");
                         }
-                        let outcome = ctx.execute().await;
+                        let outcome = ctx.execute(check_expiry).await;
                         if let Some(s) = scope {
                             s.mark("execute_return");
                         }
@@ -1410,13 +1492,19 @@ impl TaskManager {
                     if let Some(s) = scope {
                         s.mark("finish_queued");
                     }
+                    let interrupted = matches!(outcome, TaskOutcome::Interrupted);
+                    let epoch = task.run_epoch;
                     if let Err(e) = manager
-                        .blocking(move |m| m.finish(&task, outcome, elapsed))
+                        .blocking(move |m| {
+                            m.finish_measured(&task, outcome, elapsed, prior_wall_ms)
+                        })
                         .await
                     {
                         tracing::error!(%e,id,"task finalization failed");
                     }
-                    manager.inner.active.lock().unwrap().remove(&id);
+                    if let Err(e) = manager.unregister(id, epoch, &send, interrupted).await {
+                        tracing::error!(%e,id,"drained task cancellation failed");
+                    }
                     manager.inner.combine_changed.notify_waiters();
                     manager.inner.bt_changes.send_replace(());
                     manager.inner.wake.notify_one();
@@ -1426,7 +1514,7 @@ impl TaskManager {
             if shutting_down(&shutdown) {
                 break Ok(());
             }
-            if standalone && tasks.is_empty() {
+            if standalone && tasks.is_empty() && gate.retry_at.is_none() {
                 break Ok(());
             }
             let poll = if tasks.is_empty() {
@@ -1438,6 +1526,7 @@ impl TaskManager {
                 _=shutdown_requested(&mut shutdown)=>break Ok(()),
                 _=self.inner.wake.notified()=>{},
                 Some(result)=tasks.join_next()=>report_task(result),
+                _=wait_deadline(gate.retry_at), if gate.retry_at.is_some()=>{},
                 _=sleep(poll)=>{
                     if !tasks.is_empty() {
                         let _ = self.blocking(|m| m.sync_active_control_signals()).await;
@@ -1468,7 +1557,46 @@ impl TaskManager {
         }
         Ok(())
     }
+    async fn unregister(
+        &self,
+        id: i64,
+        epoch: i64,
+        sender: &watch::Sender<ControlSignal>,
+        interrupted: bool,
+    ) -> Result<()> {
+        {
+            let mut active = self.inner.active.lock().unwrap();
+            if !active.get(&id).is_some_and(|s| s.same_channel(sender)) {
+                return Ok(());
+            }
+            active.remove(&id);
+        }
+        // A cancel committed after an interrupted finish but before removal
+        // still found this sender. Later cancels see an inactive task.
+        if interrupted && *sender.borrow() == ControlSignal::Cancel {
+            self.blocking(move |m| {
+                let task = m.task(id)?;
+                if task.run_epoch == epoch && task.status == Cancelling {
+                    m.finish(&task, TaskOutcome::Interrupted, 0)?;
+                }
+                Ok(())
+            })
+            .await?;
+        }
+        Ok(())
+    }
+
     fn finish(&self, task: &TaskRecord, outcome: TaskOutcome, elapsed: i64) -> Result<()> {
+        self.finish_measured(task, outcome, elapsed, None)
+    }
+
+    fn finish_measured(
+        &self,
+        task: &TaskRecord,
+        outcome: TaskOutcome,
+        elapsed: i64,
+        prior_wall_ms: Option<i64>,
+    ) -> Result<()> {
         let id = task.task_id;
         let scope = observed_task(task);
         if let Some(s) = scope {
@@ -1483,6 +1611,19 @@ impl TaskManager {
                 return Err(conflict(id));
             }
             terminal = Some(row.status);
+            if row.status == Completed && task.kind == TaskKind::FactorSet {
+                // The publication transaction already charged through completion.
+                // Settle only the remaining tail through execute()'s return, once.
+                if let Some(prior) = prior_wall_ms {
+                    tx.execute(
+                        "UPDATE task_stats SET total_wall_ms=?1 WHERE task_id=?2
+                         AND last_run_epoch=?3 AND is_finalized=1 AND total_wall_ms<?1",
+                        params![prior + elapsed, id, task.run_epoch],
+                    )?;
+                }
+                tx.execute("DELETE FROM task_resource_waits WHERE task_id=?", [id])?;
+                return Ok(());
+            }
             tx.execute(
                 "UPDATE task_stats SET total_wall_ms=total_wall_ms+? WHERE task_id=?",
                 [elapsed, id],
@@ -1522,6 +1663,9 @@ impl TaskManager {
                 tx.execute("DELETE FROM task_resource_waits WHERE task_id=?", [id])?;
             }
             match (task.kind, next) {
+                (TaskKind::Mining, Cancelled) => {
+                    FactorService::stop_cancelled_mining_run_in(tx, id, task.run_epoch)?;
+                }
                 (TaskKind::Curation, Paused) => {
                     tx.execute(
                         "UPDATE tasks SET stage='已暂停', updated_at=?1 WHERE task_id=?2",
@@ -1557,7 +1701,7 @@ impl TaskManager {
     }
 }
 impl TaskContext {
-    async fn execute(self) -> TaskOutcome {
+    async fn execute(self, check_expiry: bool) -> TaskOutcome {
         let id = self.task.task_id;
         let cp=self.manager.blocking(move|m|{
             let state=m.task(id)?;
@@ -1565,11 +1709,20 @@ impl TaskContext {
             let db=m.db_pool().read();
             let cp=db.query_row("SELECT * FROM task_checkpoints WHERE task_id=?",[id],TaskCheckpoint::from_row).optional()?;
             if let Some(c)=&cp {
-                validate_checkpoint(m.layout(),c)?;
                 validate_task_checkpoint(state.kind,&db,&m,id,c)?;
+            } else if state.kind==TaskKind::Seed && db.prepare("SELECT 1 FROM study_seed_inputs WHERE task_id=?")?.exists([id])? {
+                return Err(JobsError::Invalid("missing frozen seed checkpoint".into()));
             }
             if state.kind==TaskKind::Mining && db.prepare("SELECT 1 FROM mining_requests WHERE task_id=? AND response_json IS NULL AND reconcile_status='pending'")?.exists([id])?{
                 return Err(JobsError::Conflict("unconfirmed LLM request requires manual reconciliation".into()))
+            }
+            drop(db);
+            // Only an existing pin or an expired wait can pass the busy gate.
+            // Verify contention once more before any compilation or dispatch.
+            if check_expiry && cp.as_ref().is_none_or(|c| c.snapshot_ref.is_none())
+                && market_lock::busy(&m.inner.cluster)
+            {
+                return Err(JobsError::External(market_lock::timeout().to_string()));
             }
             Ok(cp)
         }).await;
@@ -1594,9 +1747,10 @@ fn checkpoint_inputs(kind: TaskKind, checkpoint: &TaskCheckpoint) -> Result<serd
     Ok(cursor)
 }
 
-fn validate_checkpoint(layout: &StorageLayout, c: &TaskCheckpoint) -> Result<()> {
+fn validate_checkpoint(layout: &StorageLayout, kind: TaskKind, c: &TaskCheckpoint) -> Result<()> {
     if c.schema_version != 1
-        || c.commit_seq <= 0
+        || c.commit_seq < 0
+        || (c.commit_seq == 0 && kind != TaskKind::Gp)
         || !serde_json::from_str::<serde_json::Value>(&c.cursor_json)?.is_object()
     {
         return Err(JobsError::Invalid(
@@ -1658,11 +1812,7 @@ pub(crate) fn initial_checkpoint_cursor_in(
             [task_id],
             |r| r.get(0),
         ),
-        TaskKind::Seed => tx.query_row(
-            "SELECT json_object('segment',r.segment_seq,'phase',t.stage,'evaluated',t.progress_done,'total',coalesce(t.progress_total,0)) FROM study_seed_runs r JOIN tasks t USING(task_id) WHERE r.task_id=?",
-            [task_id],
-            |r| r.get(0),
-        ),
+        TaskKind::Seed => FactorService::seed_checkpoint_cursor_in(tx, task_id),
         TaskKind::Curation => tx.query_row(
             "SELECT coalesce((SELECT cursor_json FROM task_checkpoints WHERE task_id=?1),'{}')",
             [task_id],
@@ -1836,6 +1986,7 @@ impl TaskManager {
                          WHERE task_id = ?2 AND state_version = ?3",
                         params![stamp, task_id, task.state_version],
                     )?;
+                    FactorService::stop_cancelled_mining_run_in(tx, task_id, task.run_epoch)?;
                     tx.execute(
                         "INSERT INTO task_events(task_id, run_epoch, event_kind, from_status, to_status, created_at)
                          VALUES (?1, ?2, 'llm_reconcile_abort', ?3, 'cancelled', ?4)",
@@ -1891,6 +2042,7 @@ impl TaskManager {
         if op_id.trim().is_empty() {
             return Err(JobsError::Invalid("op_id required".into()));
         }
+        let combine_dates = self.combine_retry_dates(actor, id)?;
         let (record, snap) = self.db_pool().write_tx(|tx|{
             let old=current(tx,id)?;
             if !actor.can_cancel_task(old.kind, old.submitted_by.as_deref()) {
@@ -1988,7 +2140,7 @@ impl TaskManager {
                 return Err(conflict(id));
             }
             let original_combine_name = if old.kind == TaskKind::Combine {
-                FactorService::prepare_combine_retry_in(tx, id)?
+                FactorService::prepare_combine_retry_in(tx, id, combine_dates.as_deref())?
             } else {
                 None
             };
@@ -2232,50 +2384,54 @@ fn backtest_inputs(task: &qsuite_backtest_store::BacktestTaskRecord) -> serde_js
     serde_json::json!({"build":task.strategy_build_id,"source_sha256":task.build_source_sha256,"segment":task.segment_seq,"request":task.request})
 }
 
+// A prerequisite can fail before the seed ever occupies an execution slot.
+// Close only the still-bound seed without registering an attempt or a new epoch.
+fn fail_waiting_seed_in(
+    tx: &Transaction<'_>,
+    seed: &TaskRecord,
+    curation: &TaskRecord,
+    stamp: &str,
+) -> Result<()> {
+    tx.execute(
+        "UPDATE tasks AS seed SET status='failed', stage='failed',
+                error_message=printf('prerequisite curation task #%d ended with status %Q', c.task_id, c.status),
+                state_version=seed.state_version+1, finished_at=?1, updated_at=?1,
+                wait_reason=NULL, wait_started_at=NULL
+         FROM study_seed_runs r JOIN tasks c ON c.task_id=r.curation_task_id
+         WHERE seed.task_id=r.task_id AND seed.task_id=?2 AND seed.kind='seed'
+           AND seed.status='queued' AND seed.state_version=?3 AND seed.run_epoch=?4
+           AND c.task_id=?5 AND c.kind='curation' AND c.run_epoch=?6
+           AND c.state_version=?7 AND c.status IN ('failed','cancelled')",
+        params![stamp, seed.task_id, seed.state_version, seed.run_epoch, curation.task_id, curation.run_epoch, curation.state_version],
+    )?;
+    Ok(())
+}
+
 /// Reconciles queued `TaskKind::Seed` runs with `auto_curate = true` against managed
 /// single-flight `TaskKind::Curation` prerequisites BEFORE claiming execution slots,
 /// preventing single-slot deadlocks and never cancelling shared curation on seed cancel.
 fn reconcile_seed_curation_prereqs_in(tx: &Transaction<'_>) -> Result<()> {
     let stamp = now();
     // 1. Inspect queued seeds already waiting on a prerequisite curation task.
-    let waiting: Vec<(i64, i64, i64, Option<i64>)> = tx
+    let waiting: Vec<(i64, i64, Option<i64>)> = tx
         .prepare(
-            "SELECT r.task_id, t.state_version, r.curation_task_id, r.curation_target_max_factor_id
+            "SELECT r.task_id, r.curation_task_id, r.curation_target_max_factor_id
              FROM study_seed_runs r
              JOIN tasks t ON t.task_id = r.task_id
              WHERE t.status = 'queued' AND r.curation_task_id IS NOT NULL
              ORDER BY r.task_id ASC",
         )?
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
         .collect::<rusqlite::Result<_>>()?;
-    for (seed_id, seed_version, cur_id, max_fid) in waiting {
-        let cur_status: Option<String> = tx
-            .query_row(
-                "SELECT status FROM tasks WHERE task_id = ?1",
-                [cur_id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        match cur_status.as_deref() {
-            Some("failed" | "cancelled") => {
-                let status_label = cur_status.as_deref().unwrap_or("unknown");
-                let msg = format!(
-                    "prerequisite curation task #{cur_id} ended with status '{status_label}'"
-                );
-                let _ = TaskStore::transition_task_state_in(
-                    tx,
-                    seed_id,
-                    seed_version,
-                    TaskStatus::Failed,
-                    &stamp,
-                )?;
-                tx.execute(
-                    "UPDATE tasks SET stage='failed', error_message=?1, wait_reason=NULL, wait_started_at=NULL, updated_at=?2
-                     WHERE task_id=?3",
-                    params![msg, &stamp, seed_id],
-                )?;
+    for (seed_id, cur_id, max_fid) in waiting {
+        match TaskStore::get_task_in(tx, cur_id)? {
+            Some(cur) if matches!(cur.status, Failed | Cancelled) => {
+                fail_waiting_seed_in(tx, &current(tx, seed_id)?, &cur, &stamp)?;
             }
-            Some("completed") | None => {
+            Some(TaskRecord {
+                status: Completed, ..
+            })
+            | None => {
                 let upper = max_fid.unwrap_or(i64::MAX);
                 let still_pending: i64 = tx.query_row(
                     "SELECT count(*) FROM factors f
@@ -2388,7 +2544,14 @@ fn reconcile_seed_curation_prereqs_in(tx: &Transaction<'_>) -> Result<()> {
 }
 
 #[cfg(test)]
+mod drained_cancel_tests;
+
+#[cfg(test)]
+mod gp_drain_tests;
+
+#[cfg(test)]
 mod tests {
+    mod curation_prerequisite;
     use super::*;
 
     #[test]

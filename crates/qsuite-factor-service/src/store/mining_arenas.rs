@@ -540,6 +540,7 @@ pub(crate) fn cancel_active_arena_tasks_in(
             "id"
         };
         if has_tasks && job_pk == "task_id" {
+            let tracks_runs = qsuite_storage::tasks::has_column_in(tx, "jobs", "current_run_id")?;
             let mut stmt = tx.prepare(
                 "SELECT t.task_id, t.status, t.state_version
                  FROM jobs j JOIN tasks t USING(task_id)
@@ -560,7 +561,10 @@ pub(crate) fn cancel_active_arena_tasks_in(
                 } else {
                     TaskStatus::Cancelling
                 };
-                TaskStore::transition_task_state_in(tx, tid, version, next, &stamp)?;
+                let task = TaskStore::transition_task_state_in(tx, tid, version, next, &stamp)?;
+                if tracks_runs {
+                    FactorService::stop_cancelled_mining_run_in(tx, tid, task.run_epoch)?;
+                }
                 tx.execute(
                     "UPDATE tasks SET stop_reason='arena_archived', error_message=?2, wait_reason=NULL, wait_started_at=NULL WHERE task_id=?1",
                     params![tid, reason],

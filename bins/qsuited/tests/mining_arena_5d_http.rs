@@ -9,11 +9,12 @@ use qsuite_jobs::{JobManager, JobsConfig};
 use qsuite_storage::{
     PathSource, StorageLayout,
     config::{ApiTokenConfig, ApiTokenRole, AuthConfig},
+    tasks::TaskStatus,
 };
 use qsuited::{auth::AuthService, http::build_router_with_auth};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tempfile::tempdir;
+use tempfile::{TempDir, tempdir};
 use tower::ServiceExt;
 
 async fn send(
@@ -44,15 +45,31 @@ async fn send(
     (status, json)
 }
 
-#[tokio::test]
-async fn mining_arena_5d_http_rbac_capabilities_and_pipeline_inheritance() {
-    let tmp = tempdir().unwrap();
+fn control_plane_manager(tmp: &TempDir) -> JobManager {
     let layout = StorageLayout::new(tmp.path().join("home"), PathSource::Cli);
     layout.ensure_dirs().unwrap();
     let mut cfg = JobsConfig::new(layout);
     cfg.llm_api_keys
         .insert("deepseek".into(), "test-key".into());
     let manager = JobManager::new(cfg).unwrap();
+    // These tests inspect persisted submissions. A detached dispatcher could
+    // still be waiting for a worker when the test drops its Tokio runtime.
+    manager.disable_auto_dispatch();
+    manager
+}
+
+fn assert_still_queued(manager: &JobManager, ids: &[i64]) {
+    for &id in ids {
+        let task = manager.task(id).unwrap();
+        assert_eq!(task.status, TaskStatus::Queued, "{task:?}");
+        assert_eq!(task.run_epoch, 0, "{task:?}");
+    }
+}
+
+#[tokio::test]
+async fn mining_arena_5d_http_rbac_capabilities_and_pipeline_inheritance() {
+    let tmp = tempdir().unwrap();
+    let manager = control_plane_manager(&tmp);
 
     let mk_token = |name: &str, role| ApiTokenConfig {
         name: name.into(),
@@ -427,17 +444,23 @@ async fn mining_arena_5d_http_rbac_capabilities_and_pipeline_inheritance() {
         .unwrap();
     let eval_req: Value = serde_json::from_str(&req_json).unwrap();
     assert_eq!(eval_req["eval_config"]["ic_horizon"], 5);
+
+    assert_still_queued(
+        &manager,
+        &[
+            gp_run["task_id"].as_i64().unwrap(),
+            gru_train["task_id"].as_i64().unwrap(),
+            job_id,
+            prop_job_id,
+            eval_task_id,
+        ],
+    );
 }
 
 #[tokio::test]
 async fn explicit_default_quality_gate_and_uniform_400_409_ic_horizon_contract() {
     let tmp = tempdir().unwrap();
-    let layout = StorageLayout::new(tmp.path().join("home"), PathSource::Cli);
-    layout.ensure_dirs().unwrap();
-    let mut cfg = JobsConfig::new(layout);
-    cfg.llm_api_keys
-        .insert("deepseek".into(), "test-key".into());
-    let manager = JobManager::new(cfg).unwrap();
+    let manager = control_plane_manager(&tmp);
 
     let mk_token = |name: &str, role| ApiTokenConfig {
         name: name.into(),
@@ -911,5 +934,16 @@ async fn explicit_default_quality_gate_and_uniform_400_409_ic_horizon_contract()
         st,
         StatusCode::BAD_REQUEST,
         "crypto arena eval.ic_horizon must return 400: {body}"
+    );
+
+    assert_still_queued(
+        &manager,
+        &[
+            gp_explicit["task_id"].as_i64().unwrap(),
+            gru_explicit["task_id"].as_i64().unwrap(),
+            jid,
+            jid2,
+            ok_crypto["id"].as_i64().unwrap(),
+        ],
     );
 }

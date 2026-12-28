@@ -138,6 +138,15 @@ pub fn validate_fee_bps(fee_bps: f64) -> Result<f64, EvalTypeError> {
     Ok(normalize_fee_bps(fee_bps))
 }
 
+/// Observation rows for a half-open range of evaluation days. Signals
+/// precede execution and need two subsequent prices for the forward return.
+pub fn observation_range(
+    evaluation: std::ops::Range<usize>,
+    decay: usize,
+) -> std::ops::Range<usize> {
+    evaluation.start.saturating_sub(decay.max(1))..evaluation.end.saturating_sub(2)
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct EvalConfig {
     pub start: TradeDate,

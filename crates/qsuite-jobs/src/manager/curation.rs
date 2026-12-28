@@ -17,6 +17,14 @@ impl JobManager {
         let mut backend =
             ClusterComputeBackend::new(self.inner.cluster.clone(), workload, cancel, drain)
                 .with_observation_claim(self.observation_claim);
+        if let WorkloadId::SeedRun(id) | WorkloadId::FactorSetBuild(id) = workload {
+            let (_, epoch) = self
+                .observation_claim
+                .filter(|(task, _)| *task == id)
+                .ok_or_else(|| JobsError::Conflict(format!("missing study task claim #{id}")))?;
+            backend =
+                backend.with_study_dispatch(self.factor_service().study_dispatch_guard(id, epoch)?);
+        }
         if let Some(callback) = on_waiting {
             backend = backend.with_on_waiting(callback);
         }

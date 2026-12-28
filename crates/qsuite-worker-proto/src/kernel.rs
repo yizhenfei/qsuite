@@ -2029,21 +2029,68 @@ impl KernelSession<'_> {
         mut req: ExactDedupBatch,
         stop: &AtomicBool,
     ) -> Result<ExactDedupOutput, ProtoError> {
+        let mut cand_positions = HashSet::with_capacity(req.candidates.len());
+        for c in &req.candidates {
+            if !cand_positions.insert(c.candidate_pos) {
+                return Err(ProtoError::Invalid("duplicate candidate position"));
+            }
+        }
+        for &(a, b) in &req.intra_round_pairs {
+            if !cand_positions.contains(&a) || !cand_positions.contains(&b) {
+                return Err(ProtoError::Invalid("pair position"));
+            }
+        }
+
+        let mut effective_warmup = req.warmup_days;
+        let mut hist_specs: HashMap<i64, (FactorSpec, FieldSet)> =
+            HashMap::with_capacity(req.historical_factors.len());
+        for (id, raw_toml) in &req.historical_factors {
+            match prepare_dedup_spec(raw_toml, &req.eval.param_overrides) {
+                Ok((spec, fields, warmup)) => {
+                    effective_warmup = effective_warmup.max(warmup);
+                    hist_specs.insert(*id, (spec, fields));
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        factor_id = *id,
+                        error = %err,
+                        "skipping invalid historical factor during ExactDedup"
+                    );
+                }
+            }
+        }
+
+        let initial_warmup = effective_warmup;
         let mut panels = HashMap::new();
-        let mut missing = vec![];
+        let mut missing = Vec::new();
+        let mut stashed_cands = Vec::new();
         for c in &req.candidates {
             let key = (
                 req.panel_scope.clone(),
-                req.warmup_days,
+                effective_warmup,
                 c.expr_hash.clone(),
             );
             if let Some((p, _)) = self.stash.lock().get(&key) {
                 panels.insert(c.candidate_pos, p);
+                stashed_cands.push(c);
             } else {
-                let spec = FactorSpec::parse_toml(&c.expr_toml)?;
-                if check_factor(&spec)?.expr_hash != c.expr_hash {
-                    return Err(ProtoError::Invalid("candidate hash"));
-                }
+                let (spec, warmup) = validate_dedup_candidate(c, &req.eval.param_overrides)?;
+                effective_warmup = effective_warmup.max(warmup);
+                missing.push((c.candidate_pos, key, spec, c.expr_toml.clone()));
+            }
+        }
+        if effective_warmup > initial_warmup {
+            panels.clear();
+            for (_, key, _, _) in &mut missing {
+                key.1 = effective_warmup;
+            }
+            for c in stashed_cands {
+                let (spec, _) = validate_dedup_candidate(c, &req.eval.param_overrides)?;
+                let key = (
+                    req.panel_scope.clone(),
+                    effective_warmup,
+                    c.expr_hash.clone(),
+                );
                 missing.push((c.candidate_pos, key, spec, c.expr_toml.clone()));
             }
         }
@@ -2061,7 +2108,7 @@ impl KernelSession<'_> {
         if !missing.is_empty() {
             let ctx = prepare_batch(
                 self.data,
-                req.warmup_days,
+                effective_warmup,
                 &req.eval,
                 missing.iter().map(|(_, _, s, _)| s),
                 &mut work.perf.engine,
@@ -2104,11 +2151,16 @@ impl KernelSession<'_> {
                 }
             }
         }
-        if panels.len() != req.candidates.len() {
-            return Err(ProtoError::Invalid("duplicate candidate position"));
-        }
         let mut conflicts = vec![Vec::new(); req.candidates.len()];
-        work.history(self.data, &req, &panels, &mut conflicts, stop)?;
+        work.history(
+            self.data,
+            &req,
+            effective_warmup,
+            &hist_specs,
+            &panels,
+            &mut conflicts,
+            stop,
+        )?;
         let mut out = ExactDedupOutput {
             historical_conflicts_by_pos: req
                 .candidates
@@ -2149,44 +2201,52 @@ impl KernelSession<'_> {
                 check_stop(stop)?;
                 let jobs = ids
                     .into_iter()
-                    .map(|id| {
-                        let raw = work
-                            .accepted
-                            .get(&id)
-                            .ok_or(ProtoError::Invalid("missing replacement expression"))?;
-                        Ok((id, FactorSpec::parse_toml(raw)?))
-                    })
-                    .collect::<Result<Vec<_>, ProtoError>>()?;
-                let view = prepare_batch(
-                    self.data,
-                    req.warmup_days,
-                    &req.eval,
-                    jobs.iter().map(|(_, s)| s),
-                    &mut work.perf.engine,
-                    PreparePhase::Replacement,
-                )?;
-                let eval = req.eval.clone();
-                let (rows, _) = self.pool.evaluate_cancellable(
-                    jobs,
-                    stop,
-                    move |(id, s), stop| -> (i64, Result<FactorEvalReport, ProtoError>) {
-                        if let Err(e) = check_stop(stop) {
-                            return (id, Err(e));
-                        }
-                        (
-                            id,
-                            EvalContext(&view)
-                                .evaluate(&s, &eval)
-                                .map_err(ProtoError::from),
-                        )
-                    },
-                );
-                check_stop(stop)?;
-                for (id, r) in rows {
+                    .filter_map(|id| hist_specs.get(&id).map(|(s, _)| (id, s.clone())))
+                    .collect::<Vec<_>>();
+                if !jobs.is_empty() {
+                    let view = prepare_batch(
+                        self.data,
+                        effective_warmup,
+                        &req.eval,
+                        jobs.iter().map(|(_, s)| s),
+                        &mut work.perf.engine,
+                        PreparePhase::Replacement,
+                    )?;
+                    let eval = req.eval.clone();
+                    let (rows, _) = self.pool.evaluate_cancellable(
+                        jobs,
+                        stop,
+                        move |(id, s), stop| -> (i64, Result<FactorEvalReport, ProtoError>) {
+                            if let Err(e) = check_stop(stop) {
+                                return (id, Err(e));
+                            }
+                            (
+                                id,
+                                EvalContext(&view)
+                                    .evaluate(&s, &eval)
+                                    .map_err(ProtoError::from),
+                            )
+                        },
+                    );
                     check_stop(stop)?;
-                    let p = r?.portfolio;
-                    out.replacement_portfolios
-                        .insert(id, (p.fitness, p.two_sided_turnover));
+                    for (id, r) in rows {
+                        check_stop(stop)?;
+                        match r {
+                            Ok(report) => {
+                                let p = report.portfolio;
+                                out.replacement_portfolios
+                                    .insert(id, (p.fitness, p.two_sided_turnover));
+                            }
+                            Err(ProtoError::Cancelled) => return Err(ProtoError::Cancelled),
+                            Err(err) => {
+                                tracing::warn!(
+                                    factor_id = id,
+                                    error = %err,
+                                    "skipping replacement portfolio eval for historical factor during ExactDedup"
+                                );
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -2197,6 +2257,30 @@ impl KernelSession<'_> {
         Ok(out)
     }
 }
+fn prepare_dedup_spec(
+    raw_toml: &str,
+    overrides: &[(String, String)],
+) -> Result<(FactorSpec, FieldSet, usize), ProtoError> {
+    let spec = FactorSpec::parse_toml(raw_toml)?;
+    let effective = spec.with_param_overrides(overrides)?;
+    let checked = check_factor(&effective)?;
+    let fields = FieldSet::from_factor(&effective)?;
+    Ok((spec, fields, checked.warmup_days))
+}
+
+fn validate_dedup_candidate(
+    c: &DedupCandidateSpec,
+    overrides: &[(String, String)],
+) -> Result<(FactorSpec, usize), ProtoError> {
+    let spec = FactorSpec::parse_toml(&c.expr_toml)?;
+    if check_factor(&spec)?.expr_hash != c.expr_hash {
+        return Err(ProtoError::Invalid("candidate hash"));
+    }
+    let effective = spec.with_param_overrides(overrides)?;
+    let warmup = check_factor(&effective)?.warmup_days;
+    Ok((spec, warmup))
+}
+
 #[derive(Default)]
 struct DedupPerf {
     engine: DataEnginePerf,
@@ -2225,14 +2309,32 @@ impl DedupWork<'_> {
         let (rows, _) =
             self.pool
                 .evaluate_cancellable(pairs, stop, |(pos, id, panel, other), stop| {
-                    check_stop(stop)?;
-                    Ok::<_, ProtoError>((pos, id, panel.correlate(id, &other)?.abs_mean_rank_corr))
+                    if let Err(e) = check_stop(stop) {
+                        return (pos, id, Err(e));
+                    }
+                    let res = panel
+                        .correlate(id, &other)
+                        .map(|r| r.abs_mean_rank_corr)
+                        .map_err(ProtoError::from);
+                    (pos, id, res)
                 });
         check_stop(stop)?;
         self.perf.corr += start.elapsed();
         self.perf.dedup.history_pairs += rows.len();
-        for row in rows {
-            let (pos, id, corr) = row?;
+        for (pos, id, row) in rows {
+            let corr = match row {
+                Ok(c) => c,
+                Err(ProtoError::Cancelled) => return Err(ProtoError::Cancelled),
+                Err(err) => {
+                    tracing::warn!(
+                        candidate_idx = pos,
+                        factor_id = id,
+                        error = %err,
+                        "skipping historical comparison after rank correlation failure"
+                    );
+                    continue;
+                }
+            };
             if corr >= gate.max_abs_rank_corr && (gate.allow_replace || conflicts[pos].is_empty()) {
                 conflicts[pos].push((id, corr));
                 self.perf.dedup.early_exits += usize::from(!gate.allow_replace);
@@ -2251,18 +2353,23 @@ impl DedupWork<'_> {
         };
         needed
             .iter()
-            .map(|&id| {
-                (
-                    id,
-                    RecomputedPanelSource::new(manifest, view, self.accepted[&id]),
-                )
+            .filter_map(|&id| {
+                self.accepted
+                    .get(&id)
+                    .map(|raw| (id, RecomputedPanelSource::new(manifest, view, raw)))
             })
             .collect()
     }
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal dedup helper threading prepared history context and scratch slices"
+    )]
     fn history(
         &mut self,
         data: &mut DataEngine,
         req: &ExactDedupBatch,
+        warmup: usize,
+        hist_specs: &HashMap<i64, (FactorSpec, FieldSet)>,
         panels: &HashMap<usize, DedupRankPanel>,
         conflicts: &mut [Vec<(i64, f64)>],
         stop: &AtomicBool,
@@ -2302,22 +2409,29 @@ impl DedupWork<'_> {
         if planned.is_empty() {
             return Ok(());
         }
-        let needed: HashSet<_> = planned
+        let mut needed = HashSet::new();
+        let mut missing_logged = HashSet::new();
+        for &(_, id) in &planned {
+            if priority_hits.contains_key(&id) {
+                continue;
+            }
+            if hist_specs.contains_key(&id) {
+                needed.insert(id);
+            } else if !self.accepted.contains_key(&id) && missing_logged.insert(id) {
+                tracing::warn!(
+                    factor_id = id,
+                    "skipping missing historical factor expression during ExactDedup"
+                );
+            }
+        }
+        planned.retain(|&(_, id)| priority_hits.contains_key(&id) || needed.contains(&id));
+        if planned.is_empty() {
+            return Ok(());
+        }
+        let specs: HashMap<i64, FactorSpec> = needed
             .iter()
-            .map(|&(_, id)| id)
-            .filter(|id| !priority_hits.contains_key(id))
+            .map(|&id| (id, hist_specs[&id].0.clone()))
             .collect();
-        let specs = needed
-            .iter()
-            .map(|&id| {
-                let toml = self
-                    .accepted
-                    .get(&id)
-                    .ok_or(ProtoError::Invalid("missing historical expression"))?;
-                Ok((id, FactorSpec::parse_toml(toml)?))
-            })
-            .collect::<Result<HashMap<_, _>, ProtoError>>()?;
-        let warmup = req.warmup_days;
         // Validate specs; prefetch <=192MiB (plans order), no LRU write.
         let mut prefetched = HashMap::new();
         let mut retained = 0;
@@ -2343,12 +2457,11 @@ impl DedupWork<'_> {
         }
         let mut full = FieldSet::new();
         let mut required = FieldSet::new();
-        for (id, spec) in &specs {
-            let fields =
-                FieldSet::from_factor(&spec.with_param_overrides(&self.eval.param_overrides)?)?;
-            full = full.union(&fields);
-            if !prefetched.contains_key(id) {
-                required = required.union(&fields);
+        for &id in &needed {
+            let fields = &hist_specs[&id].1;
+            full = full.union(fields);
+            if !prefetched.contains_key(&id) {
+                required = required.union(fields);
             }
         }
         let skipped = full.difference(&required).iter().count();
@@ -2389,6 +2502,7 @@ impl DedupWork<'_> {
         let workers = self.pool.effective_threads().max(1);
         let specs = Arc::new(specs);
         let mut inserted = HashSet::new();
+        let mut failed_hist = HashSet::new();
         let mut last_chunk = HashMap::new();
         for (index, chunk) in planned.chunks(workers).enumerate() {
             for &(_, id) in chunk {
@@ -2400,7 +2514,9 @@ impl DedupWork<'_> {
             let active: Vec<_> = chunk
                 .iter()
                 .copied()
-                .filter(|&(i, _)| gate.allow_replace || conflicts[i].is_empty())
+                .filter(|&(i, id)| {
+                    !failed_hist.contains(&id) && (gate.allow_replace || conflicts[i].is_empty())
+                })
                 .collect();
             let mut ready = HashMap::new();
             let mut jobs = Vec::new();
@@ -2425,19 +2541,33 @@ impl DedupWork<'_> {
             let start = Instant::now();
             let (view, specs, eval) = (ctx.clone(), specs.clone(), self.eval.clone());
             let (loaded, stats) = self.pool.evaluate_cancellable(jobs, stop, move |id, stop| {
-                check_stop(stop)?;
-                Ok::<_, ProtoError>((
-                    id,
-                    EvalContext(&view).extract_dedup_panel(&specs[&id], &eval)?,
-                ))
+                if let Err(e) = check_stop(stop) {
+                    return (id, Err(e));
+                }
+                let res = EvalContext(&view)
+                    .extract_dedup_panel(&specs[&id], &eval)
+                    .map_err(ProtoError::from);
+                (id, res)
             });
             check_stop(stop)?;
             self.perf.extract += start.elapsed();
             self.perf.dedup.extract_busy_sum_ms += stats.worker_busy_sum_ms;
             self.perf.dedup.extract_queue_wait_sum_ms += stats.queue_wait_sum_ms;
             self.perf.dedup.panels_recomputed += loaded.len();
-            for result in loaded {
-                let (id, other) = result?;
+            for (id, result) in loaded {
+                let other = match result {
+                    Ok(panel) => panel,
+                    Err(ProtoError::Cancelled) => return Err(ProtoError::Cancelled),
+                    Err(err) => {
+                        tracing::warn!(
+                            factor_id = id,
+                            error = %err,
+                            "skipping historical factor after dedup panel extraction failure"
+                        );
+                        failed_hist.insert(id);
+                        continue;
+                    }
+                };
                 if last_chunk[&id] > index && other.heap_bytes() <= ROUND_MEMO_BYTES - retained {
                     retained += other.heap_bytes();
                     prefetched.insert(id, other.clone());
@@ -2445,8 +2575,10 @@ impl DedupWork<'_> {
                 ready.insert(id, other);
             }
             for &(_, id) in &active {
-                if !priority_hits.contains_key(&id) && inserted.insert(id) {
-                    let other = &ready[&id];
+                if !priority_hits.contains_key(&id)
+                    && let Some(other) = ready.get(&id)
+                    && inserted.insert(id)
+                {
                     self.perf.dedup.rank_panel_raw_bytes += other.raw_bytes() as u64;
                     self.perf.dedup.rank_panel_stored_bytes += other.heap_bytes() as u64;
                     self.panel_cache.insert(
@@ -2463,9 +2595,10 @@ impl DedupWork<'_> {
                 self.perf.dedup.history_chunk_peak.max(ready.len());
             let pairs = active
                 .into_iter()
-                .map(|(i, id)| {
+                .filter_map(|(i, id)| {
+                    let other = ready.get(&id)?;
                     let pos = req.candidates[i].candidate_pos;
-                    (i, id, panels[&pos].clone(), ready[&id].clone())
+                    Some((i, id, panels[&pos].clone(), other.clone()))
                 })
                 .collect();
             self.compare(pairs, conflicts, gate, stop)?;

@@ -2552,6 +2552,7 @@ async fn autoscaler_reclaimable_cache_never_reclaims_early_with_active_unacked_o
             n.pending.insert(
                 999,
                 Pending {
+                    cancel_requested: false,
                     sampled: false,
                     load: None,
                     progress_tx: None,
@@ -6492,6 +6493,7 @@ fn autoscaler_retry_backoff_transition_and_prefetch_forecast_conservation_bounda
             n.pending.insert(
                 999_999,
                 Pending {
+                    cancel_requested: false,
                     sampled: false,
                     load: None,
                     progress_tx: None,
