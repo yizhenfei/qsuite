@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io::Seek;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -26,8 +27,8 @@ use crate::manifest::{
 use crate::market_gc::{archive_previous_manifest_at, optional_metadata};
 use crate::store::{
     DATA_DIR, LOCK_FILE, LOGS_DIR, MANIFEST_FILE, MarketFileResolver, OpenedMarketFile, RAW_DIR,
-    STAGING_DIR, open_verified_market_file, validate_relative_parquet_path, verify_path_integrity,
-    write_manifest_atomic,
+    ResolvedMarketFile, STAGING_DIR, open_verified_market_file, validate_relative_parquet_path,
+    verify_open_file_integrity, verify_path_integrity, write_manifest_atomic,
 };
 
 const HISTORY_DIR: &str = "manifest.history";
@@ -248,6 +249,8 @@ impl CryptoDataStore {
         parse_crypto_manifest(&bytes)
     }
 
+    /// Fully check one manifest reference. The returned path holds no cache lease.
+    /// Table readers acquire their own handle and lease for decoding.
     pub fn resolve_file(
         &self,
         rel_path: &str,
@@ -256,13 +259,27 @@ impl CryptoDataStore {
     ) -> Result<PathBuf, StoreError> {
         validate_relative_parquet_path(rel_path)?;
         let norm_sha = normalize_manifest_id(sha256)?;
-        let abs = if let Some(resolver) = &self.resolver {
-            resolver.ensure_file(&self.root, rel_path, size, &norm_sha)?
+        let resolved = if let Some(resolver) = &self.resolver {
+            resolver.resolve_file(&self.root, rel_path, size, &norm_sha)?
         } else {
-            self.root.join(rel_path)
+            ResolvedMarketFile::Unverified(self.root.join(rel_path))
         };
-        verify_path_integrity(&abs, rel_path, size, &norm_sha)?;
-        Ok(abs)
+        match resolved {
+            ResolvedMarketFile::Verified {
+                mut file,
+                path,
+                lease: _lease,
+            } => {
+                // Explicit verification rehashes even warm hits. Keep the lease through EOF.
+                file.rewind()?;
+                verify_open_file_integrity(file, rel_path, size, &norm_sha, || Ok(()))?;
+                Ok(path)
+            }
+            ResolvedMarketFile::Unverified(path) => {
+                verify_path_integrity(&path, rel_path, size, &norm_sha)?;
+                Ok(path)
+            }
+        }
     }
 
     pub(crate) fn open_verified_file(
