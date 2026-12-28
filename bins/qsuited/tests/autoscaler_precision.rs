@@ -39,12 +39,13 @@ async fn ecs(start: watch::Receiver<usize>, launches: Arc<Mutex<Vec<String>>>) -
     // Serialize each DescribeInstances with the matching telemetry frame.
     let ticks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let instances = Arc::new(Mutex::new(Vec::<Value>::new()));
-    let rpc = move |headers: HeaderMap, Query(p): Query<HashMap<String, String>>| {
+    let rpc = move |headers: HeaderMap, Query(p): Query<HashMap<String, String>>, body: String| {
         let mut start = start.clone();
         let ticks = ticks.clone();
         let instances = instances.clone();
         let launches = launches.clone();
         async move {
+            assert!(body.is_empty());
             match headers["x-acs-action"].to_str().unwrap() {
                 "DescribeInstances" => {
                     let n = ticks.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;

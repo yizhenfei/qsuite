@@ -3,6 +3,7 @@ use super::*;
 mod adaptive;
 mod autoscaler_demand;
 mod autoscaler_fast_forward;
+mod autoscaler_loopback;
 mod autoscaler_precision;
 mod cancel_pending;
 mod combine_demand;

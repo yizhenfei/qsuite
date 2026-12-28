@@ -72,7 +72,9 @@ async fn rpc(
     _method: Method,
     headers: HeaderMap,
     Query(p): Query<Params>,
+    body: String,
 ) -> (StatusCode, Json<Value>) {
+    assert!(body.is_empty());
     let mut ecs = mock.lock().unwrap();
     match headers["x-acs-action"].to_str().unwrap() {
         "DescribeInstances" => {
