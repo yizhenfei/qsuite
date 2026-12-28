@@ -1,11 +1,13 @@
 //! Local control only. No business router, writer, recovery or worker listener
 //! exists in the held state. A proof is single-use, scoped to a boot and action.
+mod database;
 mod guard;
 
 use crate::{config::Config, storage_cli::with_read_only_database};
 use argon2::password_hash::rand_core::{OsRng, RngCore};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, Utc};
+use database::{Database, Seal};
 use guard::Guard;
 use qsuite_jobs::{JobManager, JobsConfig};
 use qsuite_storage::{fs::InstanceLock, sqlite};
@@ -61,6 +63,9 @@ pub enum Command {
     Prepare {
         #[arg(long)]
         build_id: String,
+        /// Pinned before the first offline SQLite read by maintenance-handoff.py snapshot
+        #[arg(long)]
+        database_sha256: String,
     },
     /// Probe local dependencies. Pipe --issue-for output directly to the matching command
     Status {
@@ -79,18 +84,26 @@ pub fn run(mut command: Command, args: crate::config::Args) -> Result<()> {
     let config = Config::load(args)?;
     let layout = &config.jobs.layout;
     match &mut command {
-        Command::Prepare { build_id } => {
+        Command::Prepare {
+            build_id,
+            database_sha256,
+        } => {
             if build_id != QSUITE_BUILD_ID || !layout.db_path().is_file() {
                 return Err("unexpected build or missing database".into());
             }
             let _lock =
                 InstanceLock::acquire(layout, Utc::now(), env!("CARGO_PKG_VERSION"), config.bind)?;
             let mut guard = Guard::load(layout, config.maintenance, &config.loaded_sha256)?;
+            if guard.seal.is_some() {
+                return Err("cannot replace an existing handoff baseline".into());
+            }
+            let db = layout.db_path();
+            let database = Database::capture(&db, database_sha256)?;
             let (versions, day) = dependencies(&config.jobs, &config.web_dir, None)?;
-            guard.arm()?;
+            guard.arm(Some(database.seal(&db)?))?;
             println!(
                 "{}",
-                json!({"armed":true,"original":guard.original,"build_id":QSUITE_BUILD_ID,"protocol_version":PROTOCOL_VERSION,"schemas":versions,"latest_trade_date":day})
+                json!({"armed":true,"original":guard.original,"seal":guard.seal,"build_id":QSUITE_BUILD_ID,"protocol_version":PROTOCOL_VERSION,"schemas":versions,"latest_trade_date":day})
             );
             return Ok(());
         }
@@ -105,10 +118,30 @@ pub fn run(mut command: Command, args: crate::config::Args) -> Result<()> {
         }
     }
     let mut stream = UnixStream::connect(layout.home_dir.join(SOCKET))?;
-    stream.set_read_timeout(Some(Duration::from_secs(20)))?;
-    serde_json::to_writer(&mut stream, &command)?;
-    stream.shutdown(Shutdown::Write)?;
-    let reply: Value = serde_json::from_reader(stream.take(MAX_MESSAGE))?;
+    let timeout = if matches!(
+        command,
+        Command::Status {
+            issue_for: Some(Action::Activate)
+        }
+    ) {
+        // Content hashing precedes proof issuance. Never grant extra time to consume a proof.
+        3600
+    } else {
+        20
+    };
+    stream.set_read_timeout(Some(Duration::from_secs(timeout)))?;
+    let reply = (|| -> Result<Value> {
+        serde_json::to_writer(&mut stream, &command)?;
+        stream.shutdown(Shutdown::Write)?;
+        Ok(serde_json::from_reader(stream.take(MAX_MESSAGE))?)
+    })()
+    .map_err(|e| -> Box<dyn Error> {
+        if matches!(command, Command::Status { .. }) {
+            e
+        } else {
+            "maintenance outcome unknown, inspect this instance without retrying".into()
+        }
+    })?;
     if reply.get("error").is_some() {
         return Err("maintenance check or transition rejected".into());
     }
@@ -212,7 +245,14 @@ impl Control {
             guard::require_absent(&layout.home_dir.join("qsuited.toml.normal"))?;
             return Ok(None);
         }
-        let guard = Guard::load(layout, config.maintenance, &config.loaded_sha256)?;
+        let mut guard = Guard::load(layout, config.maintenance, &config.loaded_sha256)?;
+        if config.maintenance {
+            guard
+                .seal
+                .as_mut()
+                .ok_or("offline database evidence required after drain")?
+                .on_boot(&layout.db_path())?;
+        }
         let path = layout.home_dir.join(SOCKET);
         if path
             .symlink_metadata()
@@ -242,20 +282,44 @@ impl Control {
         }))
     }
 
-    fn status(&self, manager: Option<&JobManager>) -> Result<Value> {
+    pub fn writer_guard(&self) -> Result<Guard> {
+        self.guard.verify_held(&self.jobs.layout.db_path())?;
+        Ok(self.guard.clone())
+    }
+
+    fn sealed_database(&self) -> Result<&Seal> {
+        self.guard
+            .seal
+            .as_ref()
+            .ok_or_else(|| "missing offline database evidence".into())
+    }
+
+    fn status(&mut self, manager: Option<&JobManager>) -> Result<Value> {
         self.guard.verify()?;
         let layout = &self.jobs.layout;
         let lock: Value = serde_json::from_reader(File::open(layout.lock_file())?)?;
         if lock["pid"] != std::process::id() || lock["started_at"] != json!(self.started_at) {
             return Err("instance lock changed".into());
         }
-        let (versions, day) = dependencies(&self.jobs, &self.web_dir, manager)?;
+        if manager.is_none() {
+            self.sealed_database()?.verify(&layout.db_path())?;
+        }
+        let checked = dependencies(&self.jobs, &self.web_dir, manager);
+        if manager.is_none() {
+            self.guard
+                .seal
+                .as_mut()
+                .ok_or("missing database evidence")?
+                .after_read(&layout.db_path())?;
+        }
+        let (versions, day) = checked?;
         Ok(json!({
             "state": if manager.is_some() {"active"} else {"held"},
             "armed": self.guard.armed(),
             "instance_id":self.instance_id, "started_at": self.started_at, "pid":std::process::id(),
             "build_id":QSUITE_BUILD_ID, "protocol_version":PROTOCOL_VERSION,
             "schemas":versions, "latest_trade_date":day,
+            "database_sha256":self.guard.seal.as_ref().map(|s| &s.database_sha256),
             "original":self.guard.original, "loaded_sha256":self.loaded_sha256
         }))
     }
@@ -263,10 +327,19 @@ impl Control {
     fn handle(&mut self, command: Command, manager: Option<&JobManager>) -> Result<(Value, bool)> {
         let (action, target) = match command {
             Command::Status { issue_for } => {
+                if issue_for.is_some() {
+                    self.proof = None;
+                }
                 let mut status = self.status(manager)?;
+                if issue_for == Some(Action::Activate) && manager.is_none() {
+                    self.guard.verify()?;
+                    self.sealed_database()?
+                        .verify_contents(&self.jobs.layout.db_path())?;
+                }
                 if let Some(action) = issue_for {
                     let proof = nonce()?;
                     status["proof"] = json!(proof);
+                    status["proof_expires_at_ms"] = json!((Utc::now() + TTL).timestamp_millis());
                     self.proof = Some((action, proof, Instant::now()));
                 }
                 return Ok((status, false));
@@ -297,7 +370,9 @@ impl Control {
                 status["armed"] = json!(false);
             }
             Action::Drain if manager.is_some() => {
-                self.guard.arm()?;
+                // The final HTTP response, worker settlement and WAL writes
+                // can still be in flight. Only a stopped owner can seal them.
+                self.guard.arm(None)?;
                 status["armed"] = json!(true);
                 status["state"] = json!("draining");
             }

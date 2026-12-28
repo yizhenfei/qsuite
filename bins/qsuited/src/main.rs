@@ -108,7 +108,7 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
 
     // Auth can create a key. JobManager opens a writer and recovers tasks in
     // its constructor. Keep both, and all network listeners, behind this gate.
-    if config.maintenance {
+    let writer_guard = if config.maintenance {
         let held = control
             .as_mut()
             .ok_or("missing local maintenance control")?;
@@ -118,7 +118,10 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
             result = &mut signal => return Ok(result?),
             result = held.wait(None, || {}) => result?,
         }
-    }
+        Some(held.writer_guard()?)
+    } else {
+        None
+    };
     let managed = control.is_some();
     let bind = config.bind;
     let mut remote = None;
@@ -138,6 +141,13 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
             None => AuthService::disabled(),
         };
         let storage = config.jobs.storage.clone();
+        // Last check at the writer boundary, after binding and auth. The
+        // operator retains exclusive custody through SQLite's pathname opens.
+        if let Some(guard) = writer_guard {
+            guard
+                .verify_held(&config.jobs.layout.db_path())
+                .map_err(|e| qsuite_jobs::JobsError::Invalid(e.to_string()))?;
+        }
         let manager = JobManager::new(config.jobs)?;
         if manager.layout().daemon_file_log_enabled() {
             enable_daemon_log(&manager.layout().log_dir);

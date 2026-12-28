@@ -65,7 +65,7 @@ class HandoffTest(unittest.TestCase):
         self.root = Path(tmp.name)
 
     def test_start_is_single_attempt_and_checks_the_exact_prefix(self):
-        for mode in ("deny", "partial", "closed", "stale", "replaced", "tamper", "lost", "ok"):
+        for mode in ("deny", "partial", "closed", "stale", "replaced", "tamper", "edit-db", "lost", "ok"):
             with self.subTest(mode=mode):
                 root = self.root / mode
                 root.mkdir()
@@ -74,10 +74,17 @@ class HandoffTest(unittest.TestCase):
                 saved = root / "qsuited.toml.normal"
                 saved.write_bytes(b"[paths]\nhome_dir='fixture'\n")
                 original = handoff.file_stamp(saved)
+                (root / "db").mkdir()
+                db = root / "db/qsuite.db"
+                db.write_bytes(b"state")
+                receipt = json.loads(subprocess.check_output([sys.executable, HELPER, "snapshot"], cwd=root))
+                seal = dict(receipt, shm_sha256=None, wal_ctime_ns=None)
                 cfg = root / "qsuited.toml"
                 cfg.write_bytes(b"maintenance = true\n# original " +
-                                json.dumps(original, separators=(",", ":")).encode() + b"\n" + saved.read_bytes())
-                journal.log("armed", original=original, temporary=handoff.file_stamp(cfg))
+                                json.dumps(original, separators=(",", ":")).encode() + b"\n# database " +
+                                handoff.canonical(seal) + b"\n" + saved.read_bytes())
+                journal.log("armed", original=original, temporary=handoff.file_stamp(cfg),
+                            probe={"seal": seal}, database_sha256=receipt["database_sha256"])
                 journal.log("created", new=dict(id=CID, state="created", started_at=handoff.NEVER,
                                                 finished_at=handoff.NEVER, restart="no", restarts=0, control=True))
                 os.close(journal.fd)
@@ -101,6 +108,10 @@ class HandoffTest(unittest.TestCase):
                     self.assertFalse((root / "sent").exists())
                     if mode == "tamper":
                         record.write_bytes(after.replace(b"armed", b"drift", 1))
+                    if mode == "edit-db":
+                        times = db.stat()
+                        db.write_bytes(b"other")
+                        os.utime(db, ns=(times.st_atime_ns, times.st_mtime_ns))
                     if mode == "stale":
                         challenge["nonce"] = "old"
                     reply = dict(challenge, approved=mode != "deny", authorization="fixture-approval")
@@ -274,3 +285,164 @@ fi
                 self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertIn("PRE_STOP_HALTED", result.stderr)
                 self.assertEqual(log.read_text().splitlines(), ["read", "guard"] if "--rollback" in args else ["guard"])
+
+
+# Model receipts separately from actual effects. The child has one invocation,
+# the caller owns the append-only record, and observations cannot send actions.
+TRANSITION = """
+import importlib.util, json, sys, time, subprocess
+from pathlib import Path
+spec = importlib.util.spec_from_file_location('control', sys.argv.pop(1))
+m = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m)
+case = sys.argv.pop(1)
+live = Path('live')
+record = Path('window')
+def state():
+    return json.loads(live.read_text())
+def change(**effect):
+    live.write_text(json.dumps(dict(state(), **effect)))
+def events():
+    return [json.loads(x)['phase'] for x in record.read_bytes().splitlines()]
+def daemon(*args):
+    return dict(id='b'*64, project='test', image_id='image', network='net', ports={}, mounts=[],
+                control=True, state='running', started_at=state()['boot'], restart=state()['policy'])
+def current(args, r, **changes):
+    m.require(daemon() == dict(r['new'], **changes), 'target changed')
+    return daemon()
+def status():
+    return dict(instance_id=state()['instance'], state=state()['phase'], armed=state()['armed'])
+def config(r, armed):
+    m.require(armed == state()['armed'], 'config changed')
+def probe(r):
+    m.require(r['instance_id'] == state()['instance'], 'wrong instance')
+    return status()
+def local(r, *argv, data=None):
+    if argv == ('status',): return status()
+    if argv[0] == 'status':
+        assert argv[1] == '--issue-for'
+        ms = -1 if case == 'expired' else 60000
+        return dict(status(), proof='private-receipt', proof_expires_at_ms=time.time_ns()//1000000+ms)
+    assert json.loads(data)['proof'] == 'private-receipt'
+    assert events()[-1] == argv[0] + '_intent' and state()['policy'] == 'no'
+    change(sends=state()['sends']+1)
+    if argv[0] == 'activate':
+        change(phase='active')
+        if case == 'lost-activation':
+            raise subprocess.TimeoutExpired('docker exec', 30)
+        return dict(status(), state='activating')
+    assert argv[0] == 'finish'
+    change(armed=False)
+    if case in {'after-rename', 'eio', 'lost-finish'}:
+        raise OSError('injected after rename')
+    return status()
+def docker(*args, **kwargs):
+    assert args == ('update', '--restart=always', 'b'*64)
+    assert events()[-3:] == ['finish_intent', 'configuration_restored', 'restart_intent']
+    assert not state()['armed'] and state()['checks'] >= 2 and state()['policy']=='no'
+    if case == 'before-update': raise OSError('disconnected before update')
+    change(policy='always')
+    if case == 'after-update': raise OSError('disconnected after update')
+    if case == 'changed-boot': change(boot='boot2', instance='second')
+def health(r):
+    if not state()['armed']: change(checks=state()['checks']+1)
+m.check_others=lambda *a: None
+m.database_matches=lambda *a: None
+m.daemon=daemon
+m.current=current
+m.probe_local=probe
+m.config_matches=config
+m.local=local
+m.docker=docker
+m.health=health
+sys.exit(m.main())
+"""
+
+
+class InterruptedHandoffTest(unittest.TestCase):
+    def test_persist_intent_before_effect_and_keep_restart_disabled_through_restore(self):
+        for case, phase, policy in (
+            ("expired", "held", "no"),
+            ("lost-activation", "activate_intent", "no"),
+            ("after-rename", "finish_intent", "no"),
+            ("eio", "finish_intent", "no"),
+            ("lost-finish", "finish_intent", "no"),
+            ("before-update", "restart_intent", "no"),
+            ("after-update", "restart_intent", "always"),
+            ("changed-boot", "restart_intent", "always"),
+            ("ok", "finished", "always"),
+        ):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                record, live = root / "window", root / "live"
+                action = "activate" if case in {"expired", "lost-activation"} else "finish"
+                initial = "held" if action == "activate" else "active"
+                live.write_text(json.dumps(dict(instance="first", boot="boot1", phase=initial, policy="no",
+                                                armed=True, sends=0, checks=0)))
+                journal = handoff.Journal(record, True)
+                journal.log(initial, restart="always", instance_id="first", build_id="fixture", new=dict(
+                    id=CID, project="test", image_id="image", network="net", ports={}, mounts=[],
+                    control=True, state="running", started_at="boot1", restart="no"))
+                pinned = sha(record.read_bytes())
+                os.close(journal.fd)
+
+                def run(op, *args):
+                    child = subprocess.run([sys.executable, "-c", TRANSITION, str(HELPER), case, op,
+                                            "--record", record.name, *args], cwd=root,
+                                           capture_output=True, timeout=5)
+                    self.assertNotIn(b"private-receipt", child.stdout + child.stderr + record.read_bytes())
+                    return child.returncode, json.loads(child.stdout)
+
+                rc, result = run(action, "--instance-id", "first")
+                self.assertEqual(rc, 0 if case == "ok" else 2 if case == "expired" else 3)
+                self.assertEqual(result["phase"], phase)
+                observed = json.loads(live.read_bytes())
+                self.assertEqual(observed["policy"], policy)
+                self.assertEqual(observed["sends"], int(case != "expired"))
+                if rc != 3:
+                    continue
+                self.assertTrue(result["error"].endswith("_unconfirmed"))
+                before = record.read_bytes()
+                self.assertEqual(run(action, "--instance-id", "first"), (rc, result))
+                self.assertEqual(run("verify"), (rc, result))
+                self.assertEqual(json.loads(live.read_bytes()), observed)
+                self.assertEqual(run("inspect", "--id", "c"*64, "--record-sha256", pinned)[0], 2)
+                with record.open("ab") as out:
+                    out.write(b'{"torn":')
+                rc, view = run("inspect", "--id", CID, "--record-sha256", pinned)
+                self.assertEqual(rc, 0)
+                self.assertTrue(view["observation_only"])
+                self.assertFalse(view["complete"])
+                self.assertEqual(view["observed_container"]["restart"], policy)
+                self.assertEqual(view["observed_status"]["instance_id"], observed["instance"])
+                self.assertEqual(view["observed_status"]["state"], "active")
+                self.assertEqual(view["observed_config"], "temporary" if observed["armed"] else "original")
+                self.assertEqual(record.read_bytes(), before + b'{"torn":')
+
+    def test_snapshot_refuses_an_active_owner_or_a_partial_pair(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "db").mkdir()
+            path = root / "db/qsuite.db"
+            path.write_bytes(b"database")
+            cmd = [sys.executable, HELPER, "snapshot"]
+
+            def snap():
+                return subprocess.run(cmd, cwd=root, capture_output=True, timeout=5)
+
+            with (root / "qsuited.lock").open("w") as holder:
+                handoff.fcntl.flock(holder, handoff.fcntl.LOCK_EX)
+                self.assertEqual(snap().returncode, 2)
+            doc = json.loads(snap().stdout)
+            self.assertEqual(sha(handoff.canonical(doc["database"])), doc["database_sha256"])
+            self.assertIsNone(doc["database"]["files"]["wal"])
+            wal = path.with_suffix(".db-wal")
+            wal.write_bytes(b"wal")
+            self.assertEqual(snap().returncode, 2)
+            shm = path.with_suffix(".db-shm")
+            shm.write_bytes(b"index")
+            pinned = json.loads(snap().stdout)
+            self.assertEqual(pinned["database"]["wal_sha256"], sha(b"wal"))
+            self.assertNotEqual(pinned["database_sha256"], doc["database_sha256"])
+            os.link(wal, root / "copy")
+            self.assertEqual(snap().returncode, 2)

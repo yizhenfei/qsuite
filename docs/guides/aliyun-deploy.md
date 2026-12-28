@@ -63,16 +63,26 @@
 
 1. 执行侧独占发布窗口，隔离业务和 worker 入口，暂停外部任务、旧发布脚本、手工 Compose 和其他写端。旧 B 没有维护保护，在正常退出前仍可能写库、发起调用和扩容。先按发布模型核对目标合并提交和同提交 push CI，保全 B 的完整 CID、镜像 ID、项目、网络、注册表容器、启动时间、重启策略、原配置摘要及数据恢复点。预先完成双镜像校验、拉取、标签和容量准备。
 2. 执行侧对固定 B 核准身份，临时关闭自动重启，按原宽限期停服并确认正常退出。B 保持停止。禁止新旧端同时写入。单纯改名会保留 Compose 项目和服务标签，原项目直接执行 `up` 仍可能删除 B。
-3. 在现有 Compose 目录使用已核摘要的[本机助手](../../scripts/maintenance-handoff.py)。`H` 是助手绝对路径，`R` 是受控目录下本次独占的新记录路径。下面的变量都来自事先核准的证据。`PIN` 指向已在本机的版本镜像，`K_IMAGE` 和 `B_IMAGE` 使用完整 `sha256:…` 镜像 ID，`K_PROJECT` 是本次独立空项目。`POLICY` 使用停服前记录且与原 Compose 一致的值。
+3. 在现有 Compose 目录使用已核摘要的[本机助手](../../scripts/maintenance-handoff.py)。`H` 是助手绝对路径，`R` 是受控目录下本次独占的新记录路径。先保全停稳后的文件集，**在任何离线 SQLite 连接之前**读取原始文件并固定回执。下面的 `SNAP` 为本次新建的受控文件。
 
 ```bash
 cd /data/qsuite
+(umask 077 && set -C && python3 "$H" snapshot > "$SNAP")
+```
+
+核对退出码和完整回执，连同 B 的身份、退出和保全证据独立归档。将其中的 `database_sha256` 固定为 `DB_SHA`。该值覆盖 `database` 对象按键排序的紧凑 UTF-8 JSON 字节，不含换行。`files` 保留 `db/qsuite.db`、`-wal`、`-shm` 的存在性、设备、inode、属主、权限和长度，以及主库和 WAL 的纳秒修改时间、主库的状态变化时间。`main_sha256` 和 `wal_sha256` 对应各自原始字节。旁文件原本均不存在时使用 `null`。仅有一个旁文件、路径替换、额外硬链接或原证据丢失时停止。禁止从受损目录补做一份新基线。
+
+确认 `PIN` 指向本机版本镜像，`K_IMAGE` 和 `B_IMAGE` 使用完整 `sha256:…` 镜像 ID，`K_PROJECT` 是本次独立空项目。`POLICY` 使用停服前记录且与原 Compose 一致的值。
+
+```bash
 python3 "$H" create --record "$R" \
   --old-id "$B_CID" --old-image-id "$B_IMAGE" --old-project "$B_PROJECT" \
   --old-started-at "$B_STARTED_AT" --network "$NETWORK" --registry-id "$REGISTRY_CID" \
   --project "$K_PROJECT" --image "$PIN" --image-id "$K_IMAGE" --build-id "$K_BUILD" \
-  --restart "$POLICY" --config-sha256 "$ORIGINAL_SHA256"
+  --restart "$POLICY" --config-sha256 "$ORIGINAL_SHA256" --database-sha256 "$DB_SHA"
 ```
+
+`create` 将 `database_sha256` 写入 `before_prepare`，把同一值传给离线的 `qsuited --config /data/qsuite/qsuited.toml maintenance prepare --build-id "$K_BUILD" --database-sha256 "$DB_SHA"`。程序独占实例锁，复算并匹配原摘要后才实读 SQLite。把 `probe.seal` 对照原回执。它还记录本次读后的 WAL 状态变化时间和 SHM 摘要。SHM 首次读时允许重建映射，之后摘要排除 SQLite 的五个可变读标记（字节偏移 100 至 119）。root 只读连接可能对 WAL 执行同属主的 `fchown`。助手在挑战前遇到仅状态变化时间不同的 WAL 会先复核内容，挑战期间再变即停止。
 
 `create` 独占创建 0600 JSONL，依次写入 `before_prepare`、`armed`、`retained`、`created`。先用固定镜像在无网络的一次性容器中实读依赖并布防，保留 B 并按完整 ID 改名。临时 Compose 覆盖在**创建前**指定 `restart: "no"`、固定镜像和 `QSUITE_LOCAL_CONTROL=1`，复用原有网络。仅执行 `up --no-start --no-deps --no-recreate --no-build --pull never qsuited`，不改 registry，不使用不支持 `--no-deps` 的 `compose create`。原项目的 `compose ps -a` 应只解析到 B，独立项目只解析到 K。需要整目录读写绑定 `/data/qsuite`，拒绝单文件或子路径覆盖挂载。
 
@@ -115,11 +125,24 @@ python3 "$H" finish   --record "$R" --instance-id "$INSTANCE"
 python3 "$H" verify   --record "$R"
 ```
 
-逐步执行并检查每次回执。`INSTANCE` 来自本次 `held` 回执。`status` 应为 `held`、`armed=true`，版本、依赖、启动时间及进程解析的配置摘要须与已核记录一致。此时 HTTP 不可用。`activate` 后同实例进入 `active`，仍为 `armed=true`、`restart=no`，再次启动仍会保持。执行侧先核实业务健康、版本、worker 和预期自动供给状态，再允许 `finish`。
+逐步执行并检查每次回执。`INSTANCE` 来自本次 `held` 回执。`status` 应为 `held`、`armed=true`，版本、依赖、启动时间、`database_sha256` 及进程解析的配置摘要须与已核记录一致。此时 HTTP 不可用。主库即使版本正确也可能缺少停服收尾时仅在 WAL 中的请求和计量。任何差异都要保全三件原文件，禁止移除旁文件后尝试启动。
 
-`finish` 在维护约束仍生效时恢复原重启策略，复核同一 CID 和启动代次后，显式撤除临时配置并复读原件。`verify` 要求同一进程 `active`、`armed=false`，原策略和完整原配置复原、临时链接消失、容器内业务健康与版本正确。`loaded_sha256` 反映该进程启动时解析的字节，首次仍对应临时文件。临时文件除维护标志及原件元数据注释外逐字节等于原件。下一次普通启动读回原件摘要。
+1. `activate` 请求一次性凭据前由维护进程完整复核主库和 WAL。签发前的长读允许 3600 秒，助手给这次 `docker exec` 3610 秒。随后凭据有效 60 秒，助手按回执期限和本地单调时钟限时，服务端在重查状态后再次核时。助手同步写入 `activate_intent` 后发令。进程在只读检查前后、绑定端口前、鉴权后进入 `JobManager::new` 前核配置及文件状态。最后一次检查与 SQLite 按路径打开文件之间没有原子锁定外部写端的能力。执行侧须持续独占文件和启动入口，禁止并发改写、替换、检查点操作或手工启动。
+2. 同一实例 `active` 且业务健康后才记 `active`，仍为 `armed=true`、`restart=no`。执行侧核实业务、版本、worker 和预期自动供给状态后再允许 `finish`。激活后的写入会使初始文件集过期，中断时禁止拿旧摘要重新放行。
+3. `finish` 保持 `restart=no`，先同步写入 `finish_intent`。进程将原件移回原路径，同步目录并复读。助手核原文件身份、权限、摘要、临时链接消失、同一 CID 和启动代次、实例号、`armed=false` 与业务健康，再同步写入 `configuration_restored`。只有完成这些检查后才记录 `restart_intent`，按固定 CID 恢复原策略并复核同代、实际策略和健康，记为 `finished`。原值已为 `no` 时省略策略更新。
+4. `verify` 独立复验同一进程和业务状态。`loaded_sha256` 反映启动时解析的字节，首次仍对应临时文件。临时文件只在原件前加维护标志、原件身份注释和 `# database <紧凑的 seal JSON>`。下次普通启动加载原件摘要。
 
 执行侧再核宿主入口、双镜像、B 保留状态和外部隔离解除条件。全部符合后才按原发布流程更新 `.last_deployed_sha` 并追加成功台账，记录 K 的**实发完整合并提交**、短 SHA、build_id、B 的完整前版 SHA、实际 CI 结果和无迁移标识，另存不可变双镜像及本次交接摘要。失败或回执不明不得写成功、轮转、自动清场或进入 CLI 交付。助手本身不写发布台账。首次创建、交接、复原、核验、观察和 CLI 验证全程保留停服的 B。
+
+### 中断与只读查证
+
+普通控制命令读取回包限时 20 秒，助手默认 `docker exec` 限时 30 秒。发出操作后，客户端超时、断连或进程退出都可能发生在服务端已生效之后。退出 3 的 `activate_unconfirmed`、`finish_unconfirmed`、`restart_unconfirmed`、`drain_unconfirmed`、缺失终态、记录中断或非预期换代均须保全现场并继续隔离。禁重发、重绑、补记成功或自动回退。配置已复原也可能尚未同步目录，策略更新丢失回执时 Docker 可能已经恢复自动重启。
+
+```bash
+python3 "$H" inspect --record "$R" --id "$K_CID" --record-sha256 "$H0"
+```
+
+只读查证用已固定的完整记录前缀和 CID 定位，核对 `observation_only`、`complete`、`last_phase`、已记录代次和实例号、`observed_container`、`observed_config`、`observed_status`。尾行不完整时仅使用完整行。控制套接字不可用时状态可为 `null`，末行或空状态均不能推断操作未执行。该命令不改记录，不授权继续。
 
 ### 普通重启、退役与下次升级
 
@@ -130,13 +153,23 @@ python3 "$H" rebind --record "$R" --started-at "$NEW_STARTED_AT"
 python3 "$H" verify --record "$R"
 ```
 
-仅当 K 稳定、第二次升级已就绪，且已独立批准、归档现场和日志、确认无独有数据或证据，执行侧才能按原始完整 ID 单独退役最初的 B。助手、普通发布和回退均不自动删除 B。退役前必须持续核实 B。退役后 `status`、`verify`、`rebind` 和 `drain` 每次都要附加 `--retirement "$RECEIPT" --retirement-sha256 "$RECEIPT_SHA"`。执行侧独立核准完整归档、原始交接记录、退役回执和前后身份后固定摘要。回执为受控 0600 JSON，含 `action="retired"`、`old_id`、`old_image_id`、`old_project`、`new_id`、`authorization`、`evidence_sha256`。必须同时确认原 ID、保留名和原项目的 qsuited 服务位均为空，原 registry 仍在。缺少回执、摘要不符或不同名称的容器占位都停止。
+仅当 K 稳定、第二次升级已就绪，且已独立批准、归档现场和日志、确认无独有数据或证据，执行侧才能按原始完整 ID 单独退役最初的 B。助手、普通发布和回退均不自动删除 B。退役前必须持续核实 B。退役后 `status`、`inspect`、`verify`、`rebind` 和 `drain` 每次都要附加 `--retirement "$RECEIPT" --retirement-sha256 "$RECEIPT_SHA"`。执行侧独立核准完整归档、原始交接记录、退役回执和前后身份后固定摘要。回执为受控 0600 JSON，含 `action="retired"`、`old_id`、`old_image_id`、`old_project`、`new_id`、`authorization`、`evidence_sha256`。必须同时确认原 ID、保留名和原项目的 qsuited 服务位均为空，原 registry 仍在。缺少回执、摘要不符或不同名称的容器占位都停止。
 
 ```bash
 python3 "$H" drain --record "$R" --instance-id "$CURRENT_INSTANCE" \
   --retirement "$RECEIPT" --retirement-sha256 "$RECEIPT_SHA"
 ```
 
-`drain` 先禁止自启，重新布防，关闭新业务和 worker 会话，等待在途工作按原宽限期收尾。以 `stopped`、退出码零和配置复核通过为交接点。后续升级另走受控路径，创建前再次核原项目空位，回到原项目并保留 K 及现场。新目标已接管后，本记录不再用于选择目标。后续有无迁移两路回退均锚定实发 K，涉及迁移时须另核配套的迁移前恢复点。
+`drain` 先禁自启，再记录 `drain_intent`、重新布防、关闭新业务和 worker 会话，等待在途工作按原宽限期收尾。此时配置包含 `# database null`，禁止直接重启接单。停稳并核实退出码零、原代次和临时配置后，助手在再次离线开库前采集 `stopped_database`，与 `stopped` 一起落盘。独立保全并核准这份新证据。在原盘重启 K 时，先用新值执行离线 `maintenance prepare`，未经准备的启动会失败。迁移、恢复或换盘后的目标需另行核准相应文件集，禁止沿用过期身份或仅凭目录现状补证。
 
-本版 `deploy-prod.sh`（含强发、手工回退及恢复后切换）和 `rollback.py` 均拒绝维护状态、保留容器、独立项目或不一致的实例。旧脚本副本、离线工具以及直接 Docker 操作不在保护范围内，执行侧须持续独占这些入口。
+后续升级另走受控路径，创建前再次核原项目空位，回到原项目并保留 K 及现场。新目标已接管后，本记录不再用于选择目标。后续有无迁移两路回退均锚定实发 K，涉及迁移时须另核配套的迁移前恢复点。
+
+### 相关入口清单
+
+| 入口 | 窗口内的约束 |
+| --- | --- |
+| 直接启动、容器首次启动、重启与重建 | 读取同一挂载目录。临时配置缺证或文件集不符时禁止业务启动，普通配置复原后须由执行侧阻止未授权启动 |
+| 本机 `maintenance prepare/status/activate/finish/drain` 与助手 | 共享进程内核验。直接命令不替代跨容器身份、审批、策略和持久回执检查，交接期间只能由已核助手控制 |
+| HTTP、worker 领取与上报、后台恢复和自动供给 | 维护就绪时没有业务入口。激活后可能已写入，外部入口继续隔离至独立复核完成 |
+| `deploy-prod.sh` 普通与强制发布、手工回退、恢复后切换，`rollback.py` 两路回退 | 保留容器、维护、独立项目或实例不符时拒绝 |
+| `storage check/backup/gc`、直接 SQLite、恢复工具、旧脚本、手工 Docker 和宿主机保活 | 执行侧独占。含只读工具在内都不得先于首次取证开库。GC 写路径另有实例锁和维护检查 |

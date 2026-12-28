@@ -1,5 +1,7 @@
 #[path = "../../../crates/qsuite-jobs/tests/common/mod.rs"]
 mod fixture;
+#[path = "maintenance_window/offline.rs"]
+mod offline;
 #[path = "../../../crates/qsuite-jobs/tests/common/worker.rs"]
 mod worker;
 
@@ -180,8 +182,42 @@ vswitch_ids = ['vsw-a']
         child.wait_with_output().unwrap()
     }
 
+    fn database_digest(&self) -> String {
+        let output = Command::new("python3")
+            .args([
+                concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../scripts/maintenance-handoff.py"
+                ),
+                "snapshot",
+            ])
+            .current_dir(self.config.parent().unwrap())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{:?}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let receipt: Value = serde_json::from_slice(&output.stdout).unwrap();
+        receipt["database_sha256"].as_str().unwrap().to_owned()
+    }
+
+    fn prepare(&self, digest: &str) -> Output {
+        self.ctl(
+            &[
+                "prepare",
+                "--build-id",
+                QSUITE_BUILD_ID,
+                "--database-sha256",
+                digest,
+            ],
+            &[],
+        )
+    }
+
     fn arm(&self) {
-        let out = self.ctl(&["prepare", "--build-id", QSUITE_BUILD_ID], &[]);
+        let out = self.prepare(&self.database_digest());
         assert!(
             out.status.success(),
             "{}",
@@ -463,6 +499,8 @@ async fn held_boot_preserves_work_then_recovers_once_and_rearms_after_normal_res
     assert_eq!(get(home.http, "/api/health")["status"], "ok");
     home.change("drain", &restarted);
     assert!(exited(&mut normal).await);
+    assert!(!exited(&mut home.start()).await);
+    home.arm();
     let mut next = home.start();
     assert_eq!(home.status("held").await["armed"], true);
     assert!(TcpStream::connect(home.http).is_err());
@@ -487,12 +525,7 @@ async fn dependency_failure_config_drift_and_bind_failure_never_autostart() {
     let data = home.snapshot();
     let saved = home.config.with_extension("toml.normal");
     fs::hard_link(&home.config, &saved).unwrap();
-    assert!(
-        !home
-            .ctl(&["prepare", "--build-id", QSUITE_BUILD_ID], &[])
-            .status
-            .success()
-    );
+    assert!(!home.prepare(&home.database_digest()).status.success());
     assert!(!exited(&mut home.start()).await);
     fs::remove_file(&saved).unwrap();
     home.arm();
@@ -562,6 +595,7 @@ async fn reverse_drain_stops_admission_and_settles_an_accepted_round() {
     respond(socket, &["to_raw_number(volume)"]).await;
     assert!(exited(&mut daemon).await);
     worker.kill().await.unwrap();
+    home.arm();
     let db = sqlite::open_read_only(&home.db, &Default::default()).unwrap();
     let count = || {
         db.query_row(
@@ -633,10 +667,27 @@ async fn plain_start_still_runs_without_the_control_socket_and_honors_auth_and_l
 async fn prepare_rejects_wrong_version_uninitialized_store_and_invalid_dependencies() {
     let home = Home::new().await;
     let root = home.server.dir.path();
-    let prepare = ["prepare", "--build-id", QSUITE_BUILD_ID];
+    let digest = home.database_digest();
+    let prepare = [
+        "prepare",
+        "--build-id",
+        QSUITE_BUILD_ID,
+        "--database-sha256",
+        &digest,
+    ];
+    assert!(!home.ctl(&prepare[..3], &[]).status.success());
     assert!(
         !home
-            .ctl(&["prepare", "--build-id", "wrong-build"], &[])
+            .ctl(
+                &[
+                    "prepare",
+                    "--build-id",
+                    "wrong-build",
+                    "--database-sha256",
+                    &digest
+                ],
+                &[]
+            )
             .status
             .success()
     );

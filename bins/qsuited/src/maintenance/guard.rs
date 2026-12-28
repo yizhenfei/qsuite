@@ -1,6 +1,6 @@
 //! The mounted configuration is the interlock. The saved inode and its content
 //! must agree with the temporary file, including after a container replacement.
-use super::Result;
+use super::{Result, database::Seal};
 use qsuite_storage::{StorageLayout, fs::atomic_write_file};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -11,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-#[derive(Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(super) struct Stamp {
     pub sha256: String,
     dev: u64,
@@ -43,21 +43,24 @@ fn read(path: &Path) -> Result<(Stamp, Vec<u8>)> {
     Ok((stamp, data))
 }
 
-fn armed_bytes(original: &Stamp, data: &[u8]) -> Result<Vec<u8>> {
+fn armed_bytes(original: &Stamp, seal: Option<&Seal>, data: &[u8]) -> Result<Vec<u8>> {
     let mut bytes = format!(
-        "maintenance = true\n# original {}\n",
-        serde_json::to_string(original)?
+        "maintenance = true\n# original {}\n# database {}\n",
+        serde_json::to_string(original)?,
+        serde_json::to_string(&seal)?
     )
     .into_bytes();
     bytes.extend_from_slice(data);
     Ok(bytes)
 }
 
-pub(super) struct Guard {
+#[derive(Clone)]
+pub(crate) struct Guard {
     path: PathBuf,
     saved: PathBuf,
-    pub original: Stamp,
+    pub(super) original: Stamp,
     temporary: Option<Stamp>,
+    pub(super) seal: Option<Seal>,
 }
 
 impl Guard {
@@ -74,18 +77,26 @@ impl Guard {
         }
         let saved = layout.home_dir.join("qsuited.toml.normal");
         let (original, data) = read(if armed { &saved } else { &path })?;
-        let temporary = if armed {
+        let (temporary, seal) = if armed {
             let (temporary, current) = read(&path)?;
-            if current != armed_bytes(&original, &data)?
+            let seal: Option<Seal> = serde_json::from_slice(
+                current
+                    .split(|b| *b == b'\n')
+                    .nth(2)
+                    .and_then(|line| line.strip_prefix(b"# database "))
+                    .ok_or("missing database evidence")?,
+            )
+            .map_err(|_| "invalid database evidence")?;
+            if current != armed_bytes(&original, seal.as_ref(), &data)?
                 || (temporary.uid, temporary.gid, temporary.mode)
                     != (original.uid, original.gid, original.mode)
             {
                 return Err("maintenance configuration mismatch".into());
             }
-            Some(temporary)
+            (Some(temporary), seal)
         } else {
             require_absent(&saved)?;
-            None
+            (None, None)
         };
         if temporary.as_ref().unwrap_or(&original).sha256 != loaded_sha256 {
             return Err("configuration changed since parsing".into());
@@ -95,6 +106,7 @@ impl Guard {
             saved,
             original,
             temporary,
+            seal,
         })
     }
 
@@ -121,21 +133,35 @@ impl Guard {
         Ok(())
     }
 
-    pub fn arm(&mut self) -> Result<()> {
+    pub fn verify_held(&self, db: &Path) -> Result<()> {
         self.verify()?;
-        if !self.armed() {
-            let (source, data) = read(&self.path)?;
+        self.seal
+            .as_ref()
+            .ok_or("offline database evidence required")?
+            .verify(db)
+    }
+
+    pub(super) fn arm(&mut self, seal: Option<Seal>) -> Result<()> {
+        self.verify()?;
+        if !self.armed() || self.seal != seal {
+            let (source, data) = read(if self.armed() {
+                &self.saved
+            } else {
+                &self.path
+            })?;
             if source != self.original || self.path.parent() != self.saved.parent() {
                 return Err("expected a stable configuration in the home directory".into());
             }
-            let bytes = armed_bytes(&source, &data)?;
+            let bytes = armed_bytes(&source, seal.as_ref(), &data)?;
             toml::from_str::<qsuite_storage::config::ConfigFile>(std::str::from_utf8(&bytes)?)
                 .map_err(|_| "cannot arm the supplied configuration")?;
             // Never overwrite an existing backup. Between link and replace,
             // even a crash leaves an interlock that plain startup must reject.
             let dir = self.home()?;
-            fs::hard_link(&self.path, &self.saved)?;
-            dir.sync_all()?;
+            if !self.armed() {
+                fs::hard_link(&self.path, &self.saved)?;
+                dir.sync_all()?;
+            }
             atomic_write_file(&self.path, |file| {
                 file.write_all(&bytes)?;
                 let meta = file.metadata()?;
@@ -154,6 +180,7 @@ impl Guard {
                 return Err("could not verify maintenance configuration".into());
             }
             self.temporary = Some(temporary);
+            self.seal = seal;
         }
         self.verify()
     }
@@ -164,6 +191,7 @@ impl Guard {
         fs::rename(&self.saved, &self.path)?;
         dir.sync_all()?;
         self.temporary = None;
+        self.seal = None;
         self.verify()
     }
 }
