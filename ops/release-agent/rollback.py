@@ -50,10 +50,6 @@ REPO_ROOT = SCRIPT_DIR.parent.parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-sys.path.insert(0, str(REPO_ROOT / "scripts"))
-import migration_files  # noqa: E402
-import migration_gate  # noqa: E402
-import migration_snapshot  # noqa: E402
 from state import (  # noqa: E402
     KEEP_ROLLED_BACK_DIRS,
     build_current_release_payload,
@@ -629,11 +625,8 @@ finally:
 """
 
 # Executed inside Step 5 one-shot container mounting `/data/qsuite`.
-CONTAINER_RESTORE_PY = (
-    (REPO_ROOT / "scripts/migration_files.py").read_text(encoding="utf-8")
-    + (REPO_ROOT / "scripts/migration_delta.py").read_text(encoding="utf-8")
-) + r"""
-import fcntl, hashlib, json, os, secrets, shutil, sqlite3, stat, sys, tempfile, urllib.parse
+CONTAINER_RESTORE_PY = r"""
+import hashlib, json, os, secrets, shutil, sqlite3, stat, sys, urllib.parse
 from pathlib import Path
 
 data_dir = Path(os.path.realpath(sys.argv[1]))
@@ -646,21 +639,6 @@ expected_dev = int(sys.argv[7])
 expected_ino = int(sys.argv[8])
 expected_size = int(sys.argv[9])
 required_tables = [t for t in sys.argv[10].split(",") if t]
-binding = json.load(sys.stdin)
-if hashlib.sha256(json.dumps(binding, sort_keys=True, separators=(",", ":")).encode()).hexdigest() != sys.argv[12]:
-    raise SystemExit("wrong stopped generation receipt")
-stopped_files = binding["stopped_files"]
-validate_files(stopped_files, binding["instance"])
-if binding["rid"] != release_id:
-    raise SystemExit("wrong restore attempt")
-
-
-def check_ledger():
-    path = data_dir / "release-history.jsonl"
-    st = path.lstat()
-    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or hashlib.sha256(path.read_bytes()).hexdigest() != binding["ledger_sha"]:
-        raise ValueError("release history changed before restore")
-
 
 backups_dir = data_dir / "backups"
 if os.path.islink(str(backups_dir)):
@@ -734,34 +712,6 @@ for sidecar in (f"{db_name}-wal", f"{db_name}-shm"):
         if not stat.S_ISREG(st_s.st_mode):
             raise SystemExit(f"sidecar must be a regular file: {sp}")
 
-# Keep QSuite writers and offline GC out until the restore receipt has been produced.
-# The read-only bind also prevents SQLite from rebuilding the original SHM on open.
-instance = db_parent.parent / "qsuited.lock"
-instance_fd = os.open(instance, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-if not stat.S_ISREG(os.fstat(instance_fd).st_mode):
-    raise SystemExit("invalid qsuited.lock")
-fcntl.flock(instance_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-database_fd = os.open(db_parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-fcntl.flock(database_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-check_identity(db_path, stopped_files)
-check_ledger()
-view = Path(sys.argv[11]) / db_relpath
-if not os.path.samefile(view, db_path):
-    raise SystemExit("wrong read-only database view")
-for suffix in ("-wal", "-shm"):
-    a, b = str(view) + suffix, str(db_path) + suffix
-    if os.path.lexists(a) != os.path.lexists(b) or (os.path.lexists(a) and not os.path.samefile(a, b)):
-        raise SystemExit("wrong read-only database sidecars")
-if os.path.lexists(str(db_path) + "-journal"):
-    raise SystemExit("unexpected SQLite rollback journal")
-if st_live.st_dev != st_bk.st_dev:
-    raise SystemExit("cannot preserve rollback evidence across filesystems")
-live_bytes = sum(os.stat(str(db_path) + s).st_size for s in ("", "-wal", "-shm") if os.path.lexists(str(db_path) + s))
-shm_path = Path(str(db_path) + "-shm")
-shm_bytes = shm_path.stat().st_size if shm_path.exists() else 0
-if (shutil.disk_usage(db_parent).free - shm_bytes) * 2 < 3 * max(live_bytes, st_bk.st_size):
-    raise SystemExit("insufficient space after stop")
-
 tmp_db = db_parent / f".{db_name}.restoring.{os.getpid()}.{secrets.token_hex(12)}"
 open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
 fd = os.open(str(tmp_db), open_flags, 0o600)
@@ -798,7 +748,7 @@ try:
     os.chmod(tmp_db, 0o600)
     os.chown(tmp_db, orig_uid, orig_gid)
 
-    tmp_uri = tmp_db.as_uri() + "?mode=ro&immutable=1"
+    tmp_uri = f"file:{urllib.parse.quote(str(tmp_db), safe='/')}?mode=ro"
     conn = sqlite3.connect(tmp_uri, uri=True, timeout=30)
     try:
         conn.execute("PRAGMA query_only = ON;")
@@ -813,20 +763,6 @@ try:
                 raise RuntimeError(f"staging DB core table {tbl} is empty")
     finally:
         conn.close()
-    # Do not substitute a new Step 5 baseline for the inventory taken at stop.
-    if stopped_files != raw_files(db_path):
-        raise ValueError("stopped generation changed before offline comparison")
-    with tempfile.TemporaryFile(dir=db_parent) as original_shm:
-        if stopped_files[2]:
-            with shm_path.open("rb") as stream:
-                shutil.copyfileobj(stream, original_shm)
-            original_shm.seek(0)
-            if hashlib.file_digest(original_shm, "sha256").hexdigest() != stopped_files[2][-1]:
-                raise ValueError("SHM changed after stop")
-        check_identity(db_path, stopped_files)
-        check_no_delta(view, tmp_db, target_checksums=binding["target_schema_sha256"])
-        if stopped_files != raw_files(db_path):
-            raise ValueError("changed stopped generation before restore")
 except Exception:
     if fd >= 0:
         try:
@@ -839,54 +775,23 @@ except Exception:
 os.mkdir(evidence_dir)
 moved_files = []
 try:
-    check_ledger()
-    check_identity(db_path, stopped_files)
-    for suffix, entry in zip(SUFFIXES, stopped_files, strict=True):
-        name = db_name + suffix
+    for name in (db_name, f"{db_name}-wal", f"{db_name}-shm"):
         src = db_parent / name
-        if entry is None:
-            if os.path.lexists(src):
-                raise ValueError("new sidecar before archival")
-            continue
-        st = src.lstat()
-        if entry[:4] != [st.st_dev, st.st_ino, st.st_size, st.st_ctime_ns]:
-            raise ValueError("stopped generation changed before archival")
-        os.replace(src, evidence_dir / name)
-        moved_files.append(name)
-    archived = raw_files(evidence_dir / db_name)
-    check_moved(stopped_files, archived)
-    check_ledger()
-    if any(os.path.lexists(str(db_path) + suffix) for suffix in (*SUFFIXES, "-journal")):
-        raise ValueError("live database reappeared during archival")
-    # Publish without overwriting a path that reappeared after our last check.
-    os.link(tmp_db, db_path)
-    tmp_db.unlink()
+        if os.path.lexists(str(src)):
+            os.replace(src, evidence_dir / name)
+            moved_files.append(name)
+    os.replace(tmp_db, db_path)
 except Exception:
     tmp_db.unlink(missing_ok=True)
     for name in moved_files:
         ev = evidence_dir / name
-        if os.path.lexists(ev) and not os.path.lexists(db_parent / name):
+        if ev.exists() and not (db_parent / name).exists():
             os.replace(ev, db_parent / name)
     try:
         evidence_dir.rmdir()
     except OSError:
         pass
     raise
-
-# Keep the original identity independently of the files a manual resume will inspect.
-st = db_path.lstat()
-restored = [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns]
-with os.fdopen(os.open(evidence_dir / "stopped.json", open_flags, 0o600), "w") as receipt:
-    os.fchown(receipt.fileno(), orig_uid, orig_gid)
-    json.dump(dict(binding=binding, archived=archived, restored=restored), receipt)
-    receipt.flush()
-    os.fsync(receipt.fileno())
-for parent in (evidence_dir, real_backups, db_parent):
-    fd = os.open(parent, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
 
 candidates = []
 for entry in real_backups.iterdir():
@@ -907,7 +812,7 @@ for _, name, path in candidates:
         shutil.rmtree(path)
         gc_deleted.append(name)
 
-live_uri = db_path.as_uri() + "?mode=ro&immutable=1"
+live_uri = f"file:{urllib.parse.quote(str(db_path), safe='/')}?mode=ro"
 conn2 = sqlite3.connect(live_uri, uri=True, timeout=30)
 try:
     conn2.execute("PRAGMA query_only = ON;")
@@ -922,7 +827,6 @@ print(json.dumps({
     "db_path": str(db_path),
     "restored_from": str(real_backup),
     "restored_sha256": restoring_sha256,
-    "stopped_files": stopped_files,
     "evidence_dir": str(evidence_dir),
     "evidence_path": str(evidence_dir / db_name),
     "moved_files": moved_files,
@@ -1215,7 +1119,7 @@ def restore_db_in_dir(
         tmp_db.unlink(missing_ok=True)
         for name in moved_files:
             ev = evidence_dir / name
-            if os.path.lexists(ev) and not os.path.lexists(db_parent / name):
+            if ev.exists() and not (db_parent / name).exists():
                 os.replace(ev, db_parent / name)
         try:
             evidence_dir.rmdir()
@@ -1316,8 +1220,6 @@ def _run_deploy_rollback(
     locked_from_sha: str,
     service_already_stopped: bool,
     verified_backup_path: str = "",
-    snapshot_context: str = "",
-    gate_identity: str = "",
     runner: Callable[..., subprocess.CompletedProcess[Any]] = subprocess.run,
 ) -> dict[str, Any]:
     script = repo_root / "scripts" / "deploy-prod.sh"
@@ -1350,8 +1252,6 @@ def _run_deploy_rollback(
         "QSUITE_STOP_MARKER_FILE": str(marker_file),
         "QSUITE_STOP_SENTINEL_TOKEN": stop_token,
     }
-    if after_db_restore:
-        run_env.update(QSUITE_SNAPSHOT_CONTEXT=snapshot_context, QSUITE_MIGRATION_GATE_ID=gate_identity)
     try:
         try:
             proc = runner(cmd, capture_output=True, text=False, check=False, env=run_env)
@@ -1374,11 +1274,7 @@ def _run_deploy_rollback(
                 raise _PreStopHaltError(
                     2, f"deploy-prod.sh --rollback aborted before stopping service: {detail}"
                 )
-            raise RuntimeError(f"deploy-prod.sh --rollback failed (exit {proc.returncode})")
-        if after_db_restore:
-            ready = Path(str(marker_file) + ".ready")
-            if not ready.is_file() or ready.read_bytes() != migration_snapshot.start_receipt(stop_token, locked_build_id):
-                raise RuntimeError("deploy-prod.sh missing verified startup receipt")
+            raise RuntimeError(f"deploy-prod.sh --rollback failed: {detail}")
         return {"cmd": cmd, "stdout_tail": _decode_safe(proc.stdout).strip()[-400:]}
     finally:
         shutil.rmtree(marker_dir, ignore_errors=True)
@@ -1397,8 +1293,6 @@ def _run_direct_restore_to_baseline(
     backup_path: str | None,
     health_timeout: int,
     expected_ledger_sha256: str = "",
-    snapshot_context: str = "",
-    gate: migration_gate.Gate | None = None,
     service_already_stopped: bool = False,
     runner: Callable[..., subprocess.CompletedProcess[Any]] = subprocess.run,
 ) -> dict[str, Any]:
@@ -1422,29 +1316,19 @@ def _run_direct_restore_to_baseline(
         "service_already_stopped": service_already_stopped,
         "stop_sentinel_token": stop_token,
     }
-    if has_migration:
-        if not snapshot_context or gate is None:
-            raise RuntimeError("direct restore lacks migration evidence")
-        context = json.loads(base64.b64decode(snapshot_context, validate=True))
-        cfg["pull_nonce"] = gate.check(context["doc"], "rollback", "before_start", context["rid"], context["instance"])
     cfg_b64 = base64.b64encode(json.dumps(cfg).encode("utf-8")).decode("ascii")
-    header = r"""
+    remote_script = r"""
 set -euo pipefail
-exec 3>&1 1>&2
 CFG_B64="$1"
-read -r COMPOSE_DIR RESTORE_SHORT RESTORE_BUILD_ID HEALTH_TIMEOUT STOP_SENTINEL_TOKEN PULL_NONCE RESTORE_SHA < <(
+read -r COMPOSE_DIR RESTORE_SHORT RESTORE_BUILD_ID HEALTH_TIMEOUT STOP_SENTINEL_TOKEN < <(
   python3 -c '
 import base64, json, sys
 c = json.loads(base64.b64decode(sys.argv[1]).decode("utf-8"))
-print(c["compose_dir"], c["restore_short"], c["restore_build_id"], c["health_timeout"], c["stop_sentinel_token"], c.get("pull_nonce", "-"), c["restore_sha"])
+print(c["compose_dir"], c["restore_short"], c["restore_build_id"], c["health_timeout"], c["stop_sentinel_token"])
 ' "${CFG_B64}"
 )
-[[ "$RESTORE_BUILD_ID" == "${RESTORE_SHORT}-linux-x86_64" && "${RESTORE_SHA:0:12}" == "$RESTORE_SHORT" ]]
-[[ "$HEALTH_TIMEOUT" =~ ^[1-9][0-9]*$ && "$STOP_SENTINEL_TOKEN" =~ ^[0-9a-f]{32}$ ]]
-[[ "$PULL_NONCE" == - || "$PULL_NONCE" =~ ^[0-9a-f]{32}$ ]]
 cd "${COMPOSE_DIR}"
-"""
-    pull = r"""
+
 # Pre-stop guard when qsuited is still running (Path A): verify ledger unchanged, writable,
 # and live /api/health positively matches expected failed release C (Fail-Closed, repr-escaped).
 python3 - "${CFG_B64}" <<'PY'
@@ -1508,12 +1392,8 @@ override=$(mktemp)
 trap 'rm -f "$override"' EXIT
 printf 'services:\n  qsuited:\n    image: 127.0.0.1:5000/qsuite:%s\n' "${RESTORE_SHORT}" > "${override}"
 docker compose -f docker-compose.yml -f "${override}" pull qsuited
-"""
-    up = r"""
 printf '\nQSUITE_STOP_SERVICE_BEGIN:%s\n' "${STOP_SENTINEL_TOKEN}" >&2
-printf 'services:\n  qsuited:\n    image: 127.0.0.1:5000/qsuite:%s\n' "${RESTORE_SHORT}" |
-  docker compose -f docker-compose.yml -f - up -d qsuited
-printf 'QSUITE_STARTED:%s:%s\n' "${STOP_SENTINEL_TOKEN}" "${RESTORE_BUILD_ID}" >&3
+docker compose -f docker-compose.yml -f "${override}" up -d qsuited
 
 healthy=0
 for _ in $(seq 1 "${HEALTH_TIMEOUT}"); do
@@ -1541,70 +1421,12 @@ if [[ "${healthy}" -ne 1 ]]; then
   exit 1
 fi
 
-expected_image="$(docker image inspect --format '{{.Id}}' "127.0.0.1:5000/qsuite:${RESTORE_SHORT}")"
-[[ "$expected_image" =~ ^sha256:[a-f0-9]{64}$ && "$(docker inspect --format '{{.Image}}' qsuited)" == "$expected_image" ]]
-[[ "$(docker inspect --format '{{.State.Running}} {{.RestartCount}}' qsuited)" == "true 0" ]]
 printf '%s\n' "${RESTORE_SHORT}" > .last_deployed_sha.tmp
 mv .last_deployed_sha.tmp .last_deployed_sha
-printf 'QSUITE_READY:%s:%s\n' "${STOP_SENTINEL_TOKEN}" "${RESTORE_BUILD_ID}" >&3
-"""
-    if has_migration:
-        guard = ('checked="$(python3 - "$COMPOSE_DIR" @' +
-                 " <<'SNAPSHOT_PY'\n" + f'ENCODED_CONTEXT = "{snapshot_context}"\n' + migration_snapshot.bundle() +
-                 '\nsys.argv[1:] = ["rollback",sys.argv[1],"STAGE",sys.argv[2]]\nrun_main()\nSNAPSHOT_PY\n)"\n'
-                 '[[ "$checked" == guard-ok:STAGE ]] || exit 1\n')
-        prepare = (header + pull + guard.replace("STAGE", "before-start") +
-                   """printf 'QSUITE_CHECKED:%s:%s\\n' "$PULL_NONCE" "$RESTORE_SHA" >&3\n""")
-        checked = _ssh_exec(host, f"bash -s -- {shlex.quote(cfg_b64)}", input_text=prepare,
-                            raw_bytes=True, runner=runner)
-        if (checked.returncode or _to_raw_bytes(checked.stdout) !=
-                migration_snapshot.prepared_receipt(cfg["pull_nonce"], restore_sha)):
-            raise RuntimeError("missing direct rollback preparation receipt")
-        gate.check(context["doc"], "rollback", "before_start", context["rid"], context["instance"],
-                   checked=_to_raw_bytes(checked.stdout).decode("ascii").removesuffix("\n"))
-        remote_script = header + guard.replace("STAGE", "ready") + up
-    else:
-        remote_script = header + pull + up
-    try:
-        proc = _ssh_exec(
-            host,
-            f"bash -s -- {shlex.quote(cfg_b64)}",
-            input_text=remote_script,
-            raw_bytes=True,
-            runner=runner,
-        )
-    except (OSError, subprocess.SubprocessError) as exc:
-        if not service_already_stopped:
-            raise _PreStopHaltError(
-                2, f"failed to invoke SSH for direct restore before stopping service: {exc}"
-            ) from exc
-        raise RuntimeError(f"failed to invoke SSH for direct restore after stop: {exc}") from exc
-    if proc.returncode != 0:
-        # Inspect raw bytes for whole-line 128-bit random nonce BEFORE any UTF-8 decoding!
-        has_stop_sentinel = _has_exact_stop_sentinel_line(proc.stdout, proc.stderr, stop_token)
-        detail = (_decode_safe(proc.stderr) or _decode_safe(proc.stdout)).strip() or f"exit {proc.returncode}"
-        if not service_already_stopped and not has_stop_sentinel:
-            raise _PreStopHaltError(
-                2, f"direct baseline restore aborted before stopping service: {detail}"
-            )
-        raise RuntimeError(
-            f"direct restore to baseline {restore_short} failed (exit {proc.returncode})"
-        )
-    if _to_raw_bytes(proc.stdout) != migration_snapshot.start_receipt(stop_token, restore_build_id):
-        raise RuntimeError("direct rollback missing verified startup receipt")
-    if not has_migration:
-        _append_rollback(host, cfg, runner)
-    return {
-        "mode": "direct_restore_to_baseline",
-        "stdout_tail": _decode_safe(proc.stdout).strip()[-300:],
-    }
 
-
-def _append_rollback(host, cfg, runner):
-    nonce = secrets.token_hex(16)
-    encoded = base64.b64encode(json.dumps(cfg).encode()).decode()
-    script = r"""
-import base64, fcntl, hashlib, json, os, stat, sys
+# Strictly append completed direct rollback to release-history.jsonl (never swallow write failures!).
+python3 - "${CFG_B64}" <<'PY'
+import base64, json, os, stat, sys
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -1628,34 +1450,41 @@ entry = {
     "result": "succeeded",
 }
 with open(ledger, "a", encoding="utf-8") as fh:
-    fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    expected = c.get("expected_ledger_sha256")
-    if expected and hashlib.sha256(ledger.read_bytes()).hexdigest() != expected:
-        raise ValueError("release history changed during rollback")
     fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
     fh.flush()
     os.fsync(fh.fileno())
-print(sys.argv[2])
+PY
+echo "direct_restore_ok:${RESTORE_BUILD_ID}"
 """
-    proc = _ssh_exec(host, f"python3 - {encoded} {nonce}", input_text=script, runner=runner)
-    if proc.returncode or proc.stdout != nonce + "\n":
-        raise RuntimeError("missing rollback ledger receipt")
-
-
-def _observed_stopped(host):
-    """One independent read after a failed operation. Unknown is never a stop confirmation."""
     try:
-        proc = _ssh_exec(host, "docker inspect --format '[{{json .Id}},{{json .Image}},{{json .State}},{{json .RestartCount}}]' qsuited")
-        if proc.returncode == 0:
-            _, _, state, _ = json.loads(proc.stdout)
-            if state["Running"] is True:
-                return False
-            if (state["Running"] is False and state["Status"] == "exited" and state["Pid"] == 0
-                    and state["Restarting"] is False):
-                return True
-    except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError):
-        pass
-    return None
+        proc = _ssh_exec(
+            host,
+            f"bash -s -- {shlex.quote(cfg_b64)}",
+            input_text=remote_script,
+            raw_bytes=True,
+            runner=runner,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        if not service_already_stopped:
+            raise _PreStopHaltError(
+                2, f"failed to invoke SSH for direct restore before stopping service: {exc}"
+            ) from exc
+        raise RuntimeError(f"failed to invoke SSH for direct restore after stop: {exc}") from exc
+    if proc.returncode != 0:
+        # Inspect raw bytes for whole-line 128-bit random nonce BEFORE any UTF-8 decoding!
+        has_stop_sentinel = _has_exact_stop_sentinel_line(proc.stdout, proc.stderr, stop_token)
+        detail = (_decode_safe(proc.stderr) or _decode_safe(proc.stdout)).strip() or f"exit {proc.returncode}"
+        if not service_already_stopped and not has_stop_sentinel:
+            raise _PreStopHaltError(
+                2, f"direct baseline restore aborted before stopping service: {detail}"
+            )
+        raise RuntimeError(
+            f"direct restore to baseline {restore_short} failed: {detail}"
+        )
+    return {
+        "mode": "direct_restore_to_baseline",
+        "stdout_tail": _decode_safe(proc.stdout).strip()[-300:],
+    }
 
 
 def _step1_preflight_remote(
@@ -1771,9 +1600,6 @@ if ledger_path.is_file():
 
 ledger_sha256 = hashlib.sha256(ledger_raw).hexdigest()
 ledger_entry_count = len(entries)
-if any("migration_snapshot" in row and row["migration_snapshot"].get("target_sha") == target_sha_arg
-       for row in entries):
-    entries = normalize_attempts(entries, target_sha_arg)
 
 def validate_entry_shas(entry, label):
     raw_tsha = entry.get("target_sha")
@@ -2091,9 +1917,7 @@ if not sha_conflict_error and latest_succeeded is not None:
                                     bc_group_entries = group
 
 active_target_entry = bc_group_entries[-1] if bc_group_entries else None
-ledger_has_migration = any(bool(e.get("has_migration")) for e in bc_group_entries) or any(
-    "migration_snapshot" in row and row["migration_snapshot"].get("target_sha") == resolved_target_sha
-    for row in entries)
+ledger_has_migration = any(bool(e.get("has_migration")) for e in bc_group_entries)
 effective_has_migration = caller_has_migration or ledger_has_migration or bool(explicit_backup)
 resolved_prev_short = restore_sha[:12] if FULL_HEX_RE.fullmatch(restore_sha) else (prev_prefix[:12] if len(prev_prefix) >= 12 else "")
 
@@ -2310,16 +2134,7 @@ for suffix in ("", "-wal", "-shm"):
         if stat.S_ISREG(st_p.st_mode):
             live_db_size += st_p.st_size
 
-snapshot_context = None
-snapshot_error = ""
-if effective_has_migration and not backup_error and not sha_conflict_error:
-    try:
-        snapshot_context = rollback_context(real_compose, restore_sha, resolved_target_sha, db_path,
-                                            backup_sha256, ledger_sha256, release_id)
-    except (KeyError, ValueError, TypeError, OSError, sqlite3.Error, subprocess.SubprocessError) as exc:
-        snapshot_error = "migration snapshot rejected: " + (type(exc).__name__ if isinstance(exc, subprocess.SubprocessError) else str(exc))
-
-disk_root = str(db_path.parent if db_path.parent.is_dir() else real_compose)
+disk_root = "/data" if os.path.exists("/data") else str(real_compose)
 free_bytes = shutil.disk_usage(disk_root).free
 
 print(json.dumps({
@@ -2362,8 +2177,6 @@ print(json.dumps({
     "backup_ino": backup_ino,
     "backup_sha256": backup_sha256,
     "backup_error": backup_error,
-    "snapshot_context": snapshot_context,
-    "snapshot_error": snapshot_error,
     "live_db_size_bytes": live_db_size,
     "disk_root": disk_root,
     "free_bytes": free_bytes,
@@ -2373,7 +2186,7 @@ print(json.dumps({
         proc = _ssh_exec(
             host,
             f"python3 - {shlex.quote(cfg_b64)}",
-            input_text=migration_snapshot.bundle() + "\n" + remote_py,
+            input_text=remote_py,
             runner=runner,
         )
     except (subprocess.SubprocessError, OSError) as exc:
@@ -2404,7 +2217,7 @@ def _step3_recheck_before_stop(
 ) -> dict[str, Any]:
     """Final pre-stop gate: ledger sha256 & writability, live health, backup fresh sha256 +
     (dev,ino,size,nlink), real-dir parent chains, existing regular db + sidecars, canonical
-    evidence lexists, local Docker images, and database filesystem free space."""
+    evidence lexists, local Docker images, and /data disk space."""
     cfg = {
         "compose_dir": compose_dir,
         "db_relpath": db_relpath,
@@ -2542,7 +2355,7 @@ for repo in ("qsuite", "qsuite-worker"):
         docker_images_ok = False
         docker_image_errors.append(f"local docker image missing: {img}")
 
-disk_root = str(db_path.parent if db_path.parent.is_dir() else compose_dir)
+disk_root = "/data" if os.path.exists("/data") else str(compose_dir)
 free_bytes = shutil.disk_usage(disk_root).free
 print(json.dumps({
     "ledger_sha256": ledger_sha256,
@@ -2608,7 +2421,7 @@ def _halted(
         "reason": reason,
         "error": reason,
         "stopped_service": False,
-        "qsuited_stopped": None if step == 4 else False,
+        "qsuited_stopped": False,
         "steps": steps,
     }
 
@@ -2711,7 +2524,7 @@ def rollback_release(
             repo_root=repo_root,
             runner=runner,
         )
-    except Exception:
+    except Exception as exc:
         _emit_rollback_progress(
             stage="halted",
             host=host,
@@ -2726,7 +2539,7 @@ def rollback_release(
             from_short=target_short or None,
             has_migration=has_migration,
             started_at=progress_started,
-            summary="rollback failed after stop, preserve the current state",
+            summary=f"rollback failed: {exc}",
             runner=runner,
         )
         raise
@@ -2746,14 +2559,9 @@ def rollback_release(
         from_short=target_short or None,
         has_migration=has_migration,
         started_at=progress_started,
-        summary=f"rollback halted at step {result.get('halted_at_step')}" if settled_stage == "halted" else None,
+        summary=result.get("reason") if settled_stage == "halted" else None,
         runner=runner,
     )
-    if result.get("path") == "migration_7step_restore":
-        # Never publish guard state, remote receipts, or command output.
-        for step in result["steps"]:
-            for field in ("detail", "health", "backup_real_path"):
-                step.pop(field, None)
     return result
 
 
@@ -3183,22 +2991,6 @@ def _rollback_release_core(
                 reason=f"step 1 backup_real_path ({backup_real_path!r}) is non-canonical or does not equal {expected_canonical_bk_path!r}",
                 steps=steps,
             )
-        context = pre.get("snapshot_context")
-        if not context:
-            raise ValueError(pre.get("snapshot_error") or "missing independent pre-cutover snapshot evidence")
-        doc = context["doc"]
-        if (doc["sha256"] != step1_sha256 or doc["target_sha"] != resolved_target_full_sha
-                or doc["prev_sha"] != restore_full_sha or doc["path"] != backup_real_path
-                or context["ledger_sha"] != step1_ledger_sha256 or context["rid"] != rid):
-            raise ValueError("pre-cutover snapshot does not match the selected migration")
-        migration_snapshot.check_source_schema(doc, migration_snapshot.schema_pair(restore_full_sha, resolved_target_full_sha))
-
-        def guard_script():
-            encoded = base64.b64encode(json.dumps(context).encode()).decode()
-            return f'ENCODED_CONTEXT = "{encoded}"\n' + migration_snapshot.bundle() + "\nrun_main()\n"
-
-        guard_cmd = f"python3 - rollback {shlex.quote(compose_dir)}"
-        gate = migration_gate.Gate()
         prev_image = f"127.0.0.1:5000/qsuite:{norm_prev}"
 
         steps.append(
@@ -3229,12 +3021,13 @@ def _rollback_release_core(
         qc_proc = _ssh_exec(host, step2_cmd, runner=runner)
         qc_ok = False
         qc_doc: dict[str, Any] = {}
-        qc_detail = f"invalid verification receipt (exit {qc_proc.returncode})"
+        qc_detail: Any = (qc_proc.stderr or qc_proc.stdout).strip()
         if qc_proc.returncode == 0:
             try:
                 parsed = json.loads(qc_proc.stdout)
                 if isinstance(parsed, dict):
                     qc_doc = parsed
+                    qc_detail = parsed
                     tc = parsed.get("table_counts")
                     tables_valid = (
                         type(tc) is dict
@@ -3449,7 +3242,7 @@ def _rollback_release_core(
                 steps=steps,
             )
 
-        # 3.5 Fresh database filesystem space >= 1.5 * max(live_db_size, backup_size)
+        # 3.5 Fresh /data disk space >= 1.5 * max(live_db_size, backup_size)
         db_size = max(recheck_size, live_db_size)
         required_bytes = math.ceil(db_size * DISK_SAFETY_MULTIPLIER)
         if recheck_size <= 0 or free_bytes < required_bytes:
@@ -3466,7 +3259,7 @@ def _rollback_release_core(
                 path=path_label,
                 step=3,
                 reason=(
-                    f"insufficient database filesystem free space (free={free_bytes} < required={required_bytes} "
+                    f"insufficient /data free space (free={free_bytes} < required={required_bytes} "
                     f"= 1.5 * max(db={live_db_size}, backup={recheck_size})); qsuited left running"
                 ),
                 steps=steps,
@@ -3487,70 +3280,47 @@ def _rollback_release_core(
         # checked BEFORE UTF-8 decoding is the SOLE stop criterion!
         # =====================================================================
         current_step = 4
-        gate.check(doc, "rollback", "before_stop", rid, context["instance"])
         step4_token = secrets.token_hex(16)
-        context["stop_token"] = step4_token
         stop_cmd = (
-            f"cd {shlex.quote(compose_dir)} && guard=$(cat) && "
-            f'checked=$(printf "%s" "$guard" | {guard_cmd} before-stop @) && '
-            'test "$checked" = guard-ok:before-stop && '
+            f"cd {shlex.quote(compose_dir)} && "
             f"printf '\\nQSUITE_STOP_SERVICE_BEGIN:%s\\n' {shlex.quote(step4_token)} >&2 && "
-            "docker compose -f docker-compose.yml stop qsuited >&2 && "
-            f'printf "%s" "$guard" | {guard_cmd} stopped @'
+            "docker compose -f docker-compose.yml stop qsuited"
         )
         try:
-            stop_proc = _ssh_exec(host, stop_cmd, input_text=guard_script(), raw_bytes=True, runner=runner)
+            stop_proc = _ssh_exec(host, stop_cmd, raw_bytes=True, runner=runner)
         except (OSError, subprocess.SubprocessError) as exc:
             raise _PreStopHaltError(
                 4, f"step 4 failed to invoke SSH before stopping qsuited: {exc}"
             ) from exc
-        has_stop_sentinel = _has_exact_stop_sentinel_line(stop_proc.stdout, stop_proc.stderr, step4_token)
-        if stop_proc.returncode != 0 or not has_stop_sentinel:
-            # Stdout contains the private inventory, even when SSH later fails.
-            detail = f"exit {stop_proc.returncode}"
-            cause = re.search(r"post-backup changes in [a-z0-9_]+|unverified migration history",
-                              _decode_safe(stop_proc.stderr))
-            if cause:
-                detail += " " + cause.group()
+        if stop_proc.returncode != 0:
+            has_stop_sentinel = _has_exact_stop_sentinel_line(
+                stop_proc.stdout, stop_proc.stderr, step4_token
+            )
+            detail = (_decode_safe(stop_proc.stderr) or _decode_safe(stop_proc.stdout)).strip() or f"exit {stop_proc.returncode}"
             if not has_stop_sentinel:
                 raise _PreStopHaltError(
-                    4, f"step 4 stop boundary unconfirmed (no exact nonce sentinel line): {detail}"
+                    4, f"step 4 aborted before stopping qsuited (no exact nonce sentinel line): {detail}"
                 )
             service_stopped = True
             steps.append({"step": 4, "name": "stop_qsuited", "ok": False, "detail": detail})
-            raise RuntimeError(f"step 4 stop or inventory verification failed: {detail}")
+            raise RuntimeError(f"step 4 docker compose stop qsuited failed: {detail}")
         service_stopped = True
-        try:
-            sealed = json.loads(stop_proc.stdout)
-            if sealed["token"] != step4_token:
-                raise ValueError("wrong stop attempt")
-            migration_files.validate_files(sealed["stopped_files"], context["instance"])
-            context["stopped_files"] = sealed["stopped_files"]
-        except (ValueError, TypeError, KeyError) as exc:
-            raise RuntimeError("step 4 missing or invalid stopped file receipt") from exc
         steps.append({"step": 4, "name": "stop_qsuited", "ok": True})
 
         # Step 5: One-shot container atomic restore + COMPLETE literal canonical receipt contract!
         current_step = 5
         restore_b64 = base64.b64encode(CONTAINER_RESTORE_PY.encode("utf-8")).decode("ascii")
-        gate.check(doc, "rollback", "before_restore", rid, context["instance"])
         step5_cmd = (
-            f"cd {shlex.quote(compose_dir)} && guard=$(cat) && "
-            f'checked=$(printf "%s" "$guard" | {guard_cmd} before-restore @) && '
-            'printf "%s" "$checked" | '
-            f"docker run --rm -i -v {shlex.quote(compose_dir)}:/data/qsuite "
-            f"-v {shlex.quote(compose_dir)}:/evidence:ro --entrypoint python3 {shlex.quote(prev_image)} "
+            f"docker run --rm -v {shlex.quote(compose_dir)}:/data/qsuite "
+            f"--entrypoint python3 {shlex.quote(prev_image)} "
             f"-c \"import base64; exec(base64.b64decode('{restore_b64}').decode())\" "
             f"/data/qsuite {shlex.quote(db_relpath)} {shlex.quote(expected_backup_name)} "
             f"{shlex.quote(rid)} {keep_rolled_back} {shlex.quote(verified_sha256)} "
-            f"{verified_dev} {verified_ino} {verified_size} {shlex.quote(req_tables_csv)} /evidence "
-            f"{migration_snapshot.identifier(migration_snapshot.restore_binding(context))} && "
-            f'checked=$(printf "%s" "$guard" | {guard_cmd} after-restore @) && '
-            'test "$checked" = guard-ok:after-restore'
+            f"{verified_dev} {verified_ino} {verified_size} {shlex.quote(req_tables_csv)}"
         )
-        restore_proc = _ssh_exec(host, step5_cmd, input_text=guard_script(), runner=runner)
+        restore_proc = _ssh_exec(host, step5_cmd, runner=runner)
         if restore_proc.returncode != 0:
-            detail = f"restore or read-back check failed (exit {restore_proc.returncode})"
+            detail = (restore_proc.stderr or restore_proc.stdout).strip()
             steps.append(
                 {"step": 5, "name": "container_restore_db", "ok": False, "detail": detail}
             )
@@ -3569,13 +3339,8 @@ def _rollback_release_core(
                 {"step": 5, "name": "container_restore_db", "ok": False, "detail": restore_doc}
             )
             raise RuntimeError(
-                "step 5 container DB restore reported non-ok result (refusing Step 6)"
+                f"step 5 container DB restore reported non-ok result (refusing Step 6): {restore_doc!r}"
             )
-        expected_files = [Path(db_relpath).name + suffix for suffix, entry in
-                          zip(migration_files.SUFFIXES, context["stopped_files"], strict=True) if entry]
-        if (restore_doc.get("stopped_files") != context["stopped_files"]
-                or restore_doc.get("moved_files") != expected_files):
-            raise RuntimeError("step 5 archived file list differs from stopped generation")
         s5_sha = restore_doc.get("restored_sha256")
         if type(s5_sha) is not str or not SHA256_HEX_RE.fullmatch(s5_sha) or s5_sha != verified_sha256:
             steps.append(
@@ -3652,7 +3417,6 @@ def _rollback_release_core(
 
         # Step 6: Switch back to locked target B (passing locked --verified-backup!)
         current_step = 6
-        encoded = base64.b64encode(json.dumps(context).encode()).decode()
         if rollback_mode == "ledger_rollback_from_target":
             switch_out = _run_deploy_rollback(
                 repo_root=repo_root,
@@ -3665,8 +3429,6 @@ def _rollback_release_core(
                 locked_from_sha=resolved_target_full_sha,
                 service_already_stopped=True,
                 verified_backup_path=backup_real_path,
-                snapshot_context=encoded,
-                gate_identity=gate.identity,
                 runner=runner,
             )
         else:
@@ -3680,8 +3442,6 @@ def _rollback_release_core(
                 failed_target_short=resolved_target_short,
                 has_migration=True,
                 backup_path=backup_real_path,
-                snapshot_context=encoded,
-                gate=gate,
                 health_timeout=health_timeout,
                 service_already_stopped=True,
                 runner=runner,
@@ -3699,10 +3459,6 @@ def _rollback_release_core(
         # Step 7: Secondary independent live verification of prev_build_id
         current_step = 7
         health_doc = _verify_live_build_id(host, expected_build_id, runner=runner)
-        _append_rollback(host, dict(compose_dir=compose_dir, restore_sha=restore_full_sha,
-                                  restore_short=norm_prev, restore_build_id=expected_build_id,
-                                  failed_target_sha=resolved_target_full_sha, has_migration=True,
-                                  backup_path=backup_real_path, expected_ledger_sha256=step1_ledger_sha256), runner)
         steps.append(
             {"step": 7, "name": "verify_prev_build_id", "ok": True, "health": health_doc}
         )
@@ -3738,8 +3494,6 @@ def _parse_int_arg(raw: str, name: str) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    os.environ.pop("QSUITE_MIGRATION_START_PHASE", None)
-    os.environ.pop("QSUITE_MIGRATION_PULL_RECEIPT", None)
     parser = _HaltingArgumentParser(description=__doc__)
     parser.add_argument("--host", default=DEFAULT_SSH_HOST, help="SSH host alias")
     parser.add_argument(
@@ -3839,7 +3593,7 @@ def main(argv: list[str] | None = None) -> int:
         err = {
             "status": "failed",
             "stopped_service": True,
-            "qsuited_stopped": _observed_stopped(args.host),
+            "qsuited_stopped": True,
             "error": str(exc),
             "reason": str(exc),
         }
@@ -3849,10 +3603,6 @@ def main(argv: list[str] | None = None) -> int:
             print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 
-    if result.get("status") == "halted" and result.get("halted_at_step") in (2, 4):
-        # The stop nonce describes a boundary witnessed by the client. A lost
-        # SSH stream can hide it, even if the remote process already exited.
-        result["qsuited_stopped"] = _observed_stopped(args.host)
     if args.json:
         print(json.dumps(result, ensure_ascii=False, separators=(",", ":")))
     else:

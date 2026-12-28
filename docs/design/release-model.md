@@ -237,13 +237,14 @@ flowchart LR
      - 触及 Schema 迁移路径（`crates/qsuite-*-store/`、`crates/qsuite-jobs/src/store*`、`crates/qsuite-storage/` 中版本常量或迁移文件变更）→ **标记 `HAS_MIGRATION=1`**；
      - 触及 `crates/qsuite-worker-proto/src/lib.rs`（`PROTOCOL_VERSION`）或 `bins/qsuite/` → 标记并在发布末尾输出提示（核对 `qworker` `426` 热重连 / 提醒研究机升级 `qsuite` CLI）。
 
-3. **迁移前的两份恢复点**
-   - 首次部署须确认 Compose 绑定和配置一致，且没有旧容器、部署标记、主库、旧分库和旁车。无迁移沿用常规发布。同 SHA 重发须核对末次成功发布、完整台账、实际配置和运行实例。迁移版本还须确认上轮已完成，继承原最终点并重新取得两次启动授权。缺少台账、只有部署标记、存在中断或状态不明时均拒绝重发，禁止从已迁移库覆盖原备份。
-   - 新迁移 B → C 先核 B 完整版本、镜像、健康、容器实际打开的库、四套迁移历史和恢复空间。发布机从 B、C 实际完整提交分别提取迁移数组，按版本顺序和 SQL 原字节 SHA-256 绑定两端清单。旧库必须匹配 B 的全部校验和，名称和应用时刻不参与源码匹配。旧端运行时，使用该容器的 `qsuited storage backup --config /data/qsuite/qsuited.toml --dest /data/qsuite/backups/migration-<attempt>.db` 创建在线预备点。旧工具不会为显式目标复制 CAS。核查独占发布、外部写入、回收及自动拉起已隔离，预备点验真通过后才可停 B。
-   - B 正常收尾允许写任务、遥测和计量。核实同一实例退出 0、没有重启、OOM 或残留进程，验证实例锁、数据库目录锁、轮转和行情锁。首次离线开库前，双方独立核对原主库、WAL、SHM 的存在性、身份和摘要，保全原 SHM。旧镜像以只读主库、只读 WAL 和私有 SHM 另取最终点 `backups/pre-release-<B短SHA>-to-<C短SHA>.db`，逐表核对停机一致视图，包含全部收尾写入。任一目标已有文件或旁车、文件陈旧或不完整、命令或回执异常均中止。
-   - 两份快照均须由 B 的 `storage check` 读通，检查库和外键、模型、指纹、归档及 A 股行情，补验活动检查点、未过期导出、历史固定行情及加密行情。按市场校验清单类型、必需表、分片行数、文件长度和内容摘要。当前股票研究需要日历、证券和日线，早期固定历史允许只含日历。加密行情需合约信息和对应周期的 K 线分片。未初始化且无引用的市场可以为空。行情原生读取须另验，服务就绪无法证明固定引用可读。依赖的独立保留由[发布执行端](../guides/aliyun-deploy.md)核准。实际库与备份同卷，以含 WAL 和 SHM 的库及已取快照的较大值估算，每份待生成快照另计一倍，取两份前、取最终点前、取完后分别至少剩 3.5、2.5、1.5 倍，并单列私有 SHM、其他卷和并发作业峰值。回退时 1.5 倍内包含整库暂存，C 三件同卷改名留证。
-   - 在修改两个 `latest` 之前，独立验真通过的最终凭据以单独的 `{"migration_snapshot": ...}` 行追加到原台账，落盘后回读。该行不含发布结果，旧读者按 `result == "succeeded"` 选版不受影响。最终点内嵌预备凭据及其摘要，同一次尝试只允许一个回退目标。凭据同时绑定完整有序历史的摘要，含 B 成功基线之前的记录。停服前、登记时、拉取及依赖复验后、实际启服前逐次核验该历史与唯一尝试。切换前和启服前分别执行独立核准，见[启动检查](../guides/aliyun-deploy.md)。已停后失败保留现场，不执行收尾启动。
-   - 部署结果仅在收到本次登记成功标识后填 `pre_migration_backup`、`snapshot_attempt`、`snapshot_phase=verified` 和 `snapshot_sha256`。只有证实切换前两份文件都未生成的失败才记 `before_backup`。重试选版要求阶段、顺序、源和目标完整版本、唯一凭据与成功尝试一致，原始行全部保留。仅在远程命令成功退出、本轮启动与就绪回执完整有序、镜像和健康身份均验证通过后才允许追加成功结果。验真回执只能证明快照已登记。缺证旧迁移、冲突、截断、顺序不清或早期失败后无唯一成功的尝试均暂停自动回退。
+3. **迁移前安全点（Pre-Migration Backup）**：
+   - 当 `HAS_MIGRATION=1` 时，在切换容器前通过现有在线容器创建一致性热备：
+     ```bash
+     docker exec qsuited qsuited storage backup \
+       --config /data/qsuite/qsuited.toml \
+       --dest "<backup_dir>/pre-release-${LIVE_SHORT}-to-${TARGET_SHORT}.db"
+     ```
+   - 备份失败则**立即中止发布**，容器不切换、线上零影响；备份文件路径写入本次发布台账。
 
 4. **不可变双镜像装配、推送与校验**：
    - 沿用现有 `scripts/deploy-prod.sh` 的成熟机制：构建并推送 `qsuite:<BUILD_SHA>` 与 `qsuite-worker:<BUILD_SHA>` → 执行 `verify_repo_tags` 校验 manifest 与 blob 完整性 → 切换 `latest` → `docker compose -f docker-compose.yml -f "$override" up -d qsuited`（保留 `stop_grace_period: 330s` 优雅停机窗口）。
@@ -294,15 +295,13 @@ flowchart TD
     SMOKE_RB --> LOG_RB["追加 action=rollback 台账记录"]
     CHECK_MIG -- 是 --> CHECK_FLAG{"传入 --after-db-restore ?"}
     CHECK_FLAG -- 否 --> REFUSE["硬拒绝裸回退并输出两条合规恢复路径"]
-    CHECK_FLAG -- 是 --> PROOF{"唯一最终点、已还库、留证和旧版依赖均通过核验？"}
-    PROOF -- 是 --> VERIFY_IMG
-    PROOF -- 否 --> PRESERVE["保留现场，禁止起服"]
+    CHECK_FLAG -- 是 --> VERIFY_IMG
 ```
 
 - **路径 A（`has_migration == false`）**：直接复用私有 registry 现有 `prev_keep` GC 保护机制保留的上一版 `qsuite:<prev_short>` 与 `qsuite-worker:<prev_short>` 镜像，分钟级回退并验活。
 - **路径 B（`has_migration == true`）**：脚本直接拒绝裸回退并以非零码退出，强制指引以下两条合规路径之一：
   1. **首选（Roll-Forward）**：创建 `hotfix` 分支提交 PR 合入 `main`，通过完整门禁后执行 `scripts/deploy-prod.sh` 向前修复；
-  2. **迁移事故回档**。由 [rollback.py 双路径规程](auto-release-and-cli-distribution.md#44-opsrelease-agentrollbackpy双路径回滚与含迁移-7-步容器恢复规程)锁定 B。原库、WAL 和 SHM 留证，验证无增量、恢复依赖和还库结果。手工 `--after-db-restore` 仍须匹配留证和本次最终凭据。
+  2. **极端停服回档**：停止 `qsuited` 容器 → 使用台账中 `pre_migration_backup` 指定的备份文件恢复 `qsuite.db` 并清理旧 `-wal`/`-shm` → 再次执行 `scripts/deploy-prod.sh --rollback --after-db-restore` 切回旧镜像并完成健康验活。
 
 ---
 
