@@ -2509,6 +2509,7 @@ dependencies = [
  "parquet",
  "qsuite-core",
  "qsuite-store",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",

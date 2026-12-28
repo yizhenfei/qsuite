@@ -279,15 +279,15 @@ type Timeline = BTreeMap<Option<TradeDate>, String>;
 type Evidence = BTreeMap<(IndustryLevel, IndustrySource), Timeline>;
 
 fn vote(
-    votes: &[(IndustrySource, &str)],
+    votes: &[(IndustrySource, &str, Option<TradeDate>)],
     key: &str,
     level: IndustryLevel,
     audit: &mut Option<&mut AuditLog>,
 ) -> Result<Option<String>> {
-    let Some(&(first, chosen)) = votes.first() else {
+    let Some(&(first, chosen, since)) = votes.first() else {
         return Ok(None);
     };
-    if first != IndustrySource::Sw && votes.iter().any(|(_, v)| *v != chosen) {
+    if first != IndustrySource::Sw && votes.iter().any(|(_, v, _)| *v != chosen) {
         record(
             audit,
             AuditEvent::QuorumError {
@@ -300,10 +300,10 @@ fn vote(
     }
     let sources = votes
         .iter()
-        .filter(|(_, v)| *v == chosen)
-        .map(|(s, _)| s.name().into())
+        .filter(|(_, v, _)| *v == chosen)
+        .map(|(s, _, _)| s.name().into())
         .collect::<Vec<_>>();
-    for &(source, value) in votes.iter().filter(|(_, v)| *v != chosen) {
+    for &(source, value, _) in votes.iter().filter(|(_, v, _)| *v != chosen) {
         record(
             audit,
             AuditEvent::DiscrepancyResolved {
@@ -316,6 +316,10 @@ fn vote(
             },
         )?;
     }
+    let origin = match since {
+        Some(date) => format!("{level:?} effective {date}"),
+        None => format!("static {level:?} snapshot without membership date"),
+    };
     if votes.len() == 1 {
         record(
             audit,
@@ -324,106 +328,124 @@ fn vote(
                 key: key.into(),
                 source: first.name().into(),
                 value: chosen.into(),
-                reason: format!("single {level:?} observation"),
+                reason: origin,
+            },
+        )?;
+    } else if since.is_none() || sources.len() == votes.len() {
+        // Adjacent identical classifications can merge across a change
+        // of source. Preserve the provenance of each decision in the audit.
+        record(
+            audit,
+            AuditEvent::SpecialRuleApplied {
+                entity: "SecurityIndustry".into(),
+                key: key.into(),
+                rule: "industry_source".into(),
+                detail: format!("{}: {origin} = {chosen}", first.name()),
             },
         )?;
     }
     Ok(Some(chosen.into()))
 }
 
-fn has_changes(t: &Timeline) -> bool {
-    let mut names = t.iter().filter(|(d, _)| d.is_some()).map(|(_, v)| v);
-    let first = names.next();
-    names.any(|v| Some(v) != first)
-}
-fn intervals(
+// No effective date denotes a static snapshot. For each source, only an
+// observation already in force can supersede that snapshot.
+fn assignment_on(
     id: SecurityId,
-    list: TradeDate,
-    cutoff: TradeDate,
+    date: TradeDate,
     evidence: &Evidence,
     audit: &mut Option<&mut AuditLog>,
+) -> Result<Option<(String, String)>> {
+    let key = format!("{id}/{date}");
+    let get = |level, audit: &mut Option<&mut AuditLog>| {
+        let votes = evidence
+            .iter()
+            .filter(|((l, _), _)| *l == level)
+            .filter_map(|((_, source), timeline)| {
+                let (&since, name) = timeline.range(..=Some(date)).next_back()?;
+                Some((*source, name.as_str(), since))
+            })
+            .collect::<Vec<_>>();
+        vote(&votes, &key, level, audit)
+    };
+    let sector = get(IndustryLevel::Sector, audit)?;
+    let industry = get(IndustryLevel::Industry, audit)?;
+    let parent = industry.as_deref().and_then(|i| {
+        TAXONOMY
+            .iter()
+            .find(|(_, names)| names.contains(&i))
+            .map(|(s, _)| *s)
+    });
+    let Some(sector) = sector.or_else(|| parent.map(String::from)) else {
+        return Ok(None);
+    };
+    let industry = match industry {
+        Some(name) if parent.is_none_or(|p| p == sector) => name,
+        missing => {
+            record(
+                audit,
+                AuditEvent::SpecialRuleApplied {
+                    entity: "SecurityIndustry".into(),
+                    key,
+                    rule: "use_sector_as_industry".into(),
+                    detail: format!(
+                        "sector {sector} has no verified subsector (observed {missing:?})"
+                    ),
+                },
+            )?;
+            sector.clone()
+        }
+    };
+    Ok(Some((sector, industry)))
+}
+
+type Fallback = (&'static str, (&'static str, &'static str));
+
+fn intervals(
+    stock: &SecurityInfo,
+    evidence: &Evidence,
+    fallback: Option<Fallback>,
+    audit: &mut Option<&mut AuditLog>,
 ) -> Result<Vec<SecurityIndustry>> {
-    let mut dates: BTreeSet<_> = evidence
-        .values()
-        .filter(|t| has_changes(t))
-        .flat_map(|t| t.keys().flatten().map(|d| (*d).max(list)))
-        .collect();
-    let latest = dates.last().copied().unwrap_or(list);
-    if let Some(first) = dates.first()
-        && list < *first
-    {
-        record(
-            audit,
-            AuditEvent::IndustryUnassigned {
-                security_id: id.to_string(),
-                reason: format!("no historical assignment from listing {list} until {first}"),
-            },
-        )?;
-    }
-    if dates.is_empty() {
-        dates.insert(list);
-    }
+    let id = stock.security_id;
+    // Include the first dated observation even for a singleton or repeated
+    // name. A later name change cannot determine when the first one began.
+    let mut dates = BTreeSet::from([stock.list_date]);
+    dates.extend(
+        evidence
+            .values()
+            .flat_map(|t| t.keys().flatten().copied())
+            .filter(|&date| {
+                date > stock.list_date && stock.delist_date.is_none_or(|end| date < end)
+            }),
+    );
     let mut rows: Vec<SecurityIndustry> = Vec::new();
-    for date in dates.into_iter().filter(|&d| d <= cutoff) {
-        let key = format!("{id}/{date}");
-        let get = |level, audit: &mut Option<&mut AuditLog>| {
-            let votes = evidence
-                .iter()
-                .filter(|((l, _), _)| *l == level)
-                .filter_map(|((_, source), t)| {
-                    let v = if has_changes(t) {
-                        t.range(..=Some(date)).rev().find(|(d, _)| d.is_some())
-                    } else if date == latest
-                        || (source == &IndustrySource::Sw && t.keys().flatten().any(|&d| d <= date))
-                    {
-                        t.last_key_value()
-                    } else {
-                        None
-                    };
-                    v.map(|(_, v)| (*source, v.as_str()))
-                })
-                .collect::<Vec<_>>();
-            vote(&votes, &key, level, audit)
-        };
-        let sector = get(IndustryLevel::Sector, audit)?;
-        let industry = get(IndustryLevel::Industry, audit)?;
-        let parent = industry.as_deref().and_then(|i| {
-            TAXONOMY
-                .iter()
-                .find(|(_, names)| names.contains(&i))
-                .map(|(s, _)| *s)
-        });
-        let Some(sector) = sector.or_else(|| parent.map(String::from)) else {
+    for date in dates {
+        let (sector, industry) = if let Some(pair) = assignment_on(id, date, evidence, audit)? {
+            pair
+        } else if let Some((source, (sector, industry))) = fallback {
+            record(
+                audit,
+                AuditEvent::SingleSourceFallback {
+                    entity: "SecurityIndustry".into(),
+                    key: id.to_string(),
+                    source: source.into(),
+                    value: format!("{sector}/{industry}"),
+                    reason: format!("static fallback at {date} without membership date"),
+                },
+            )?;
+            (sector.into(), industry.into())
+        } else {
             if let Some(prev) = rows.last_mut() {
                 prev.out_date.get_or_insert(date);
             }
-            if evidence.values().any(has_changes) {
-                record(
-                    audit,
-                    AuditEvent::IndustryUnassigned {
-                        security_id: id.to_string(),
-                        reason: format!("no reliable sector at {date}"),
-                    },
-                )?;
-            }
+            record(
+                audit,
+                AuditEvent::IndustryUnassigned {
+                    security_id: id.to_string(),
+                    reason: format!("no reliable sector at {date}"),
+                },
+            )?;
             continue;
-        };
-        let industry = match industry {
-            Some(name) if parent.is_none_or(|p| p == sector) => name,
-            missing => {
-                record(
-                    audit,
-                    AuditEvent::SpecialRuleApplied {
-                        entity: "SecurityIndustry".into(),
-                        key: key.clone(),
-                        rule: "use_sector_as_industry".into(),
-                        detail: format!(
-                            "sector {sector} has no verified subsector (observed {missing:?})"
-                        ),
-                    },
-                )?;
-                sector.clone()
-            }
         };
         if let Some(prev) = rows.last_mut()
             && prev.out_date.is_none()
@@ -442,13 +464,18 @@ fn intervals(
             industry,
         });
     }
+    if let Some(last) = rows.last_mut()
+        && last.out_date.is_none()
+    {
+        last.out_date = stock.delist_date;
+    }
     Ok(rows)
 }
+
 fn append_with_subindustries(
     rows: &mut Vec<SecurityIndustry>,
     segments: impl IntoIterator<Item = SecurityIndustry>,
     timelines: Option<&BTreeMap<IndustrySource, Timeline>>,
-    cutoff: TradeDate,
     audit: &mut Option<&mut AuditLog>,
 ) -> Result<()> {
     let Some(timelines) = timelines else {
@@ -458,7 +485,6 @@ fn append_with_subindustries(
     let dates: BTreeSet<_> = timelines
         .values()
         .flat_map(|t| t.keys().flatten().copied())
-        .filter(|&d| d <= cutoff)
         .collect();
     for mut segment in segments {
         let end = segment.out_date;
@@ -473,8 +499,8 @@ fn append_with_subindustries(
             let votes = timelines
                 .iter()
                 .filter_map(|(&source, timeline)| {
-                    let (_, name) = timeline.range(..=Some(date)).next_back()?;
-                    Some((source, name.as_str()))
+                    let (&since, name) = timeline.range(..=Some(date)).next_back()?;
+                    Some((source, name.as_str(), since))
                 })
                 .collect::<Vec<_>>();
             let key = format!("{}/{date}", segment.security_id);
@@ -514,7 +540,7 @@ pub fn reconcile_security_industry(
     for r in inputs
         .observations
         .iter()
-        .filter(|r| stocks.contains_key(&r.security_id))
+        .filter(|r| r.visible_on(cutoff) && stocks.contains_key(&r.security_id))
     {
         let name = normalize(&r.name)?;
         let t = if r.level == IndustryLevel::Subindustry {
@@ -546,25 +572,6 @@ pub fn reconcile_security_industry(
         .collect();
     let mut rows = Vec::new();
     for (id, s) in stocks {
-        if let Some(e) = evidence.get(&id) {
-            let mut segments = intervals(id, s.list_date, cutoff, e, &mut audit)?;
-            if !segments.is_empty() || e.values().any(has_changes) {
-                if let Some(end) = s.delist_date {
-                    segments.retain(|row| row.in_date < end);
-                    for row in &mut segments {
-                        row.out_date = Some(row.out_date.map_or(end, |date| date.min(end)));
-                    }
-                }
-                append_with_subindustries(
-                    &mut rows,
-                    segments,
-                    subindustries.get(&id),
-                    cutoff,
-                    &mut audit,
-                )?;
-                continue;
-            }
-        }
         let fallback = inputs
             .f10
             .get(&id)
@@ -578,40 +585,9 @@ pub fn reconcile_security_industry(
                     .and_then(|s| csrc_mapping(s))
                     .map(|p| ("baostock.CSRC", p))
             });
-        if let Some((source, (sector, industry))) = fallback {
-            append_with_subindustries(
-                &mut rows,
-                [SecurityIndustry {
-                    security_id: id,
-                    in_date: s.list_date,
-                    out_date: s.delist_date,
-                    sector: sector.into(),
-                    industry: industry.into(),
-                    subindustry: industry.into(),
-                }],
-                subindustries.get(&id),
-                cutoff,
-                &mut audit,
-            )?;
-            record(
-                &mut audit,
-                AuditEvent::SingleSourceFallback {
-                    entity: "SecurityIndustry".into(),
-                    key: id.to_string(),
-                    source: source.into(),
-                    value: format!("{sector}/{industry}"),
-                    reason: "no current SW sector membership".into(),
-                },
-            )?;
-        } else {
-            record(
-                &mut audit,
-                AuditEvent::IndustryUnassigned {
-                    security_id: id.to_string(),
-                    reason: "no reliable industry assignment across available sources".into(),
-                },
-            )?;
-        }
+        let e = evidence.remove(&id).unwrap_or_default();
+        let segments = intervals(s, &e, fallback, &mut audit)?;
+        append_with_subindustries(&mut rows, segments, subindustries.get(&id), &mut audit)?;
     }
     qsuite_store::validate_security_industry_against_refs(&rows, securities)?;
     Ok(rows)

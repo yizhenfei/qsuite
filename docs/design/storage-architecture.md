@@ -12,7 +12,7 @@
 
 ## 1. 设计目标、核心原则与架构取舍依据（Design Rationale）
 
-QSuite 常驻服务（`qsuited`）的持久化存储围绕 **冷热分离、跨平台自包含与零孤立堆积** 进行治理，严格遵循以下 6 条核心原则：
+QSuite 常驻服务（`qsuited`）的持久化存储围绕 **冷热分离、跨平台自包含与分类回收** 进行治理，严格遵循以下 6 条核心原则：
 
 1. **四层正交存储形态（消除混杂目录与职责重叠）**：
    - **不可变列式行情快照（`market/`）**：日线行情、复权、指数、行业等继续使用 **Parquet + `manifest.json`**（内容寻址、零浮点定点、离线可复现）；
@@ -35,7 +35,7 @@ QSuite 常驻服务（`qsuited`）的持久化存储围绕 **冷热分离、跨�
    - **禁止 Web 端修改任何 API Key**，所有密钥统一只在 `0600` 权限的 `qsuited.toml` 中手工配置；
    - Web 控制台仅只读展示配置脱敏状态，确保 `db/qsuite.db` 与所有数据库备份天然不含明文密钥。
 5. **全自动无人值守运维与清理**：
-   - 关键文件一律原子落盘；进程级文件锁防止双开；后台低峰期全自动执行 WAL 截断、在线一致性热备与轮转、完整性巡检、磁盘水位巡检、任务日志压缩清理与孤立 Parquet 快照 GC。
+   - 关键文件一律原子落盘；进程级文件锁防止双开；后台低峰期全自动执行 WAL 截断、在线一致性热备与轮转、完整性巡检、磁盘水位巡检、任务日志压缩清理与行情历史清单 GC。
 6. **告警收口至站内控制面**：
    - 本期所有存储与运维异常统一汇入站内维护事件流（`maintenance_events`）、`GET /api/status` 与 `tracing` 结构化日志；外部主动推送留待后续按需扩展，代码层预留清晰事件边界。
 
@@ -234,7 +234,8 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 | **数据库完整性巡检** | 每周一次（默认周日低峰期） | 执行 `PRAGMA quick_check` 校验 B-Tree 与索引完整性。 | 返回非 `"ok"` 时立即生成 `db_integrity_error` 维护事件并记录完整诊断。 |
 | **统一任务日志与守护进程日志压缩清理** | 每日低峰期 | 扫描 `tasks` 表全部终态任务对应的 `<log_dir>/tasks/<task_id>/` 及 `<log_dir>/qsuited.log.YYYY-MM-DD`：超过 `job_log_compress_after_days` 自动压缩为 `.gz`；超过 `job_log_retain_days` 自动删除日志分片，并在 `<task_id>/` 目录腾空后一并删除空目录。 | 单项失败记入日志并继续处理其余文件，不中断主维护循环。 |
 | **孤立 CAS Blobs 与策略构建缓存 GC** | 每日低峰期 | 1. 汇总 `factor_lgbm_specs.model_blob_sha256`、`factor_gru_specs.model_blob_sha256` 与 `factor_fingerprints.blob_sha256` 并集作为存活引用集，清理 `<home_dir>/blobs/` 中未引用且 `mtime` 超过安全宽限期（1 小时）的孤立 Blob 与空分片目录；<br>2. 汇总 `strategy_builds.source_sha256` 存活集，清理 `<cache_dir>/strategies/` 下过时的 `abi-v*` 目录、已删除策略的孤立动态库及 `<cache_dir>/strategy-build/` 下过时的 `sdk-v*` 目录。 | 任一查询或目录异常中止对应子项 GC 并上报 `storage_alert`。 |
-| **孤立 Parquet 快照 GC** | 每日低峰期 | 收集当前 `manifest.json` + 最近 `market_snapshots_keep` 份 `manifest.history/*.json` 引用的全部 Parquet 文件；自动删除未在引用集合中且 `mtime` 早于 24 小时的孤立 `.parquet` 文件，并裁剪超期历史 manifest。 | 校验 `manifest.json` 异常时中止本次 GC 并生成 `storage_alert` 维护事件，宁可不删也不误删。 |
+| **原始响应封存代** | 每日低峰期统计，离线核验后回收 | 自动维护及 `qsuited storage gc` 仅读元数据，不计可删。离线 `qdata gc` 按[原始响应与日志](research-contracts-and-market-gc.md#原始响应与日志)核验本轮开始前已归档、封存满 30 天的非活动代。 | 归属或完整性无法确认时保留。新归档保留到后续离线维护，在此期间原件继续占盘。 |
+| **行情历史清单 GC** | 每日低峰期 | 保护当前、固定及保留窗口内的历史清单，按原年龄和保留数裁剪本仓过期归档。独立 crypto 仓按自身规则执行。行情 Parquet 和旧 staging 均保留，容量估计须计入[残留文件](research-contracts-and-market-gc.md#跨仓归属与空间)。 | 校验 `manifest.json` 异常时中止本次 GC 并生成 `storage_alert` 维护事件，宁可不删也不误删。 |
 | **磁盘水位巡检** | 每小时一次 | 检查 `home_dir` 与 `backup_dir` 所在挂载点的可用空间与占比，刷新至 `GET /api/status`。 | 低于阈值时生成去重的 `disk_low_space` 维护事件；恢复正常后自动关闭旧事件。 |
 
 > [!IMPORTANT]
@@ -319,6 +320,6 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 ### Phase 3：全自动常驻运维（热备 + 自维护 + 日志/快照 GC + 一次性迁移工具）
 - 实现 `StorageMaintenanceWorker`：定时 `wal_checkpoint(TRUNCATE)`、`optimize`、`quick_check`、`VACUUM INTO` 在线热备与日/周轮转、磁盘水位巡检与站内 `maintenance_events` 去重/自动恢复联动；
 - `qsuited` 接入 `tracing` 结构化日志；实现任务日志滚动、终态 gzip 压缩与超期清理，`GET /api/jobs/{id}/logs` 透明支持 `.gz`；
-- 为 `qsuite-store` 补充 `manifest.history` 留档与孤立 Parquet 快照安全 GC，并接入低峰期全自动清理；
+- 为 `qsuite-store` 补充 `manifest.history` 留档与历史清单安全回收，并接入低峰期全自动清理；
 - 实现显式运维子命令：`qsuited storage migrate`、`qsuited storage backup`、`qsuited storage check`、`qsuited storage gc`。
-- **验收**：离线集成测试验证双旧库合并迁移至单 `db/qsuite.db` 行数与外键/完整性 100% 一致且剔除明文 `api_key`；热备快照可读、WAL 截断生效、孤立 Parquet 自动 GC 不误删活跃与保留快照、日志压缩后 HTTP 接口正常读取。
+- **验收**：离线集成测试验证双旧库合并迁移至单 `db/qsuite.db` 行数与外键/完整性 100% 一致且剔除明文 `api_key`；热备快照可读、WAL 截断生效、行情历史清单 GC 保护活跃与保留快照，并保留所有 Parquet、日志压缩后 HTTP 接口正常读取。
