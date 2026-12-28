@@ -243,24 +243,48 @@ pub(super) fn execute_study_combine_run_with_backend(
     if run.status != StudyCombineRunStatus::Running || stop.load(Ordering::Acquire) {
         return Ok(run);
     }
-    let (study, factors) = store.study_combine_inputs(&run)?;
-    let extra_factors = store.study_combine_extra_inputs(&run)?;
-    let factor_set_slices: Vec<WireFactorSetSlice> = if let Some(set_id) = run.factor_set_id {
-        store
-            .load_factor_set_slices(set_id)?
-            .into_iter()
-            .map(|s| {
-                Ok(WireFactorSetSlice {
-                    slice_seq: s.slice_seq,
-                    effective_date: parse_stored(s.effective_date)?,
-                    factor_ids: s.factor_ids,
-                })
-            })
-            .collect::<Result<Vec<_>>>()?
-    } else {
-        Vec::new()
-    };
+    let CombineExecution {
+        study,
+        factors,
+        slices,
+        reuse,
+    } = store.combine_execution(&run)?;
     let eval_template = segment_template(&study, run.segment_seq)?;
+    if let Some(id) = reuse {
+        let detail = store.get_factor_detail_in_study(Some(study.id), &id.to_string())?;
+        let spec = detail
+            .lgbm_spec
+            .ok_or_else(|| invalid("missing archived combine specification"))?;
+        let fee = eval_template.fee_bps;
+        let request = lgbm_eval_request(spec, detail.factor.expr_hash, eval_template, blobs_dir)?;
+        let result = backend.execute_request_with_progress(request, stop, None);
+        if stop.load(Ordering::Acquire) || matches!(result, Err(ProtoError::Cancelled)) {
+            return Ok(store.get_study_combine_run(run_id)?.run);
+        }
+        let ComputeResponse::CombineEvaluated(output) = result.map_err(combine_error)? else {
+            return Err(invalid("expected CombineEvaluated"));
+        };
+        qsuite_worker_proto::gate::verify_eval_report_fee_bps(&output.report, fee)
+            .map_err(combine_error)?;
+        return match store.complete_combine_reevaluation(run_id, id, &output.report, Some(stop)) {
+            Ok(Some(done)) => Ok(done),
+            Ok(None) | Err(FactorServiceError::Interrupted(_)) => {
+                Ok(store.get_study_combine_run(run_id)?.run)
+            }
+            Err(e) => Err(e),
+        };
+    }
+    let extra_factors = store.study_combine_extra_inputs(&run)?;
+    let factor_set_slices = slices
+        .into_iter()
+        .map(|s| {
+            Ok(WireFactorSetSlice {
+                slice_seq: s.slice_seq,
+                effective_date: parse_stored(s.effective_date)?,
+                factor_ids: s.factor_ids,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
     let to_wire = |f: &FactorRecord| {
         Ok::<_, FactorServiceError>(WireCombineInputFactor {
             id: Some(f.id),
@@ -916,14 +940,31 @@ pub(crate) fn ensure_segment_continuation_model(
     if let Some(existing) = store.get_segment_combine_model(factor.id, study.id, segment_seq)? {
         return Ok(existing);
     }
-    let (slice_records, wire_slices) = load_continuation_factor_set_slices(
-        store,
-        study.id,
-        spec.factor_set_id,
-        segment_seq,
-        backend,
-        stop,
-    )?;
+    let slice_records = if let Some(plan) =
+        store.combine_continuation_plan(study, factor.id, segment_seq)?
+    {
+        crate::factor_sets::extend_combine_slices(store, study, &plan, segment_seq, backend, stop)?
+    } else {
+        if let Some(id) = spec.factor_set_id
+            && !store.load_factor_set_slices(id)?.is_empty()
+        {
+            return Err(invalid(format!(
+                "rolling factor set #{id} is inconsistent with fixed columns in study #{}",
+                study.id
+            )));
+        }
+        Vec::new()
+    };
+    let wire_slices = slice_records
+        .iter()
+        .map(|s| {
+            Ok(WireFactorSetSlice {
+                slice_seq: s.slice_seq,
+                effective_date: parse_stored(s.effective_date.clone())?,
+                factor_ids: s.factor_ids.clone(),
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
     let (prev_inputs, prev_extra, prev_sha, prev_summaries, prev_cells) = if let Some(prev) =
         store.latest_segment_combine_model_up_to(factor.id, study.id, segment_seq - 1)?
     {
@@ -1057,7 +1098,7 @@ pub(crate) fn ensure_segment_continuation_model(
         oos_predicted_cells: prev_cells.saturating_add(out.report.oos_predicted_cells),
         created_at: String::new(),
     };
-    store.save_segment_combine_model(&rec)?;
+    store.save_segment_combine_with_slices(&rec, &slice_records)?;
     Ok(rec)
 }
 

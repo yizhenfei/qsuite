@@ -2147,7 +2147,9 @@ mod phase_tests {
                 )?;
                 tx.execute(
                     "INSERT INTO factor_combine_specs(factor_id,train_universe,train_benchmark,train_min_list_days,train_start_date,train_end_date,combine_config_json,input_factors_json,extra_factors_json,model_blob_sha256,folds_json,feature_importance_json,oos_predicted_cells)
-                     VALUES(?1,'all-stock','000300.SH',0,'2020-01-02','2022-12-30',?2,?3,?4,?5,'[]','[]',10)",
+                     VALUES(?1,'all-stock','000300.SH',0,'2020-01-02','2022-12-30',?2,?3,?4,?5,json_array(json_object('fold_index',0,'train_start','2022-12-30','train_end','2022-12-30',
+                            'pred_start','2022-12-30','pred_end','2022-12-30','train_samples',0,'valid_samples',0,
+                            'pred_samples',1,'iterations_run',0,'best_iteration',0)),'[]',10)",
                     rusqlite::params![
                         fid,
                         serde_json::to_string(&cfg).unwrap(),

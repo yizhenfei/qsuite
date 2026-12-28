@@ -2139,10 +2139,10 @@ impl TaskManager {
             {
                 return Err(conflict(id));
             }
-            let original_combine_name = if old.kind == TaskKind::Combine {
+            let (original_combine_name, combine_plan, reuse) = if old.kind == TaskKind::Combine {
                 FactorService::prepare_combine_retry_in(tx, id, combine_dates.as_deref())?
             } else {
-                None
+                (None, String::new(), None)
             };
             let stamp = now();
             let new = TaskStore::create_task_with_submitter_in(
@@ -2227,8 +2227,9 @@ impl TaskManager {
                         tx.execute("UPDATE tasks SET title=?1 WHERE task_id=?2",params![old.title.replace(orig,next),new])?;
                     }
                     tx.execute("UPDATE tasks SET progress_unit='折' WHERE task_id=?",[new])?;
-                    if tx.execute("INSERT INTO study_combine_runs(task_id,study_id,segment_seq,target_name,description,tags_json,base_factor_id,input_factor_ids_json,combine_config_json,factor_set_id)
-                        SELECT ?1,study_id,segment_seq,?4,description,tags_json,base_factor_id,input_factor_ids_json,combine_config_json,factor_set_id FROM study_combine_runs WHERE task_id=?3",params![new,stamp,id,resolved_name])?!=1{return Err(conflict(id))}
+                    if tx.execute("INSERT INTO study_combine_runs(task_id,study_id,segment_seq,target_name,description,tags_json,base_factor_id,input_factor_ids_json,combine_config_json,factor_set_id,training_plan_json,reuse_factor_id)
+                        SELECT ?1,study_id,segment_seq,?4,description,tags_json,base_factor_id,input_factor_ids_json,combine_config_json,factor_set_id,?5,?6 FROM study_combine_runs WHERE task_id=?3",params![new,stamp,id,resolved_name,combine_plan,reuse])?!=1{return Err(conflict(id))}
+                    FactorService::bind_combine_retry_in(tx,new,id,&stamp)?;
                     None
                 }
                 TaskKind::Backtest=>{

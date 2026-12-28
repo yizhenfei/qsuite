@@ -1367,6 +1367,10 @@ controlled_enum!(StudyCombineRunStatus,"snake_case",Queued=>"queued",Running=>"r
 /// establish which rolling slices a training run would use.
 pub trait CombineCalendarSource: fmt::Debug + Send + Sync {
     fn trading_dates(&self, snapshot: Option<&str>) -> Option<Vec<TradeDate>>;
+
+    fn current_snapshot(&self) -> Option<String> {
+        None
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1382,6 +1386,14 @@ pub struct CreateStudyCombineRunInput {
     pub input_factor_ids: Option<Vec<i64>>,
     pub combine_config: CombineConfig,
 }
+/// Resolved in one read snapshot before preparing any worker request.
+pub struct CombineExecution {
+    pub study: StudyRecord,
+    pub factors: Vec<FactorRecord>,
+    pub slices: Vec<FactorSetSliceRecord>,
+    pub reuse: Option<i64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StudyCombineRunRecord {
     pub factor_set_id: Option<i64>,
@@ -1718,6 +1730,15 @@ pub fn net_top5_excess(
         round_trip_cost_bps,
         242.0,
     )
+}
+
+/// Immutable selection inputs. Parent and exclusion set IDs have been
+/// resolved to members, so evaluation never needs a deleted dependency.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CombineRollingPlan {
+    pub spec: FactorSetFilterSpec,
+    pub parent_ids: Option<Vec<i64>>,
+    pub slices: Vec<FactorSetSliceRecord>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Default)]

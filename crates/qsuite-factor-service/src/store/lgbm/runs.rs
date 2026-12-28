@@ -1,9 +1,9 @@
-use super::active_folds::validate_active_folds;
+use super::plan::{FrozenPlan, Inputs};
 use super::*;
 use FactorServiceError::{Conflict, InvalidInput, StudyBoundaryViolation};
 use qsuite_core::TradeDate;
 use qsuite_factor_types::combine::CombineReport;
-use qsuite_factor_types::combine::CombineSlice;
+
 use qsuite_storage::tasks::{TaskKind, TaskPriority, TaskStatus, TaskStore};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -82,7 +82,7 @@ fn read_run(db: &Connection, r: &rusqlite::Row<'_>) -> Result<StudyCombineRunRec
         finished_at: r.get("finished_at")?,
     })
 }
-fn run_record(db: &Connection, id: i64) -> Result<StudyCombineRunRecord> {
+pub(super) fn run_record(db: &Connection, id: i64) -> Result<StudyCombineRunRecord> {
     let mut stmt = db.prepare(&format!("{RUN_SELECT} WHERE r.task_id=?"))?;
     let mut rows = stmt.query([id])?;
     read_run(
@@ -136,20 +136,15 @@ enum CombineInputSource {
 fn validate_slice_inputs(
     db: &Connection,
     study: &StudyRecord,
-    set_id: Option<i64>,
+    slices: &[FactorSetSliceRecord],
     ids: &[i64],
     config: &CombineConfig,
     source: CombineInputSource,
-) -> Result<Vec<CombineSlice>> {
-    let mut published = Vec::new();
-    let Some(set_id) = set_id else {
-        return Ok(published);
+) -> Result<()> {
+    let Some(first) = slices.first() else {
+        return Ok(());
     };
-    let mut slices = db.prepare_cached(
-        "SELECT slice_seq, factor_ids_json, effective_date FROM study_factor_set_slices
-         WHERE set_id=? ORDER BY slice_seq",
-    )?;
-    let mut rows = slices.query([set_id])?;
+    let set_id = first.set_id;
     let available: BTreeSet<_> = ids
         .iter()
         .chain(config.extra_factor_ids.iter().flatten())
@@ -162,9 +157,9 @@ fn validate_slice_inputs(
          ORDER BY ids.key",
     )?;
     let mut missing = Vec::new();
-    while let Some(row) = rows.next()? {
-        let seq: i64 = row.get(0)?;
-        let references: Vec<i64> = serde_json::from_str(&row.get::<_, String>(1)?)?;
+    for slice in slices {
+        let seq = slice.slice_seq;
+        let references = &slice.factor_ids;
         // Resolve each distinct ID only on first use. Scope the diagnostic to
         // visible expressions without loading formulas or evaluation reports.
         let new_ids: Vec<_> = references
@@ -172,11 +167,6 @@ fn validate_slice_inputs(
             .copied()
             .filter(|id| checked.insert(*id))
             .collect();
-        published.push(CombineSlice {
-            slice_seq: seq.max(0) as usize,
-            effective_date: parse_stored(row.get(2)?)?,
-            factor_ids: references,
-        });
         if new_ids.is_empty() {
             continue;
         }
@@ -212,10 +202,28 @@ fn validate_slice_inputs(
         let message = format!("rolling factor set #{set_id} {}", missing.join(", "));
         return Err(match source {
             CombineInputSource::Submission => InvalidInput(message),
-            CombineInputSource::Frozen => Conflict(message),
+            CombineInputSource::Frozen => Conflict(format!(
+                "{message}。请研究员按原意补全输入列并换名新建组合。"
+            )),
         });
     }
-    Ok(published)
+    Ok(())
+}
+
+pub(super) fn validate_frozen_inputs(
+    db: &Connection,
+    run: &StudyCombineRunRecord,
+    slices: &[FactorSetSliceRecord],
+    study: &StudyRecord,
+) -> Result<()> {
+    validate_slice_inputs(
+        db,
+        study,
+        slices,
+        &run.input_factor_ids,
+        &run.combine_config,
+        CombineInputSource::Frozen,
+    )
 }
 
 fn validated_inputs(
@@ -223,8 +231,8 @@ fn validated_inputs(
     study: &StudyRecord,
     input: &CreateStudyCombineRunInput,
     config: &mut CombineConfig,
-    dates: Option<&[TradeDate]>,
-) -> Result<(Vec<i64>, Option<Vec<i8>>)> {
+    slices: &[FactorSetSliceRecord],
+) -> Result<Vec<i64>> {
     let requested = input.input_factor_ids.as_deref();
     let set_id = input.factor_set_id;
     let monotone = input.combine_config.lgbm.monotone_constraints.as_deref();
@@ -238,10 +246,10 @@ fn validated_inputs(
             |r| r.get(0),
         )?
         .collect::<rusqlite::Result<Vec<i64>>>()?;
-    let slices = validate_slice_inputs(
+    validate_slice_inputs(
         db,
         study,
-        set_id,
+        slices,
         requested.unwrap_or(&accepted),
         &input.combine_config,
         CombineInputSource::Submission,
@@ -307,40 +315,18 @@ fn validated_inputs(
             .into(),
         ));
     }
-    validated_extra_and_column_configs(db, study, &ids, set_id, config)?;
-    validate_active_folds(
-        study,
-        study.current_segment_seq,
-        &slices,
-        &ids,
-        config,
-        dates,
-        InvalidInput,
-    )?;
-    Ok((ids, sorted_monotone))
+    validated_extra_and_column_configs(db, study, &ids, !slices.is_empty(), config)?;
+    config.lgbm.monotone_constraints = sorted_monotone;
+    Ok(ids)
 }
 
 fn validated_extra_and_column_configs(
     db: &Connection,
     study: &StudyRecord,
     input_ids: &[i64],
-    set_id: Option<i64>,
+    is_rolling_set: bool,
     config: &mut CombineConfig,
 ) -> Result<()> {
-    let is_rolling_set = if let Some(sid) = set_id {
-        let raw: Option<String> = db
-            .query_row(
-                "SELECT spec_json FROM study_factor_sets WHERE id = ?1 AND study_id = ?2",
-                params![sid, study.id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        raw.as_deref()
-            .and_then(|s| serde_json::from_str::<FactorSetFilterSpec>(s).ok())
-            .is_some_and(|spec| spec.is_rolling())
-    } else {
-        false
-    };
     if is_rolling_set && config.lgbm.monotone_constraints.is_some() {
         return Err(InvalidInput(
             "rolling factor set requires monotone_by_factor instead of lgbm.monotone_constraints"
@@ -410,152 +396,91 @@ fn validated_extra_and_column_configs(
     Ok(())
 }
 
-fn check_duplicates(
-    db: &Connection,
-    study: &StudyRecord,
-    name: Option<&str>,
-    ids: &[i64],
-    config: &CombineConfig,
-) -> Result<()> {
-    let canonical = config.canonical_dedup_key()?;
-    let study_fee_bps = qsuite_factor_types::eval::normalize_fee_bps(study.fee_bps);
-    let mut stmt = db.prepare(
-        "SELECT r.task_id,r.target_name,r.input_factor_ids_json,r.combine_config_json,0
- FROM study_combine_runs r INNER JOIN tasks t ON t.task_id=r.task_id
- WHERE r.study_id=?1 AND t.status IN ('queued','running','pausing','paused')
- UNION ALL SELECT f.id,f.name,s.input_factors_json,s.combine_config_json,1 FROM study_factors sf
- JOIN factors f ON f.id=sf.factor_id JOIN factor_combine_specs s ON s.factor_id=f.id
- WHERE sf.study_id=?1 AND f.kind IN ('lgbm','linear')
-   AND EXISTS (
-       SELECT 1 FROM study_segment_evals sse
-       JOIN factor_evals e ON e.id=sse.eval_id
-       WHERE sse.study_id=?1 AND sse.factor_id=f.id
-         AND sse.segment_seq<=?2
-         AND COALESCE(e.fee_bps, 0.0)=?3
-   )",
-    )?;
-    let mut rows = stmt.query(params![study.id, study.current_segment_seq, study_fee_bps])?;
-    while let Some(r) = rows.next()? {
-        let id: i64 = r.get(0)?;
-        let model: bool = r.get(4)?;
-        if !model && name.is_some() && name == r.get::<_, Option<String>>(1)?.as_deref() {
-            return Err(Conflict(format!("name reserved by combine run #{id}")));
-        }
-        let saved: CombineConfig = serde_json::from_str(&r.get::<_, String>(3)?)?;
-        if saved.canonical_dedup_key()? != canonical {
-            continue;
-        }
-        let raw: String = r.get(2)?;
-        let mut existing: Vec<i64> = if model {
-            serde_json::from_str::<Vec<LgbmInputFactorSnapshot>>(&raw)?
-                .into_iter()
-                .filter_map(|s| s.id)
-                .collect()
-        } else {
-            serde_json::from_str(&raw)?
-        };
-        existing.sort_unstable();
-        if existing == ids {
-            let kind = if model { "model" } else { "combine run" };
-            return Err(Conflict(format!(
-                "same combination already exists as {kind} #{id}"
-            )));
-        }
-    }
-    Ok(())
+struct Admission<'a> {
+    name: Option<&'a str>,
+    ids: Vec<i64>,
+    config: CombineConfig,
+    plan: FrozenPlan,
+    reuse: Option<i64>,
 }
 
-fn is_reusable_stale_fee_combine_model(
-    db: &Connection,
-    study: &StudyRecord,
-    existing_id: i64,
-    ids: &[i64],
-    config: &CombineConfig,
-) -> Result<bool> {
-    let target_kind = match config.model_kind() {
-        qsuite_factor_types::combine::CombineModelKind::Lgbm => "lgbm",
-        qsuite_factor_types::combine::CombineModelKind::Linear => "linear",
-    };
-    let row = db
-        .query_row(
-            "SELECT f.kind, s.input_factors_json, s.combine_config_json
-             FROM study_factors sf
-             JOIN factors f ON f.id = sf.factor_id
-             JOIN factor_combine_specs s ON s.factor_id = f.id
-             WHERE sf.study_id = ?1 AND f.id = ?2",
-            params![study.id, existing_id],
-            |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
-            },
-        )
-        .optional()?;
-    let Some((kind, raw_inputs, raw_config)) = row else {
-        return Ok(false);
-    };
-    if kind != target_kind {
-        return Ok(false);
-    }
-    let saved: CombineConfig = serde_json::from_str(&raw_config)?;
-    if saved.canonical_dedup_key()? != config.canonical_dedup_key()? {
-        return Ok(false);
-    }
-    let mut existing: Vec<i64> = serde_json::from_str::<Vec<LgbmInputFactorSnapshot>>(&raw_inputs)?
-        .into_iter()
-        .filter_map(|s| s.id)
-        .collect();
-    existing.sort_unstable();
-    if existing != ids {
-        return Ok(false);
-    }
-    let study_fee_bps = qsuite_factor_types::eval::normalize_fee_bps(study.fee_bps);
-    let has_matching_fee_eval: bool = db.query_row(
-        "SELECT EXISTS(
-             SELECT 1 FROM study_segment_evals sse
-             JOIN factor_evals e ON e.id = sse.eval_id
-             WHERE sse.study_id = ?1
-               AND sse.factor_id = ?2
-               AND sse.segment_seq <= ?3
-               AND COALESCE(e.fee_bps, 0.0) = ?4
-         )",
-        params![
-            study.id,
-            existing_id,
-            study.current_segment_seq,
-            study_fee_bps
-        ],
-        |r| r.get(0),
-    )?;
-    Ok(!has_matching_fee_eval)
-}
-
-fn check_target_name(
+fn admit<'a>(
     tx: &Connection,
     study: &StudyRecord,
-    name: Option<&str>,
-    ids: &[i64],
-    config: &CombineConfig,
-) -> Result<()> {
-    let Some(name) = name else {
-        return Ok(());
-    };
-    let existing: Option<i64> = tx
-        .query_row(
-            "SELECT id FROM factors WHERE market = ?1 AND name = ?2",
-            params![study.market, name],
-            |r| r.get(0),
-        )
-        .optional()?;
-    if let Some(existing_id) = existing
-        && !is_reusable_stale_fee_combine_model(tx, study, existing_id, ids, config)?
+    input: &'a CreateStudyCombineRunInput,
+    dates: Option<&[TradeDate]>,
+) -> Result<Admission<'a>> {
+    if study.market == "crypto"
+        && input
+            .combine_config
+            .sample_filter
+            .as_ref()
+            .is_some_and(|f| f.ownership_types.is_some())
     {
-        return Err(FactorServiceError::DuplicateName {
-            existing_id,
-            name: name.into(),
-        });
+        return Err(InvalidInput(
+            "sample_filter.ownership_types is only supported on market cn_a (not crypto)".into(),
+        ));
+    }
+    if study.market == "crypto" && input.combine_config.post_neutralize.is_some() {
+        return Err(InvalidInput(
+            "post_neutralize is only supported on market cn_a (not crypto)".into(),
+        ));
+    }
+    require_phase(study, PhaseKind::FactorCombine)?;
+    input
+        .combine_config
+        .validate()
+        .map_err(|e| InvalidInput(e.to_string()))?;
+    let name = input
+        .target_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(name) = name {
+        validate_factor_name(name)?;
+    }
+    if let Some(base) = input.base_factor_id
+        && !tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM study_factors sf JOIN factors f ON f.id=sf.factor_id
+                 WHERE sf.study_id=? AND f.id=? AND f.kind='lgbm')",
+            [study.id, base],
+            |r| r.get::<_, bool>(0),
+        )?
+    {
+        return Err(InvalidInput(format!("invalid base model #{base}")));
+    }
+    factor_sets::validate_link(tx, study.id, input.factor_set_id)?;
+    let mut normalized_config = input.combine_config.clone();
+    let source = plan::submission_source(tx, study, input.factor_set_id)?;
+    let ids = validated_inputs(
+        tx,
+        study,
+        input,
+        &mut normalized_config,
+        plan::slices(&source),
+    )?;
+    let inputs = Inputs {
+        study,
+        ids: &ids,
+        config: &normalized_config,
+        dates,
+    };
+    let plan = inputs.resolve(source, InvalidInput)?;
+    let reuse = inputs.reserve(tx, &plan, name, None)?;
+    Ok(Admission {
+        name,
+        ids,
+        config: normalized_config,
+        plan,
+        reuse,
+    })
+}
+
+fn bind_calendar(tx: &Transaction<'_>, id: i64, snapshot: Option<&str>, stamp: &str) -> Result<()> {
+    if let Some(snapshot) = snapshot {
+        tx.execute("INSERT INTO task_checkpoints(task_id,schema_version,commit_seq,snapshot_ref,cursor_json,updated_at)
+            SELECT task_id,1,1,?2,json_object('segment',segment_seq,'inputs',input_factor_ids_json,'config',combine_config_json),?3
+            FROM study_combine_runs WHERE task_id=?1",params![id,snapshot,stamp])?;
     }
     Ok(())
 }
@@ -566,55 +491,15 @@ impl FactorService {
         study_target: Option<&str>,
         input: &CreateStudyCombineRunInput,
     ) -> Result<serde_json::Value> {
-        let dates = self.combine_dates(input.factor_set_id);
+        let (_, dates) = self.combine_calendar_snapshot();
         let mut conn = self.initialized_reader()?;
         let tx = conn.transaction()?;
         let study = load_study(&tx, Some(study::resolve_id(&tx, study_target)?))?;
-        if study.market == "crypto"
-            && input
-                .combine_config
-                .sample_filter
-                .as_ref()
-                .is_some_and(|f| f.ownership_types.is_some())
-        {
-            return Err(InvalidInput(
-                "sample_filter.ownership_types is only supported on market cn_a (not crypto)"
-                    .into(),
-            ));
-        }
-        if study.market == "crypto" && input.combine_config.post_neutralize.is_some() {
-            return Err(InvalidInput(
-                "post_neutralize is only supported on market cn_a (not crypto)".into(),
-            ));
-        }
-        require_phase(&study, PhaseKind::FactorCombine)?;
-        input
-            .combine_config
-            .validate()
-            .map_err(|e| InvalidInput(e.to_string()))?;
-        let name = input
-            .target_name
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        if let Some(name) = name {
-            validate_factor_name(name)?;
-        }
-        if let Some(base) = input.base_factor_id
-            && !tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM study_factors sf JOIN factors f ON f.id=sf.factor_id
-                 WHERE sf.study_id=? AND f.id=? AND f.kind='lgbm')",
-                [study.id, base],
-                |r| r.get::<_, bool>(0),
-            )?
-        {
-            return Err(InvalidInput(format!("invalid base model #{base}")));
-        }
-        factor_sets::validate_link(&tx, study.id, input.factor_set_id)?;
-        let mut normalized_config = input.combine_config.clone();
-        let (ids, _) =
-            validated_inputs(&tx, &study, input, &mut normalized_config, dates.as_deref())?;
-        check_target_name(&tx, &study, name, &ids, &normalized_config)?;
+        let Admission {
+            ids,
+            config: normalized_config,
+            ..
+        } = admit(&tx, &study, input, dates.as_deref())?;
         Ok(serde_json::json!({
             "valid": true,
             "study_id": study.id,
@@ -630,45 +515,37 @@ impl FactorService {
         tx: &Transaction<'_>,
         task_id: i64,
         dates: Option<&[TradeDate]>,
-    ) -> Result<Option<String>> {
-        let (study_id, name, inputs, config, set_id) = tx.query_row(
-            "SELECT study_id,target_name,input_factor_ids_json,combine_config_json,factor_set_id
-                 FROM study_combine_runs WHERE task_id=?",
-            [task_id],
-            |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get(4)?,
-                ))
-            },
-        )?;
-        let mut ids: Vec<i64> = serde_json::from_str(&inputs)?;
-        let study = load_study(tx, Some(study_id))?;
-        let config = serde_json::from_str(&config)?;
-        let slices = validate_slice_inputs(
-            tx,
-            &study,
-            set_id,
-            &ids,
-            &config,
-            CombineInputSource::Frozen,
-        )?;
-        validate_active_folds(
-            &study,
-            study.current_segment_seq,
-            &slices,
-            &ids,
-            &config,
+    ) -> Result<(Option<String>, String, Option<i64>)> {
+        let run = run_record(tx, task_id)?;
+        let study = load_study(tx, Some(run.study_id))?;
+        let inputs = Inputs {
+            study: &study,
+            ids: &run.input_factor_ids,
+            config: &run.combine_config,
             dates,
-            Conflict,
-        )?;
-        ids.sort_unstable();
-        // Retry names can change, but input and configuration reservations still apply.
-        check_duplicates(tx, &study, None, &ids, &config)?;
-        Ok(name)
+        };
+        let plan = inputs.restore(tx, &run)?;
+        let reuse = inputs.reserve(tx, &plan, None, None)?;
+        // A retry is a fresh task. Do not rewrite the failed parent's
+        // checkpoint, accounting or missing legacy evidence.
+        Ok((run.target_name, serde_json::to_string(&plan)?, reuse))
+    }
+
+    pub fn bind_combine_retry_in(
+        tx: &Transaction<'_>,
+        id: i64,
+        old: i64,
+        stamp: &str,
+    ) -> Result<()> {
+        let snapshot: Option<String> = tx
+            .query_row(
+                "SELECT snapshot_ref FROM task_checkpoints WHERE task_id=?",
+                [old],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        bind_calendar(tx, id, snapshot.as_deref(), stamp)
     }
 
     pub fn create_study_combine_run(
@@ -685,56 +562,11 @@ impl FactorService {
         input: &CreateStudyCombineRunInput,
         submitted_by: Option<&str>,
     ) -> Result<StudyCombineRunRecord> {
-        let dates = self.combine_dates(input.factor_set_id);
+        let (snapshot, dates) = self.combine_calendar_snapshot();
         self.write_tx(|tx| {
             let study = load_study(tx, Some(study::resolve_id(tx, study_target)?))?;
-            if study.market == "crypto"
-                && input
-                    .combine_config
-                    .sample_filter
-                    .as_ref()
-                    .is_some_and(|f| f.ownership_types.is_some())
-            {
-                return Err(InvalidInput(
-                    "sample_filter.ownership_types is only supported on market cn_a (not crypto)"
-                        .into(),
-                ));
-            }
-            if study.market == "crypto" && input.combine_config.post_neutralize.is_some() {
-                return Err(InvalidInput(
-                    "post_neutralize is only supported on market cn_a (not crypto)".into(),
-                ));
-            }
-            require_phase(&study, PhaseKind::FactorCombine)?;
-            input
-                .combine_config
-                .validate()
-                .map_err(|e| InvalidInput(e.to_string()))?;
-            let name = input
-                .target_name
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            if let Some(name) = name {
-                validate_factor_name(name)?;
-            }
-            if let Some(base) = input.base_factor_id
-            && !tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM study_factors sf JOIN factors f ON f.id=sf.factor_id
- WHERE sf.study_id=? AND f.id=? AND f.kind='lgbm')",
-                [study.id, base],
-                |r| r.get::<_, bool>(0),
-            )?
-        {
-            return Err(InvalidInput(format!("invalid base model #{base}")));
-        }
-            factor_sets::validate_link(tx, study.id, input.factor_set_id)?;
-            let mut normalized_config = input.combine_config.clone();
-            let (ids, sorted_monotone) =
-                validated_inputs(tx, &study, input, &mut normalized_config, dates.as_deref())?;
-            normalized_config.lgbm.monotone_constraints = sorted_monotone;
-            check_target_name(tx, &study, name, &ids, &normalized_config)?;
-            check_duplicates(tx, &study, name, &ids, &normalized_config)?;
+            let Admission { name, ids, config: normalized_config, plan, reuse } =
+                admit(tx, &study, input, dates.as_deref())?;
             let stamp = now();
             let task_id = TaskStore::create_task_with_submitter_in(
                 tx,
@@ -756,8 +588,8 @@ impl FactorService {
             tx.execute(
                 "INSERT INTO study_combine_runs(
                 task_id,study_id,segment_seq,target_name,description,tags_json,base_factor_id,
-                input_factor_ids_json,combine_config_json,factor_set_id
-             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                input_factor_ids_json,combine_config_json,factor_set_id,training_plan_json,reuse_factor_id
+             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
                 params![
                     task_id,
                     study.id,
@@ -769,8 +601,11 @@ impl FactorService {
                     serde_json::to_string(&ids)?,
                     serde_json::to_string(&normalized_config)?,
                     input.factor_set_id,
+                    serde_json::to_string(&plan)?,
+                    reuse,
                 ],
             )?;
+            bind_calendar(tx, task_id, snapshot.as_deref(), &stamp)?;
             run_record(tx, task_id)
         })
     }
@@ -1138,33 +973,60 @@ impl FactorService {
         &self,
         run: &StudyCombineRunRecord,
     ) -> Result<(StudyRecord, Vec<FactorRecord>)> {
+        let execution = self.resolve_execution(run, false)?;
+        Ok((execution.study, execution.factors))
+    }
+
+    pub fn combine_execution(&self, run: &StudyCombineRunRecord) -> Result<CombineExecution> {
+        self.resolve_execution(run, true)
+    }
+
+    fn resolve_execution(
+        &self,
+        run: &StudyCombineRunRecord,
+        persist: bool,
+    ) -> Result<CombineExecution> {
         let dates = self.combine_execution_dates(run)?;
         let mut db = self.initialized_reader()?;
         let tx = db.transaction()?;
         let study = load_study(&tx, Some(run.study_id))?;
-        let slices = validate_slice_inputs(
-            &tx,
-            &study,
-            run.factor_set_id,
-            &run.input_factor_ids,
-            &run.combine_config,
-            CombineInputSource::Frozen,
-        )?;
-        validate_active_folds(
-            &study,
-            run.segment_seq,
-            &slices,
-            &run.input_factor_ids,
-            &run.combine_config,
-            dates.as_deref(),
-            Conflict,
-        )?;
+        let inputs = Inputs {
+            study: &study,
+            ids: &run.input_factor_ids,
+            config: &run.combine_config,
+            dates: dates.as_deref(),
+        };
+        let plan = inputs.restore(&tx, run)?;
         let factors = run
             .input_factor_ids
             .iter()
             .map(|&id| record(&tx, study.id, id))
             .collect::<Result<_>>()?;
-        Ok((study, factors))
+        let (reuse, needs_plan): (Option<i64>, bool) = tx.query_row(
+            "SELECT reuse_factor_id,training_plan_json IS NULL OR json_type(training_plan_json,'$.folds')='null'
+             FROM study_combine_runs WHERE task_id=?",
+            [run.id], |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        drop(tx);
+        drop(db);
+        let reuse = if persist && needs_plan {
+            let raw = serde_json::to_string(&plan)?;
+            self.write_tx(|tx| {
+                let reuse = inputs.reserve(tx, &plan, run.target_name.as_deref(), Some(run.id))?;
+                tx.execute("UPDATE study_combine_runs SET training_plan_json=?,reuse_factor_id=? WHERE task_id=?
+                    AND (training_plan_json IS NULL OR json_type(training_plan_json,'$.folds')='null')",
+                    params![raw, reuse, run.id])?;
+                Ok(reuse)
+            })?
+        } else {
+            reuse
+        };
+        Ok(CombineExecution {
+            study,
+            factors,
+            slices: plan.slices().to_vec(),
+            reuse,
+        })
     }
 
     pub fn study_combine_extra_inputs(
@@ -1265,6 +1127,45 @@ impl FactorService {
             if study.current_segment_seq != run.segment_seq {
                 return Err(StudyBoundaryViolation("combination segment changed".into()));
             }
+            let (raw, reuse): (String, Option<i64>) = tx.query_row(
+                "SELECT training_plan_json,reuse_factor_id FROM study_combine_runs WHERE task_id=?",
+                [run_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let plan: FrozenPlan = serde_json::from_str(&raw)?;
+            plan.check_report(&report.folds)?;
+            if !input_factors.iter().map(|f| f.id).eq(run
+                .input_factor_ids
+                .iter()
+                .copied()
+                .map(Some))
+                || !extra_factors.iter().map(|f| f.id).eq(run
+                    .combine_config
+                    .extra_factor_ids
+                    .iter()
+                    .flatten()
+                    .copied()
+                    .map(Some))
+                || report.combine_config.canonical_dedup_key()?
+                    != run.combine_config.canonical_dedup_key()?
+            {
+                return Err(Conflict("训练结果与冻结的输入列或配置不一致".into()));
+            }
+            // The worker hashes the kernel request, which cannot see the
+            // future selection policy. Bind the report to its logical model.
+            let hash = if let Some(id) = reuse {
+                record(tx, study.id, id)?.expr_hash
+            } else {
+                let snapshot: Option<String> = tx
+                    .query_row(
+                        "SELECT snapshot_ref FROM task_checkpoints WHERE task_id=?",
+                        [run_id],
+                        |row| row.get(0),
+                    )
+                    .optional()?
+                    .flatten();
+                plan.model_hash(snapshot.as_deref().unwrap_or_default())?
+            };
             let name = match &run.target_name {
                 Some(name) => name.clone(),
                 None => generated_name(tx, &run)?,
@@ -1290,42 +1191,99 @@ impl FactorService {
                     model_blob_sha256,
                     report,
                 },
+                Some(&plan),
+                Some(&hash),
             )?;
-            let stamp = now();
-            let folds = report.folds.len() as i64;
-            let task = TaskStore::get_task_in(tx, run_id)?
-                .ok_or_else(|| FactorServiceError::NotFound(format!("combine run #{run_id}")))?;
-            tx.execute(
-                "UPDATE study_combine_runs SET result_factor_id=?1, consecutive_failures=0 WHERE task_id=?2",
-                params![factor.id, run_id],
-            )?;
-            TaskStore::transition_task_state_in(
+            Self::finish_combine_in(tx, run_id, factor.id, report.folds.len() as i64, stop)
+        })
+    }
+
+    pub fn complete_combine_reevaluation(
+        &self,
+        run_id: i64,
+        id: i64,
+        eval: &qsuite_factor_types::eval::FactorEvalReport,
+        stop: Option<&AtomicBool>,
+    ) -> Result<Option<StudyCombineRunRecord>> {
+        self.write_tx(|tx| {
+            let run = run_record(tx, run_id)?;
+            if run.status != StudyCombineRunStatus::Running
+                || stop.is_some_and(|s| s.load(Ordering::Acquire))
+            {
+                return Ok(None);
+            }
+            let study = load_study(tx, Some(run.study_id))?;
+            let bound = tx
+                .prepare_cached(
+                    "SELECT 1 FROM study_combine_runs WHERE task_id=? AND reuse_factor_id=?",
+                )?
+                .exists(params![run.id, id])?;
+            if study.current_segment_seq != run.segment_seq || !bound {
+                return Err(Conflict(
+                    "combination segment or reuse target changed".into(),
+                ));
+            }
+            let factor = record(tx, study.id, id)?;
+            if reusable_combine(
                 tx,
-                run_id,
-                task.state_version,
-                TaskStatus::Completed,
-                &stamp,
+                &study,
+                &factor.expr_hash,
+                factor.kind,
+                eval.config.fee_bps,
+            )? != Some((id, true))
+            {
+                return Err(Conflict("combination reuse target changed".into()));
+            }
+            eval::archive_eval(tx, &study, run.segment_seq, &factor, eval)?;
+            let folds = tx.query_row(
+                "SELECT json_array_length(folds_json) FROM factor_combine_specs WHERE factor_id=?",
+                [id],
+                |r| r.get(0),
             )?;
-            tx.execute(
+            Self::finish_combine_in(tx, run_id, id, folds, stop)
+        })
+    }
+
+    fn finish_combine_in(
+        tx: &Transaction<'_>,
+        run_id: i64,
+        factor_id: i64,
+        folds: i64,
+        stop: Option<&AtomicBool>,
+    ) -> Result<Option<StudyCombineRunRecord>> {
+        let stamp = now();
+        let task = TaskStore::get_task_in(tx, run_id)?
+            .ok_or_else(|| FactorServiceError::NotFound(format!("combine run #{run_id}")))?;
+        tx.execute(
+                "UPDATE study_combine_runs SET result_factor_id=?1, consecutive_failures=0 WHERE task_id=?2",
+                params![factor_id, run_id],
+            )?;
+        TaskStore::transition_task_state_in(
+            tx,
+            run_id,
+            task.state_version,
+            TaskStatus::Completed,
+            &stamp,
+        )?;
+        tx.execute(
                 "UPDATE tasks
                  SET stage='归档', progress_done=?1, progress_total=?1, progress_unit='折', error_message=NULL, updated_at=?2
                  WHERE task_id=?3",
                 params![folds, &stamp, run_id],
             )?;
-            tx.execute(
+        tx.execute(
                 "UPDATE task_checkpoints
                  SET cursor_json = json_remove(cursor_json, '$.shard_checkpoint'), updated_at = ?1
                  WHERE task_id = ?2 AND json_extract(cursor_json, '$.shard_checkpoint') IS NOT NULL",
                 params![&stamp, run_id],
             )?;
-            let saved = run_record(tx, run_id)?;
-            if stop.is_some_and(|s| s.load(Ordering::Acquire)) {
-                return Err(FactorServiceError::Interrupted(
-                    "combination interrupted".into(),
-                ));
-            }
-            Ok(Some(saved))
-        })
+        let saved = run_record(tx, run_id)?;
+        if stop.is_some_and(|s| s.load(Ordering::Acquire)) {
+            return Err(FactorServiceError::Interrupted(
+                "combination interrupted".into(),
+            ));
+        }
+        Ok(Some(saved))
     }
 
     pub fn study_single_factor_benchmark(

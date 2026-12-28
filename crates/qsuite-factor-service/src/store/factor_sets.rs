@@ -131,6 +131,7 @@ fn resolve_rolling_watermark_cutoff(
     study: &StudyRecord,
     spec: &FactorSetFilterSpec,
     scope: &RollingSliceScope<'_>,
+    frozen: bool,
 ) -> Result<Option<TradeDate>> {
     let mode = spec.rolling.as_ref().and_then(|r| r.watermark_mode);
     let auto_cutoff = match mode {
@@ -149,7 +150,9 @@ fn resolve_rolling_watermark_cutoff(
                 Some(build_seg_end.unwrap_or(scope.resolved_segment_end))
             }
         }
-        None => (!study.ignore_discovery_watermark).then_some(scope.window_end),
+        // Frozen plans materialize SliceEnd explicitly. A remaining None
+        // means ignore the automatic cutoff, even if the study later changes.
+        None => (!frozen && !study.ignore_discovery_watermark).then_some(scope.window_end),
     };
     Ok(match (auto_cutoff, spec.max_discovery_end_date) {
         (Some(a), Some(b)) => Some(a.min(b)),
@@ -3257,29 +3260,47 @@ impl FactorService {
         scope_ctx: &RollingSliceScope<'_>,
         spec: &FactorSetFilterSpec,
     ) -> Result<Vec<FactorSetBuildCandidate>> {
+        self.rolling_candidates_for_plan(scope_ctx, spec, None)
+    }
+
+    pub fn rolling_candidates_for_plan(
+        &self,
+        scope_ctx: &RollingSliceScope<'_>,
+        spec: &FactorSetFilterSpec,
+        frozen: Option<&CombineRollingPlan>,
+    ) -> Result<Vec<FactorSetBuildCandidate>> {
         let mut reader = self.initialized_reader()?;
         let db = reader.transaction()?;
         let study = load_study(&db, Some(scope_ctx.study_id))?;
+        let frozen_parent = frozen.and_then(|p| p.parent_ids.as_deref());
         let effective_cutoff =
-            resolve_rolling_watermark_cutoff(&study, spec, scope_ctx)?.map(|d| d.to_string());
+            resolve_rolling_watermark_cutoff(&study, spec, scope_ctx, frozen.is_some())?
+                .map(|d| d.to_string());
         let win_end_str = scope_ctx.window_end.to_string();
         let excluded = expand_excluded_ids(&db, spec)?;
         let auto_import = spec.rolling.as_ref().is_some_and(|r| r.auto_import_global);
         let scope_val = scope(&study);
-        let candidates = if let Some(parent_id) = spec.parent_set_id {
+        let candidates = if frozen_parent.is_some() || spec.parent_set_id.is_some() {
+            let parent_ids = match frozen_parent {
+                Some(ids) => serde_json::to_string(ids)?,
+                None => db.query_row(
+                    "SELECT json_group_array(factor_id) FROM study_factor_set_items WHERE set_id=?",
+                    [spec.parent_set_id],
+                    |r| r.get(0),
+                )?,
+            };
             if spec.accepted_only {
                 let mut stmt = db.prepare(
                     "SELECT f.id, f.expr_toml, f.source, f.discovery_end_date, f.created_at, f.field_groups_json
-                     FROM study_factor_set_items i
-                     JOIN study_factors sf ON sf.study_id = ?1 AND sf.factor_id = i.factor_id
-                     JOIN factors f ON f.id = i.factor_id
-                     WHERE i.set_id = ?2
-                       AND f.market = ?3
+                     FROM json_each(?2) i
+                     JOIN study_factors sf ON sf.study_id = ?1 AND sf.factor_id = i.value
+                     JOIN factors f ON f.id = i.value
+                     WHERE f.market = ?3
                        AND f.kind = 'expr'
                        AND sf.status = 'accepted'
                      ORDER BY f.id ASC",
                 )?;
-                let rows = stmt.query(params![study.id, parent_id, study.market])?;
+                let rows = stmt.query(params![study.id, parent_ids, study.market])?;
                 collect_rolling_candidates(
                     rows,
                     &excluded,
@@ -3290,18 +3311,17 @@ impl FactorService {
             } else {
                 let mut stmt = db.prepare(
                     "SELECT f.id, f.expr_toml, f.source, f.discovery_end_date, f.created_at, f.field_groups_json
-                     FROM study_factor_set_items i
-                     JOIN factors f ON f.id = i.factor_id
+                     FROM json_each(?1) i
+                     JOIN factors f ON f.id = i.value
                      LEFT JOIN factor_curations c ON c.factor_id = f.id
-                     WHERE i.set_id = ?1
-                       AND f.market = ?2
+                     WHERE f.market = ?2
                        AND f.kind = 'expr'
                        AND (c.factor_id IS NULL OR c.asset_scope IN ('universal', ?3))
                        AND COALESCE(c.manual_override, '') != 'force_skip'
                        AND (c.factor_id IS NULL OR c.manual_override = 'force_keep' OR c.verdict = 'keep')
                      ORDER BY f.id ASC",
                 )?;
-                let rows = stmt.query(params![parent_id, study.market, scope_val])?;
+                let rows = stmt.query(params![parent_ids, study.market, scope_val])?;
                 collect_rolling_candidates(
                     rows,
                     &excluded,
@@ -3474,55 +3494,68 @@ impl FactorService {
         segment_seq: i32,
         new_slices: &[FactorSetSliceRecord],
     ) -> Result<Vec<FactorSetSliceRecord>> {
-        self.write_tx(|db| {
-            let actual_study_id: i64 = db
-                .query_row(
-                    "SELECT study_id FROM study_factor_sets WHERE id = ?1",
-                    [set_id],
-                    |r| r.get(0),
-                )
-                .optional()?
-                .ok_or_else(|| NotFound(format!("set #{set_id}")))?;
-            if actual_study_id != study_id {
-                return Err(StudyBoundaryViolation(format!(
-                    "factor set #{set_id} belongs to study #{actual_study_id}, not study #{study_id}"
-                )));
-            }
-            let study = load_study(db, Some(actual_study_id))?;
-            study::require_writable_segment(&study, segment_seq)?;
-            let max_existing: Option<i64> = db.query_row(
-                "SELECT MAX(slice_seq) FROM study_factor_set_slices WHERE set_id = ?1",
+        self.write_tx(|db| Self::append_rolling_in(db, study_id, set_id, segment_seq, new_slices))
+    }
+
+    pub(super) fn append_rolling_in(
+        db: &Transaction<'_>,
+        study_id: i64,
+        set_id: i64,
+        segment_seq: i32,
+        new_slices: &[FactorSetSliceRecord],
+    ) -> Result<Vec<FactorSetSliceRecord>> {
+        let actual_study_id: i64 = db
+            .query_row(
+                "SELECT study_id FROM study_factor_sets WHERE id = ?1",
                 [set_id],
                 |r| r.get(0),
-            )?;
-            if let Some(last) = new_slices.iter().max_by_key(|s| s.slice_seq) {
-                let min_allowed = max_existing.map_or(0, |m| m + 1);
-                for slice in new_slices {
-                    if slice.segment_seq != segment_seq {
-                        return Err(InvalidInput(format!(
-                            "new slice #{} segment_seq {} does not match target segment {}",
-                            slice.slice_seq, slice.segment_seq, segment_seq
-                        )));
-                    }
-                    if (slice.slice_seq as i64) < min_allowed {
-                        return Err(InvalidInput(format!(
-                            "cannot overwrite prior slice #{} (max existing: {:?})",
-                            slice.slice_seq, max_existing
-                        )));
-                    }
+            )
+            .optional()?
+            .ok_or_else(|| NotFound(format!("set #{set_id}")))?;
+        if actual_study_id != study_id {
+            return Err(StudyBoundaryViolation(format!(
+                "factor set #{set_id} belongs to study #{actual_study_id}, not study #{study_id}"
+            )));
+        }
+        let study = load_study(db, Some(actual_study_id))?;
+        study::require_writable_segment(&study, segment_seq)?;
+        let max_existing: Option<i64> = db.query_row(
+            "SELECT MAX(slice_seq) FROM study_factor_set_slices WHERE set_id = ?1",
+            [set_id],
+            |r| r.get(0),
+        )?;
+        if let Some(last) = new_slices.iter().max_by_key(|s| s.slice_seq) {
+            let min_allowed = max_existing.map_or(0, |m| m + 1);
+            for slice in new_slices {
+                if slice.segment_seq != segment_seq {
+                    return Err(InvalidInput(format!(
+                        "new slice #{} segment_seq {} does not match target segment {}",
+                        slice.slice_seq, slice.segment_seq, segment_seq
+                    )));
                 }
-                let stamp = now();
-                insert_slices_in(db, set_id, new_slices, &stamp)?;
-                validate_rolling_publication_in(db, &study, set_id, RollingMembers::Slices(max_existing))?;
-                let union_count = recompute_rolling_items_in(db, study_id, set_id, &stamp)?;
-                let last_shortfalls_json = serialize_shortfalls_json(&last.quota_shortfalls)?;
-                db.execute(
+                if (slice.slice_seq as i64) < min_allowed {
+                    return Err(InvalidInput(format!(
+                        "cannot overwrite prior slice #{} (max existing: {:?})",
+                        slice.slice_seq, max_existing
+                    )));
+                }
+            }
+            let stamp = now();
+            insert_slices_in(db, set_id, new_slices, &stamp)?;
+            validate_rolling_publication_in(
+                db,
+                &study,
+                set_id,
+                RollingMembers::Slices(max_existing),
+            )?;
+            let union_count = recompute_rolling_items_in(db, study_id, set_id, &stamp)?;
+            let last_shortfalls_json = serialize_shortfalls_json(&last.quota_shortfalls)?;
+            db.execute(
                     "UPDATE study_factor_sets SET factor_count=?1, eval_config_hash=?2, quota_shortfalls_json=?3, updated_at=?4 WHERE id=?5",
                     params![union_count, last.eval_config_hash, last_shortfalls_json, stamp, set_id],
                 )?;
-            }
-            load_factor_set_slices_in(db, set_id)
-        })
+        }
+        load_factor_set_slices_in(db, set_id)
     }
 }
 
@@ -3635,7 +3668,10 @@ fn load_slice_factor_summaries_in(
     Ok(out)
 }
 
-fn load_factor_set_slices_in(db: &Connection, set_id: i64) -> Result<Vec<FactorSetSliceRecord>> {
+pub(super) fn load_factor_set_slices_in(
+    db: &Connection,
+    set_id: i64,
+) -> Result<Vec<FactorSetSliceRecord>> {
     let mut stmt = db.prepare_cached(
         "SELECT set_id, segment_seq, slice_seq, window_start, window_end, effective_date,
                 eval_config_hash, factor_ids_json, quota_shortfalls_json,
@@ -3727,6 +3763,7 @@ fn has_segment_slices_in(db: &Connection, set_id: i64, segment: i32) -> Result<b
 enum RollingMembers<'a> {
     Slices(Option<i64>),
     Checkpoint(&'a [RollingWindow]),
+    Detached(&'a [FactorSetSliceRecord]),
 }
 
 fn validate_rolling_publication_in(
@@ -3735,6 +3772,22 @@ fn validate_rolling_publication_in(
     set_id: i64,
     source: RollingMembers<'_>,
 ) -> Result<()> {
+    let max_watermark: Option<String> = tx.query_row(
+        "SELECT json_extract(spec_json, '$.max_discovery_end_date')
+         FROM study_factor_sets WHERE id=?1 AND study_id=?2",
+        params![set_id, study.id],
+        |row| row.get(0),
+    )?;
+    check_rolling_members(tx, study, set_id, source, max_watermark)
+}
+
+fn check_rolling_members(
+    tx: &Transaction<'_>,
+    study: &StudyRecord,
+    set_id: i64,
+    source: RollingMembers<'_>,
+    max_watermark: Option<String>,
+) -> Result<()> {
     let segment_end = study
         .current_segment()
         .filter(|_| !study.ignore_discovery_watermark)
@@ -3742,12 +3795,6 @@ fn validate_rolling_publication_in(
         .map(|raw| study::segment_end_trade_date(&study.market, raw))
         .transpose()?
         .map(|date| date.to_string());
-    let max_watermark: Option<String> = tx.query_row(
-        "SELECT json_extract(spec_json, '$.max_discovery_end_date')
-         FROM study_factor_sets WHERE id=?1 AND study_id=?2",
-        params![set_id, study.id],
-        |row| row.get(0),
-    )?;
     if segment_end.is_none() && max_watermark.is_none() {
         return Ok(());
     }
@@ -3769,8 +3816,14 @@ fn validate_rolling_publication_in(
             )?;
             members.query(params![set_id, previous_max, study.id])?
         }
-        RollingMembers::Checkpoint(windows) => {
-            let selected: Vec<_> = windows.iter().map(|w| &w.selected).collect();
+        other => {
+            let selected: Vec<_> = match other {
+                RollingMembers::Checkpoint(windows) => {
+                    windows.iter().map(|w| &w.selected).collect()
+                }
+                RollingMembers::Detached(slices) => slices.iter().map(|s| &s.factor_ids).collect(),
+                RollingMembers::Slices(_) => unreachable!(),
+            };
             members = tx.prepare_cached(
                 "SELECT s.key, f.id, f.discovery_end_date FROM json_each(?1) s
                  JOIN json_each(s.value) member JOIN factors f ON f.id = member.value",
@@ -3800,6 +3853,34 @@ fn validate_rolling_publication_in(
             "rolling factor set #{set_id} slice #{slice} factor #{id} discovery_end_date {} {violation}",
             date.as_deref().unwrap_or("NULL")
         )));
+    }
+    Ok(())
+}
+
+pub(super) fn attach_detached_in(
+    tx: &Transaction<'_>,
+    study: &StudyRecord,
+    plan: &CombineRollingPlan,
+    slices: &[FactorSetSliceRecord],
+) -> Result<()> {
+    check_rolling_members(
+        tx,
+        study,
+        plan.slices[0].set_id,
+        RollingMembers::Detached(slices),
+        plan.spec.max_discovery_end_date.map(|d| d.to_string()),
+    )?;
+    let stamp = now();
+    let mut stmt = tx.prepare_cached(
+        "INSERT OR IGNORE INTO study_factors(study_id,factor_id,status,origin,added_at,updated_at)
+         VALUES (?1,?2,'evaluated','seeded',?3,?3)",
+    )?;
+    for id in slices
+        .iter()
+        .flat_map(|s| &s.factor_ids)
+        .collect::<BTreeSet<_>>()
+    {
+        stmt.execute(params![study.id, id, stamp])?;
     }
     Ok(())
 }

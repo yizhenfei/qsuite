@@ -295,7 +295,7 @@ impl CombineConfig {
 ### 4.3 序列化向后兼容、`combo_hash` 与 `CombineDiff`
 
 - **LGBM 零字节漂移**：`CombineConfig::default()` 中 `linear` 为 `None` 且标注 `skip_serializing_if = "Option::is_none"`，所有既有 LGBM 配置 JSON 序列与历史 `combo_hash` **逐字节不变**。
-- **Linear 哈希与对比隔离**：当 `combine_config.model_kind() == CombineModelKind::Linear` 时，计算 `combo_hash` 与生成 `CombineDiff` 仅纳入共享 Walk-Forward 配置与 `linear` 参数，**排除无关的 `lgbm` 字段**，确保修改默认不使用的 `lgbm` 字段不会导致缓存失效或产生伪参数差异。
+- **Linear 身份与对比**。`canonical_dedup_key` 和 `CombineDiff` 排除无关的 `lgbm` 字段。预检和注册使用[有效训练计划](multifactor-rolling-pipeline.md#linear-与-lightgbm-训练计划)。工作节点保留 `combo_hash` 的执行口径，其中滚动和按列配置路径含完整请求。
 
 ### 4.4 `FoldSummary` 与 `FeatureImportanceRow` 扩展
 
@@ -670,7 +670,7 @@ qsuite backtest run "$STRATEGY_ID" \
 
 - **全链路透传 `winsor_clip_sigma`**：`Projection`、`EvalCombineRequest`、`WireBacktestFactorSource::Combine` 及 `BacktestSignalKey::for_combine`（`combine:v6`）同步携带 `winsor_clip_sigma: Option<f64>`，确保训练期 OOS 信号与跨段重评、导出、相关性矩阵及回测推理 100% 逐位一致。
 - **校验不变量**：`equal_rank` / `winsor_zscore` 禁止设置 `alpha_grid / huber_delta / time_decay_halflife / non_negative / shrinkage`；`ic_ir_linear` 禁止设置 `alpha_grid / huber_delta / clip_sigma`；三者均禁止在 Crypto 时序路径使用；`validate_linear_fold_model` 放宽 `selected_alpha >= 0.0`（统计模式写 `0.0`，`FoldSummary.selected_alpha` 为 `None`）。
-- **零参数规范哈希**：`combo_hash` 对 `equal_rank` / `winsor_zscore` 仅纳入 `effective_preprocess`、`winsor_clip_sigma`、采样/EMA 与 `linear`，忽略无意义的训练窗/标签参数。
+- **零参数模型**。`equal_rank` 与 `winsor_zscore` 的有效配置保留预处理、裁剪、采样、平滑、逐列转换及最低有效特征比例，忽略不参与训练的窗口和标签参数。
 
 ### 9.2 CLI 快捷用法（`--model-type`）
 

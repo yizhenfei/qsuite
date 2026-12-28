@@ -39,6 +39,7 @@ qworker 完成任意分片 i（deliver_out_of_order = true）
   - `spec_hash: String`（锚定训练配置、附加因子、`eval`、`resolved_end`、`data_latest_date` 与 `manifest_id`）
   - `total_folds: usize`、`shard_ranges: Vec<(usize, usize)>`
   - `completed: BTreeMap<usize, SavedGruShard>`（每片仅存折元数据与 `model_sha256` / `signal_sha256`）
+- **Combine 训练来源**。`study_combine_runs.training_plan_json` 保存[冻结计划](multifactor-rolling-pipeline.md#linear-与-lightgbm-训练计划)。重启先验证原列与切片，再按分片检查点跳过已完成的折。检查点摘要只能校验已知请求。旧任务若缺少来源，保留已有进度和计量，派发前单独失败。手动重试另建任务，从零开始。
 - **`CombineShardCheckpoint`**：
   - `version: 1`
   - `plan_hash: String`（SHA-256 锚定 `segment_start/end`、`eval_template`、`combine_config`、`inputs`、`resolved_start/end`、`total_folds`、`shard_ranges` 与 `snapshot_ref`）

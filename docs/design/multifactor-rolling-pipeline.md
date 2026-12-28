@@ -152,11 +152,19 @@ CREATE INDEX idx_factor_combine_seg_models_blob
 
 ### 3.2 模块二：样本外锁定契约两步因果续滚（含 `GRU` & Migration `v34` / `PROTOCOL_VERSION = 46`）
 - 课题 `holdout_policy == RollingContinuation` 推进至后置样本段时，在 `SegmentEval` 中对全部已采纳 `Lgbm` / `Linear` / `Gru` 模型（含绑定因子集的 combo GRU 与 `factor_set_id IS NULL` 的独立 PV GRU）执行：
-  1. 若绑定滚动 `FactorSet`，幂等续算该段新切片（同一滚动集仅执行一次，前序段切片只读）；
+  1. Linear 与 LightGBM 按模型冻结的规则和历史切片续算。仍有关联且规则和前缀相符时共享该集合已发布的新片，并更新末窗详情。GRU 沿用原集合续算。前序段切片只读。
   2. 基于锁定契约续训该段折模型（`fold_index_offset = prev_folds.len()`）：
      - `Lgbm` / `Linear`：保持前序段 `input_factors` 在 `0..M_prev`、新并集因子追加在 `M_prev..M_new`，串联 `[prev_folds..., new_folds...]` 写 CAS Blob 并登记至 `factor_combine_segment_models`；
      - `Gru`：`GruModelEntry` / `GruModelHeaderEntry` 新增向后兼容可选字段 `active_extra_indices: Option<Vec<u16>>`，`GruFoldSummary` 新增 `slice_seq: Option<usize>`，`RunGruTrain` / `RunGruShard` / `FinalizeGru` 新增 `factor_set_slices` 与 `fold_index_offset`；前序段 `extra_factors` 固定于 `0..M_prev`（当并集扩展时将旧折显式钉死至 `0..M_prev`），串联 `[prev_models..., new_models...]` 写 CAS Blob 并登记至 `factor_gru_segment_models`（`factor` Migration `v34`，同步纳入 `active_model_blob_hashes_in` GC 保护、`FACTOR_SERVICE_OWNED_TABLES` 与 `holdout_policy` 修改锁）；
   3. 用该扩展模型包执行 `EvalCombine` / `EvalGru`；下游回测装配（`mounted_factors`）、`factor export-scores`、`factor eval` 与 `factor corr` 统一通过 `get_factor_source_spec_for_study_segment` 按 `(factor_id, study_id, segment_seq)` 加载（缺失时返回 `409 Conflict`，严禁静默回退至旧段权重）。
+
+#### Linear 与 LightGBM 训练计划
+
+提交事务同时保留名称、检查重复并冻结来源。固定列含直接指定和静态集合。滚动列保存发布片、生效日、筛选规格、父集合与排除集合解析出的成员。主列、额外列和配置沿用任务快照。有可用行情时，任务绑定行情快照，按工作节点共用的排折和选列函数生成训练、验证和预测日期以及有序活跃列。离线入队缺少日历时先冻结来源和配置，执行前补齐可解析的折。集合关联只用于展示和同步发布，删除集合保留任务和模型的计划。后续段随分段模型保存延长后的切片序列。
+
+同一课题按有效折、列角色、生效配置和续滚规则判重。名称、集合编号、片内展示排名、未参与排折的历史切片和无效配置不参与判重。预检与创建共用校验，预检不保留名额。活动任务或已有本费率评测的同一模型返回 409。首训一致但后续选列规则不同的模型可分别注册，模型内容相同可复用同一 CAS 对象。课题内的计划摘要用 `combine_plan_v1` 标识。新任务注册时将摘要与行情快照编码为 `combine_model_v1` 全局身份，评测关联这个身份。工作节点的 `combo_hash` 用于核算执行请求。费率独立于模型身份，匹配旧费率模型时仅评测已存权重。无法证明旧名对应同一计划时，在派发前提示换名新建。
+
+factor v40 保留旧行和旧哈希。旧任务只有在原集合与必要发布证据完整时才能恢复，空关联无法区分直接固定列与已删除的滚动集合。重试遇缺证返回 409，接管只令该任务失败。旧模型可从已存折判断实际固定列或滚动列，读取、采纳与原段评分不要求续滚规则。需续训的已采纳滚动模型若缺少规则，在解锁下一段前中止。研究员可据原意重建集合或显式指定固定列并另建模型，替换采纳后推进。
 
 ### 3.3 模块三：`Combine` 按片查表、`monotone_by_factor` 与逐列因果 `TsZscore`
 - **滚动集初训输入**：第 3.1 节的 `accepted_only` 只决定建集候选范围。Linear 和 LightGBM 初训时，主输入与额外输入的并集须覆盖每个已发布切片引用的全部 ID，且每项均须为当前课题中 `evaluated` 或 `accepted` 的公式。预检和提交按切片顺序核对，缺项在创建任务和冻结输入前返回 `400`，与 `wait` 无关。每个缺项报告首次出现的切片，课题不可见的因子不披露编号。

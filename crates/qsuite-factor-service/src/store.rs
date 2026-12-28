@@ -328,6 +328,13 @@ pub const FACTOR_MIGRATIONS: &[Migration] = &[
         name: "mining_arena_ic_horizon_and_rank_ic_gates",
         sql: include_str!("schema_v39.sql"),
     },
+    Migration {
+        disable_foreign_keys: false,
+        namespace: NAMESPACE,
+        version: 40,
+        name: "frozen_combine_plans",
+        sql: include_str!("schema_v40.sql"),
+    },
 ];
 
 fn needs_backfill(conn: &Connection) -> Result<bool> {

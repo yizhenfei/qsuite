@@ -16,6 +16,10 @@ const RETRY_SECONDS: [u64; 4] = [3, 10, 20, 30];
 pub(super) struct CombineCalendar(pub(super) DataStore);
 
 impl CombineCalendarSource for CombineCalendar {
+    fn current_snapshot(&self) -> Option<String> {
+        self.0.current_manifest_id().ok().flatten()
+    }
+
     fn trading_dates(&self, snapshot: Option<&str>) -> Option<Vec<TradeDate>> {
         // Read both metadata tables from one manifest. Never substitute the
         // current calendar for one pinned by a recovering task.
@@ -49,9 +53,9 @@ fn retry_delay(error: &FactorServiceError, failures: usize) -> Option<Duration> 
 }
 
 impl JobManager {
-    /// A retry gets a new task and keeps the original columns but does not
-    /// inherit the original combine checkpoint. Do calendar I/O outside the
-    /// write transaction, which rechecks authorization, state and frozen inputs.
+    /// A retry starts at zero and keeps the frozen columns and data revision.
+    /// Recheck today's calendar outside the write transaction. The transaction
+    /// validates authorization, state and equivalence to the frozen folds.
     pub(super) fn combine_retry_dates(
         &self,
         actor: &TaskActor,
@@ -62,7 +66,7 @@ impl JobManager {
             .read()
             .query_row(
                 "SELECT t.submitted_by FROM tasks t JOIN study_combine_runs r USING(task_id)
-             WHERE t.task_id=? AND r.factor_set_id IS NOT NULL",
+             WHERE t.task_id=?",
                 [id],
                 |row| row.get(0),
             )
