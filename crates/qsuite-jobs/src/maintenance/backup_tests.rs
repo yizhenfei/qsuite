@@ -3,7 +3,7 @@ use crate::maintenance::headroom::{self, Allocation, Headroom, Volume};
 use qsuite_storage::blobs::{blob_path, put_blob, read_blob};
 use std::{os::unix::fs::MetadataExt, time::UNIX_EPOCH};
 
-fn settings() -> StorageSettings {
+pub(super) fn settings() -> StorageSettings {
     StorageSettings {
         backup_keep_daily: 1,
         backup_keep_weekly: 1,
@@ -13,7 +13,7 @@ fn settings() -> StorageSettings {
     }
 }
 
-fn reopen(worker: StorageMaintenanceWorker) -> StorageMaintenanceWorker {
+pub(super) fn reopen(worker: StorageMaintenanceWorker) -> StorageMaintenanceWorker {
     let config = JobsConfig {
         storage: worker.settings.clone(),
         seed_defaults: false,
@@ -24,7 +24,7 @@ fn reopen(worker: StorageMaintenanceWorker) -> StorageMaintenanceWorker {
     StorageMaintenanceWorker::new(JobManager::new(config).unwrap(), settings)
 }
 
-fn identity(path: &Path) -> (u64, std::time::SystemTime, Vec<u8>) {
+pub(super) fn identity(path: &Path) -> (u64, std::time::SystemTime, Vec<u8>) {
     let meta = fs::metadata(path).unwrap();
     (
         meta.ino(),
@@ -33,7 +33,7 @@ fn identity(path: &Path) -> (u64, std::time::SystemTime, Vec<u8>) {
     )
 }
 
-fn sunday(layout: &StorageLayout) -> [PathBuf; 2] {
+pub(super) fn sunday(layout: &StorageLayout) -> [PathBuf; 2] {
     [
         layout.backup_daily_dir().join("qsuite-2026-12-13.db"),
         layout.backup_weekly_dir().join("qsuite-2026-W50.db"),
@@ -55,7 +55,7 @@ fn assert_no_stage(layout: &StorageLayout) {
     }
 }
 
-fn full(path: &Path) -> io::Result<Volume> {
+pub(super) fn full(path: &Path) -> io::Result<Volume> {
     Ok(Volume {
         available: 0,
         ..headroom::volume(path)?
@@ -98,14 +98,14 @@ fn ordinary_available_budget_includes_sidecars_rounding_and_largest_release_per_
         .unwrap_err()
         .to_string();
     assert!(
-        journal.contains("required=208, shortfall=8, temporary=48"),
+        journal.contains("required=212, shortfall=12, temporary=52"),
         "{journal}"
     );
     let stage = budget
         .check(&target, Allocation::StageCopy(40))
         .unwrap_err()
         .to_string();
-    assert!(stage.contains("temporary=44"), "{stage}");
+    assert!(stage.contains("temporary=48"), "{stage}");
     budget.check(&target, Allocation::Remaining(40)).unwrap();
     let err = budget
         .check(&target, Allocation::Remaining(41))
@@ -126,7 +126,7 @@ fn ordinary_available_budget_includes_sidecars_rounding_and_largest_release_per_
         .unwrap_err()
         .to_string();
     assert!(
-        err.contains("rollback=77") && err.contains("required=226"),
+        err.contains("rollback=77") && err.contains("required=230"),
         "{err}"
     );
     let split = |path: &Path| {
@@ -416,7 +416,7 @@ fn no_backdating_or_backlog_after_a_missed_iso_year_boundary_and_disable() {
     assert!(alert(&worker, BACKUP_FAILED.kind).is_none());
 }
 
-fn seed_fingerprint(worker: &StorageMaintenanceWorker) -> String {
+pub(super) fn seed_fingerprint(worker: &StorageMaintenanceWorker) -> String {
     let layout = worker.manager.layout();
     let hash = put_blob(&layout.blobs_dir(), b"valid").unwrap();
     File::open(layout.blob_path(&hash).unwrap())
@@ -541,7 +541,7 @@ fn decline_after_staging_leaves_previous_points_and_unknown_directories_intact()
             .summary
             .contains("temporary=0")
     );
-    assert!(!stale.exists());
+    assert_eq!(fs::read(stale.join(".vacuum.A1b2C3")).unwrap(), b"temp");
     assert_eq!(fs::read(unknown.join("keep")).unwrap(), b"unmanaged");
     assert_eq!(fs::read(unknown.join(".vacuum.A1b2C3")).unwrap(), b"temp");
     assert!(sunday(&layout).iter().all(|p| !p.exists()));
@@ -697,6 +697,14 @@ fn weekly_only_legacy_success_needs_verified_cas_and_independent_clock() {
             .contains("no backup tier")
     );
     let expected = backup_now(&layout, &worker.settings, at(13, 17), None).unwrap();
+    // Legacy snapshots predate the per-file capture marker.
+    sqlite::open_foreign_keys_connection(&expected[0])
+        .unwrap()
+        .execute(
+            "DELETE FROM settings WHERE key='storage_maintenance_state'",
+            [],
+        )
+        .unwrap();
     let original = identity(&expected[0]);
     assert_eq!(expected, vec![sunday(&layout)[1].clone()]);
     worker.backup_probe = failed_probe;
@@ -872,7 +880,7 @@ fn default_business_reserve_binds_on_both_small_and_large_volumes() {
         Ok(Volume {
             dev: 1,
             total: 30 * GIB,
-            available: 10 * GIB + 9,
+            available: 10 * GIB + 10,
             block: 1,
         })
     });
@@ -880,7 +888,7 @@ fn default_business_reserve_binds_on_both_small_and_large_volumes() {
         Ok(Volume {
             dev: 1,
             total: 100 * GIB,
-            available: 15 * GIB + 9,
+            available: 15 * GIB + 10,
             block: 1,
         })
     });
@@ -894,7 +902,7 @@ fn default_business_reserve_binds_on_both_small_and_large_volumes() {
             .to_string();
         assert!(
             shortage.contains(&format!(
-                "shortfall=1, temporary=5, business={floor}, rollback=5"
+                "shortfall=1, temporary=6, business={floor}, rollback=5"
             )),
             "{shortage}"
         );

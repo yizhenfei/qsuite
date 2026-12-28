@@ -23,6 +23,8 @@ use crate::{JobManager, JobsError, Result, Store, maintain_job_logs};
 
 mod backup;
 mod headroom;
+mod release;
+mod staging;
 
 use backup::{BackupPlan, PendingBackups};
 
@@ -404,6 +406,9 @@ impl StorageMaintenanceWorker {
                 path.display()
             ));
         }
+        if let Err(error) = layout.check_backup_isolation() {
+            return Some(format!("Market archive deferred: {error}"));
+        }
         let archive = qsuite_storage::archive::ArchiveStore::new(&layout.backup_dir);
         match qsuite_store::reclaim_archived_raw_and_logs_batch(
             path,
@@ -579,20 +584,6 @@ fn database_lock(layout: &StorageLayout) -> Result<File> {
     Ok(dir)
 }
 
-fn release_blob_hashes(
-    layout: &StorageLayout,
-    config: &SqliteConfig,
-) -> Result<std::collections::BTreeSet<String>> {
-    let mut keep = std::collections::BTreeSet::new();
-    for path in headroom::release_backups(layout)? {
-        require_no_sidecars(&path)?;
-        keep.extend(active_blob_hashes_in(&sqlite::open_read_only(
-            &path, config,
-        )?)?);
-    }
-    Ok(keep)
-}
-
 /// A pre-release database is restored without replacing the live CAS.
 pub fn collect_live_blobs(
     layout: &StorageLayout,
@@ -601,8 +592,10 @@ pub fn collect_live_blobs(
     live: impl FnOnce() -> Result<std::collections::BTreeSet<String>>,
 ) -> Result<qsuite_storage::blobs::BlobGcReport> {
     let _lock = database_lock(layout)?;
+    let protection = release::Protection::load(layout, config)?;
     let mut keep = live()?;
-    keep.extend(release_blob_hashes(layout, config)?);
+    protection.recheck(layout)?;
+    keep.extend(protection.hashes);
     Ok(qsuite_storage::blobs::gc_unreferenced_blobs(
         &layout.blobs_dir(),
         &keep,
@@ -621,9 +614,16 @@ pub fn active_blob_hashes_in(
     Ok(all)
 }
 
-fn prune_backup_blobs(layout: &StorageLayout, config: &SqliteConfig) -> Result<()> {
-    let mut keep = release_blob_hashes(layout, config)?;
-    for dir in [layout.backup_daily_dir(), layout.backup_weekly_dir()] {
+fn prune_backup_blobs(
+    layout: &StorageLayout,
+    config: &SqliteConfig,
+    protection: &release::Protection,
+) -> Result<()> {
+    let mut keep = protection.hashes.clone();
+    for (dir, format) in [
+        (layout.backup_daily_dir(), DAILY_FORMAT),
+        (layout.backup_weekly_dir(), WEEKLY_FORMAT),
+    ] {
         if !dir.try_exists()? {
             continue;
         }
@@ -631,8 +631,11 @@ fn prune_backup_blobs(layout: &StorageLayout, config: &SqliteConfig) -> Result<(
             let entry = entry?;
             let name = entry.file_name();
             let name = name.to_string_lossy();
-            if entry.file_type()?.is_file() && name.starts_with("qsuite-") && name.ends_with(".db")
-            {
+            if name.starts_with("qsuite-") && name.ends_with(".db") {
+                if !entry.file_type()?.is_file() || backup_date(&name, format).is_none() {
+                    tracing::warn!(path = %entry.path().display(), "unrecognized backup; retaining all backup blobs");
+                    return Ok(());
+                }
                 require_no_sidecars(&entry.path())?;
                 let conn = sqlite::open_read_only(&entry.path(), config)?;
                 keep.extend(active_blob_hashes_in(&conn)?);
@@ -642,6 +645,7 @@ fn prune_backup_blobs(layout: &StorageLayout, config: &SqliteConfig) -> Result<(
     keep.extend(
         qsuite_storage::archive::ArchiveStore::new(&layout.backup_dir).referenced_blob_hashes()?,
     );
+    protection.recheck(layout)?;
     qsuite_storage::blobs::gc_unreferenced_blobs(
         &layout.backup_blobs_dir(),
         &keep,
@@ -755,6 +759,17 @@ fn require_no_sidecars(path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn backup_date(name: &str, format: &str) -> Option<NaiveDate> {
+    let value = name.strip_prefix("qsuite-")?.strip_suffix(".db")?;
+    let date = if format == WEEKLY_FORMAT {
+        NaiveDate::parse_from_str(&format!("{value}-7"), "%G-W%V-%u")
+    } else {
+        NaiveDate::parse_from_str(value, DAILY_FORMAT)
+    }
+    .ok()?;
+    (date.format(format).to_string() == value).then_some(date)
+}
+
 fn expired_backups(tier: &BackupTier, target: &Path, date: NaiveDate) -> Result<Vec<PathBuf>> {
     let mut backups = vec![(date, target.to_path_buf())];
     for entry in fs::read_dir(&tier.dir)? {
@@ -764,20 +779,9 @@ fn expired_backups(tier: &BackupTier, target: &Path, date: NaiveDate) -> Result<
             continue;
         }
         let name = entry.file_name();
-        let Some(name) = name
+        if let Some(date) = name
             .to_str()
-            .and_then(|name| name.strip_prefix("qsuite-"))
-            .and_then(|name| name.strip_suffix(".db"))
-        else {
-            continue;
-        };
-        let parsed = if tier.format == WEEKLY_FORMAT {
-            NaiveDate::parse_from_str(&format!("{name}-7"), "%G-W%V-%u")
-        } else {
-            NaiveDate::parse_from_str(name, DAILY_FORMAT)
-        };
-        if let Ok(date) = parsed
-            && date.format(tier.format).to_string() == name
+            .and_then(|name| backup_date(name, tier.format))
         {
             backups.push((date, path));
         }

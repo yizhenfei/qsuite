@@ -199,6 +199,39 @@ impl StorageLayout {
         self.backup_dir.join("blobs")
     }
 
+    /// Check at the point of use. An operator must still be able to start a
+    /// misconfigured instance, inspect it and correct the storage layout.
+    pub fn check_backup_isolation(&self) -> Result<()> {
+        let resolve = |path: &Path| resolve_dir(path, |_| Ok(()));
+        let live = resolve(&self.blobs_dir())?;
+        let database = resolve(&self.db_dir())?;
+        let managed = resolve(&self.backup_dir)?;
+        for source in [&live, &database] {
+            if managed.starts_with(source) {
+                return Err(StorageError::BackupOverlap(managed, source.clone()));
+            }
+        }
+        let mut roots = vec![live, database];
+        for dir in [
+            self.backup_blobs_dir(),
+            self.backup_daily_dir(),
+            self.backup_weekly_dir(),
+            self.backup_archive_dir(),
+        ] {
+            let real = resolve(&dir)?;
+            for other in &roots {
+                if real.starts_with(other)
+                    || other.starts_with(&real)
+                    || same_directory(&real, other)?
+                {
+                    return Err(StorageError::BackupOverlap(real, other.clone()));
+                }
+            }
+            roots.push(real);
+        }
+        Ok(())
+    }
+
     pub fn backup_archive_dir(&self) -> PathBuf {
         self.backup_dir.join("archive")
     }
@@ -242,6 +275,25 @@ impl StorageLayout {
     pub fn backup_weekly_dir(&self) -> PathBuf {
         self.backup_dir.join("weekly")
     }
+}
+
+// Canonical paths catch symlinks. Bind mounts can expose the same inode
+// through unrelated absolute paths. A not-yet-created directory has no inode.
+fn same_directory(left: &Path, right: &Path) -> Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let identity = |path: &Path| match std::fs::metadata(path) {
+            Ok(meta) if meta.is_dir() => Ok(Some((meta.dev(), meta.ino()))),
+            Ok(_) => Err(StorageError::InvalidInput("expected a storage directory")),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(StorageError::io("inspect storage directory", path, e)),
+        };
+        if let (Some(a), Some(b)) = (identity(left)?, identity(right)?) {
+            return Ok(a == b);
+        }
+    }
+    Ok(false)
 }
 
 fn resolve_dir(path: &Path, check_missing: impl Fn(&Path) -> Result<()>) -> Result<PathBuf> {

@@ -1,3 +1,6 @@
+#[path = "maintenance/revision_tests.rs"]
+mod revision_tests;
+
 #[path = "maintenance/backup_tests.rs"]
 mod backup_tests;
 

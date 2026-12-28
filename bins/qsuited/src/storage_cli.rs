@@ -111,6 +111,7 @@ pub fn run(Command::Storage(operation): Command) -> Result<()> {
             let settings = file.storage.clone();
             let layout = config::resolve_layout(location, file.paths)?;
             layout.check_no_legacy_split_dbs()?;
+            layout.check_backup_isolation()?;
             let (cargo_bin, qworker_bin) = resolve_gc_compiler_bins(&layout, &file.binaries);
             let _instance_lock = if dry_run {
                 None
@@ -221,6 +222,7 @@ pub fn run(Command::Storage(operation): Command) -> Result<()> {
                 tracing::warn!(%warning, "market GC warning");
             }
             if !market_read_only {
+                layout.check_backup_isolation()?;
                 let archive = qsuite_storage::archive::ArchiveStore::new(&layout.backup_dir);
                 let reclaimed = reclaim_archived_raw_and_logs_batch(
                     &market,

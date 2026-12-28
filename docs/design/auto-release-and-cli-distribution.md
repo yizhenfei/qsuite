@@ -224,7 +224,10 @@ python3 ops/release-agent/install_cli.py \
   1. 停服前核对台账模式与私有 registry `{qsuite,qsuite-worker}:<B_short>` 完整性；
   2. 若 `C` 已写入 `succeeded` 且 `prev_sha == B`，调用 `scripts/deploy-prod.sh --host qsuite-prod --rollback --health-timeout 180`；若 `B→C` 切流失败尚未将 `C` 写入 `succeeded`（台账末条仍为 `B`），直接回切至目标 `B` 镜像（严禁误调用 `--rollback` 退回 `A`）；台账或镜像不符则直接返回 `status="halted"`；
   3. 通过独立只读 SSH 请求 `/api/health` 二次核验 `build_id == prev_build_id`。
-- **路径 B（含迁移，`has_migration == true` — 不可乱序 7 步原子规程）**：
+- **路径 B（含迁移，`has_migration == true` — 不可乱序 7 步原子规程）**
+
+  部署容器使用 `/data/qsuite/qsuited.toml` 和同一挂载内的 `backups/pre-release-*.db`。下文采用默认数据库路径。若配置将在线目录设为 `<compose_dir>/live`，回滚时应显式指定 `--db-path <compose_dir>/live/db/qsuite.db`。空间复核、原库留证和恢复均沿用该相对位置。回滚只替换数据库，恢复还需要该实例的在线 `blobs/`，应核对 `storage check` 与所引对象的实际读回。
+
   1. **参数前置校验与三元组定位**：校验 `--health-timeout > 0`、`release_id` 字符白名单（防 `..`/路径穿越），确认留证目录 `rolled-back-<release_id>` 尚不存在，核对台账模式、私有 registry `{qsuite,qsuite-worker}:<B_short>` 完整性，并通过 `realpath` 锁定位于 `<compose_dir>/backups/` 内的非空常规备份文件 `pre-release-<B_short>-to-<C_short>.db`（绝不误取 `B` 的 `pre-release-A-to-B.db`）；任一项不满足立即返回 `status="halted"`（`qsuited` 未停服）；
   2. **停服前容器验真**：以本地旧版镜像 `127.0.0.1:5000/qsuite:<prev_short>` 启动只读临时容器挂载备份目录（`:ro`），以百分号转义的 `mode=ro&immutable=1` URI 打开并校验 `PRAGMA quick_check == ok` 及核心表（`schema_migrations` / `factors`）存在且非空；校验失败立刻中止并返回 `status="halted"`，**绝不停服**；
   3. **停服前二次磁盘余量预检**：紧邻停服前实时复检 `/data` 剩余可用空间 `>= 1.5 * max(live_db_size, backup_size)`（测量 `<compose_dir>/db/qsuite.db{,-wal,-shm}`，与托管热备共用[回滚空间倍率百分数](../../data/rollback-safety-percent.txt)）；空间不足立刻中止并返回 `status="halted"`，**绝不停服**；

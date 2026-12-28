@@ -9,7 +9,7 @@ use std::{
 use chrono::{DateTime, Datelike, NaiveDate, Utc, Weekday};
 use qsuite_storage::{
     StorageError, StorageLayout, StorageSettings, blobs,
-    fs::{atomic_write_file, ensure_dir, sync_dir_for_path, sync_file_for_path},
+    fs::{ensure_dir, sync_dir_for_path, sync_file_for_path},
     sqlite::{self, SqliteConfig},
 };
 use rusqlite::OptionalExtension;
@@ -21,7 +21,11 @@ use super::{
     BackupTier, DAILY_FORMAT, MaintenanceState, WEEKLY_FORMAT, active_blob_hashes_in, backup_lock,
     backup_parent, database_lock, expired_backups,
     headroom::{Allocation, Headroom, Probe},
-    prune_backup_blobs, rotate_backups, staged_backup, validate_backup_target,
+    prune_backup_blobs,
+    release::Protection,
+    rotate_backups, staged_backup,
+    staging::{self, Owner},
+    validate_backup_target,
 };
 use crate::{JobsError, Result, Store};
 
@@ -146,8 +150,12 @@ impl<'a> BackupPlan<'a> {
                 "no backup tier is enabled for this date".into(),
             ));
         }
-        let _db_lock = database_lock(self.layout)?;
-        let _lock = backup_lock(self.layout)?;
+        let db_lock = database_lock(self.layout)?;
+        self.layout.check_backup_isolation()?;
+        let lock = backup_lock(self.layout)?;
+        let owner = Owner::new(&db_lock, &lock)?;
+        owner.recheck(self.layout)?;
+        let protection = Protection::load(self.layout, &self.config)?;
         let daily = BackupTier {
             dir: self.layout.backup_daily_dir(),
             keep: self.settings.backup_keep_daily,
@@ -158,12 +166,14 @@ impl<'a> BackupPlan<'a> {
             keep: self.settings.backup_keep_weekly,
             format: WEEKLY_FORMAT,
         };
+        for tier in [&daily, &weekly] {
+            staging::reclaim(self.layout, owner, &tier.dir)?;
+        }
         let mut tiers = Vec::new();
         for (tier, other, date) in [(&daily, &weekly, due.daily), (&weekly, &daily, due.weekly)] {
             if let Some(date) = date {
                 ensure_dir(&tier.dir, 0o700)?;
                 validate_backup_target(&tier.target(date), true)?;
-                clean_interrupted_stage(&tier.dir)?;
                 tiers.push((tier, other, date));
             }
         }
@@ -177,6 +187,8 @@ impl<'a> BackupPlan<'a> {
             // At most two slots: the due slot, then the real capture date
             // if no original point exists. Never backdate a fresh VACUUM.
             loop {
+                owner.recheck(self.layout)?;
+                protection.recheck(self.layout)?;
                 if scheduled && self.usable(&target, date, tier.format)? {
                     tracing::info!(path = %target.display(), "reusing verified SQLite backup");
                     break;
@@ -221,13 +233,25 @@ impl<'a> BackupPlan<'a> {
                     }
                     continue;
                 }
-                self.publish_one(&target, source).map_err(|error| {
-                    JobsError::External(format!("{}: {error}", target.display()))
-                })?;
-                if !published && let Some(store) = self.store {
-                    store.set_last_backup_at(self.now)?;
+                self.publish_one(
+                    &target,
+                    source,
+                    owner,
+                    &protection,
+                    (!scheduled).then_some(due),
+                )
+                .map_err(|error| JobsError::External(format!("{}: {error}", target.display())))?;
+                if !published {
+                    if let Some(store) = self.store {
+                        store.set_last_backup_at(self.now)?;
+                    } else if let Err(error) = Store::open(self.layout, self.settings, false)
+                        .and_then(|store| store.set_last_backup_at(self.now))
+                    {
+                        // An offline CLI may run alongside a busy writer.
+                        tracing::warn!(%error, "could not record SQLite backup time");
+                    }
+                    published = true;
                 }
-                published = true;
                 break;
             }
             completed.push((tier, date, target));
@@ -236,19 +260,12 @@ impl<'a> BackupPlan<'a> {
         // point while another tier is still being written.
         for (tier, date, target) in &completed {
             let expired = expired_backups(tier, target, *date)?;
+            owner.recheck(self.layout)?;
+            protection.recheck(self.layout)?;
             rotate_backups(&tier.dir, expired)?;
         }
-        if let Err(error) = prune_backup_blobs(self.layout, &self.config) {
-            tracing::warn!(%error, "could not prune backup blobs; retaining objects");
-        }
-        // An offline CLI may run alongside a busy writer. Its best-effort
-        // timestamp is independent of the already durable recovery point.
-        if self.store.is_none()
-            && let Err(error) = Store::open(self.layout, self.settings, false)
-                .and_then(|store| store.set_last_backup_at(self.now))
-        {
-            tracing::warn!(%error, "could not record SQLite backup time");
-        }
+        owner.recheck(self.layout)?;
+        prune_backup_blobs(self.layout, &self.config, &protection)?;
         Ok(completed.into_iter().map(|(_, _, path)| path).collect())
     }
 
@@ -364,21 +381,52 @@ impl<'a> BackupPlan<'a> {
         Ok((active_blob_hashes_in(&db)?, captured))
     }
 
-    fn publish_one(&self, path: &Path, copy: Option<&Path>) -> Result<()> {
+    fn publish_one(
+        &self,
+        path: &Path,
+        copy: Option<&Path>,
+        owner: Owner,
+        protection: &Protection,
+        manual: Option<PendingBackups>,
+    ) -> Result<()> {
         let dir = backup_parent(path);
         let allocation = match copy {
             Some(source) => Allocation::StageCopy(fs::metadata(source)?.len()),
             None => Allocation::Vacuum,
         };
         self.space.check(dir, allocation)?;
+        owner.recheck(self.layout)?;
+        protection.recheck(self.layout)?;
         let stage = tempfile::Builder::new()
-            .prefix(STAGE_PREFIX)
+            .prefix(staging::STAGE)
             .tempdir_in(dir)?;
         let tmp = staged_backup(&stage);
+        let mut receipt = None;
         if let Some(source) = copy {
-            self.copy_checked(source, stage.path(), &mut fs::File::create_new(&tmp)?)?;
+            let mut output = fs::File::create_new(&tmp)?;
+            receipt = Some(staging::claim(owner, dir, &tmp, &output, None)?);
+            self.copy_checked(source, stage.path(), &mut output)?;
         } else {
-            self.space.vacuum(&mut self.source()?, &tmp)?;
+            self.space.vacuum(&mut self.source()?, &tmp, |path, file| {
+                receipt = Some(staging::claim(owner, dir, path, file, None)?);
+                Ok(())
+            })?;
+            // CLI backup does not write scheduling intent to the live DB.
+            // Stamp its private copy so an earlier deferred attempt cannot
+            // invalidate this capture. Sibling copies stay byte-identical.
+            if let Some(mut intent) = manual {
+                self.space.check(dir, Allocation::Remaining(0))?;
+                intent.attempted_at = Some(self.now);
+                let db = sqlite::open_foreign_keys_connection(&tmp)?;
+                db.pragma_update(None, "journal_mode", "MEMORY")?;
+                db.execute(
+                    "INSERT INTO settings(key,value_json,updated_at)
+                     VALUES('storage_maintenance_state',json_object('pending_backups',json(?1)),?2)
+                     ON CONFLICT(key) DO UPDATE SET
+                     value_json=json_set(value_json,'$.pending_backups',json(?1)),updated_at=?2",
+                    [serde_json::to_string(&intent)?, self.now.to_rfc3339()],
+                )?;
+            }
         }
         self.space.check(dir, Allocation::Remaining(0))?;
         let (hashes, _) = self.check_database(&tmp)?;
@@ -386,13 +434,16 @@ impl<'a> BackupPlan<'a> {
             // The copied point might reference objects no longer in live CAS.
             self.verify_blobs(&hashes)?;
         } else {
-            self.sync_blobs(&hashes)?;
+            self.sync_blobs(&hashes, owner, dir)?;
         }
         fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644))?;
         sync_file_for_path(&fs::File::open(&tmp)?, &tmp)?;
         self.space.check(dir, Allocation::Remaining(0))?;
+        owner.recheck(self.layout)?;
+        protection.recheck(self.layout)?;
         validate_backup_target(path, true)?;
         fs::rename(&tmp, path)?;
+        drop(receipt);
         sync_dir_for_path(dir)?;
         Ok(())
     }
@@ -420,7 +471,7 @@ impl<'a> BackupPlan<'a> {
         Ok(())
     }
 
-    fn sync_blobs(&self, hashes: &BTreeSet<String>) -> Result<()> {
+    fn sync_blobs(&self, hashes: &BTreeSet<String>, owner: Owner, tier: &Path) -> Result<()> {
         let root = self.layout.backup_blobs_dir();
         ensure_dir(&root, 0o700)?;
         for hash in hashes {
@@ -433,6 +484,13 @@ impl<'a> BackupPlan<'a> {
                     src.display()
                 )));
             }
+            let shard = backup_parent(&dst);
+            if shard.try_exists()? && !fs::symlink_metadata(shard)?.is_dir() {
+                return Err(JobsError::Invalid(format!(
+                    "unsafe backup shard {}",
+                    shard.display()
+                )));
+            }
             if dst.try_exists()? {
                 match verify_file(&dst, hash) {
                     Ok(()) => continue,
@@ -441,20 +499,30 @@ impl<'a> BackupPlan<'a> {
                 }
             }
             verify_file(&src, hash)?;
-            let shard = backup_parent(&dst);
             if !shard.try_exists()? {
                 self.space.check(&root, Allocation::Remaining(1))?;
                 ensure_dir(shard, 0o700)?;
             }
             self.space.check(shard, Allocation::Remaining(0))?;
+            owner.recheck(self.layout)?;
+            self.layout.check_backup_isolation()?;
             if fs::hard_link(&src, &dst).is_ok() {
                 sync_dir_for_path(shard)?;
             } else {
                 self.space.check(shard, Allocation::Remaining(meta.len()))?;
-                atomic_write_file(&dst, |file| {
-                    self.copy_checked(&src, shard, file)
-                        .map_err(io::Error::other)
-                })?;
+                self.space.check(tier, Allocation::Receipt)?;
+                let mut temp = tempfile::Builder::new()
+                    .prefix(&format!(".tmp.{hash}."))
+                    .tempfile_in(shard)?;
+                let receipt = staging::claim(owner, tier, temp.path(), temp.as_file(), Some(hash))?;
+                self.copy_checked(&src, shard, temp.as_file_mut())?;
+                sync_file_for_path(temp.as_file(), temp.path())?;
+                verify_file(temp.path(), hash)?;
+                owner.recheck(self.layout)?;
+                self.layout.check_backup_isolation()?;
+                temp.persist(&dst).map_err(|e| e.error)?;
+                drop(receipt);
+                sync_dir_for_path(shard)?;
             }
             verify_file(&dst, hash)?;
             self.space.check(shard, Allocation::Remaining(0))?;
@@ -463,8 +531,10 @@ impl<'a> BackupPlan<'a> {
     }
 }
 
-fn verify_file(path: &Path, hash: &str) -> Result<()> {
-    if !fs::symlink_metadata(path)?.is_file() {
+pub(super) fn verify_file(path: &Path, hash: &str) -> Result<()> {
+    if !fs::symlink_metadata(backup_parent(path))?.is_dir()
+        || !fs::symlink_metadata(path)?.is_file()
+    {
         return Err(JobsError::Invalid(format!(
             "not a regular backup blob: {}",
             path.display()
@@ -477,41 +547,6 @@ fn verify_file(path: &Path, hash: &str) -> Result<()> {
             "blob SHA-256 mismatch: {}",
             path.display()
         )));
-    }
-    Ok(())
-}
-
-const STAGE_PREFIX: &str = ".backup.managed.";
-
-fn generated_name(name: &str, prefix: &str) -> bool {
-    name.strip_prefix(prefix).is_some_and(|suffix| {
-        suffix.len() == 6 && suffix.bytes().all(|byte| byte.is_ascii_alphanumeric())
-    })
-}
-
-// The managed lock excludes a live owner. Never recursively delete an unknown
-// directory, a manual --dest stage, or anything with unexpected contents.
-fn clean_interrupted_stage(dir: &Path) -> Result<()> {
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        if !entry.file_type()?.is_dir()
-            || !generated_name(&entry.file_name().to_string_lossy(), STAGE_PREFIX)
-        {
-            continue;
-        }
-        let files = fs::read_dir(entry.path())?.collect::<io::Result<Vec<_>>>()?;
-        if files.iter().all(|file| {
-            let name = file.file_name();
-            let name = name.to_string_lossy();
-            (name == "qsuite.db"
-                || generated_name(name.strip_suffix("-journal").unwrap_or(&name), ".vacuum."))
-                && file.file_type().is_ok_and(|t| t.is_file())
-        }) {
-            for file in files {
-                fs::remove_file(file.path())?;
-            }
-            fs::remove_dir(entry.path())?;
-        }
     }
     Ok(())
 }

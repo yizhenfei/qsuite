@@ -1,7 +1,7 @@
 use std::{
     fs, io,
     os::unix::fs::MetadataExt,
-    path::{Path, PathBuf},
+    path::Path,
     sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
@@ -37,37 +37,11 @@ pub(super) fn volume(path: &Path) -> io::Result<Volume> {
     })
 }
 
-// Deploy writes to <compose_dir>/backups even with a redirected managed backup root.
-pub(super) fn release_backups(layout: &StorageLayout) -> Result<Vec<PathBuf>> {
-    let mut paths = Vec::new();
-    let default = layout.home_dir.join("backups");
-    let mut roots = vec![&default];
-    if layout.backup_dir != default {
-        roots.push(&layout.backup_dir);
-    }
-    for root in roots {
-        if !root.try_exists()? {
-            continue;
-        }
-        for entry in fs::read_dir(root)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if name.starts_with("pre-release-")
-                && name.ends_with(".db")
-                && entry.file_type()?.is_file()
-            {
-                paths.push(entry.path());
-            }
-        }
-    }
-    Ok(paths)
-}
-
 pub(super) enum Allocation {
     Vacuum,
     VacuumProgress,
     StageCopy(u64),
+    Receipt,
     Remaining(u64),
 }
 
@@ -119,18 +93,15 @@ impl Headroom {
 
     pub(super) fn check(&self, path: &Path, allocation: Allocation) -> Result<()> {
         let live = self.live_size()?;
-        let mut largest = live;
-        for release in release_backups(&self.layout)? {
-            largest = largest.max(u128::from(fs::metadata(release)?.len()));
-        }
+        let largest = live.max(u128::from(super::release::largest(&self.layout)?));
         let rollback = (largest * ROLLBACK_PERCENT).div_ceil(100);
         let db_dir = self.layout.db_dir();
         let db = self.probe(&db_dir)?;
         let dest = self.probe(path)?;
-        // Charge a private directory and, for VACUUM, its initial rollback
+        // Charge a private directory, a receipt and the initial SQLite
         // journal. During a copy statvfs already accounts for allocated blocks.
         let (bytes, overhead) = match allocation {
-            Allocation::Vacuum => (live, 2),
+            Allocation::Vacuum => (live, 3),
             Allocation::VacuumProgress => {
                 // The private stage contains SQLite's output and possibly
                 // its journal. Only output blocks count toward the estimate.
@@ -146,7 +117,8 @@ impl Headroom {
                 }
                 (remaining, 0)
             }
-            Allocation::StageCopy(bytes) => (u128::from(bytes), 1),
+            Allocation::StageCopy(bytes) => (u128::from(bytes), 2),
+            Allocation::Receipt => (0, 1),
             Allocation::Remaining(bytes) => (u128::from(bytes), 0),
         };
         let peak = (bytes.div_ceil(dest.block) + overhead) * dest.block;
@@ -173,7 +145,12 @@ impl Headroom {
         Ok(())
     }
 
-    pub(super) fn vacuum(&self, db: &mut rusqlite::Connection, path: &Path) -> Result<()> {
+    pub(super) fn vacuum(
+        &self,
+        db: &mut rusqlite::Connection,
+        path: &Path,
+        register: impl FnOnce(&Path, &fs::File) -> io::Result<()>,
+    ) -> Result<()> {
         let dir = super::backup_parent(path).to_owned();
         // This is the private read-only source connection, never a pooled writer.
         let check = self.clone();
@@ -193,7 +170,7 @@ impl Headroom {
                 false
             }),
         )?;
-        let result = sqlite::vacuum_into(db, path);
+        let result = sqlite::vacuum_into_with_stage(db, path, register);
         db.progress_handler(0, None::<fn() -> bool>)?;
         if let Some(error) = Arc::into_inner(failure).and_then(OnceLock::into_inner) {
             return Err(error);
