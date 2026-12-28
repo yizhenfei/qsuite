@@ -293,6 +293,47 @@ impl MiningArenaService<'_> {
         self.0.list_arena_rejections(arena_target, query)
     }
 
+    pub fn preview_import(
+        &self,
+        arena_target: &str,
+        opts: &ArenaImportOptions,
+        resolved_eval_config_hash: Option<&str>,
+    ) -> Result<ArenaImportDryRunPreview> {
+        self.0
+            .preview_arena_import(arena_target, opts, resolved_eval_config_hash)
+    }
+
+    pub fn create_import_run(
+        &self,
+        arena_target: &str,
+        opts: &ArenaImportOptions,
+        submitted_by: Option<&str>,
+    ) -> Result<ArenaImportRunRecord> {
+        self.0
+            .create_arena_import_run_with_submitter(arena_target, opts, submitted_by)
+    }
+
+    pub fn list_import_runs(
+        &self,
+        arena_target: &str,
+        limit: usize,
+        offset: usize,
+    ) -> Result<ArenaImportRunPage> {
+        self.0.list_arena_import_runs(arena_target, limit, offset)
+    }
+
+    pub fn get_import_detail(
+        &self,
+        arena_target: &str,
+        run_id: i64,
+        outcome: Option<ArenaImportOutcome>,
+        items_limit: usize,
+        items_offset: usize,
+    ) -> Result<ArenaImportDetail> {
+        self.0
+            .get_arena_import_detail(arena_target, run_id, outcome, items_limit, items_offset)
+    }
+
     pub fn update_factor_status(
         &self,
         arena_target: &str,

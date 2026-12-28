@@ -237,6 +237,7 @@ fn resume_resource_waits(tx: &Transaction<'_>, id: i64, epoch: i64) -> Result<()
 struct MiningExecutor;
 struct CurationExecutor;
 struct SeedExecutor;
+struct ArenaImportExecutor;
 struct CombineExecutor;
 struct GruExecutor;
 struct GpExecutor;
@@ -252,6 +253,7 @@ fn initial_stage(kind: TaskKind) -> (&'static str, &'static str) {
         TaskKind::Gru => ("训练与评测", "试验"),
         TaskKind::Gp => ("初始化种群", "代"),
         TaskKind::Seed => ("扫描候选", "因子"),
+        TaskKind::ArenaImport => ("扫描候选", "因子"),
         TaskKind::Curation => ("准备范围", "因子"),
         TaskKind::Combine => ("样本准备", "折"),
         TaskKind::Backtest => ("准备数据", "交易日"),
@@ -282,6 +284,7 @@ fn validate_task_checkpoint(
         TaskKind::Mining => MiningExecutor.validate_checkpoint(db, manager, task_id, cp),
         TaskKind::Curation => CurationExecutor.validate_checkpoint(db, manager, task_id, cp),
         TaskKind::Seed => SeedExecutor.validate_checkpoint(db, manager, task_id, cp),
+        TaskKind::ArenaImport => ArenaImportExecutor.validate_checkpoint(db, manager, task_id, cp),
         TaskKind::Combine => CombineExecutor.validate_checkpoint(db, manager, task_id, cp),
         TaskKind::Gru => GruExecutor.validate_checkpoint(db, manager, task_id, cp),
         TaskKind::Gp => GpExecutor.validate_checkpoint(db, manager, task_id, cp),
@@ -297,6 +300,7 @@ fn capabilities_for(kind: TaskKind) -> TaskCapabilities {
         TaskKind::Curation => CurationExecutor.capabilities(),
         TaskKind::Mining => MiningExecutor.capabilities(),
         TaskKind::Seed => SeedExecutor.capabilities(),
+        TaskKind::ArenaImport => ArenaImportExecutor.capabilities(),
         TaskKind::Combine => CombineExecutor.capabilities(),
         TaskKind::Gru => GruExecutor.capabilities(),
         TaskKind::Gp => GpExecutor.capabilities(),
@@ -312,6 +316,7 @@ async fn run_executor(ctx: TaskContext, checkpoint: Option<TaskCheckpoint>) -> T
         TaskKind::Mining => MiningExecutor.run(ctx, checkpoint).await,
         TaskKind::Curation => CurationExecutor.run(ctx, checkpoint).await,
         TaskKind::Seed => SeedExecutor.run(ctx, checkpoint).await,
+        TaskKind::ArenaImport => ArenaImportExecutor.run(ctx, checkpoint).await,
         TaskKind::Combine => CombineExecutor.run(ctx, checkpoint).await,
         TaskKind::Gru => GruExecutor.run(ctx, checkpoint).await,
         TaskKind::Gp => GpExecutor.run(ctx, checkpoint).await,
@@ -468,6 +473,34 @@ impl TaskExecutor for SeedExecutor {
             Ok::<_, JobsError>(())
         }
         .await;
+        outcome_from(&ctx, res)
+    }
+}
+impl TaskExecutor for ArenaImportExecutor {
+    fn kind(&self) -> TaskKind {
+        TaskKind::ArenaImport
+    }
+    fn capabilities(&self) -> TaskCapabilities {
+        TaskCapabilities {
+            supports_pause: false,
+            supports_resume: false,
+            supports_retry: false,
+        }
+    }
+    fn validate_checkpoint(
+        &self,
+        _db: &rusqlite::Connection,
+        _manager: &TaskManager,
+        _task_id: i64,
+        _cp: &TaskCheckpoint,
+    ) -> Result<()> {
+        Ok(())
+    }
+    async fn run(&self, ctx: TaskContext, _checkpoint: Option<TaskCheckpoint>) -> TaskOutcome {
+        let manager = &ctx.manager;
+        let id = ctx.task.task_id;
+        let shutdown = ctx.shutdown.clone();
+        let res = manager.arena_import_attempt(id, &shutdown).await;
         outcome_from(&ctx, res)
     }
 }
@@ -1237,7 +1270,7 @@ impl TaskManager {
                     TaskKind::Curation => {
                         FactorService::fail_curation_run_for_task_in(tx, id, "cancelled")?;
                     }
-                    TaskKind::Seed => {
+                    TaskKind::Seed | TaskKind::ArenaImport => {
                         tx.execute(
                             "UPDATE tasks SET stage='cancelled', updated_at=?1 WHERE task_id=?2",
                             params![&stamp, id],
@@ -1680,7 +1713,7 @@ impl TaskManager {
                     };
                     FactorService::fail_curation_run_for_task_in(tx, id, msg)?;
                 }
-                (TaskKind::Seed, Cancelled) => {
+                (TaskKind::Seed | TaskKind::ArenaImport, Cancelled) => {
                     tx.execute(
                         "UPDATE tasks SET stage='cancelled', updated_at=?1 WHERE task_id=?2",
                         params![&stamp, id],
@@ -1813,6 +1846,7 @@ pub(crate) fn initial_checkpoint_cursor_in(
             |r| r.get(0),
         ),
         TaskKind::Seed => FactorService::seed_checkpoint_cursor_in(tx, task_id),
+        TaskKind::ArenaImport => Ok("{}".to_owned()),
         TaskKind::Curation => tx.query_row(
             "SELECT coalesce((SELECT cursor_json FROM task_checkpoints WHERE task_id=?1),'{}')",
             [task_id],
@@ -2216,6 +2250,7 @@ impl TaskManager {
                     Some("INSERT INTO study_seed_runs(task_id,study_id,segment_seq,options_json)
                     SELECT ?1,study_id,segment_seq,options_json FROM study_seed_runs WHERE task_id=?3")
                 }
+                TaskKind::ArenaImport => return Err(conflict(id)),
                 TaskKind::Combine=>{
                     let resolved_name=match original_combine_name.as_deref(){
                         Some(name)=>Some(resolve_retry_name(tx,name,|db,candidate|{

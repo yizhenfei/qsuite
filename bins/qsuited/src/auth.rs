@@ -390,12 +390,12 @@ pub(crate) fn authorize(
                 | [
                     "mining-arenas",
                     _,
-                    "factors" | "rejections" | "model-stats" | "gru-runs" | "gp-runs"
+                    "factors" | "rejections" | "model-stats" | "gru-runs" | "gp-runs" | "imports"
                 ]
                 | [
                     "mining-arenas",
                     _,
-                    "factor-evals" | "gru-runs" | "gp-runs",
+                    "factor-evals" | "gru-runs" | "gp-runs" | "imports",
                     _
                 ]
                 | ["gru-runs" | "gp-runs"]
@@ -432,6 +432,8 @@ pub(crate) fn authorize(
             | ["tasks", _, "cancel"]
             | ["mining-arenas", _, "factor-evals"]
             | ["mining-arenas", _, "factor-evals", _, "cancel"]
+            | ["mining-arenas", _, "imports"]
+            | ["mining-arenas", _, "imports", _, "cancel"]
             | ["mining-arenas", _, "llm-proposals"]
             | ["llm-proposals", _, "cancel"]
             | ["mining-arenas", _, "gp-runs"]
@@ -902,6 +904,8 @@ mod tests {
             "/api/mining-arenas/1/rejections",
             "/api/mining-arenas/1/gp-runs",
             "/api/mining-arenas/1/gp-runs/42",
+            "/api/mining-arenas/1/imports",
+            "/api/mining-arenas/1/imports/42",
             "/api/gp-runs",
             "/api/tasks",
             "/api/tasks/1",
@@ -954,6 +958,8 @@ mod tests {
             (Method::POST, "/mining-arenas/1/gp-runs/42/pause"),
             (Method::POST, "/mining-arenas/1/gp-runs/42/resume"),
             (Method::POST, "/mining-arenas/1/gp-runs/42/cancel"),
+            (Method::POST, "/mining-arenas/1/imports"),
+            (Method::POST, "/mining-arenas/1/imports/42/cancel"),
             (Method::POST, "/studies/t/combine-runs"),
             (Method::POST, "/studies/t/combine-runs/dry-run"),
             (Method::PATCH, "/studies/t/combine-runs/1/meta"),
@@ -1922,6 +1928,26 @@ mod tests {
             (
                 "POST",
                 "/mining-arenas/{target}/gp-runs/{run_id}/cancel",
+                Uniform(RoleAccess::ResearchOnly),
+            ),
+            (
+                "GET",
+                "/mining-arenas/{target}/imports",
+                Uniform(RoleAccess::ReadAll),
+            ),
+            (
+                "POST",
+                "/mining-arenas/{target}/imports",
+                Uniform(RoleAccess::ResearchOnly),
+            ),
+            (
+                "GET",
+                "/mining-arenas/{target}/imports/{run_id}",
+                Uniform(RoleAccess::ReadAll),
+            ),
+            (
+                "POST",
+                "/mining-arenas/{target}/imports/{run_id}/cancel",
                 Uniform(RoleAccess::ResearchOnly),
             ),
             // --- settings.rs ---

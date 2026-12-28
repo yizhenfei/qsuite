@@ -151,6 +151,7 @@ impl WorkloadId {
             | Self::BackgroundTask(id)
             | Self::BacktestTask(id)
             | Self::SeedRun(id)
+            | Self::ArenaImport(id)
             | Self::FactorSetBuild(id)
             | Self::GruRun(id)
             | Self::GpRun(id)
