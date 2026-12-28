@@ -3878,7 +3878,7 @@ async fn cn_a_factor_eval_inherits_study_fee_bps_and_rejects_fee_override() {
         .unwrap();
     let parsed: serde_json::Value = serde_json::from_str(&req_json).unwrap();
     assert_eq!(parsed["eval_config"]["fee_bps"], 15.0);
-    assert_eq!(qsuite_worker_proto::PROTOCOL_VERSION, 50);
+    assert_eq!(qsuite_worker_proto::PROTOCOL_VERSION, 51);
 }
 
 #[tokio::test]

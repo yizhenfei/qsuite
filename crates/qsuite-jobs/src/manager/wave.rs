@@ -344,6 +344,7 @@ impl JobManager {
                 }
                 Err(LlmError::Compute(error)) => {
                     use qsuite_worker_proto::ProtoError;
+                    tracing::warn!(job_id = job.id, %error, "mining wave compute error");
                     // Pre-dispatch failures must not retry a whole wave. Do
                     // not expose a store path or a raw worker payload.
                     let message = match *error {

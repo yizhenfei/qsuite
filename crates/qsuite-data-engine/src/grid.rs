@@ -20,6 +20,7 @@ pub(super) fn base_member(
 pub(super) struct Grid {
     pub layout: Layout,
     pub securities: Vec<SecurityInfo>,
+    pub fingerprint_columns: Option<FingerprintColumns>,
     pub dates: Vec<TradeDate>,
     pub calendar_offset: usize,
     pub eval_start_idx: usize,
@@ -121,6 +122,12 @@ pub(super) fn plan(snap: &ManifestSnapshot, c: &DataRequest) -> Result<Grid, Dat
         UniverseSpec::AllStock => (Some(SecurityType::Stock), None),
         UniverseSpec::AllEtf => (Some(SecurityType::Etf), None),
     };
+    let fp_window = match (&c.universe, c.sim_context) {
+        (UniverseSpec::Index(_), Some(_)) => {
+            Some((dates[start.saturating_sub(1)], dates[stop - 1]))
+        }
+        _ => None,
+    };
     let load = obs_start.saturating_sub(max_warmup_days);
     let dates = dates[load..stop].to_vec();
     let securities: Vec<_> = securities
@@ -134,6 +141,24 @@ pub(super) fn plan(snap: &ManifestSnapshot, c: &DataRequest) -> Result<Grid, Dat
         })
         .cloned()
         .collect();
+    let fingerprint_columns = fp_window.and_then(|(fp_first, fp_last)| {
+        let mut width = 0usize;
+        let mut panel_to_fp = Vec::with_capacity(securities.len());
+        for s in &securities {
+            let in_eval_window = membership.get(&s.security_id).is_some_and(|windows| {
+                windows
+                    .iter()
+                    .any(|m| m.in_date <= fp_last && m.out_date.is_none_or(|out| out > fp_first))
+            });
+            if in_eval_window {
+                panel_to_fp.push(Some(width));
+                width += 1;
+            } else {
+                panel_to_fp.push(None);
+            }
+        }
+        (width != securities.len()).then_some(FingerprintColumns { width, panel_to_fp })
+    });
     let axes = match c.universe {
         UniverseSpec::AllStock => vec![AssetAxis::Stock],
         UniverseSpec::AllEtf => vec![AssetAxis::Etf],
@@ -170,6 +195,7 @@ pub(super) fn plan(snap: &ManifestSnapshot, c: &DataRequest) -> Result<Grid, Dat
         layout,
         dates,
         securities,
+        fingerprint_columns,
         calendar_offset: load,
         eval_start_idx: obs_start - load,
         latest,

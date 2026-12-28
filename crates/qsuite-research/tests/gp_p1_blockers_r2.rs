@@ -631,8 +631,10 @@ fn gp_concurrent_llm_admission_during_evolution_and_pre_commit_are_both_intercep
     let stop = AtomicBool::new(false);
     let pause = AtomicBool::new(false);
 
-    let (outcome, exact_calls, exact_warmups) =
-        KernelSession::with_local_cache(&mut mkt.data, &pool, |session| {
+    let (outcome, exact_calls, exact_warmups) = KernelSession::with_local_cache(
+        &mut mkt.data,
+        &pool,
+        |session| {
             let mut backend = RealDedupGpBackend {
                 session,
                 eval: eval.clone(),
@@ -658,7 +660,10 @@ fn gp_concurrent_llm_admission_during_evolution_and_pre_commit_are_both_intercep
                         "[steps]\noutput = 'ts_mean(close, 250)'",
                         250,
                     );
-                    assert_eq!(cols, 36, "250d warmup on 000300.SH must have 36 columns");
+                    assert_eq!(
+                        cols, 34,
+                        "250d warmup on 000300.SH must emit canonical 34-col eval-window fingerprint"
+                    );
                     *llm_evo_id_c.lock().unwrap() = Some(fid);
                 })),
                 on_after_first_screen: None,
@@ -674,7 +679,10 @@ fn gp_concurrent_llm_admission_during_evolution_and_pre_commit_are_both_intercep
                         "[steps]\noutput = 'ts_mean(volume, 20)'",
                         200,
                     );
-                    assert_eq!(cols, 36, "200d warmup on 000300.SH must have 36 columns");
+                    assert_eq!(
+                        cols, 34,
+                        "200d warmup on 000300.SH must emit canonical 34-col eval-window fingerprint"
+                    );
                     *llm_commit_id_c.lock().unwrap() = Some(fid);
                 })),
                 exact_error_mode: ExactErrorMode::None,
@@ -697,7 +705,8 @@ fn gp_concurrent_llm_admission_during_evolution_and_pre_commit_are_both_intercep
             )
             .unwrap();
             (res, backend.exact_calls, backend.exact_warmups)
-        });
+        },
+    );
 
     assert_eq!(outcome, GpRunOutcome::Completed);
     assert!(
@@ -784,12 +793,12 @@ fn gp_index_constituent_exit_34_vs_36_cols_minimal_and_mixed_history_match_full_
             (wire, scope, checked.expr_hash)
         };
         let (w34, scope, cand_hash) = make_wire(session.data, cand_20d, 20, &mut blobs);
-        let (w36, _, _) = make_wire(session.data, hist_250d, 250, &mut blobs);
+        let (w250, _, _) = make_wire(session.data, hist_250d, 250, &mut blobs);
         assert_eq!(w34.security_count, 34);
-        assert_eq!(w36.security_count, 36);
-        assert_eq!(w34.fp_config_hash, w36.fp_config_hash);
+        assert_eq!(w250.security_count, 34);
+        assert_eq!(w34.fp_config_hash, w250.fp_config_hash);
 
-        let direct_err = session
+        let canonical_ok = session
             .execute(
                 ComputeRequest::CurateScreen(CurateScreenBatch {
                     bucket_key: None,
@@ -804,14 +813,74 @@ fn gp_index_constituent_exit_34_vs_36_cols_minimal_and_mixed_history_match_full_
                     representative_count: 1,
                     added_reps: vec![WireCurationRep {
                         factor_id: 1,
+                        fingerprint: w250,
+                    }],
+                    removed_rep_ids: Vec::new(),
+                    candidates: vec![WireCurationRep {
+                        factor_id: -1,
+                        fingerprint: w34.clone(),
+                    }],
+                    blobs: blobs.clone(),
+                }),
+                &stop,
+            )
+            .expect("canonical 20d and 250d index fingerprints must screen together directly");
+        assert!(matches!(
+            canonical_ok,
+            ComputeResponse::CurationScreened(
+                qsuite_worker_proto::CurateScreenOutput::Screened { .. }
+            )
+        ));
+
+        let mut stale_blobs = Vec::new();
+        let stale_fp = qsuite_factor_types::eval::FactorFingerprint {
+            fp_config_hash: qsuite_factor_types::FingerprintConfigHash::new(
+                w34.fp_config_hash.clone(),
+            )
+            .unwrap(),
+            data_latest_date: w34.data_latest_date.parse().unwrap(),
+            start_date: w34.start_date.parse().unwrap(),
+            end_date: w34.end_date.parse().unwrap(),
+            universe: w34.universe.clone(),
+            neutralize: w34.neutralize,
+            sample_days: w34.sample_days,
+            security_count: 36,
+            coverage_ratio: 1.0,
+            data: vec![1; 36 * w34.sample_days],
+        };
+        let w36 = WireFingerprint::attach(stale_fp, &mut stale_blobs).unwrap();
+        let cand_raw = w34.data.bytes(&blobs).unwrap().to_vec();
+        let cand_offset = u32::try_from(stale_blobs.len()).unwrap();
+        stale_blobs.extend_from_slice(&cand_raw);
+        let mut w34_for_stale = w34;
+        w34_for_stale.data = qsuite_worker_proto::BlobRef {
+            offset: cand_offset,
+            len: u32::try_from(cand_raw.len()).unwrap(),
+        };
+
+        let direct_err = session
+            .execute(
+                ComputeRequest::CurateScreen(CurateScreenBatch {
+                    bucket_key: None,
+                    include_intra_candidates: false,
+                    signed: false,
+                    scope: ScreenScope::Frame,
+                    fp_config_hash: w34_for_stale.fp_config_hash.clone(),
+                    threshold: 0.70,
+                    fp: fp_cfg.clone(),
+                    base_revision: 0,
+                    new_revision: 0,
+                    representative_count: 1,
+                    added_reps: vec![WireCurationRep {
+                        factor_id: 1,
                         fingerprint: w36,
                     }],
                     removed_rep_ids: Vec::new(),
                     candidates: vec![WireCurationRep {
                         factor_id: -1,
-                        fingerprint: w34,
+                        fingerprint: w34_for_stale,
                     }],
-                    blobs,
+                    blobs: stale_blobs,
                 }),
                 &stop,
             )
@@ -879,7 +948,7 @@ fn gp_index_constituent_exit_34_vs_36_cols_minimal_and_mixed_history_match_full_
             ..Default::default()
         })
         .unwrap();
-    let (_fid_min, cols_min) = accept_real_llm_factor(
+    let (fid_min, cols_min) = accept_real_llm_factor(
         &svc_min,
         arena_min.id,
         &blobs_min,
@@ -890,13 +959,13 @@ fn gp_index_constituent_exit_34_vs_36_cols_minimal_and_mixed_history_match_full_
         hist_250d,
         250,
     );
-    assert_eq!(cols_min, 36);
+    assert_eq!(cols_min, 34);
 
     let cfg_min = base_gp_config(0.91, 5);
     let run_min = svc_min
         .create_gp_mining_run(CreateGpMiningRunInput {
             mining_arena_id: arena_min.id,
-            name: "gp_minimal_34_vs_36",
+            name: "gp_minimal_34_vs_34_canonical",
             config: &cfg_min,
             submitted_by: None,
         })
@@ -930,13 +999,13 @@ fn gp_index_constituent_exit_34_vs_36_cols_minimal_and_mixed_history_match_full_
             None,
         )
         .unwrap();
-        assert_eq!(
-            backend.screen_calls, 0,
-            "mismatched 36-col rep bypasses CurateScreen"
+        assert!(
+            backend.screen_calls >= 1,
+            "canonical 34-col 250d rep must screen directly via CurateScreen"
         );
         assert_eq!(
             backend.exact_calls, 1,
-            "mismatched 36-col rep routes straight to ExactDedup"
+            "canonical 250d hit must proceed to ExactDedup"
         );
         assert!(backend.exact_warmups[0] >= 250);
         res
@@ -959,6 +1028,105 @@ fn gp_index_constituent_exit_34_vs_36_cols_minimal_and_mixed_history_match_full_
         got_corr.to_bits(),
         baseline_corr.to_bits(),
         "ExactDedup 34->36 recompute must match full-250d baseline bit-for-bit ({got_corr} vs {baseline_corr})"
+    );
+
+    // Step 1b: Pre-upgrade stale 36-col DB row safety check (GP must bypass CurateScreen and route
+    // straight to ExactDedup matching the full-250d baseline bit-for-bit).
+    let fp_hash_min: String = rusqlite::Connection::open(svc_min.path())
+        .unwrap()
+        .query_row(
+            "SELECT fp_config_hash FROM factor_fingerprints WHERE factor_id = ?1",
+            [fid_min],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let stored_min = svc_min
+        .list_fingerprints(&fp_hash_min, &[fid_min])
+        .unwrap()
+        .pop()
+        .unwrap();
+    svc_min
+        .upsert_fingerprint(
+            fid_min,
+            &qsuite_factor_types::eval::FactorFingerprint {
+                fp_config_hash: stored_min.fp_config_hash.clone(),
+                data_latest_date: stored_min.data_latest_date,
+                start_date: stored_min.start_date,
+                end_date: stored_min.end_date,
+                universe: stored_min.universe.clone(),
+                neutralize: stored_min.neutralize,
+                sample_days: stored_min.sample_days,
+                security_count: 36,
+                coverage_ratio: 1.0,
+                data: vec![1; 36 * stored_min.sample_days],
+            },
+        )
+        .unwrap();
+    let run_stale = svc_min
+        .create_gp_mining_run(CreateGpMiningRunInput {
+            mining_arena_id: arena_min.id,
+            name: "gp_minimal_stale_36_bypass",
+            config: &cfg_min,
+            submitted_by: None,
+        })
+        .unwrap();
+    let out_stale = KernelSession::with_local_cache(&mut mkt.data, &pool, |session| {
+        let mut backend = RealDedupGpBackend {
+            session,
+            eval: eval.clone(),
+            fp_cfg: fp_cfg.clone(),
+            override_exprs: vec![cand_20d.into()],
+            per_candidate_warmup: false,
+            on_after_first_evo: None,
+            on_after_first_screen: None,
+            on_after_first_exact: None,
+            exact_error_mode: ExactErrorMode::None,
+            evo_calls: 0,
+            screen_calls: 0,
+            exact_calls: 0,
+            exact_warmups: Vec::new(),
+            seq: AtomicUsize::new(0),
+        };
+        let res = execute_gp_run(
+            &svc_min,
+            run_stale.task_id,
+            &mut backend,
+            &blobs_min,
+            None,
+            &stop,
+            &pause,
+            |_| Ok(()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            backend.screen_calls, 0,
+            "pre-upgrade stale 36-col rep bypasses CurateScreen"
+        );
+        assert_eq!(
+            backend.exact_calls, 1,
+            "pre-upgrade stale 36-col rep routes straight to ExactDedup"
+        );
+        assert!(backend.exact_warmups[0] >= 250);
+        res
+    });
+    assert_eq!(out_stale, GpRunOutcome::Completed);
+    let detail_stale = svc_min
+        .get_gp_mining_run_detail(run_stale.task_id, Some(arena_min.id))
+        .unwrap();
+    let e0_stale = detail_stale
+        .elites
+        .iter()
+        .find(|e| e.elite_index == 0)
+        .unwrap();
+    assert_eq!(e0_stale.outcome, GpEliteOutcome::Gate2Dup);
+    let diag_stale: serde_json::Value = serde_json::from_str(&e0_stale.diagnostic_json).unwrap();
+    assert_eq!(
+        diag_stale["historical_conflict"]["abs_corr"]
+            .as_f64()
+            .unwrap()
+            .to_bits(),
+        baseline_corr.to_bits()
     );
 
     // Step 2: Mixed history (110d=34 cols, 111d=34 cols, 200d=36 cols, 250d=36 cols) + 2 candidates.
@@ -985,8 +1153,8 @@ fn gp_index_constituent_exit_34_vs_36_cols_minimal_and_mixed_history_match_full_
     for (name, expr, w, expect_cols) in [
         ("h110", "[steps]\noutput = 'ts_mean(volume, 110)'", 110, 34),
         ("h111", "[steps]\noutput = 'ts_std(volume, 111)'", 111, 34),
-        ("h200", "[steps]\noutput = 'ts_mean(amount, 200)'", 200, 36),
-        ("h250", hist_250d, 250, 36),
+        ("h200", "[steps]\noutput = 'ts_mean(amount, 200)'", 200, 34),
+        ("h250", hist_250d, 250, 34),
     ] {
         let (_, cols) = accept_real_llm_factor(
             &svc_mix,
@@ -1116,7 +1284,7 @@ fn gp_exact_dedup_error_classification_broken_pipe_vs_cancelled_vs_single_bad_ca
             })
             .unwrap();
         // Seed one 250d factor (36 cols) so all 4 34-col candidates reliably enter ExactDedup.
-        accept_real_llm_factor(
+        let (fid_err, _) = accept_real_llm_factor(
             &svc,
             arena.id,
             &blobs_dir,
@@ -1127,6 +1295,16 @@ fn gp_exact_dedup_error_classification_broken_pipe_vs_cancelled_vs_single_bad_ca
             "[steps]\noutput = 'ts_mean(close, 250)'",
             250,
         );
+        // Remove fingerprint so all 4 candidates deterministically bypass CurateScreen and enter
+        // ExactDedup for error-classification testing (since canonical 250d fps now screen directly).
+        svc.write_tx(|tx| {
+            tx.execute(
+                "DELETE FROM factor_fingerprints WHERE factor_id = ?1",
+                [fid_err],
+            )?;
+            Ok(())
+        })
+        .unwrap();
         let cfg = base_gp_config(0.95, 5);
         let run = svc
             .create_gp_mining_run(CreateGpMiningRunInput {
@@ -1318,7 +1496,7 @@ fn factor_set_build_reconciles_mixed_34_and_36_col_index_fingerprints() {
             2i64,
             "[steps]\noutput = 'ts_mean(close, 250)'",
             250usize,
-            36usize,
+            34usize,
         ),
         (
             3i64,
@@ -1341,6 +1519,17 @@ fn factor_set_build_reconciles_mixed_34_and_36_col_index_fingerprints() {
             .dedup_panel_and_fingerprint(&sig, checked.warmup_days, &eval, &fp_cfg)
             .unwrap();
         assert_eq!(fp.security_count, expected_cols);
+        // Simulate pre-upgrade stale 36-col row on factor 2 so stale-dimension reconciliation
+        // remains covered end-to-end.
+        let fp = if fid == 2 {
+            qsuite_factor_types::eval::FactorFingerprint {
+                security_count: 36,
+                data: vec![1; 36 * fp.sample_days],
+                ..fp
+            }
+        } else {
+            fp
+        };
         let sha = FactorService::prepare_fingerprint_blob_in(&blobs_dir, &fp).unwrap();
         svc.write_tx(|tx| {
             tx.execute(
@@ -1956,7 +2145,7 @@ fn assert_second_survivor_rechecks_concurrent_delta(index_universe: bool) {
                     concurrent_llm_amount,
                     llm_warmup,
                 );
-                assert_eq!(cols, 36);
+                assert_eq!(cols, if index_universe { 34 } else { 36 });
                 *inserted_llm_hook.lock().unwrap() = Some(fid);
             })),
             on_after_first_exact: None,
@@ -2339,7 +2528,7 @@ fn gp_cross_bucket_intra_bad_hist_and_exact_error_variants() {
             .unwrap();
         // Seed one 250d factor so all candidates enter ExactDedup, and include two correlated
         // surviving candidates (pos 1 & 2) so surviving_intra runs after isolating pos 0.
-        accept_real_llm_factor(
+        let (fid_var, _) = accept_real_llm_factor(
             &svc,
             arena.id,
             &blobs_dir,
@@ -2350,6 +2539,14 @@ fn gp_cross_bucket_intra_bad_hist_and_exact_error_variants() {
             "[steps]\noutput = 'ts_mean(close, 250)'",
             250,
         );
+        svc.write_tx(|tx| {
+            tx.execute(
+                "DELETE FROM factor_fingerprints WHERE factor_id = ?1",
+                [fid_var],
+            )?;
+            Ok(())
+        })
+        .unwrap();
         let cfg = base_gp_config(0.91, 5);
         let run = svc
             .create_gp_mining_run(CreateGpMiningRunInput {
@@ -2606,7 +2803,7 @@ fn gp_commit_loop_handles_concurrent_hash_dup_and_delta_eval_failed() {
             per_candidate_warmup: false,
             on_after_first_evo: None,
             on_after_first_screen: Some(Box::new(|data: &mut DataEngine| {
-                accept_real_llm_factor(
+                let (fid_delta, _) = accept_real_llm_factor(
                     &svc_df,
                     arena_df.id,
                     &blobs_df,
@@ -2617,6 +2814,16 @@ fn gp_commit_loop_handles_concurrent_hash_dup_and_delta_eval_failed() {
                     "[steps]\noutput = 'ts_mean(volume, 250)'",
                     250,
                 );
+                // Force delta recheck into ExactDedup so FailCandidatePos(0) exercises isolation.
+                svc_df
+                    .write_tx(|tx| {
+                        tx.execute(
+                            "DELETE FROM factor_fingerprints WHERE factor_id = ?1",
+                            [fid_delta],
+                        )?;
+                        Ok(())
+                    })
+                    .unwrap();
             })),
             on_after_first_exact: None,
             exact_error_mode: ExactErrorMode::FailCandidatePos(0),
@@ -2847,9 +3054,32 @@ fn factor_set_cross_study_no_missing_mixed_dims_matches_cold_build_bit_exact() {
     assert_eq!(cold_fps[&1].0, 34);
     assert_eq!(cold_fps[&2].0, 34);
 
-    // Shared DB across Study A (110, 250 -> 36 cols), Study B (111, 20 -> 34 cols),
-    // Study C1 (110, 111 — zero missing, mixed 36/34), Study C2 (swapped 111, 110),
-    // and Study C3 (uniform stale 36/36 from Study A2 {110, 111, 250}).
+    // Shared DB across Study A (110, 250 -> canonical 34 cols), Study B (111, 20 -> 34 cols),
+    // then explicit stale 36-col injections for Study C1 (mixed 36/34), Study C2 (swapped 34/36),
+    // and Study C3 (uniform stale 36/36).
+    let inject_stale_36 = |svc: &FactorService, factor_id: i64| {
+        let row = svc
+            .list_fingerprints(&idx_fp_hash, &[factor_id])
+            .unwrap()
+            .pop()
+            .unwrap();
+        svc.upsert_fingerprint(
+            factor_id,
+            &qsuite_factor_types::eval::FactorFingerprint {
+                fp_config_hash: row.fp_config_hash,
+                data_latest_date: row.data_latest_date,
+                start_date: row.start_date,
+                end_date: row.end_date,
+                universe: row.universe,
+                neutralize: row.neutralize,
+                sample_days: row.sample_days,
+                security_count: 36,
+                coverage_ratio: 1.0,
+                data: vec![1; 36 * row.sample_days],
+            },
+        )
+        .unwrap();
+    };
     let shared_dir = tempdir().unwrap();
     let shared_svc = FactorService::open_pool_default(shared_dir.path().join("qsuite.db")).unwrap();
     seed_factors_table(&shared_svc);
@@ -2862,7 +3092,22 @@ fn factor_set_cross_study_no_missing_mixed_dims_matches_cold_build_bit_exact() {
     attach_to_study(&shared_svc, study_b.id, &[2, 4]);
     let _ = build_set(&shared_svc, study_b.id, "set_b", &mut mkt.data);
 
-    // Pre-C1 invariant: zero missing, factor 1 = 36 cols, factor 2 = 34 cols.
+    // Native cross-study reuse invariant: zero dimension pollution (both 1 and 2 are canonical 34 cols).
+    let native_c1: BTreeMap<i64, (usize, String)> = shared_svc
+        .list_fingerprints(&idx_fp_hash, &[1, 2])
+        .unwrap()
+        .into_iter()
+        .map(|r| {
+            (
+                r.factor_id,
+                (r.security_count, r.blob_sha256.as_str().to_owned()),
+            )
+        })
+        .collect();
+    assert_eq!(native_c1, cold_fps);
+
+    // Inject pre-upgrade stale 36-col row on factor 1 (factor 1 = 36, factor 2 = 34).
+    inject_stale_36(&shared_svc, 1);
     let pre_c1: BTreeMap<i64, usize> = shared_svc
         .list_fingerprints(&idx_fp_hash, &[1, 2])
         .unwrap()
@@ -2893,9 +3138,8 @@ fn factor_set_cross_study_no_missing_mixed_dims_matches_cold_build_bit_exact() {
         "Study C1 (110, 111) reconciled fingerprints must match cold C bit-for-bit"
     );
 
-    // Re-create mixed 36/34 state (factor 1 = 36 cols via Study A rebuild, factor 2 = 34 cols),
-    // then build Study C2 with SWAPPED order (factor 2 = 111d ranked before factor 1 = 110d via
-    // reverse IDs in a fresh store so compiled[0] is 111d (34 cols) and compiled[1] is 110d (36 cols)).
+    // Re-create mixed 34/36 state (factor 1 = 111d at 34 cols, factor 2 = 110d stale 36 cols),
+    // then build Study C2 with SWAPPED order so compiled[0] is 111d (34) and compiled[1] is 110d (36).
     let swap_dir = tempdir().unwrap();
     let swap_svc = FactorService::open_pool_default(swap_dir.path().join("qsuite.db")).unwrap();
     for &(fid, expr_toml) in &[
@@ -2929,6 +3173,7 @@ fn factor_set_cross_study_no_missing_mixed_dims_matches_cold_build_bit_exact() {
     let swap_b = make_study(&swap_svc, "swap-b", "000300.SH");
     attach_to_study(&swap_svc, swap_b.id, &[1, 4]);
     let _ = build_set(&swap_svc, swap_b.id, "swap_set_b", &mut mkt.data);
+    inject_stale_36(&swap_svc, 2);
     let pre_swap: BTreeMap<i64, usize> = swap_svc
         .list_fingerprints(&idx_fp_hash, &[1, 2])
         .unwrap()
@@ -2957,11 +3202,10 @@ fn factor_set_cross_study_no_missing_mixed_dims_matches_cold_build_bit_exact() {
     assert_eq!(post_swap[&1], cold_fps[&2]);
     assert_eq!(post_swap[&2], cold_fps[&1]);
 
-    // Study C3: Both 110d and 111d pre-stored at 36 cols (uniform stale wider-width from Study A2
-    // `{110, 111, 250}`), then Study C3 `{110, 111}` reconciles BOTH back to exact 34 cols!
-    let study_a2 = make_study(&shared_svc, "study-a2-idx", "000300.SH");
-    attach_to_study(&shared_svc, study_a2.id, &[1, 2, 3]);
-    let _ = build_set(&shared_svc, study_a2.id, "set_a2", &mut mkt.data);
+    // Study C3: Both 110d and 111d pre-stored as stale 36 cols, then Study C3 `{110, 111}`
+    // reconciles BOTH back to exact canonical 34 cols!
+    inject_stale_36(&shared_svc, 1);
+    inject_stale_36(&shared_svc, 2);
     let pre_c3: BTreeMap<i64, usize> = shared_svc
         .list_fingerprints(&idx_fp_hash, &[1, 2])
         .unwrap()
@@ -3441,7 +3685,7 @@ fn gp_5d_arena_horizon_isolation_legacy_checkpoint_and_v38_migration_compat() {
                         llm_amount_11,
                         250,
                     );
-                    assert_eq!(cols, 36);
+                    assert_eq!(cols, 34);
                     *llm_5d_hook.lock().unwrap() = Some(fid);
                 })),
                 on_after_first_exact: None,
