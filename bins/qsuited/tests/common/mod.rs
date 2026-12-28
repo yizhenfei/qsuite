@@ -9,7 +9,7 @@ use qsuite_jobs::{JobManager, JobsConfig};
 use qsuite_storage::config;
 use qsuited::http::build_router;
 use serde_json::Value;
-use std::fs;
+use std::{fs, time::Duration};
 use tempfile::TempDir;
 use tower::ServiceExt as _;
 
@@ -17,6 +17,18 @@ pub mod factor_set_builds;
 
 #[path = "../../../../crates/qsuite-jobs/tests/common/worker.rs"]
 pub mod worker;
+
+pub fn loopback_agent(timeout: Duration) -> ureq::Agent {
+    // Auth can reject a POST before reading its body. Hyper may then close the socket
+    // just after ureq's liveness check, so don't pool connections between requests.
+    ureq::Agent::config_builder()
+        .proxy(None)
+        .http_status_as_error(false)
+        .timeout_global(Some(timeout))
+        .max_idle_connections(0)
+        .build()
+        .into()
+}
 
 pub fn fixture(hook: Option<qsuite_jobs::config::WaveHook>) -> (TempDir, JobManager, Router) {
     let dir = tempfile::tempdir().unwrap();
