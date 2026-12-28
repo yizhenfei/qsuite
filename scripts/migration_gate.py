@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import re
 import secrets
 import signal
 import threading
@@ -34,7 +35,13 @@ def request(doc, action, stage, operation_id, instance):
                         instance=instance, nonce=secrets.token_hex(16))
 
 
-def _invoke(fd, data):
+def checked_line(nonce, target):
+    if not re.fullmatch("[0-9a-f]{32}", nonce) or not re.fullmatch("(?:[0-9a-f]{40}|[0-9a-f]{64})", target):
+        raise ValueError("invalid pull receipt binding")
+    return f"QSUITE_CHECKED:{nonce}:{target}"
+
+
+def _invoke(fd, data, checked):
     # The gate may start SSH and local readers. A timeout must cancel their
     # process group even if the immediate child has exited but a pipe is open.
     def abort(signum, frame):
@@ -44,9 +51,16 @@ def _invoke(fd, data):
     if threading.current_thread() is threading.main_thread():
         for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
             handlers[sig] = signal.signal(sig, abort)
+    env = os.environ.copy()
+    env.pop("QSUITE_MIGRATION_START_PHASE", None)
+    env.pop("QSUITE_MIGRATION_PULL_RECEIPT", None)
+    if data["stage"] == "before_start":
+        env["QSUITE_MIGRATION_START_PHASE"] = "pre_up" if checked else "pre_switch"
+        if checked:
+            env["QSUITE_MIGRATION_PULL_RECEIPT"] = checked
     try:
         with subprocess.Popen([f"/proc/self/fd/{fd}"], pass_fds=(fd,), start_new_session=True,
-                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as child:
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env) as child:
             try:
                 out, _ = child.communicate(canonical(data) + b"\n", timeout=GATE_TIMEOUT)
                 return child.returncode, out
@@ -64,7 +78,7 @@ class Gate:
     def __init__(self, identity=None):
         self.identity = identity
 
-    def check(self, doc, action, stage, operation_id, instance):
+    def check(self, doc, action, stage, operation_id, instance, *, checked=None):
         path = Path(os.environ.get("QSUITE_MIGRATION_GATE", ""))
         if not path.is_absolute() or path.resolve(strict=True) != path:
             raise ValueError("QSUITE_MIGRATION_GATE requires a trusted absolute path")
@@ -77,21 +91,30 @@ class Gate:
                 raise ValueError("migration gate changed during operation")
             self.identity = identity
             data = request(doc, action, stage, operation_id, instance)
+            if checked is not None:
+                target = doc["prev_sha" if action == "rollback" else "target_sha"]
+                _, _, suffix = checked.partition(":")
+                nonce, _, _ = suffix.partition(":")
+                if stage != "before_start" or checked != checked_line(nonce, target):
+                    raise ValueError("wrong pull receipt")
             try:
-                code, answer = _invoke(f.fileno(), data)
+                code, answer = _invoke(f.fileno(), data, checked)
             except (OSError, subprocess.SubprocessError):
                 raise ValueError(f"migration gate failed at {stage}") from None
             if code or answer != f"{stage} {data['nonce']}\n".encode():
                 raise ValueError(f"migration gate rejected {action} {stage}")
+            return data["nonce"]
 
 
 if __name__ == "__main__":
     try:
-        stage, stamp = sys.argv[1:]
+        stage, stamp, *receipt = sys.argv[1:]
+        checked = receipt[0] if receipt else None
         doc = json.load(sys.stdin)
         if stamp == "-":
             gate = Gate(os.environ.get("QSUITE_MIGRATION_GATE_ID"))
-            gate.check(doc["doc"], "rollback", stage, doc["rid"], doc["instance"])
+            nonce = gate.check(doc["doc"], "rollback", stage, doc["rid"], doc["instance"], checked=checked)
+            print(gate.identity, nonce)
         else:
             identity = Path(stamp)
             previous = None if stage == "before_stop" else json.loads(identity.read_bytes())
@@ -101,8 +124,10 @@ if __name__ == "__main__":
                     raise ValueError("wrong final snapshot")
             elif doc["role"] != "preparation" or (previous and previous[1] != snapshot_id(doc)):
                 raise ValueError("wrong preparation snapshot")
-            gate.check(doc, "deploy", stage, doc["release_id"], doc["source"])
+            nonce = gate.check(doc, "deploy", stage, doc["release_id"], doc["source"], checked=checked)
             if stage == "before_stop":
                 identity.write_bytes(canonical([gate.identity, snapshot_id(doc)]))
-    except (OSError, ValueError, TypeError, KeyError):
+            if stage == "before_start":
+                print(nonce)
+    except (OSError, ValueError, TypeError, KeyError, IndexError):
         sys.exit("Migration authorization failed at " + sys.argv[1])

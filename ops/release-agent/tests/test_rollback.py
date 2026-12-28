@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import io
 import json
 import os
@@ -25,12 +26,22 @@ SHA_C = "222222222222" + "0" * 52
 SHA_D = "333333333333" + "0" * 52
 
 
+STOPPED_FILES = [[100, 8765, 4096, 1, "e" * 64], None, None]
+
+
+def _stop_receipt(cmd):
+    token = cmd[-1].split("QSUITE_STOP_SERVICE_BEGIN:%s\\n' ")[1].split()[0].strip("'")
+    payload = json.dumps(dict(token=token, stopped_files=STOPPED_FILES)).encode()
+    return subprocess.CompletedProcess(cmd, 0, stdout=payload, stderr=f"QSUITE_STOP_SERVICE_BEGIN:{token}\n".encode())
+
+
 @pytest.fixture(autouse=True)
 def _isolated_migration_gate(tmp_path, monkeypatch):
     gate = tmp_path / "gate"
     gate.write_text(f"#!{sys.executable}\nimport json,sys\nd=json.load(sys.stdin)\nprint(d['stage'],d['nonce'])\n")
     gate.chmod(0o700)
     monkeypatch.setenv("QSUITE_MIGRATION_GATE", str(gate))
+    monkeypatch.setattr(rollback.migration_snapshot, "versions", lambda _: "26,3,39,12:" + "9" * 64)
 
 
 def _seed_valid_qsuite_db(path: Path, item_value: str) -> None:
@@ -148,10 +159,11 @@ def _preflight_payload(
         "backup_sha256": backup_sha256,
         "backup_error": backup_error,
         "snapshot_context": {
-            "ledger_sha": ledger_sha256, "rid": rid, "instance": {},
+            "ledger_sha": ledger_sha256, "rid": rid, "instance": {"db_dev": 100, "db_ino": 8765},
             "doc": {
                 "prev_sha": prev_sha, "target_sha": target_sha, "path": bk_path, "sha256": backup_sha256,
-                "source": {}, "schema": "26,3,39,12", "file": [backup_dev, backup_ino, backup_size, 1, 1],
+                "source": {}, "schema": "26,3,39,12", "schema_sha256": "9" * 64,
+                "target_schema": "26,3,39,12", "target_schema_sha256": "9" * 64, "file": [backup_dev, backup_ino, backup_size, 1, 1],
                 "config": "2" * 64, "manifests": ["3" * 64, None], "objects": "4" * 64,
                 "attempt": "0" * 32, "release_id": "forward", "role": "final",
                 "preparation_id": "b" * 64, "preparation_sha256": "c" * 64,
@@ -312,6 +324,9 @@ def test_rollback_passes_locked_target_flags_to_deploy_prod_sh(tmp_path: Path) -
                 return subprocess.CompletedProcess(
                     cmd, 0, stdout=_step3_ok_payload(release_id="r1", backup_sha256=sha), stderr=""
                 )
+            if remote.startswith("python3 - ") and "print(sys.argv[2])" in kwargs["input"]:
+                assert events[-1] == "step7"
+                return subprocess.CompletedProcess(cmd, 0, stdout=remote.split()[-1] + "\n", stderr="")
             if remote.startswith("python3 - "):
                 events.append("step1")
                 return subprocess.CompletedProcess(
@@ -323,7 +338,7 @@ def test_rollback_passes_locked_target_flags_to_deploy_prod_sh(tmp_path: Path) -
                 return subprocess.CompletedProcess(cmd, 0, stdout=_step2_ok_payload(sha256=sha), stderr="")
             if "docker compose -f docker-compose.yml stop qsuited" in remote:
                 events.append("step4")
-                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                return _stop_receipt(cmd)
             if ":/data/qsuite" in remote and "docker run --rm" in remote:
                 events.append("step5")
                 return subprocess.CompletedProcess(
@@ -334,6 +349,8 @@ def test_rollback_passes_locked_target_flags_to_deploy_prod_sh(tmp_path: Path) -
                             "ok": True,
                             "db_path": "/data/qsuite/db/qsuite.db",
                             "restored_from": f"/data/qsuite/backups/pre-release-{SHA_B[:12]}-to-{SHA_C[:12]}.db",
+                            "stopped_files": STOPPED_FILES,
+                            "moved_files": ["qsuite.db"],
                             "restored_sha256": sha,
                             "evidence_dir": "/data/qsuite/backups/rolled-back-r1",
                             "evidence_path": "/data/qsuite/backups/rolled-back-r1/qsuite.db",
@@ -354,6 +371,9 @@ def test_rollback_passes_locked_target_flags_to_deploy_prod_sh(tmp_path: Path) -
             assert "--rollback-build-id" in cmd and f"{SHA_B[:12]}-linux-x86_64" in cmd
             assert "--rollback-from" in cmd and SHA_C in cmd
             assert "--verified-backup" in cmd and f"/data/qsuite/backups/pre-release-{SHA_B[:12]}-to-{SHA_C[:12]}.db" in cmd
+            env = kwargs["env"]
+            Path(env["QSUITE_STOP_MARKER_FILE"] + ".ready").write_bytes(
+                rollback.migration_snapshot.start_receipt(env["QSUITE_STOP_SENTINEL_TOKEN"], SHA_B[:12] + "-linux-x86_64"))
             events.append("step6_locked_deploy_rollback")
             return subprocess.CompletedProcess(cmd, 0, stdout="ok\n", stderr="")
         raise AssertionError(f"unexpected command: {cmd}")
@@ -719,6 +739,9 @@ def test_illegal_release_ids_blank_factors_hash_uri_and_direct_restore_happy_pat
             return subprocess.CompletedProcess(
                 cmd, 0, stdout=_step3_ok_payload(release_id="r-dir", backup_sha256=sha), stderr=""
             )
+        if remote.startswith("python3 - ") and "print(sys.argv[2])" in kwargs["input"]:
+            assert events[-1] == "step7"
+            return subprocess.CompletedProcess(cmd, 0, stdout=remote.split()[-1] + "\n", stderr="")
         if remote.startswith("python3 - "):
             events.append("step1")
             return subprocess.CompletedProcess(
@@ -732,7 +755,7 @@ def test_illegal_release_ids_blank_factors_hash_uri_and_direct_restore_happy_pat
             return subprocess.CompletedProcess(cmd, 0, stdout=_step2_ok_payload(sha256=sha), stderr="")
         if "stop qsuited" in remote:
             events.append("step4")
-            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            return _stop_receipt(cmd)
         if ":/data/qsuite" in remote and "docker run --rm" in remote:
             events.append("step5")
             return subprocess.CompletedProcess(
@@ -743,6 +766,8 @@ def test_illegal_release_ids_blank_factors_hash_uri_and_direct_restore_happy_pat
                         "ok": True,
                         "db_path": "/data/qsuite/db/qsuite.db",
                         "restored_from": f"/data/qsuite/backups/pre-release-{SHA_B[:12]}-to-{SHA_C[:12]}.db",
+                        "stopped_files": STOPPED_FILES,
+                        "moved_files": ["qsuite.db"],
                         "restored_sha256": sha,
                         "evidence_dir": "/data/qsuite/backups/rolled-back-r-dir",
                         "evidence_path": "/data/qsuite/backups/rolled-back-r-dir/qsuite.db",
@@ -754,8 +779,16 @@ def test_illegal_release_ids_blank_factors_hash_uri_and_direct_restore_happy_pat
         if remote.startswith("bash -s -- "):
             raw_in = kwargs.get("input") or b""
             assert (b"release-history.jsonl" if isinstance(raw_in, bytes) else "release-history.jsonl") in raw_in
+            cfg = json.loads(base64.b64decode(remote.split()[-1]))
+            if b"pull qsuited" in raw_in:
+                assert b"up -d qsuited" not in raw_in
+                events.append("step6_pull")
+                checked = rollback.migration_snapshot.prepared_receipt(cfg["pull_nonce"], cfg["restore_sha"])
+                return subprocess.CompletedProcess(cmd, 0, stdout=checked, stderr=b"")
+            assert b"up -d qsuited" in raw_in
             events.append("step6_direct_restore")
-            return subprocess.CompletedProcess(cmd, 0, stdout=f"direct_restore_ok:{SHA_B[:12]}-linux-x86_64\n".encode(), stderr=b"")
+            receipt = rollback.migration_snapshot.start_receipt(cfg["stop_sentinel_token"], cfg["restore_build_id"])
+            return subprocess.CompletedProcess(cmd, 0, stdout=receipt, stderr=b"")
         if "/api/health" in remote:
             events.append("step7")
             return subprocess.CompletedProcess(
@@ -772,7 +805,7 @@ def test_illegal_release_ids_blank_factors_hash_uri_and_direct_restore_happy_pat
         runner=runner_direct,
     )
     assert res["status"] == "rolled_back" and res["rollback_mode"] == "direct_restore_to_baseline"
-    assert events == ["step1", "step2", "step3", "step4", "step5", "step6_direct_restore", "step7"]
+    assert events == ["step1", "step2", "step3", "step4", "step5", "step6_pull", "step6_direct_restore", "step7"]
 
 
 def test_r4_invariant1_live_running_version_and_readonly_ledger_gate(
@@ -1336,7 +1369,7 @@ def test_r5_fix3_step5_ok_false_blocks_step6_and_reports_failed(tmp_path: Path) 
             if ":/backups:ro" in remote:
                 return subprocess.CompletedProcess(cmd, 0, stdout=_step2_ok_payload(sha256=sha), stderr="")
             if "stop qsuited" in remote:
-                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="QSUITE_STOP_SERVICE_BEGIN\n")
+                return _stop_receipt(cmd)
             if ":/data/qsuite" in remote and "docker run --rm" in remote:
                 return subprocess.CompletedProcess(cmd, 0, stdout=_out, stderr="")
             raise AssertionError(f"unexpected command: {cmd}")
@@ -1660,6 +1693,8 @@ def test_r6_item1_step5_mandatory_receipt_contract_blocks_step6(tmp_path: Path) 
         "ok": True,
         "db_path": "/data/qsuite/db/qsuite.db",
         "restored_from": f"/data/qsuite/backups/pre-release-{SHA_B[:12]}-to-{SHA_C[:12]}.db",
+        "stopped_files": STOPPED_FILES,
+        "moved_files": ["qsuite.db"],
         "restored_sha256": sha,
         "evidence_dir": "/data/qsuite/backups/rolled-back-r6s5",
         "evidence_path": "/data/qsuite/backups/rolled-back-r6s5/qsuite.db",
@@ -1668,6 +1703,9 @@ def test_r6_item1_step5_mandatory_receipt_contract_blocks_step6(tmp_path: Path) 
     bad_payloads = [
         {"ok": True, "evidence_dir": "/data/qsuite/backups/rolled-back-r6s5"},
         {k: v for k, v in full_valid.items() if k != "restored_sha256"},
+        {k: v for k, v in full_valid.items() if k != "stopped_files"},
+        {**full_valid, "stopped_files": [None, None, None]},
+        {**full_valid, "moved_files": ["qsuite.db", "qsuite.db-wal"]},
         {k: v for k, v in full_valid.items() if k != "quick_check"},
         {k: v for k, v in full_valid.items() if k != "db_path"},
         {k: v for k, v in full_valid.items() if k != "restored_from"},
@@ -1693,7 +1731,7 @@ def test_r6_item1_step5_mandatory_receipt_contract_blocks_step6(tmp_path: Path) 
             if ":/backups:ro" in remote:
                 return subprocess.CompletedProcess(cmd, 0, stdout=_step2_ok_payload(sha256=sha), stderr="")
             if "stop qsuited" in remote:
-                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="QSUITE_STOP_SERVICE_BEGIN\n")
+                return _stop_receipt(cmd)
             if ":/data/qsuite" in remote and "docker run --rm" in remote:
                 return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(_doc), stderr="")
             raise AssertionError(f"unexpected command: {cmd}")
@@ -1957,6 +1995,8 @@ def test_r7_item1_step5_evidence_path_and_strict_no_normpath_paths(tmp_path: Pat
         "ok": True,
         "db_path": "/data/qsuite/db/qsuite.db",
         "restored_from": f"/data/qsuite/backups/pre-release-{SHA_B[:12]}-to-{SHA_C[:12]}.db",
+        "stopped_files": STOPPED_FILES,
+        "moved_files": ["qsuite.db"],
         "restored_sha256": sha,
         "evidence_dir": "/data/qsuite/backups/rolled-back-r7s5",
         "evidence_path": "/data/qsuite/backups/rolled-back-r7s5/qsuite.db",
@@ -1986,7 +2026,7 @@ def test_r7_item1_step5_evidence_path_and_strict_no_normpath_paths(tmp_path: Pat
             if ":/backups:ro" in remote:
                 return subprocess.CompletedProcess(cmd, 0, stdout=_step2_ok_payload(sha256=sha), stderr="")
             if "stop qsuited" in remote:
-                return subprocess.CompletedProcess(cmd, 0, stdout=b"", stderr=b"QSUITE_STOP_SERVICE_BEGIN\n")
+                return _stop_receipt(cmd)
             if ":/data/qsuite" in remote and "docker run --rm" in remote:
                 return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(_doc), stderr="")
             raise AssertionError(f"unexpected command: {cmd}")
@@ -2353,7 +2393,7 @@ __LEDGER_WRITABLE_END__
 EOF
     elif [[ "$call_n" -eq 2 ]]; then
       # Extract 9th positional arg (STOP_SENTINEL_TOKEN) passed after bash -s --
-      tok="${*: -2:1}"
+      tok="${*: -5:1}"
       # Simulate docker compose pull writing progress WITHOUT trailing newline, then nonce sentinel, then up failing!
       printf 'progress' >&2
       printf '\\nQSUITE_STOP_SERVICE_BEGIN:%s\\n' "$tok" >&2
@@ -2593,7 +2633,7 @@ EOF
                 if ":/backups:ro" in remote:
                     return subprocess.CompletedProcess(cmd, 0, stdout=_step2_ok_payload(sha256=sha), stderr="")
                 if "stop qsuited" in remote:
-                    return subprocess.CompletedProcess(cmd, 0, stdout=b"", stderr=b"")
+                    return _stop_receipt(cmd)
                 if ":/data/qsuite" in remote and "docker run --rm" in remote:
                     return subprocess.CompletedProcess(
                         cmd,
@@ -2603,6 +2643,8 @@ EOF
                                 "ok": True,
                                 "db_path": "/data/qsuite/db/qsuite.db",
                                 "restored_from": verified_bk,
+                                "stopped_files": STOPPED_FILES,
+                                "moved_files": ["qsuite.db"],
                                 "restored_sha256": sha,
                                 "evidence_dir": "/data/qsuite/backups/rolled-back-r8bk",
                                 "evidence_path": "/data/qsuite/backups/rolled-back-r8bk/qsuite.db",

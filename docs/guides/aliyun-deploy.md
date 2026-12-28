@@ -46,10 +46,19 @@
    | --- | --- | --- |
    | deploy | before_stop | 预备点、B 身份、隔离、空间和正常停服条件 |
    | deploy | after_stop | 同一预备点、B 正常退出与锁释放，首次离线开库前保全原主库、WAL、SHM 身份、存在性、摘要和原 SHM 内容 |
-   | deploy | before_start | 同次最终点、两份独立摘要和全部恢复依赖，授权登记凭据及切换 |
+   | deploy | before_start | 同次最终点、两份独立摘要和全部恢复依赖，先授权登记及切换，再单独核准启动 |
    | rollback | before_stop | 仅最终点，核 C、重新隔离、可恢复性和无增量 |
    | rollback | before_restore | C 正常退出、原三件保全、无增量和无未明副作用 |
-   | rollback | before_start | 真实还库、C 留证及 B 的恢复依赖 |
+   | rollback | before_start | 真实还库、停 C 时的清单及改名留证、B 的恢复依赖，分两次核准切换和启动 |
+
+   **启动检查**适用于新迁移、继承迁移的同版本重发、两条回退及手工还库接管。两次请求使用相同的 `action`、`operation_id` 和 `snapshot_id`，各有独立随机值。只有受控门禁子进程收到当前阶段的环境值。门禁须按下表记录和核验顺序，拒绝跳步、重复、过期和错轮。
+
+   | `QSUITE_MIGRATION_START_PHASE` | 核实内容 | 允许动作 |
+   | --- | --- | --- |
+   | `pre_switch` | 无 `QSUITE_MIGRATION_PULL_RECEIPT`，记录本次请求的 `nonce`，独立核实恢复依赖与隔离 | 切换标签、拉取指定镜像、复验依赖 |
+   | `pre_up` | 核实拉取回执，重新取各卷挂载、占用、可用空间和隔离证据 | 只读复核后启动本轮目标 |
+
+   远程拉取及依赖复验完成并正常退出后，发布机核对完整回执。末次门禁的 `QSUITE_MIGRATION_PULL_RECEIPT` 必须为 `QSUITE_CHECKED:<首次 nonce>:<启动目标完整 SHA>`，无换行。正向取 `target_sha`，回退取 `prev_sha`。首次随机值为 32 位小写十六进制。门禁按当前请求的新 `nonce` 应答，首次答复不可重用。各卷样本缺失、过期、挂载变化、任一卷不足或隔离失效均拒绝。脚本仅能实测库卷，外部留证、行情、CAS 和镜像各卷须由门禁独立检查。无法执行该检查时中止。启动授权不解除隔离，保持至目标实例实读并显式恢复。
 
    `release_id`、`attempt` 标识原发布和随机尝试号，`action`、`operation_id`、`stage`、`nonce` 绑定方向、当前发布或事故、阶段与单次请求。`source` 是原 B 实例，`instance` 是本次停服对象。其余固定字段包括完整源和目标 SHA、快照角色、文件身份及摘要、起止时刻、库版本、配置、行情和对象集合摘要。最终点通过 `preparation_id` 和 `preparation_sha256` 关联预备点。`snapshot_id` 为 [固定字段](../../scripts/migration_gate.py)按键排序的紧凑 ASCII JSON 的 SHA-256。
 
@@ -62,7 +71,7 @@
 3. **常用运维选项**：
    - `--status`：只读查看生产 `/api/health` 版本、台账基线、落后 `origin/main` 的 PR 数、最近 5 条发布记录及是否支持免备份快速回滚；
    - `--commit <sha>`：指定发布 `origin/main` 主线链上的某个历史节点；
-   - `--force-redeploy`：版本未变化时强制重新部署；
+   - `--force-redeploy` 在版本未变化时重新部署。须有完整成功台账，迁移状态未解除或不清时禁止使用。重发核对原配置和实际运行实例，拉取后再验。
    - `--skip-local-cli`：部署完成后跳过在本机（DevBox）安装最新 `qsuite` CLI；
    - `--release-id <id>` / `--defer-terminal-stage`：与自动发布观察链路联动，锁定进度文件 ID 并在切流后保持 `cutting_over` 交由 `observer.py` 续写；
    - `--build-only`（唯一允许与 `--allow-dirty` 联用的模式）：仅在本地构建 `linux/amd64` 产物，严禁向生产发布 `-dirty` 镜像；

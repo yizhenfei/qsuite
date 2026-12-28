@@ -44,6 +44,28 @@ assert hashlib.sha256(json.dumps(data,sort_keys=True,separators=(",",":")).encod
 with (root / "calls").open("a") as f:
     print(action, stage, file=f)
 fault = os.environ["FAULT"]
+phase = os.environ.get("QSUITE_MIGRATION_START_PHASE")
+checked = os.environ.get("QSUITE_MIGRATION_PULL_RECEIPT")
+if stage == "before_start":
+    assert phase in ("pre_switch", "pre_up")
+    target = data["prev_sha" if action == "rollback" else "target_sha"]
+    stamp = root / "first-start"
+    if phase == "pre_switch":
+        assert checked is None
+        stamp.write_text(json.dumps([op, action, expected, nonce]))
+    else:
+        first_op, first_action, first_snapshot, first = json.loads(stamp.read_bytes())
+        assert [op, action, expected] == [first_op, first_action, first_snapshot]
+        assert checked == f"QSUITE_CHECKED:{first}:{target}" and nonce != first
+        stamp.unlink()
+        if fault == "reuse":
+            nonce = first
+    with (root / "calls").open("a") as f:
+        print(action, phase, file=f)
+    if fault == phase:
+        sys.exit(8)
+else:
+    assert phase is None and checked is None
 if fault == "telemetry" and stage == "before_stop":
     db = sqlite3.connect(root / "db/qsuite.db")
     db.execute("INSERT INTO worker_metrics VALUES(1)")
@@ -70,8 +92,8 @@ case "$1" in
     if [[ "$3" == "$C..$C" ]]; then exit 0; fi
     if [[ "$FAULT" == normal ]]; then echo README.md; else echo crates/qsuite-storage/src/tasks/migration.rs; fi ;;
   show)
-    [[ "$2" == "$B":crates/* ]] || exit 5
-    printf 'pub const OLD_MIGRATIONS: &[Migration] = &[\nMigration {version: 1,},\n];\n' ;;
+    [[ "$2" == "$B":crates/* || "$2" == "$C":crates/* ]] || exit 5
+    printf 'pub const OLD_MIGRATIONS: &[Migration] = &[\nMigration {version: 1, sql: "first",},\n];\n' ;;
   *) exit 88 ;;
 esac
 """
@@ -121,12 +143,13 @@ case "$*" in
   "run --rm -v $D/backups:/backups:ro --entrypoint python3 "*)
     [[ "${10}" == /backups ]] || exit 91
     exec "$PY" -c "$9" "$D/backups" "${@:11}" ;;
-  "run --rm -v $D:/data/qsuite -v $D:/evidence:ro --entrypoint python3 "*)
+  "run --rm -i -v $D:/data/qsuite -v $D:/evidence:ro --entrypoint python3 "*)
+    shift
     [[ "${12}" == /data/qsuite && "${22}" == /evidence ]] || exit 92
-    "$PY" -c "${11}" "$D" "${@:13:9}" "$D"
+    "$PY" -c "${11}" "$D" "${@:13:9}" "$D" "${23}"
     if [[ "$FAULT" == bad_restore ]]; then cp "$D/wrong.db" "$D/db/qsuite.db"; fi ;;
   "run --rm --network none --read-only -v $D:/data/qsuite:ro --entrypoint python3 "*)
-    "$PY" -c "${12}" "${13/\/data\/qsuite/$D}" "${14/\/data\/qsuite/$D}" "${15}" "${16}" ;;
+    "$PY" -c "${12}" "${13/\/data\/qsuite/$D}" "${14/\/data\/qsuite/$D}" "${15}" "${16}" "${17}" ;;
   'run --rm --network none --read-only '*"storage backup --config /data/qsuite/qsuited.toml --dest /data/qsuite/backups/$NAME")
     [[ -f "$D/stopped" && "$*" == *"$D/db/qsuite.db:/data/qsuite/db/qsuite.db:ro"* ]] || exit 102
     case "$FAULT" in
@@ -225,12 +248,30 @@ def deployment(sha, prev=None, **kwargs):
                 result="succeeded") | kwargs
 
 
+def market_file(root, name="trading_calendar"):
+    data = name.encode()
+    path = root / f"data/{name}.parquet"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+    return dict(path=str(path.relative_to(root)), byte_size=len(data), row_count=1,
+                sha256=hashlib.sha256(data).hexdigest())
+
+
+def stock_manifest(root, *, calendar_only=False):
+    tables = {"trading_calendar": market_file(root)}
+    if not calendar_only:
+        tables["security_info"] = market_file(root, "security_info")
+        tables["daily_bar"] = dict(row_count=1, partitions=[dict(market_file(root, "bars"), year=2024)])
+    return dict(schema_version=1, generated_at="2024-06-18T00:00:00Z", calendar_start_date="1990-12-19",
+                latest_trade_date="2024-06-18", tables=tables)
+
+
 def seed(root):
     for name in ("db", "backups", "market", "bin"):
         (root / name).mkdir()
     (root / "docker-compose.yml").write_text("services: {}")
     (root / "qsuited.toml").write_text('[paths]\nhome_dir="/data/qsuite"\n')
-    (root / "market/manifest.json").write_text("{}")
+    (root / "market/manifest.json").write_text(json.dumps(stock_manifest(root / "market")))
     (root / ".last_deployed_sha").write_text(B[:12] + "\n")
     (root / "release-history.jsonl").write_text(json.dumps(deployment(B)) + "\n")
     (root / "qsuited.lock").touch()
@@ -247,8 +288,8 @@ def seed(root):
         CREATE TABLE task_checkpoints(task_id, snapshot_ref, cursor_json);
         CREATE TABLE factor_eval_tasks(request_json, result_summary_json);
     """)
-    db.executemany("INSERT INTO schema_migrations VALUES(?,1,'first','checksum','t')",
-                   [(name,) for name in snapshot.MIGRATIONS])
+    db.executemany("INSERT INTO schema_migrations VALUES(?,1,'first',?,'t')",
+                   [(name, hashlib.sha256(b"first").hexdigest()) for name in snapshot.MIGRATIONS])
     db.commit()
     wrong = sqlite3.connect(root / "wrong.db")
     db.backup(wrong)
@@ -282,7 +323,7 @@ echo '[{"headSha":"'"$C"'","event":"push","status":"completed","conclusion":"suc
                         B=B, C=C, NAME=NAME, DEPLOY_PRE_RELEASE_BACKUP_KEEP="2")
         self.ledger = root / "release-history.jsonl"
 
-    def deploy(self, fault, *extra, success=False):
+    def run_deploy(self, fault, *extra):
         (self.root / "calls").write_text("")
         proc = subprocess.run(
             ["bash", str(ROOT / "scripts/deploy-prod.sh"), "--host", "isolated", "--full-image",
@@ -290,6 +331,10 @@ echo '[{"headSha":"'"$C"'","event":"push","status":"completed","conclusion":"suc
             env=self.env | {"FAULT": fault}, capture_output=True, text=True, timeout=20)
         calls = (self.root / "calls").read_text()
         self.assertNotIn("MUST_NOT_LOG", proc.stdout + proc.stderr)
+        return proc, calls
+
+    def deploy(self, fault, *extra, success=False):
+        proc, calls = self.run_deploy(fault, *extra)
         self.assertEqual(proc.returncode, 0 if success else 1, proc.stdout + proc.stderr + calls)
         stage = json.loads((self.root / "current_release.json").read_text())["stage"]
         self.assertEqual(stage, "succeeded" if success else "halted")
@@ -300,9 +345,9 @@ echo '[{"headSha":"'"$C"'","event":"push","status":"completed","conclusion":"suc
         self.assertEqual(self.old.read_bytes(), b"previous")
         return calls
 
-    def rollback(self, fault="", rc=0):
+    def run_rollback(self, fault, probes=PROBES):
         (self.root / "calls").write_text("")
-        (self.root / "bin/sitecustomize.py").write_text(PROBES)
+        (self.root / "bin/sitecustomize.py").write_text(probes)
         proc = subprocess.run(
             [sys.executable, str(ROOT / "ops/release-agent/rollback.py"), "--json",
              "--host", "isolated", "--compose-dir", str(self.root), "--prev-short", B[:12],
@@ -311,6 +356,10 @@ echo '[{"headSha":"'"$C"'","event":"push","status":"completed","conclusion":"suc
             capture_output=True, text=True, timeout=20,
             env=self.env | {"PYTHONPATH": str(self.root / "bin"), "FAULT": fault})
         calls = (self.root / "calls").read_text()
+        return proc, calls
+
+    def rollback(self, fault="", rc=0):
+        proc, calls = self.run_rollback(fault, PROBES)
         self.assertEqual(proc.returncode, rc, proc.stdout + proc.stderr + calls[-1200:])
         result = json.loads(proc.stdout)
         for private in ("MUST_NOT_LOG", "stopped_files", "snapshot_context", "orig_uid", "stdout_tail"):
@@ -433,21 +482,16 @@ echo '[{"headSha":"'"$C"'","event":"push","status":"completed","conclusion":"suc
 
     def test_manual_rollback_guard(self):
         self.deploy("ok", success=True)
-        (self.root / "stopped").touch()
-        (self.root / "bin/sitecustomize.py").write_text(PROBES)
         original = self.ledger.read_bytes()
-        evidence = self.root / "backups/rolled-back-manual"
-        evidence.mkdir()
-        (self.root / "db/qsuite.db").rename(evidence / "qsuite.db")
-        for fault in ("late_swap", "late_config", "ok"):
+        self.rollback("before_start", rc=1)
+        for fault in ("late_config", "ok"):
             with self.subTest(fault=fault):
                 (self.root / "calls").write_text("")
                 self.ledger.write_bytes(original)
-                (self.root / "db/qsuite.db").write_bytes(self.dest.read_bytes())
                 (self.root / "qsuited.toml").write_text('[paths]\nhome_dir="/data/qsuite"\n')
                 proc = subprocess.run(
                     ["bash", str(ROOT / "scripts/deploy-prod.sh"), "--host", "isolated",
-                     "--compose-dir", str(self.root), "--rollback", "--after-db-restore", "--release-id", "manual",
+                     "--compose-dir", str(self.root), "--rollback", "--after-db-restore", "--release-id", "isolated-rb",
                      "--health-timeout", "1"],
                     env=self.env | {"PYTHONPATH": str(self.root / "bin"), "FAULT": fault},
                     capture_output=True, text=True, timeout=20)
@@ -517,7 +561,7 @@ os._exit(0)
         manifest = self.root / "market/manifest.json"
         manifest.unlink()
         self.rollback("dependency", rc=2)
-        manifest.write_text("{}")
+        manifest.write_text(json.dumps(stock_manifest(self.root / "market")))
         self.assertEqual(self.ledger.read_bytes(), ledger)
         self.assertEqual(self.dest.read_bytes(), original)
         self.dest.unlink()
@@ -574,7 +618,7 @@ os._exit(0)
                      "swapped", "lost_reply", "config", "market"):
             with self.subTest(case=case):
                 self.ledger.write_text(json.dumps(deployment(B)) + "\n")
-                (self.root / "market/manifest.json").write_text("{}")
+                (self.root / "market/manifest.json").write_text(json.dumps(stock_manifest(self.root / "market")))
                 self.dest.unlink(missing_ok=True)
                 if case == "existing":
                     self.dest.write_bytes(b"do not replace")
@@ -631,7 +675,7 @@ os._exit(0)
         self.rollback()
         calls = (self.root / "calls").read_text()
         for stage in ("before_stop", "before_restore", "before_start"):
-            self.assertEqual(calls.count("rollback " + stage), 1)
+            self.assertEqual(calls.count("rollback " + stage), 2 if stage == "before_start" else 1)
         for path, tokens in [(doc["preparation"]["path"], 0), (self.dest, 8), (self.root / "db/qsuite.db", 8)]:
             with sqlite3.connect(path) as db:
                 self.assertEqual(db.execute("SELECT tokens FROM task_stats").fetchone(), (tokens,))
@@ -787,10 +831,10 @@ class SnapshotTest(unittest.TestCase):
         blob = self.root / "blobs" / sha[:2] / sha
         blob.parent.mkdir(parents=True)
         blob.write_bytes(data)
-        shard = self.market / "shard"
-        shard.write_bytes(data)
-        manifest = json.dumps(dict(schema_version=1, tables={"data": [
-            dict(path="shard", byte_size=3, sha256=sha)]})).encode()
+        doc = stock_manifest(self.market, calendar_only=True)
+        doc["tables"]["trading_calendar"] = market_file(self.market, "older")
+        shard = self.market / "data/older.parquet"
+        manifest = json.dumps(doc).encode()
         history = self.market / "manifest.history"
         history.mkdir()
         pin = hashlib.sha256(manifest).hexdigest()
@@ -838,7 +882,7 @@ class SnapshotTest(unittest.TestCase):
         crypto = self.market / "crypto"
         crypto.mkdir()
         (crypto / "manifest.json").write_bytes(manifest)
-        with self.assertRaises(FileNotFoundError):
+        with self.assertRaises((KeyError, ValueError)):
             check()
 
     def test_backup_lock_and_restore_headroom(self):

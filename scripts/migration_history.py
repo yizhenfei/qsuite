@@ -1,6 +1,29 @@
 """Strictly bind one migration attempt to its pre-cutover record, without rewriting history."""
 
+import hashlib
+import json
 import re
+
+
+def history_id(entries):
+    """Bind the ordered rows, including earlier releases and failed attempts."""
+    return hashlib.sha256(json.dumps(entries, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def baseline_index(entries, prev):
+    indices = [i for i, row in enumerate(entries) if row.get("result") == "succeeded"
+               and str(row.get("target_sha", ""))[:12] == prev[:12]]
+    if not indices:
+        raise ValueError("missing successful migration baseline")
+    for i in indices:
+        row = entries[i]
+        if (row["target_sha"] != prev or row.get("short_sha") != prev[:12]
+                or row.get("build_id") != prev[:12] + "-linux-x86_64"
+                or row.get("action") not in (None, "deploy", "rollback")
+                or type(row.get("has_migration")) is not bool):
+            raise ValueError("ambiguous migration baseline")
+    # Consecutive, successful re-deployments of the same build are legal.
+    return indices[-1]
 
 
 def selected_snapshot(entries, prev, target, *, preparing=False):
@@ -11,11 +34,9 @@ def selected_snapshot(entries, prev, target, *, preparing=False):
     idx, doc = records[0]
     if set(entries[idx]) != {"migration_snapshot"} or doc["prev_sha"] != prev:
         raise ValueError("conflicting migration snapshot source")
-    baselines = [i for i, row in enumerate(entries) if row.get("result") == "succeeded"
-                 and row.get("target_sha") == prev]
-    baseline = baselines[-1] if baselines else -1
-    if baseline >= idx:
-        raise ValueError("snapshot belongs to an earlier deployment")
+    if doc.get("history_sha256") != history_id(entries[:idx]) or (preparing and idx != len(entries) - 1):
+        raise ValueError("migration history changed before cutover")
+    baseline = baseline_index(entries[:idx], prev)
     seen = {doc["attempt"]}
     early = []
     successes = 0
@@ -31,7 +52,7 @@ def selected_snapshot(entries, prev, target, *, preparing=False):
         if i < idx:
             if (row["result"] != "failed" or row.get("snapshot_phase") != "before_backup"
                     or row["pre_migration_backup"] is not None or not re.fullmatch("[a-f0-9]{32}", attempt or "")
-                    or attempt in seen):
+                    or row.get("snapshot_sha256") is not None or attempt in seen):
                 raise ValueError("unproven early migration failure")
             seen.add(attempt)
             early.append(i)
