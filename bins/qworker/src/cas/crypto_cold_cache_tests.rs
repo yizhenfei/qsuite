@@ -12,6 +12,9 @@ use std::net::TcpListener;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 
+#[cfg(unix)]
+mod verify_lease_tests;
+
 fn make_bars(inst: &CryptoInstrument, start_ms: i64, count: i64, base_px: i64) -> Vec<CryptoKline> {
     (0..count)
         .map(|i| {

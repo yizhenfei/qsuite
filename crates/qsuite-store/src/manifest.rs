@@ -386,14 +386,13 @@ impl ManifestTables {
 
 /// Computes exact byte size and lowercase hex SHA-256 digest by streaming `path`.
 pub fn hash_and_size_file(path: &Path) -> Result<(u64, String), StoreError> {
-    hash_and_size_file_with_check(path, || Ok(()))
+    hash_and_size_file_with_check(File::open(path)?, || Ok(()))
 }
 
 pub(crate) fn hash_and_size_file_with_check(
-    path: &Path,
+    mut file: File,
     check: impl Fn() -> Result<(), StoreError>,
 ) -> Result<(u64, String), StoreError> {
-    let mut file = File::open(path)?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0_u8; HASH_BUF_SIZE];
     let mut size = 0_u64;
