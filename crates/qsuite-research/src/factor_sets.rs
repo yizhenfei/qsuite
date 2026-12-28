@@ -1690,6 +1690,7 @@ fn execute_rolling_factor_set(
             plan.segment_seq,
             &plan.spec,
             rolling,
+            None,
             &[],
             Some(rolling::BuildTask {
                 id: task_id,
@@ -1737,6 +1738,39 @@ fn execute_rolling_factor_set(
     )?))
 }
 
+pub(super) fn extend_combine_slices(
+    store: &FactorService,
+    study: &StudyRecord,
+    plan: &CombineRollingPlan,
+    segment: i32,
+    backend: &mut dyn KernelBackend,
+    stop: &AtomicBool,
+) -> Result<Vec<FactorSetSliceRecord>> {
+    if let Some(published) = store.published_combine_slices(study, plan, segment)? {
+        return Ok(published);
+    }
+    let rolling = plan
+        .spec
+        .rolling
+        .as_ref()
+        .ok_or_else(|| invalid("missing frozen rolling rule"))?;
+    let (new_slices, _) = build_rolling_slices_with_backend(
+        store,
+        study,
+        plan.slices[0].set_id,
+        segment,
+        &plan.spec,
+        rolling,
+        Some(plan),
+        &plan.slices,
+        None,
+        backend,
+        Some(stop),
+        &mut |_, _, _| Ok(()),
+    )?;
+    store.publish_combine_slices(study.id, plan, segment, &new_slices)
+}
+
 pub fn extend_rolling_factor_set_slices(
     store: &FactorService,
     study_id: i64,
@@ -1762,6 +1796,7 @@ pub fn extend_rolling_factor_set_slices(
         segment_seq,
         &detail.set.spec,
         &rolling,
+        None,
         &prev_slices,
         None,
         backend,
@@ -2284,6 +2319,7 @@ mod rolling_tests {
             1,
             &spec,
             &rolling,
+            None,
             &[],
             None,
             &mut backend,
@@ -2363,6 +2399,7 @@ mod rolling_tests {
             1,
             &spec,
             &rolling,
+            None,
             &[],
             None,
             &mut backend,

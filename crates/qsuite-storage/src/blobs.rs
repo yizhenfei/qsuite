@@ -180,8 +180,9 @@ pub fn gc_unreferenced_blobs(
             let file = file?;
             let name = file.file_name();
             let Some(name) = name.to_str() else { continue };
-            let temp = name.starts_with(".tmp.");
-            if !temp && (!lower_hex(name, 64) || keep.contains(name)) {
+            // A temporary name carries no ownership or liveness evidence.
+            // Managed copies reclaim their own private files under both locks.
+            if !lower_hex(name, 64) || name[..2] != entry.file_name() || keep.contains(name) {
                 continue;
             }
             let path = file.path();
@@ -199,10 +200,8 @@ pub fn gc_unreferenced_blobs(
                     continue;
                 }
             }
-            if !temp {
-                report.deleted_blobs += 1;
-                report.freed_bytes += meta.len();
-            }
+            report.deleted_blobs += 1;
+            report.freed_bytes += meta.len();
             if !dry_run {
                 fs::remove_file(&path).map_err(|e| StorageError::io("remove blob", &path, e))?;
             }
@@ -318,7 +317,8 @@ mod tests {
         assert_eq!(gc(&keep, Duration::ZERO, true).unwrap(), expected);
         assert!(dead.exists() && temp.exists());
         assert_eq!(gc(&keep, Duration::ZERO, false).unwrap(), expected);
-        assert!(!dead.exists() && !temp.exists() && !shard.exists());
+        assert!(!dead.exists());
+        assert!(fs::read(&temp).is_ok_and(|bytes| bytes == b"partial"));
         verify_blob(&root, &live).unwrap();
     }
 

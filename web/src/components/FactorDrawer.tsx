@@ -816,6 +816,7 @@ export default function FactorDrawer({
         <ErrorText message={detail.error && `因子详情　${detail.error}`} retry={detail.retry} />
         {detail.loading && <Empty>正在加载因子…</Empty>}
         {data && <>
+          {data.input_issue && <div role="alert" className="surface factor-card red">{data.input_issue.message}</div>}
           <div className="toolbar factor-actions">
             <div className="row-buttons">
               {spec && onDeriveCombine && <button className="button primary" disabled={busy || editing}
@@ -823,8 +824,8 @@ export default function FactorDrawer({
               {spec && onOpenImportance && <button className="button" disabled={busy || editing}
                 onClick={() => onOpenImportance(id)}>查看特征重要性 →</button>}
               {effectiveCanEditStatus && <>
-                <span title={!data.evals.length ? '至少完成一次评估后才能采纳' : undefined}>
-                  <button type="button" className="button success" disabled={busy || editing || data.factor.status === 'accepted' || !data.evals.length}
+                <span title={data.input_issue?.kind === 'mismatch' ? data.input_issue.message : !data.evals.length ? '至少完成一次评估后才能采纳' : undefined}>
+                  <button type="button" className="button success" disabled={busy || editing || data.input_issue?.kind === 'mismatch' || data.factor.status === 'accepted' || !data.evals.length}
                     aria-describedby={!data.evals.length ? 'factor-accept-help' : undefined}
                     onClick={() => void save({ status: 'accepted' }, `已采纳因子 #${id}`)}>采纳</button>
                 </span>
@@ -832,7 +833,7 @@ export default function FactorDrawer({
                 <button type="button" className="button danger" disabled={busy || editing || data.factor.status === 'rejected'}
                   onClick={() => void save({ status: 'rejected' }, `已拒绝因子 #${id}`)}>拒绝</button>
               </>}
-              <button type="button" className="button" disabled={busy} aria-expanded={editing}
+              <button type="button" className="button" disabled={busy || data.input_issue?.kind === 'mismatch'} aria-expanded={editing}
                 onClick={() => toggleEditor(!editing)}>编辑元信息</button>
             </div>
             <div className="factor-times muted">

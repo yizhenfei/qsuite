@@ -1423,6 +1423,9 @@ fn dispatch<'a>(
                     Ok::<_, qsuite_store::StoreError>((load_pins()?, ()))
                 })?
             };
+            if config_file.storage.backup_enabled {
+                layout.check_backup_isolation()?;
+            }
             let archive = config_file
                 .storage
                 .backup_enabled

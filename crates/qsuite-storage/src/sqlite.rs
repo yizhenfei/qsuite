@@ -647,6 +647,15 @@ pub fn quick_check(conn: &Connection) -> Result<Vec<String>> {
 }
 
 pub fn vacuum_into(conn: &Connection, destination: &Path) -> Result<()> {
+    vacuum_into_with_stage(conn, destination, |_, _| Ok(()))
+}
+
+/// Register a private staging file before SQLite starts writing to it.
+pub fn vacuum_into_with_stage(
+    conn: &Connection,
+    destination: &Path,
+    register: impl FnOnce(&Path, &File) -> io::Result<()>,
+) -> Result<()> {
     require_path(destination, "SQLite backup destination")?;
     if let (Some(source), Ok(target)) = (conn.path(), destination.canonicalize())
         && Path::new(source)
@@ -673,6 +682,8 @@ pub fn vacuum_into(conn: &Connection, destination: &Path) -> Result<()> {
         .prefix(".vacuum.")
         .tempfile_in(parent)
         .map_err(|error| StorageError::io("create temporary backup for", destination, error))?;
+    register(temp.path(), temp.as_file())
+        .map_err(|error| StorageError::io("register backup stage", destination, error))?;
     let path = temp.path().to_str().ok_or_else(|| {
         StorageError::io(
             "encode temporary backup for",

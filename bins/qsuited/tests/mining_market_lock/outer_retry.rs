@@ -1,4 +1,6 @@
 //! The market lock has already consumed its own budget on return from the backend.
+#[path = "outer_retry/combine.rs"]
+mod combine;
 use super::*;
 use qsuite_factor_service::{CreateStudyCombineRunInput, StudyCombineRunStatus, StudySeedOptions};
 

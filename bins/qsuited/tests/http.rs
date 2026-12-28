@@ -308,9 +308,9 @@ Ok(tx.last_insert_rowid())
         archived_run_id
     );
 
-    let (named_bt_task_id, named_combo_task_id) = m
+    m
         .db_pool()
-        .write_tx(|tx| -> Result<(i64, i64), qsuite_jobs::JobsError> {
+        .write_tx(|tx| -> Result<(), qsuite_jobs::JobsError> {
             tx.execute(
                 "INSERT INTO study_phases(study_id,phase_kind,segment_seq) VALUES(?1,'factor_combine',1);",
                 [study_id],
@@ -327,25 +327,48 @@ Ok(tx.last_insert_rowid())
                 "UPDATE backtest_tasks SET name='named_bt' WHERE task_id=?1",
                 [done_bt_task_id],
             )?;
+            for expr in ["close", "open"] {
+                tx.execute(
+                    "INSERT INTO factors(expr_toml,expr_hash,canonical_hash,oriented_canonical_hash,kind,source,created_at,updated_at)
+                     VALUES(?1,?2,?2,?2,'expr','manual','2026-01-01','2026-01-01')",
+                    params![format!("[steps]\noutput='{expr}'"), expr],
+                )?;
+                tx.execute(
+                    "INSERT INTO study_factors(study_id,factor_id,status,origin,added_at,updated_at)
+                     VALUES(?1,?2,'accepted','manual','2026-01-01','2026-01-01')",
+                    params![study_id,tx.last_insert_rowid()],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let named_bt_task_id = done_bt_task_id;
+    // Use normal admission so the named retry has evidence for its fixed columns.
+    let named_combo_task_id = m
+        .factor_service()
+        .create_study_combine_run(
+            Some(&study_id.to_string()),
+            &qsuite_factor_service::CreateStudyCombineRunInput {
+                target_name: Some("web_combo".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .id;
+    m.db_pool()
+        .write_tx(|tx| -> Result<(), qsuite_jobs::JobsError> {
             tx.execute(
                 "INSERT INTO factors(name,description,expr_toml,expr_hash,kind,source,created_at,updated_at)
                  VALUES('web_combo','',NULL,'combo_hash_1','lgbm','combine','2026-01-01','2026-01-01')",
                 [],
             )?;
             let combo_factor_id = tx.last_insert_rowid();
+            tx.execute("UPDATE tasks SET status='completed' WHERE task_id=?1",[named_combo_task_id])?;
             tx.execute(
-                "INSERT INTO tasks(kind,title,study_id,priority,status,created_at,enqueued_at,updated_at)
-                 VALUES('combine','web_combo',?1,2,'completed','2026-01-01','2026-01-01','2026-01-01')",
-                [study_id],
+                "UPDATE study_combine_runs SET result_factor_id=?1 WHERE task_id=?2",
+                params![combo_factor_id, named_combo_task_id],
             )?;
-            let combo_task_id = tx.last_insert_rowid();
-            let cfg_json = r#"{"window_mode":"rolling","train_window":242,"valid_window":60,"retrain_every":20,"embargo_days":null,"label_horizon":5,"label_mode":"cs_rank","preprocess":"cs_rank","lgbm":{"objective":"regression","num_boost_round":150,"early_stopping_rounds":20,"learning_rate":0.05,"num_leaves":15,"max_depth":4,"min_data_in_leaf":100,"feature_fraction":0.7,"bagging_fraction":0.8,"bagging_freq":1,"lambda_l1":1.0,"lambda_l2":5.0,"seed":42,"num_threads":4}}"#;
-            tx.execute(
-                "INSERT INTO study_combine_runs(task_id,study_id,segment_seq,target_name,input_factor_ids_json,combine_config_json,result_factor_id)
-                 VALUES(?1,?2,1,'web_combo','[1,2]',?4,?3)",
-                params![combo_task_id, study_id, combo_factor_id, cfg_json],
-            )?;
-            Ok((done_bt_task_id, combo_task_id))
+            Ok(())
         })
         .unwrap();
 
@@ -2912,7 +2935,12 @@ async fn status_reports_manual_backups_and_pending_storage_alerts() {
             .last_backup_at
             .is_none()
     );
-    backup_now(manager.layout(), &StorageSettings::default(), now, None).unwrap();
+    let settings = StorageSettings {
+        disk_warn_free_bytes: 1024 * 1024,
+        disk_warn_free_percent: 1,
+        ..StorageSettings::default()
+    };
+    backup_now(manager.layout(), &settings, now, None).unwrap();
     manager
         .store()
         .upsert_storage_alert(
@@ -3878,7 +3906,7 @@ async fn cn_a_factor_eval_inherits_study_fee_bps_and_rejects_fee_override() {
         .unwrap();
     let parsed: serde_json::Value = serde_json::from_str(&req_json).unwrap();
     assert_eq!(parsed["eval_config"]["fee_bps"], 15.0);
-    assert_eq!(qsuite_worker_proto::PROTOCOL_VERSION, 50);
+    assert_eq!(qsuite_worker_proto::PROTOCOL_VERSION, 51);
 }
 
 #[tokio::test]

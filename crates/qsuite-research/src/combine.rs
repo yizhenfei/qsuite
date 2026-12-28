@@ -186,6 +186,7 @@ pub fn evaluate_archived_lgbm_factor(
     config: &EvalConfig,
     factor: &FactorRecord,
 ) -> Result<FactorEvalReport> {
+    spec.require_verified_inputs()?;
     if let Some(pn) = &spec.combine_config.post_neutralize {
         pn.validate().map_err(invalid)?;
     }
@@ -243,24 +244,51 @@ pub(super) fn execute_study_combine_run_with_backend(
     if run.status != StudyCombineRunStatus::Running || stop.load(Ordering::Acquire) {
         return Ok(run);
     }
-    let (study, factors) = store.study_combine_inputs(&run)?;
-    let extra_factors = store.study_combine_extra_inputs(&run)?;
-    let factor_set_slices: Vec<WireFactorSetSlice> = if let Some(set_id) = run.factor_set_id {
-        store
-            .load_factor_set_slices(set_id)?
-            .into_iter()
-            .map(|s| {
-                Ok(WireFactorSetSlice {
-                    slice_seq: s.slice_seq,
-                    effective_date: parse_stored(s.effective_date)?,
-                    factor_ids: s.factor_ids,
-                })
-            })
-            .collect::<Result<Vec<_>>>()?
-    } else {
-        Vec::new()
-    };
+    // The scheduler owns first binding, including publication backoff,
+    // epoch checks and reuse of an already pinned recovery checkpoint.
+    backend.bind_market_snapshot(stop).map_err(combine_error)?;
+    let CombineExecution {
+        study,
+        factors,
+        slices,
+        reuse,
+    } = store.combine_execution(&run)?;
     let eval_template = segment_template(&study, run.segment_seq)?;
+    if let Some(id) = reuse {
+        let detail = store.get_factor_detail_in_study(Some(study.id), &id.to_string())?;
+        let spec = detail
+            .lgbm_spec
+            .ok_or_else(|| invalid("missing archived combine specification"))?;
+        let fee = eval_template.fee_bps;
+        let request = lgbm_eval_request(spec, detail.factor.expr_hash, eval_template, blobs_dir)?;
+        let result = backend.execute_request_with_progress(request, stop, None);
+        if stop.load(Ordering::Acquire) || matches!(result, Err(ProtoError::Cancelled)) {
+            return Ok(store.get_study_combine_run(run_id)?.run);
+        }
+        let ComputeResponse::CombineEvaluated(output) = result.map_err(combine_error)? else {
+            return Err(invalid("expected CombineEvaluated"));
+        };
+        qsuite_worker_proto::gate::verify_eval_report_fee_bps(&output.report, fee)
+            .map_err(combine_error)?;
+        return match store.complete_combine_reevaluation(run_id, id, &output.report, Some(stop)) {
+            Ok(Some(done)) => Ok(done),
+            Ok(None) | Err(FactorServiceError::Interrupted(_)) => {
+                Ok(store.get_study_combine_run(run_id)?.run)
+            }
+            Err(e) => Err(e),
+        };
+    }
+    let extra_factors = store.study_combine_extra_inputs(&run)?;
+    let factor_set_slices = slices
+        .into_iter()
+        .map(|s| {
+            Ok(WireFactorSetSlice {
+                slice_seq: s.slice_seq,
+                effective_date: parse_stored(s.effective_date)?,
+                factor_ids: s.factor_ids,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
     let to_wire = |f: &FactorRecord| {
         Ok::<_, FactorServiceError>(WireCombineInputFactor {
             id: Some(f.id),
@@ -696,38 +724,8 @@ pub(super) fn execute_study_combine_run_with_backend(
     {
         return Err(invalid("invalid combination result"));
     }
-    let snapshots = report
-        .factors
-        .iter()
-        .zip(&factors)
-        .map(|(meta, f)| {
-            Ok::<_, FactorServiceError>(LgbmInputFactorSnapshot {
-                id: meta.id,
-                name: meta.name.clone(),
-                expr_hash: meta.expr_hash.clone(),
-                warmup_days: meta.warmup_days,
-                expr_toml: f.expr_toml.clone().ok_or_else(|| {
-                    FactorServiceError::InvalidInput(format!("factor #{} missing expr_toml", f.id))
-                })?,
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let extra_snapshots = report
-        .extra_factors
-        .iter()
-        .zip(&extra_factors)
-        .map(|(meta, f)| {
-            Ok::<_, FactorServiceError>(LgbmInputFactorSnapshot {
-                id: meta.id,
-                name: meta.name.clone(),
-                expr_hash: meta.expr_hash.clone(),
-                warmup_days: meta.warmup_days,
-                expr_toml: f.expr_toml.clone().ok_or_else(|| {
-                    FactorServiceError::InvalidInput(format!("factor #{} missing expr_toml", f.id))
-                })?,
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let snapshots = archive_inputs(&report.factors, &factors)?;
+    let extra_snapshots = archive_inputs(&report.extra_factors, &extra_factors)?;
     let sha = put_blob(blobs_dir, model_bytes)?;
     if !sha.eq_ignore_ascii_case(&output.model_sha256) {
         return Err(invalid("combination model CAS digest mismatch"));
@@ -749,12 +747,50 @@ pub(super) fn execute_study_combine_run_with_backend(
     }
 }
 
+// Report metadata is in feature order, which can differ from request
+// order when an extra marks a primary column. Use only the input records
+// captured for this execution, never a fresh lookup by name or position.
+fn archive_inputs(
+    metadata: &[qsuite_factor_types::combine::CombineFactorMeta],
+    inputs: &[FactorRecord],
+) -> Result<Vec<LgbmInputFactorSnapshot>> {
+    let mut records: std::collections::BTreeMap<_, _> = inputs.iter().map(|f| (f.id, f)).collect();
+    if records.len() != inputs.len() || metadata.len() != inputs.len() {
+        return Err(invalid("missing or ambiguous combination inputs"));
+    }
+    metadata
+        .iter()
+        .map(|meta| {
+            let f = meta
+                .id
+                .and_then(|id| records.remove(&id))
+                .filter(|f| meta.expr_hash == f.expr_hash)
+                .ok_or_else(|| {
+                    invalid(
+                        "combination feature ID or expression does not match its training input",
+                    )
+                })?;
+            Ok(LgbmInputFactorSnapshot {
+                id: meta.id,
+                name: meta.name.clone(),
+                expr_hash: meta.expr_hash.clone(),
+                warmup_days: meta.warmup_days,
+                expr_toml: f
+                    .expr_toml
+                    .clone()
+                    .ok_or_else(|| invalid(format!("factor #{} missing expr_toml", f.id)))?,
+            })
+        })
+        .collect()
+}
+
 pub fn lgbm_eval_request(
     spec: LgbmFactorSpec,
     factor_expr_hash: String,
     eval_template: EvalConfig,
     blobs_dir: &Path,
 ) -> Result<ComputeRequest> {
+    spec.require_verified_inputs()?;
     let ts_zscore_col_indices = spec.ts_zscore_col_indices();
     lgbm_eval_request_for_model(
         spec.input_factors,
@@ -913,36 +949,59 @@ pub(crate) fn ensure_segment_continuation_model(
     blobs_dir: &Path,
     stop: &AtomicBool,
 ) -> Result<SegmentCombineModelRecord> {
+    spec.require_verified_inputs()?;
     if let Some(existing) = store.get_segment_combine_model(factor.id, study.id, segment_seq)? {
+        spec.check_segment_inputs(&existing.input_factors, &existing.extra_factors)?;
         return Ok(existing);
     }
-    let (slice_records, wire_slices) = load_continuation_factor_set_slices(
-        store,
-        study.id,
-        spec.factor_set_id,
-        segment_seq,
-        backend,
-        stop,
-    )?;
-    let (prev_inputs, prev_extra, prev_sha, prev_summaries, prev_cells) = if let Some(prev) =
-        store.latest_segment_combine_model_up_to(factor.id, study.id, segment_seq - 1)?
+    let previous =
+        store.latest_segment_combine_model_up_to(factor.id, study.id, segment_seq - 1)?;
+    if let Some(prev) = &previous {
+        spec.check_segment_inputs(&prev.input_factors, &prev.extra_factors)?;
+    }
+    let slice_records = if let Some(plan) =
+        store.combine_continuation_plan(study, factor.id, segment_seq)?
     {
-        (
-            prev.input_factors,
-            prev.extra_factors,
-            prev.model_blob_sha256,
-            prev.folds,
-            prev.oos_predicted_cells,
-        )
+        crate::factor_sets::extend_combine_slices(store, study, &plan, segment_seq, backend, stop)?
     } else {
-        (
-            spec.input_factors.clone(),
-            spec.extra_factors.clone(),
-            spec.model_blob_sha256.clone(),
-            spec.folds.clone(),
-            spec.oos_predicted_cells,
-        )
+        if let Some(id) = spec.factor_set_id
+            && !store.load_factor_set_slices(id)?.is_empty()
+        {
+            return Err(invalid(format!(
+                "rolling factor set #{id} is inconsistent with fixed columns in study #{}",
+                study.id
+            )));
+        }
+        Vec::new()
     };
+    let wire_slices = slice_records
+        .iter()
+        .map(|s| {
+            Ok(WireFactorSetSlice {
+                slice_seq: s.slice_seq,
+                effective_date: parse_stored(s.effective_date.clone())?,
+                factor_ids: s.factor_ids.clone(),
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let (prev_inputs, prev_extra, prev_sha, prev_summaries, prev_cells) =
+        if let Some(prev) = previous {
+            (
+                prev.input_factors,
+                prev.extra_factors,
+                prev.model_blob_sha256,
+                prev.folds,
+                prev.oos_predicted_cells,
+            )
+        } else {
+            (
+                spec.input_factors.clone(),
+                spec.extra_factors.clone(),
+                spec.model_blob_sha256.clone(),
+                spec.folds.clone(),
+                spec.oos_predicted_cells,
+            )
+        };
     let prev_bytes = read_blob(blobs_dir, &prev_sha)?;
     qsuite_worker_proto::verify_blob_sha256(&prev_bytes, &prev_sha).map_err(combine_error)?;
     let mut prev_folds = decode_fold_models_blob(&prev_bytes)
@@ -960,6 +1019,12 @@ pub(crate) fn ensure_segment_continuation_model(
             }
         }
         for fid in extra_needed {
+            // A newly selected primary can already be an archived extra.
+            // Keep its original formula when moving it into the primary matrix.
+            if let Some(archived) = prev_extra.iter().find(|f| f.id == Some(fid)) {
+                new_inputs.push(archived.clone());
+                continue;
+            }
             let rec = store.get_factor_in_study(Some(study.id), &fid.to_string())?;
             let expr_toml = rec.expr_toml.ok_or_else(|| {
                 FactorServiceError::InvalidInput(format!("factor #{fid} missing expr_toml"))
@@ -1057,7 +1122,7 @@ pub(crate) fn ensure_segment_continuation_model(
         oos_predicted_cells: prev_cells.saturating_add(out.report.oos_predicted_cells),
         created_at: String::new(),
     };
-    store.save_segment_combine_model(&rec)?;
+    store.save_segment_combine_with_slices(&rec, &slice_records)?;
     Ok(rec)
 }
 
@@ -1476,6 +1541,9 @@ pub(super) fn evaluate_frozen_lgbm_on_segment_with_backend(
         lgbm_models.retain(|(factor, _)| allowed_set.contains(&factor.id));
         gru_models.retain(|(factor, _)| allowed_set.contains(&factor.id));
     }
+    for (_, spec) in &lgbm_models {
+        spec.require_verified_inputs()?;
+    }
     let pending_len = lgbm_models.len() + gru_models.len();
     if pending_len == 0 || stop.load(Ordering::Acquire) {
         return Ok(0);
@@ -1621,3 +1689,6 @@ pub(super) fn evaluate_frozen_lgbm_on_segment_with_backend(
     }
     Ok(count)
 }
+
+#[cfg(test)]
+mod archive_inputs_tests;

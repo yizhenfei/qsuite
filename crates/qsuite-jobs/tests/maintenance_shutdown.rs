@@ -9,7 +9,6 @@ use qsuite_jobs::{JobManager, JobsConfig, MaintenanceEvent, Store};
 use qsuite_storage::blobs::{blob_path, put_blob, read_blob};
 use qsuite_storage::{PathSource, StorageLayout, StorageSettings};
 use qsuite_store::{DataStore, LOCK_FILE, validate_market_manifest};
-use rusqlite::OptionalExtension;
 use tokio::sync::watch;
 
 // Use existing maintenance notifications to send the daemon's normal stop signal
@@ -65,17 +64,17 @@ fn alert(manager: &JobManager) -> Option<MaintenanceEvent> {
         .find(|event| event.event_type == "storage_alert")
 }
 
-fn daily_date(manager: &JobManager) -> Option<String> {
+fn daily_state(manager: &JobManager) -> (Option<String>, Option<String>) {
     manager
         .db_pool()
         .read()
         .query_row(
-            "SELECT json_extract(value_json, '$.last_daily_date') FROM settings
+            "SELECT json_extract(value_json, '$.last_daily_date'),
+                    json_extract(value_json, '$.pending_backups.daily') FROM settings
              WHERE key='storage_maintenance_state'",
             [],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
-        .optional()
         .unwrap()
 }
 
@@ -91,6 +90,9 @@ async fn stopped_gc_preserves_alert_and_pending_day_then_retries_after_reopen() 
         maintenance_hour_utc: 0,
         // The default seven-day interval only runs a fresh store on Sunday.
         quick_check_interval_days: 1,
+        // Keep admission enabled even on small temporary filesystems.
+        disk_warn_free_bytes: 1024 * 1024,
+        disk_warn_free_percent: 1,
         ..StorageSettings::default()
     };
     let open = || {
@@ -126,9 +128,10 @@ async fn stopped_gc_preserves_alert_and_pending_day_then_retries_after_reopen() 
 
     run_until(&manager, &settings, "db_integrity_error").await;
     let timestamps = manager.store().maintenance_timestamps().unwrap();
-    assert!(timestamps.last_backup_at.is_some());
+    let published = timestamps.last_backup_at.unwrap();
+    let pending_day = (None, Some(published.date_naive().to_string()));
     assert!(timestamps.last_quick_check_at.is_none());
-    assert_eq!(daily_date(&manager), None);
+    assert_eq!(daily_state(&manager), pending_day);
     let pending = alert(&manager).unwrap();
     assert_eq!(pending.id, prior.id);
     assert_eq!(pending.summary, prior.summary);
@@ -141,21 +144,20 @@ async fn stopped_gc_preserves_alert_and_pending_day_then_retries_after_reopen() 
     drop(manager);
 
     let reopened = open();
-    assert_eq!(daily_date(&reopened), None);
+    assert_eq!(daily_state(&reopened), pending_day);
     assert_eq!(
         validate_market_manifest(&layout.market_dir).unwrap(),
         current
     );
     run_until(&reopened, &settings, "storage_alert").await;
-    let checked = reopened
-        .store()
-        .maintenance_timestamps()
-        .unwrap()
-        .last_quick_check_at
-        .unwrap();
+    let completed = reopened.store().maintenance_timestamps().unwrap();
+    let checked = completed.last_quick_check_at.unwrap();
+    if checked.date_naive() == published.date_naive() {
+        assert_eq!(completed.last_backup_at, Some(published));
+    }
     assert_eq!(
-        daily_date(&reopened),
-        Some(checked.date_naive().to_string())
+        daily_state(&reopened),
+        (Some(checked.date_naive().to_string()), None)
     );
     assert!(alert(&reopened).is_none());
     assert_eq!(fs::read(orphan).unwrap(), b"orphan");

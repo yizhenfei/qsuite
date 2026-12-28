@@ -3088,6 +3088,10 @@ impl Drop for StopPrefetch<'_> {
 }
 
 impl KernelBackend for ClusterComputeBackend {
+    fn bind_market_snapshot(&mut self, stop: &AtomicBool) -> Result<(), ProtoError> {
+        self.ensure_manifest_pinned(stop)
+    }
+
     fn observation(&self) -> observe::Scope {
         self.dispatch.scope()
     }

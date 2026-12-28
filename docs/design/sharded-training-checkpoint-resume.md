@@ -39,6 +39,7 @@ qworker 完成任意分片 i（deliver_out_of_order = true）
   - `spec_hash: String`（锚定训练配置、附加因子、`eval`、`resolved_end`、`data_latest_date` 与 `manifest_id`）
   - `total_folds: usize`、`shard_ranges: Vec<(usize, usize)>`
   - `completed: BTreeMap<usize, SavedGruShard>`（每片仅存折元数据与 `model_sha256` / `signal_sha256`）
+- **Combine 训练来源**。`study_combine_runs.training_plan_json` 保存[冻结计划](multifactor-rolling-pipeline.md#linear-与-lightgbm-训练计划)。入队即保存独立来源与配置。首次执行先绑定快照，再按绑定日历确定折。重启沿用已有绑定，验证原列与切片后按分片检查点跳过已完成的折。检查点摘要只能校验已知请求。旧任务若缺少来源，保留已有进度和计量，派发前单独失败。手动重试另建任务，从零开始并独立申请首次绑定。原任务已确定的折须与本次日历一致。
 - **`CombineShardCheckpoint`**：
   - `version: 1`
   - `plan_hash: String`（SHA-256 锚定 `segment_start/end`、`eval_template`、`combine_config`、`inputs`、`resolved_start/end`、`total_folds`、`shard_ranges` 与 `snapshot_ref`）
@@ -54,7 +55,7 @@ qworker 完成任意分片 i（deliver_out_of_order = true）
    - 既有 `execute_ordered_stream` 按 `0, 1, 2...` 严格队头顺序回调。若分片 `2` 已完成而分片 `0` 仍在慢节点上运行，重启会丢失分片 `2`。
    - 新增默认返回 `false` 的 `deliver_out_of_order(&self) -> bool` 钩子（既有调用方行为 100% 不变），仅 `GruShardSource` / `CombineShardSource` 返回 `true`：任一分片完成即弹出回调、释放 `ChunkLease` 内存并立刻落盘 CAS + checkpoint；最终 `Finalize` 统一按分片索引升序打包，结果 **100% 逐位一致**。
 2. **复用 `task_checkpoints.snapshot_ref` 锁定跨重启行情快照**：
-   - `ClusterBackend::ensure_manifest_pinned` 首次派发时已将 `manifest_id` 写入 `snapshot_ref`，重启后自动重钉同一快照，保证断点前后特征与标签严格一致。
+   - `ClusterComputeBackend::ensure_manifest_pinned` 首次派发时已将 `manifest_id` 写入 `snapshot_ref`，重启后自动重钉同一快照，保证断点前后特征与标签严格一致。
    - `TaskStore::upsert_checkpoint_in` 通过 `COALESCE(task_checkpoints.snapshot_ref, excluded.snapshot_ref)` 保护已锁定快照不被覆盖。
 3. **CAS 分离与 GC 闭环**：
    - 遵守「先 `put_blob` 落盘，再短 `write_tx` 写元数据」的事务 I/O 边界，SQLite 仅保存轻量 JSON 与 `sha256`。

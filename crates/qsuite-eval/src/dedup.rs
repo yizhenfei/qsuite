@@ -484,6 +484,7 @@ pub fn sample_day_indices(total_days: usize, sample_days: usize) -> Vec<usize> {
 fn quantize_row(
     cols: &[u32],
     values: &[f64],
+    projection: Option<&qsuite_data_engine::FingerprintColumns>,
     output: &mut [i8],
     workspace: &mut RankWorkspace,
     ranks: &mut Vec<f64>,
@@ -492,16 +493,27 @@ fn quantize_row(
         return;
     }
     workspace.rank_into(values, ranks);
-    quantize_ranks(cols.iter().map(|&c| c as usize), ranks, output);
+    quantize_ranks(cols.iter().map(|&c| c as usize), ranks, projection, output);
 }
 
-fn quantize_ranks(cols: impl Iterator<Item = usize>, ranks: &[f64], output: &mut [i8]) {
+fn quantize_ranks(
+    cols: impl Iterator<Item = usize>,
+    ranks: &[f64],
+    projection: Option<&qsuite_data_engine::FingerprintColumns>,
+    output: &mut [i8],
+) {
     let variance = ranks.iter().map(|rank| (rank - 0.5).powi(2)).sum::<f64>() / ranks.len() as f64;
     if variance == 0.0 {
         return;
     }
     let scale = 127.0 / (3.0 * variance).sqrt();
-    for (index, &rank) in cols.zip(ranks.iter()) {
+    for (col, &rank) in cols.zip(ranks.iter()) {
+        let index = match projection {
+            Some(fc) => fc
+                .map(col)
+                .expect("active observation column missing from canonical fingerprint columns"),
+            None => col,
+        };
         output[index] = ((rank - 0.5) * scale).round().clamp(-127.0, 127.0) as i8;
     }
 }
@@ -989,9 +1001,15 @@ impl EvalContext<'_> {
         total as f64 / days.max(1) as f64
     }
 
+    pub(crate) fn fingerprint_security_count(&self) -> usize {
+        self.fingerprint_columns
+            .as_ref()
+            .map_or_else(|| self.security_count(), |fc| fc.width())
+    }
+
     pub fn fingerprint_dimensions(&self, fp_config: &FingerprintConfig) -> (usize, usize) {
         (
-            self.security_count(),
+            self.fingerprint_security_count(),
             self.sample_observation_range()
                 .len()
                 .min(fp_config.sample_days),
@@ -1099,6 +1117,8 @@ impl EvalContext<'_> {
         mut fp: Option<&mut FingerprintRows>,
     ) -> Option<DedupRankPanel> {
         let width = self.security_count();
+        let fp_proj = self.fingerprint_columns.as_ref();
+        let fp_width = self.fingerprint_security_count();
         let mode = self.mode();
         let mut neutralizer = CrossSectionNeutralizer::default();
         let mut members = Vec::with_capacity(width);
@@ -1113,9 +1133,9 @@ impl EvalContext<'_> {
                 if f.indices.get(f.cursor) != Some(&day) {
                     return None;
                 }
-                let start = f.cursor * width;
+                let start = f.cursor * fp_width;
                 f.cursor += 1;
-                Some(&mut f.data[start..start + width])
+                Some(&mut f.data[start..start + fp_width])
             });
             if builder.is_some() || out.is_some() {
                 neutralized_values(&obs, mode, &mut neutralizer, &mut values);
@@ -1131,7 +1151,7 @@ impl EvalContext<'_> {
                     && values.len() >= 2
                 {
                     workspace.fill_ranks(&values, &mut ranks);
-                    quantize_ranks(obs.members.iter().copied(), &ranks, output);
+                    quantize_ranks(obs.members.iter().copied(), &ranks, fp_proj, output);
                 }
             }
             members = obs.members;
@@ -1190,16 +1210,17 @@ impl EvalContext<'_> {
         self.check_config(config)?;
         let signal = self.observation_values(values, warmup_days)?;
         let days = self.sample_observation_range().len();
-        let width = self.security_count();
-        if let Some(builder) = rank_panel::PanelBuilder::new(days, width) {
-            let mut rows = FingerprintRows::new(days, width, fp_config.sample_days);
+        let panel_width = self.security_count();
+        let fp_width = self.fingerprint_security_count();
+        if let Some(builder) = rank_panel::PanelBuilder::new(days, panel_width) {
+            let mut rows = FingerprintRows::new(days, fp_width, fp_config.sample_days);
             if let Some(panel) = self.stream_projection(signal, Some(builder), Some(&mut rows)) {
                 return Ok((
                     panel,
                     self.finish_fingerprint(
                         config,
                         fp_config,
-                        width,
+                        fp_width,
                         rows.indices.len(),
                         (rows.coverage / days.max(1) as f64).clamp(0., 1.),
                         rows.data,
@@ -1253,13 +1274,13 @@ impl EvalContext<'_> {
         self.check_config(config)?;
         let signal = self.observation_values(values, warmup_days)?;
         let days = self.sample_observation_range().len();
-        let width = self.security_count();
-        let mut rows = FingerprintRows::new(days, width, fp_config.sample_days);
+        let fp_width = self.fingerprint_security_count();
+        let mut rows = FingerprintRows::new(days, fp_width, fp_config.sample_days);
         self.stream_projection(signal, None, Some(&mut rows));
         Ok(self.finish_fingerprint(
             config,
             fp_config,
-            width,
+            fp_width,
             rows.indices.len(),
             (rows.coverage / days.max(1) as f64).clamp(0., 1.),
             rows.data,
@@ -1273,13 +1294,17 @@ impl EvalContext<'_> {
         fp_config: &FingerprintConfig,
     ) -> FactorFingerprint {
         let indices = sample_day_indices(panel.day_count(), fp_config.sample_days);
-        let width = panel.security_count;
+        let projection = self
+            .fingerprint_columns
+            .as_ref()
+            .filter(|_| panel.security_count == self.security_count());
+        let width = projection.map_or(panel.security_count, |fc| fc.width());
         let mut data = vec![0; indices.len() * width];
         let mut workspace = RankWorkspace::default();
         let mut ranks = Vec::new();
         for (output, &index) in data.chunks_exact_mut(width.max(1)).zip(&indices) {
             let (cols, values) = panel.row(index);
-            quantize_row(cols, values, output, &mut workspace, &mut ranks);
+            quantize_row(cols, values, projection, output, &mut workspace, &mut ranks);
         }
         self.finish_fingerprint(
             config,

@@ -1,3 +1,12 @@
+#[path = "maintenance/revision_tests.rs"]
+mod revision_tests;
+
+#[path = "maintenance/backup_tests.rs"]
+mod backup_tests;
+
+#[path = "maintenance/backup_shutdown_tests.rs"]
+mod backup_shutdown_tests;
+
 use super::*;
 use crate::JobsConfig;
 use chrono::TimeZone as _;
@@ -5,6 +14,15 @@ use qsuite_storage::PathSource;
 use qsuite_store::{CURRENT_SCHEMA_VERSION, MANIFEST_FILE, Manifest};
 use rusqlite::Connection;
 use std::sync::Mutex;
+
+// Exercise real admission without requiring 10 GiB free in a temporary test directory.
+fn small_backup_settings() -> StorageSettings {
+    StorageSettings {
+        disk_warn_free_bytes: 1024 * 1024,
+        disk_warn_free_percent: 1,
+        ..StorageSettings::default()
+    }
+}
 
 fn fixture(settings: StorageSettings) -> (TempDir, StorageMaintenanceWorker) {
     let root = tempfile::tempdir().unwrap();
@@ -203,7 +221,7 @@ fn online_backup_includes_committed_wal_and_rotates_daily_and_weekly_copies() {
     let (_root, worker) = fixture(StorageSettings {
         backup_keep_daily: 2,
         backup_keep_weekly: 1,
-        ..StorageSettings::default()
+        ..small_backup_settings()
     });
     let layout = worker.manager.layout();
     let writer = Connection::open(layout.db_path()).unwrap();
@@ -284,7 +302,7 @@ fn sunday_backup_replaces_both_copies_and_rotates_by_iso_week_across_years() {
     let (_root, worker) = fixture(StorageSettings {
         backup_keep_daily: 1,
         backup_keep_weekly: 1,
-        ..StorageSettings::default()
+        ..small_backup_settings()
     });
     let layout = worker.manager.layout();
     let writer = Connection::open(layout.db_path()).unwrap();
@@ -334,7 +352,7 @@ fn same_date_backups_survive_failures_before_publication() {
     let (root, worker) = fixture(StorageSettings {
         backup_keep_daily: 2,
         backup_keep_weekly: 2,
-        ..StorageSettings::default()
+        ..small_backup_settings()
     });
     let layout = worker.manager.layout();
     let previous = backup_now(layout, &worker.settings, at(6, 19), None).unwrap();
@@ -423,13 +441,22 @@ fn backup_failure_preserves_both_tiers_and_worker_recovers_on_success() {
             .exists()
     );
 
-    fs::remove_file(&weekly_sidecar).unwrap();
     worker.run_at(at(13, 20));
     assert_eq!(alert(&worker, BACKUP_FAILED.kind).unwrap().id, failed.id);
+    assert!(first.iter().all(|path| path.is_file()));
+    fs::remove_file(&weekly_sidecar).unwrap();
+    worker.run_at(at(13, 21));
+    assert!(alert(&worker, BACKUP_FAILED.kind).is_none());
+    assert!(first.iter().all(|path| !path.exists()));
+    let weekly = layout.backup_weekly_dir().join("qsuite-2026-W50.db");
+    assert_eq!(
+        fs::read(&weekly).unwrap(),
+        fs::read(layout.backup_daily_dir().join("qsuite-2026-12-13.db")).unwrap()
+    );
     worker.run_at(at(14, 19));
     assert!(alert(&worker, BACKUP_FAILED.kind).is_none());
     assert!(!first[0].exists());
-    assert!(first[1].is_file());
+    assert!(weekly.is_file());
     assert_eq!(
         worker
             .manager
@@ -617,7 +644,7 @@ fn in_place_upgrade_and_incremental_backup_preserve_every_referenced_model() {
     let settings = StorageSettings {
         backup_keep_daily: 1,
         backup_keep_weekly: 1,
-        ..Default::default()
+        ..small_backup_settings()
     };
     layout.ensure_dirs().unwrap();
     let mut db = Connection::open(layout.db_path()).unwrap();
@@ -786,7 +813,7 @@ fn fingerprint_gc_and_backup_pruning_follow_independent_references() {
     let (_root, worker) = fixture(StorageSettings {
         backup_keep_daily: 1,
         backup_keep_weekly: 1,
-        ..Default::default()
+        ..small_backup_settings()
     });
     let layout = worker.manager.layout();
     let root = layout.blobs_dir();
@@ -839,7 +866,7 @@ fn backup_blob_pruning_ignores_pre_cas_historical_backups() {
     let (_root, worker) = fixture(StorageSettings {
         backup_keep_daily: 2,
         backup_keep_weekly: 2,
-        ..Default::default()
+        ..small_backup_settings()
     });
     let layout = worker.manager.layout();
     let root = layout.blobs_dir();
@@ -903,7 +930,7 @@ fn archive_chunks_follow_live_and_retained_backup_references() {
     let (_root, worker) = fixture(StorageSettings {
         backup_keep_daily: 1,
         backup_keep_weekly: 1,
-        ..Default::default()
+        ..small_backup_settings()
     });
     let layout = worker.manager.layout();
     let blob = qsuite_storage::blobs::put_blob(&layout.blobs_dir(), b"archive").unwrap();
@@ -942,7 +969,7 @@ fn managed_backups_are_0644_inside_0700_dirs_and_manual_backups_stay_0600() {
     let (root, worker) = fixture(StorageSettings {
         backup_keep_daily: 1,
         backup_keep_weekly: 1,
-        ..Default::default()
+        ..small_backup_settings()
     });
     let layout = worker.manager.layout();
     let managed = backup_now(layout, &worker.settings, at(6, 19), None).unwrap();
