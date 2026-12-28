@@ -306,7 +306,8 @@ def events():
     return [json.loads(x)['phase'] for x in record.read_bytes().splitlines()]
 def daemon(*args):
     return dict(id='b'*64, project='test', image_id='image', network='net', ports={}, mounts=[],
-                control=True, state='running', started_at=state()['boot'], restart=state()['policy'])
+                control=True, state=state().get('container', 'running'), started_at=state()['boot'],
+                restart=state()['policy'])
 def current(args, r, **changes):
     m.require(daemon() == dict(r['new'], **changes), 'target changed')
     return daemon()
@@ -318,7 +319,9 @@ def probe(r):
     m.require(r['instance_id'] == state()['instance'], 'wrong instance')
     return status()
 def local(r, *argv, data=None):
-    if argv == ('status',): return status()
+    if argv == ('status',):
+        if state().get('io_error'): raise m.Halt('control rejected inconsistent configuration')
+        return status()
     if argv[0] == 'status':
         assert argv[1] == '--issue-for'
         ms = -1 if case == 'expired' else 60000
@@ -333,8 +336,14 @@ def local(r, *argv, data=None):
         return dict(status(), state='activating')
     assert argv[0] == 'finish'
     change(armed=False)
-    if case in {'after-rename', 'eio', 'lost-finish'}:
-        raise OSError('injected after rename')
+    if case == 'after-rename':
+        change(container='exited')
+        raise OSError('process stopped')
+    if case == 'eio':
+        change(io_error=True)
+        raise OSError('directory fsync failed')
+    if case == 'lost-finish':
+        raise subprocess.TimeoutExpired('docker exec', 30)
     return status()
 def docker(*args, **kwargs):
     assert args == ('update', '--restart=always', 'b'*64)
@@ -414,8 +423,12 @@ class InterruptedHandoffTest(unittest.TestCase):
                 self.assertTrue(view["observation_only"])
                 self.assertFalse(view["complete"])
                 self.assertEqual(view["observed_container"]["restart"], policy)
-                self.assertEqual(view["observed_status"]["instance_id"], observed["instance"])
-                self.assertEqual(view["observed_status"]["state"], "active")
+                self.assertEqual(view["observed_container"]["state"], observed.get("container", "running"))
+                if case in {"after-rename", "eio"}:
+                    self.assertIsNone(view["observed_status"])
+                else:
+                    self.assertEqual(view["observed_status"]["instance_id"], observed["instance"])
+                    self.assertEqual(view["observed_status"]["state"], "active")
                 self.assertEqual(view["observed_config"], "temporary" if observed["armed"] else "original")
                 self.assertEqual(record.read_bytes(), before + b'{"torn":')
 

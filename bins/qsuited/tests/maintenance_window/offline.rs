@@ -31,6 +31,23 @@ async fn offline_evidence_precedes_sqlite_and_cannot_be_reset_on_reboot() {
     let wal = home.db.with_extension("db-wal");
     let shm = home.db.with_extension("db-shm");
     let saved = home.db.with_extension("aside");
+    let original_wal = fs::read(&wal).unwrap();
+    let modified = wal.metadata().unwrap().modified().unwrap();
+    let mut edited = original_wal.clone();
+    *edited.last_mut().unwrap() ^= 1;
+    let rewrite = |bytes: &[u8]| {
+        fs::write(&wal, bytes).unwrap();
+        fs::File::open(&wal)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+    };
+    // Same inode, size and mtime as the offline receipt. Only the streamed
+    // WAL digest distinguishes these bytes before the first SQLite read.
+    rewrite(&edited);
+    assert!(!home.prepare(&pin).status.success());
+    assert_eq!(fs::read(&wal).unwrap(), edited);
+    rewrite(&original_wal);
     fs::rename(&shm, &saved).unwrap();
     assert!(!home.prepare(&pin).status.success());
     assert!(!shm.exists());
@@ -43,7 +60,7 @@ async fn offline_evidence_precedes_sqlite_and_cannot_be_reset_on_reboot() {
     fs::rename(home.db.with_extension("index"), &shm).unwrap();
     assert!(home.prepare(&pin).status.success());
     let mut daemon = home.start();
-    home.status("held").await;
+    assert_eq!(home.status("held").await["database_sha256"], pin);
     daemon.kill().await.unwrap();
     let original = fs::read_to_string(&home.config).unwrap();
     let missing = original
@@ -59,6 +76,7 @@ async fn offline_evidence_precedes_sqlite_and_cannot_be_reset_on_reboot() {
     assert!(!home.prepare(&home.database_digest()).status.success());
     assert!(!exited(&mut home.start()).await);
     assert!(!wal.exists() && !shm.exists());
+    assert_eq!(fs::read(&saved).unwrap(), original_wal);
     assert!(TcpStream::connect(home.http).is_err());
 }
 
