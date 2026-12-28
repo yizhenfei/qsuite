@@ -72,6 +72,7 @@ pub(crate) enum WorkloadId {
     BackgroundTask(i64),
     BacktestTask(i64),
     SeedRun(i64),
+    ArenaImport(i64),
     FactorSetBuild(i64),
     CombineRun(i64),
     GruRun(i64),

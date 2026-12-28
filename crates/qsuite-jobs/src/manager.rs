@@ -76,6 +76,7 @@ pub use tasks::{
     ControlSignal, MiningLlmReconcileAction, TaskCapabilities, TaskContext, TaskExecutor,
     TaskOutcome,
 };
+mod arena_imports;
 mod curation;
 mod factor_sets;
 mod rolling_eta;
@@ -211,6 +212,7 @@ impl TaskActor {
                 matches!(
                     kind,
                     TaskKind::Seed
+                        | TaskKind::ArenaImport
                         | TaskKind::FactorSet
                         | TaskKind::FactorEval
                         | TaskKind::Combine

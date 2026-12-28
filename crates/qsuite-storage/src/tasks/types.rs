@@ -17,6 +17,7 @@ pub enum TaskKind {
     Gp,
     FactorEval,
     SegmentEval,
+    ArenaImport,
 }
 impl ToSql for TaskKind {
     fn to_sql(&self, a: Assign) -> rusqlite::Result<()> {
@@ -31,6 +32,7 @@ impl ToSql for TaskKind {
             Self::Backtest => "backtest",
             Self::FactorEval => "factor_eval",
             Self::SegmentEval => "segment_eval",
+            Self::ArenaImport => "arena_import",
         }
         .to_sql(a)
     }
@@ -48,6 +50,7 @@ impl FromSql for TaskKind {
             "backtest" => Ok(Self::Backtest),
             "factor_eval" => Ok(Self::FactorEval),
             "segment_eval" => Ok(Self::SegmentEval),
+            "arena_import" => Ok(Self::ArenaImport),
             _ => Err(FromSqlError::InvalidType),
         }
     }

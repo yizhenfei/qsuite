@@ -369,8 +369,8 @@ fn parse_obj(raw: Option<String>) -> Value {
         .unwrap_or_else(|| json!({}))
 }
 
-const TASK_FROM: &str = "FROM tasks t LEFT JOIN task_stats s USING(task_id) LEFT JOIN jobs j USING(task_id) LEFT JOIN llm_models lm ON lm.id=j.model_id LEFT JOIN llm_providers lp ON lp.id=lm.provider_id LEFT JOIN gru_mining_runs g USING(task_id) LEFT JOIN gp_mining_runs gpr USING(task_id) LEFT JOIN factor_eval_tasks fe USING(task_id) LEFT JOIN curation_tasks ct ON ct.task_id=t.task_id LEFT JOIN studies st ON st.id=t.study_id LEFT JOIN mining_arenas mr ON mr.id=coalesce(j.mining_arena_id,g.mining_arena_id,gpr.mining_arena_id,fe.mining_arena_id)";
-const TASK: &str = "SELECT t.task_id,t.kind,t.title,t.study_id,coalesce(j.mining_arena_id,g.mining_arena_id,gpr.mining_arena_id,fe.mining_arena_id) mining_arena_id,st.name study_name,mr.name arena_name,t.source_task_id,t.submitted_by,t.priority,t.status,t.stage,t.wait_reason,t.wait_started_at,t.progress_done,t.progress_total,t.progress_unit,t.run_epoch,t.state_version,t.stop_reason,t.error_message,t.created_at,t.started_at,t.finished_at,t.updated_at,coalesce(s.total_core_secs,0) total_core_secs,coalesce(s.stage_durations_json,'{}') stage_durations_json,coalesce(s.biz_counters_json,'{}') biz_counters_json,coalesce(s.llm_input_tokens,0) llm_input_tokens,coalesce(s.llm_output_tokens,0) llm_output_tokens,coalesce(s.llm_cost_usd,'0') llm_cost_usd,j.total_cost job_total_cost,j.currency job_currency,ct.params_json curation_params_json,ct.summary_json curation_summary_json,ct.active_ms curation_active_ms,json_extract(fe.request_json, '$.kind') fe_request_kind,(SELECT r.id FROM backtest_tasks bt JOIN backtest_runs r ON r.id=bt.run_id WHERE t.kind='backtest' AND bt.task_id=t.task_id) bt_run_id,(SELECT fst.set_id FROM study_factor_set_tasks fst WHERE t.kind='factor_set' AND fst.task_id=t.task_id) fs_set_id FROM tasks t LEFT JOIN task_stats s USING(task_id) LEFT JOIN jobs j USING(task_id) LEFT JOIN llm_models lm ON lm.id=j.model_id LEFT JOIN llm_providers lp ON lp.id=lm.provider_id LEFT JOIN gru_mining_runs g USING(task_id) LEFT JOIN gp_mining_runs gpr USING(task_id) LEFT JOIN factor_eval_tasks fe USING(task_id) LEFT JOIN curation_tasks ct ON ct.task_id=t.task_id LEFT JOIN studies st ON st.id=t.study_id LEFT JOIN mining_arenas mr ON mr.id=coalesce(j.mining_arena_id,g.mining_arena_id,gpr.mining_arena_id,fe.mining_arena_id)";
+const TASK_FROM: &str = "FROM tasks t LEFT JOIN task_stats s USING(task_id) LEFT JOIN jobs j USING(task_id) LEFT JOIN llm_models lm ON lm.id=j.model_id LEFT JOIN llm_providers lp ON lp.id=lm.provider_id LEFT JOIN gru_mining_runs g USING(task_id) LEFT JOIN gp_mining_runs gpr USING(task_id) LEFT JOIN factor_eval_tasks fe USING(task_id) LEFT JOIN mining_arena_import_runs mai USING(task_id) LEFT JOIN curation_tasks ct ON ct.task_id=t.task_id LEFT JOIN studies st ON st.id=t.study_id LEFT JOIN mining_arenas mr ON mr.id=coalesce(j.mining_arena_id,g.mining_arena_id,gpr.mining_arena_id,fe.mining_arena_id,mai.mining_arena_id)";
+const TASK: &str = "SELECT t.task_id,t.kind,t.title,t.study_id,coalesce(j.mining_arena_id,g.mining_arena_id,gpr.mining_arena_id,fe.mining_arena_id,mai.mining_arena_id) mining_arena_id,st.name study_name,mr.name arena_name,t.source_task_id,t.submitted_by,t.priority,t.status,t.stage,t.wait_reason,t.wait_started_at,t.progress_done,t.progress_total,t.progress_unit,t.run_epoch,t.state_version,t.stop_reason,t.error_message,t.created_at,t.started_at,t.finished_at,t.updated_at,coalesce(s.total_core_secs,0) total_core_secs,coalesce(s.stage_durations_json,'{}') stage_durations_json,coalesce(s.biz_counters_json,'{}') biz_counters_json,coalesce(s.llm_input_tokens,0) llm_input_tokens,coalesce(s.llm_output_tokens,0) llm_output_tokens,coalesce(s.llm_cost_usd,'0') llm_cost_usd,j.total_cost job_total_cost,j.currency job_currency,ct.params_json curation_params_json,ct.summary_json curation_summary_json,ct.active_ms curation_active_ms,json_extract(fe.request_json, '$.kind') fe_request_kind,(SELECT r.id FROM backtest_tasks bt JOIN backtest_runs r ON r.id=bt.run_id WHERE t.kind='backtest' AND bt.task_id=t.task_id) bt_run_id,(SELECT fst.set_id FROM study_factor_set_tasks fst WHERE t.kind='factor_set' AND fst.task_id=t.task_id) fs_set_id FROM tasks t LEFT JOIN task_stats s USING(task_id) LEFT JOIN jobs j USING(task_id) LEFT JOIN llm_models lm ON lm.id=j.model_id LEFT JOIN llm_providers lp ON lp.id=lm.provider_id LEFT JOIN gru_mining_runs g USING(task_id) LEFT JOIN gp_mining_runs gpr USING(task_id) LEFT JOIN factor_eval_tasks fe USING(task_id) LEFT JOIN mining_arena_import_runs mai USING(task_id) LEFT JOIN curation_tasks ct ON ct.task_id=t.task_id LEFT JOIN studies st ON st.id=t.study_id LEFT JOIN mining_arenas mr ON mr.id=coalesce(j.mining_arena_id,g.mining_arena_id,gpr.mining_arena_id,fe.mining_arena_id,mai.mining_arena_id)";
 
 fn decode_task_view(
     row: &rusqlite::Row<'_>,
@@ -453,6 +453,10 @@ fn decode_task_view(
                 _,
             ) => vec![TaskAction::Cancel],
             (TaskStatus::Completed, TaskKind::FactorSet) => Vec::new(),
+            (
+                TaskStatus::Completed | TaskStatus::Failed | TaskStatus::Cancelled,
+                TaskKind::ArenaImport,
+            ) => Vec::new(),
             (TaskStatus::Completed | TaskStatus::Failed | TaskStatus::Cancelled, _) => {
                 vec![TaskAction::Retry]
             }
@@ -487,6 +491,10 @@ fn decode_task_view(
         TaskKind::Curation => format!("/api/curation/tasks/{task_id}"),
         TaskKind::SegmentEval => format!("/api/studies/{study_str}"),
         TaskKind::Seed => format!("/api/studies/{study_str}/seed-runs/{task_id}"),
+        TaskKind::ArenaImport => match mining_arena_id {
+            Some(rid) => format!("/api/mining-arenas/{rid}/imports/{task_id}"),
+            None => format!("/api/tasks/{task_id}"),
+        },
         TaskKind::Combine => format!("/api/studies/{study_str}/combine-runs/{task_id}"),
         TaskKind::Gru => match mining_arena_id {
             Some(rid) => format!("/api/mining-arenas/{rid}/gru-runs/{task_id}"),
@@ -535,6 +543,10 @@ fn decode_task_view(
             None => format!("/studies/{study_str}/screening-factors"),
         },
         TaskKind::Seed => format!("/studies/{study_str}/screening-seeds"),
+        TaskKind::ArenaImport => match mining_arena_id {
+            Some(rid) => format!("/factor-library/arenas/{rid}"),
+            None => "/factor-library/arenas".to_owned(),
+        },
         TaskKind::FactorSet => format!("/studies/{study_str}/screening-sets"),
         TaskKind::Combine => format!("/studies/{study_str}/combine-jobs"),
         TaskKind::Backtest => format!("/studies/{study_str}/backtest-runs"),
@@ -796,6 +808,7 @@ impl TaskManager {
                 "gp",
                 "factor_eval",
                 "segment_eval",
+                "arena_import",
             ],
         )?;
         let non_admin_flag: i64 = i64::from(!actor.is_admin());
@@ -832,7 +845,7 @@ impl TaskManager {
             TaskActor::Research { principal_id } => Some(principal_id.as_str()),
             TaskActor::Admin | TaskActor::ReadOnly => None,
         };
-        let filter = "WHERE (?1 IS NULL OR t.kind=?1) AND (?2=0 OR t.study_id=?2) AND (?3=0 OR coalesce(j.mining_arena_id,g.mining_arena_id,gpr.mining_arena_id,fe.mining_arena_id)=?3) AND (?4 IS NULL OR t.priority=?4) AND (?5 IS NULL OR instr(lower(t.title),lower(?5)) OR cast(t.task_id AS TEXT)=?5) AND (?6=1 OR NOT (t.kind='factor_eval' AND t.status='completed')) AND (?10=0 OR t.kind!='mining' OR (?11 IS NOT NULL AND t.submitted_by=?11 AND lp.requires_approval=0 AND EXISTS (SELECT 1 FROM llm_mining_proposals mp WHERE mp.job_id=t.task_id AND mp.submitted_by=?11)))";
+        let filter = "WHERE (?1 IS NULL OR t.kind=?1) AND (?2=0 OR t.study_id=?2) AND (?3=0 OR coalesce(j.mining_arena_id,g.mining_arena_id,gpr.mining_arena_id,fe.mining_arena_id,mai.mining_arena_id)=?3) AND (?4 IS NULL OR t.priority=?4) AND (?5 IS NULL OR instr(lower(t.title),lower(?5)) OR cast(t.task_id AS TEXT)=?5) AND (?6=1 OR NOT (t.kind='factor_eval' AND t.status='completed')) AND (?10=0 OR t.kind!='mining' OR (?11 IS NOT NULL AND t.submitted_by=?11 AND lp.requires_approval=0 AND EXISTS (SELECT 1 FROM llm_mining_proposals mp WHERE mp.job_id=t.task_id AND mp.submitted_by=?11)))";
         let conn = self.db_pool().read();
         let db = conn.unchecked_transaction()?;
         let mut counts = TaskStatusCountsDto::default();

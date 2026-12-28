@@ -196,7 +196,7 @@ export const api = {
     request<MiningArenaFactorPage>(`/mining-arenas/${encodeURIComponent(String(target))}/factors${queryString({ ...params })}`, { signal }),
   listMiningArenaRejections: (
     target: number | string,
-    params: { origin?: 'llm' | 'gp'; reason?: string; limit?: number; offset?: number } = {},
+    params: { origin?: 'llm' | 'gp' | 'import'; reason?: string; limit?: number; offset?: number } = {},
     signal?: AbortSignal,
   ) => request<import('./types').ArenaRejectionPage>(`/mining-arenas/${encodeURIComponent(String(target))}/rejections${queryString(params)}`, { signal }),
   updateMiningArenaFactorStatus: (

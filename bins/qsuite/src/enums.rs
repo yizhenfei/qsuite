@@ -206,6 +206,23 @@ cli_enum!(ArenaFactorOriginArg {
     Llm => "llm",
     Gp => "gp",
     Gru => "gru",
+    Import => "import",
+});
+
+cli_enum!(ArenaRejectionOriginArg {
+    Llm => "llm",
+    Gp => "gp",
+    Import => "import",
+});
+
+cli_enum!(ArenaImportOutcomeArg {
+    Pending => "pending",
+    FirewallBlocked => "firewall_blocked",
+    SkippedExisting => "skipped_existing",
+    EvalFailed => "eval_failed",
+    QualityFailed => "quality_failed",
+    TooCorrelated => "too_correlated",
+    Accepted => "accepted",
 });
 
 cli_enum!(CombineStatusArg {
@@ -228,6 +245,7 @@ cli_enum!(TaskKindArg {
     Gp => "gp",
     FactorEval => "factor_eval",
     SegmentEval => "segment_eval",
+    ArenaImport => "arena_import",
 });
 
 cli_enum!(TaskStatusArg {
@@ -326,6 +344,8 @@ mod tests {
         assert_enum_all_matches_variants::<ArenaStatusArg>(ArenaStatusArg::ALL);
         assert_enum_all_matches_variants::<ArenaFactorStatusArg>(ArenaFactorStatusArg::ALL);
         assert_enum_all_matches_variants::<ArenaFactorOriginArg>(ArenaFactorOriginArg::ALL);
+        assert_enum_all_matches_variants::<ArenaRejectionOriginArg>(ArenaRejectionOriginArg::ALL);
+        assert_enum_all_matches_variants::<ArenaImportOutcomeArg>(ArenaImportOutcomeArg::ALL);
         assert_enum_all_matches_variants::<CombineStatusArg>(CombineStatusArg::ALL);
         assert_enum_all_matches_variants::<TaskKindArg>(TaskKindArg::ALL);
         assert_enum_all_matches_variants::<TaskStatusArg>(TaskStatusArg::ALL);

@@ -240,7 +240,7 @@ function RangeFactors({
           </select>
           <select value={originFilter} onChange={(e) => { setOriginFilter(e.target.value as MiningArenaFactorOrigin | ''); setOffset(0); }}>
             <option value="">全部来源</option>
-            {(['llm', 'gru', 'gp'] as const).map((o) => (
+            {(['llm', 'gru', 'gp', 'import'] as const).map((o) => (
               <option key={o} value={o}>{miningArenaFactorOriginLabels[o]}</option>
             ))}
           </select>

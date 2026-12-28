@@ -1489,7 +1489,8 @@ export type TaskKind =
   | 'combine'
   | 'backtest'
   | 'factor_eval'
-  | 'segment_eval';
+  | 'segment_eval'
+  | 'arena_import';
 export type TaskStatus =
   | 'queued'
   | 'running'
@@ -2493,7 +2494,7 @@ export interface ApproveLlmMiningProposalInput {
 export interface RejectLlmMiningProposalInput {
   review_note?: string;
 }
-export type MiningArenaFactorOrigin = 'llm' | 'gru' | 'gp';
+export type MiningArenaFactorOrigin = 'llm' | 'gru' | 'gp' | 'import';
 
 export interface MiningArenaRecord {
   id: number;
@@ -2578,7 +2579,7 @@ export interface MiningArenaListItem {
   active_task_count: number;
 }
 
-export type ArenaRejectionOrigin = 'llm' | 'gp';
+export type ArenaRejectionOrigin = 'llm' | 'gp' | 'import';
 export type ArenaRejectReason = 'pathological' | 'deadwood' | 'quality_failed' | 'too_correlated';
 
 export interface ArenaRejectionItem {

@@ -38,6 +38,7 @@ export const miningArenaFactorOriginLabels: Record<MiningArenaFactorOrigin, stri
   llm: 'LLM 挖掘',
   gru: 'GRU 挖掘',
   gp: 'GP 演化',
+  import: '批量导入',
 };
 export const qualityFailureLabels: Record<QualityFailure, string> = {
   low_coverage: '覆盖率过低',
@@ -127,12 +128,16 @@ export const seedPhases: Record<StudySeedRunPhase, string> = {
   cancelled: statuses.cancelled,
   failed: statuses.failed,
 };
+export const arenaImportPhases: Record<string, string> = {
+  screening: '准入筛查',
+};
 const words: Record<string, string> = {
   ...taskKinds,
   ...statuses,
   ...gruStages,
   ...gpStages,
   ...seedPhases,
+  ...arenaImportPhases,
   ...reasons,
   ...waitReasons,
   ...progressUnits,
