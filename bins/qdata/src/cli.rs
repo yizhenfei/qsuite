@@ -161,6 +161,8 @@ pub enum Command {
     /// inactive raw generations sealed for 30 days and archived before this run can
     /// be removed after streaming verification of both copies. Newly archived
     /// generations continue to use disk space until a later offline qdata gc.
+    /// Busy raw directories are skipped with a warning. Stop legacy writers
+    /// and collectors that do not use the shared raw directory lock.
     Gc {
         #[arg(long, default_value_t = DEFAULT_GC_MIN_AGE_SECS)]
         min_age_secs: u64,

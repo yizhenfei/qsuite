@@ -1,5 +1,6 @@
 //! Only a previously archived, sealed raw pair can leave the local cache.
 //! A generation directory may also contain an independently published store.
+use super::coordination::{FileStamp, MaintenanceLocks, ReadWindow, Source, owner, raw_namespace};
 use super::{
     GENERATIONS_DIR, META_EXTENSION, RAW_GENERATION_MIN_RETENTION, RawMaintenanceReport, RawMeta,
     verify_payload_and_read,
@@ -7,10 +8,10 @@ use super::{
 use crate::IngestError;
 use chrono::{DateTime, Utc};
 use qsuite_store::{ArchiveEntry, ArchiveKind, ArchiveStore, blob_path};
+use std::collections::HashSet;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
-use std::time::SystemTime;
 
 // Do not descend into another publisher's namespace, even if a marker is
 // unreadable. Only explicit raw names are removable if a new store appears.
@@ -45,12 +46,21 @@ struct RawPair {
     payload: PathBuf,
     sidecar: PathBuf,
     meta_bytes: Vec<u8>,
-    modified: SystemTime,
-    size: u64,
+    source: Source,
+    blob: PathBuf,
+    archived: FileStamp,
+    meta: RawMeta,
+    active: (String, Option<u64>, String),
 }
 
-fn inactive(parent: &Path, sidecar: &Path, hash: &str) -> Option<bool> {
-    let mut current_exists = false;
+// Compare the active generation, not its gzip representation. The current
+// maintenance run may itself compress the live response between the scans.
+fn active_generation(
+    parent: &Path,
+    sidecar: &Path,
+    hash: &str,
+) -> Option<(String, Option<u64>, String)> {
+    let mut current = None;
     for entry in fs::read_dir(parent).ok()? {
         let entry = entry.ok()?;
         if entry.file_name().to_str()?.ends_with(".meta.json") {
@@ -61,21 +71,22 @@ fn inactive(parent: &Path, sidecar: &Path, hash: &str) -> Option<bool> {
             if meta.sha256.len() != 64 || !meta.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return None;
             }
-            current_exists |= entry.file_name() == sidecar.file_name()?;
             if meta.sha256.eq_ignore_ascii_case(hash) {
-                return Some(false);
+                return None;
+            }
+            if entry.file_name() == sidecar.file_name()? {
+                current = Some((meta.sha256, meta.generation, meta.fetched_at));
             }
         }
     }
-    Some(current_exists)
+    current
 }
 
-fn paired_generation(
+fn inspect(
     root: &Path,
     entry: &ArchiveEntry,
     archive: &ArchiveStore,
     now: DateTime<Utc>,
-    report: &mut RawMaintenanceReport,
 ) -> Option<RawPair> {
     let relative = Path::new(&entry.original_rel_path);
     let generation = relative.parent()?;
@@ -92,15 +103,9 @@ fn paired_generation(
         return None;
     }
     let payload = root.join(relative);
-    if !fs::symlink_metadata(root).ok()?.is_dir() || belongs_to_market(root) {
+    let dir = root.join(generation);
+    if !raw_namespace(root, &dir) {
         return None;
-    }
-    let mut dir = root.to_path_buf();
-    for component in generation.components() {
-        dir.push(component);
-        if !fs::symlink_metadata(&dir).ok()?.is_dir() || belongs_to_market(&dir) {
-            return None;
-        }
     }
     let name = relative.file_name()?.to_str()?;
     let plain = if entry.compressed {
@@ -111,21 +116,21 @@ fn paired_generation(
     let sidecar = dir.join(plain).with_extension(META_EXTENSION);
     if !raw_payload_matches_meta(&sidecar, &payload)
         || !fs::symlink_metadata(&sidecar).ok()?.is_file()
-        || !inactive(&root.join(generations.parent()?), &sidecar, &entry.sha256)?
     {
         return None;
     }
+    let active = active_generation(&root.join(generations.parent()?), &sidecar, &entry.sha256)?;
     let bytes = fs::read(&sidecar).ok()?;
     let meta: RawMeta = serde_json::from_slice(&bytes).ok()?;
     let sealed = DateTime::parse_from_rfc3339(meta.sealed_at.as_ref()?).ok()?;
     let min_age = chrono::TimeDelta::seconds(RAW_GENERATION_MIN_RETENTION.as_secs() as i64);
-    let file = fs::symlink_metadata(&payload).ok()?;
+    let source = Source::read(&sidecar, &payload, &meta).ok()?;
     let blob = blob_path(&archive.blobs_dir(), &entry.stored_sha256).ok()?;
     if now.signed_duration_since(sealed) < min_age
         || meta.payload_file.as_deref()? != name
         || meta.sha256 != entry.sha256
         || meta.byte_size != entry.original_size
-        || file.len() != entry.stored_size
+        || fs::symlink_metadata(&payload).ok()?.len() != entry.stored_size
     {
         return None;
     }
@@ -139,29 +144,42 @@ fn paired_generation(
     } else if meta.compression.is_some() || entry.stored_sha256 != meta.sha256 {
         return None;
     }
-    // Streaming checks cover the local copy and the actual archived bytes,
-    // including the digest and uncompressed size of gzip members.
-    if !fs::symlink_metadata(&blob).is_ok_and(|m| m.is_file() && m.len() == entry.stored_size)
-        || verify_payload_and_read(name, &payload, &meta, false).is_err()
-        || verify_payload_and_read(name, &blob, &meta, false).is_err()
-    {
-        report.warnings.push(format!(
-            "preserved unverified raw generation: {}",
-            entry.sha256
-        ));
+    let archived = FileStamp::read(&blob).ok()?;
+    if archived.size != entry.stored_size {
         return None;
     }
     Some(RawPair {
         payload,
         sidecar,
         meta_bytes: bytes,
-        modified: file.modified().ok()?,
-        size: file.len(),
+        source,
+        blob,
+        archived,
+        meta,
+        active,
     })
 }
 
+impl RawPair {
+    fn verified(&self) -> bool {
+        let name = self.payload.to_string_lossy();
+        verify_payload_and_read(&name, &self.payload, &self.meta, false).is_ok()
+            && verify_payload_and_read(&name, &self.blob, &self.meta, false).is_ok()
+    }
+
+    fn unchanged(&self, root: &Path) -> bool {
+        self.source.matches(root, &self.sidecar, &self.payload) && self.archived.matches(&self.blob)
+    }
+}
+
 #[derive(Default)]
-pub(super) struct RawReclaimPlan(Vec<(ArchiveEntry, RawPair)>);
+pub(super) struct RawReclaimPlan {
+    pairs: Vec<(ArchiveEntry, RawPair)>,
+    // Do not change the representation of a previously archived plaintext
+    // candidate during maintenance. Its preview and apply must name one pair.
+    pub archived_plain: HashSet<PathBuf>,
+    pub locks: MaintenanceLocks,
+}
 
 impl RawReclaimPlan {
     pub(super) fn collect(
@@ -181,30 +199,86 @@ impl RawReclaimPlan {
             if hash != entry.sha256 || entry.kind != ArchiveKind::RawGeneration {
                 continue;
             }
-            if let Some(pair) = paired_generation(root, &entry, archive, now, report) {
-                plan.0.push((entry, pair));
+            let Some(pair) = inspect(root, &entry, archive, now) else {
+                continue;
+            };
+            if plan
+                .locks
+                .acquire(owner(&pair.sidecar), true, report)
+                .is_none()
+            {
+                continue;
+            }
+            if pair.verified() && pair.unchanged(root) {
+                if !entry.compressed {
+                    plan.archived_plain.insert(pair.payload.clone());
+                }
+                plan.pairs.push((entry, pair));
+            } else {
+                report.warnings.push(format!(
+                    "preserved unverified raw generation: {}",
+                    entry.sha256
+                ));
             }
         }
         Ok(plan)
     }
 
     pub(super) fn apply(
-        self,
+        mut self,
         root: &Path,
         now: DateTime<Utc>,
         archive: Option<&ArchiveStore>,
         dry_run: bool,
         report: &mut RawMaintenanceReport,
     ) -> Result<(), IngestError> {
-        let Some(archive) = archive.filter(|_| !self.0.is_empty()) else {
+        let Some(archive) = archive.filter(|_| !self.pairs.is_empty()) else {
+            return Ok(());
+        };
+        // A different generation may have been archived since planning.
+        // Bind this round's parsed entries to the manifest file we actually read.
+        let path = archive.manifest_path();
+        let Ok(stamp) = FileStamp::read(&path) else {
+            report
+                .warnings
+                .push("preserved raw generations: archive manifest unavailable".into());
             return Ok(());
         };
         let Some(manifest) = archive.load_manifest().map_err(std::io::Error::other)? else {
             return Ok(());
         };
-        for (entry, pair) in self.0 {
+        for (entry, pair) in self.pairs {
+            let dir = owner(&pair.sidecar);
+            if self.locks.acquire(dir, true, report).is_none() {
+                continue;
+            }
+            let Ok(window) = ReadWindow::start(&[&pair.payload, &pair.sidecar, &pair.blob, &path])
+            else {
+                report.warnings.push(format!(
+                    "preserved unobservable raw generation: {}",
+                    entry.sha256
+                ));
+                continue;
+            };
             if manifest.entries.get(&entry.sha256) != Some(&entry)
-                || paired_generation(root, &entry, archive, now, report).as_ref() != Some(&pair)
+                || !pair.unchanged(root)
+                || !pair.verified()
+            {
+                report.warnings.push(format!(
+                    "preserved changed raw generation: {}",
+                    entry.sha256
+                ));
+                continue;
+            }
+            // The last decompression may have run through an unlinked handle.
+            // Recheck the names, both pairs, all active references and the
+            // manifest under the writer's lock, then keep it through unlink.
+            let Some(_guard) = self.locks.acquire(dir, dry_run, report) else {
+                continue;
+            };
+            if inspect(root, &entry, archive, now).as_ref() != Some(&pair)
+                || !stamp.matches(&path)
+                || !window.unchanged()
             {
                 report.warnings.push(format!(
                     "preserved changed raw generation: {}",
@@ -226,7 +300,9 @@ impl RawReclaimPlan {
                 }
             }
             report.deleted_generations += 1;
-            let freed = pair.size.saturating_add(pair.meta_bytes.len() as u64);
+            let freed = entry
+                .stored_size
+                .saturating_add(pair.meta_bytes.len() as u64);
             report.uneligible_bytes = report.uneligible_bytes.saturating_sub(freed);
             report.freed_bytes = report.freed_bytes.saturating_add(freed);
         }
