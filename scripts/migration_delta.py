@@ -1,5 +1,7 @@
 """Read the stopped generation through a read-only bind before the first restore write."""
 
+import hashlib
+import json
 import os
 import sqlite3
 from contextlib import closing
@@ -32,7 +34,7 @@ def _check_rows(left, right, table):
             raise ValueError(f"post-backup changes in {table}, preserve the current database and WAL")
 
 
-def check_no_delta(db: Path, snapshot: Path, *, online=False, migrating=True):
+def check_no_delta(db: Path, snapshot: Path, *, online=False, migrating=True, target_checksums=None):
     """Use a single connection across short scans. Any intervening commit invalidates the result."""
     original = db.stat()
     wal, shm, journal = (Path(str(db) + suffix) for suffix in ("-wal", "-shm", "-journal"))
@@ -61,7 +63,9 @@ def check_no_delta(db: Path, snapshot: Path, *, online=False, migrating=True):
         before, after = _history(saved), _history(live)
         if after != before:
             extra = [r for r in after if r not in before]
-            if (not migrating or len(extra) != 1 or extra[0][:4] != JOBS_27
+            applied = [(ns, v, sha) for ns, v, _, sha, _ in after]
+            checksum = hashlib.sha256(json.dumps(applied, separators=(",", ":")).encode()).hexdigest()
+            if (not migrating or checksum != target_checksums or len(extra) != 1 or extra[0][:4] != JOBS_27
                     or [r for r in after if r != extra[0]] != before
                     or not any(r[:2] == ("jobs", 26) for r in before)
                     or not live.execute("SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='mining_stats' "

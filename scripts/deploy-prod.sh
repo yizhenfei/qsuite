@@ -9,7 +9,8 @@ HELPER="${SCRIPT_DIR}/deploy_prod_helper.py"
 SNAPSHOT="${SCRIPT_DIR}/migration_snapshot.py"
 GATE="${SCRIPT_DIR}/migration_gate.py"
 rollback_material="${QSUITE_SNAPSHOT_CONTEXT:-}"
-unset QSUITE_SNAPSHOT_CONTEXT
+expected_history="-"
+unset QSUITE_SNAPSHOT_CONTEXT QSUITE_MIGRATION_START_PHASE QSUITE_MIGRATION_PULL_RECEIPT
 
 DEPLOY_SSH_TARGET="${DEPLOY_SSH_TARGET:-aliyun}"
 DEPLOY_COMPOSE_DIR="${DEPLOY_COMPOSE_DIR:-/data/qsuite}"
@@ -285,11 +286,13 @@ append_remote_ledger() {
     --result "${result}")" || return 1
   local entry_b64
   entry_b64="$(printf '%s' "${entry}" | base64 | tr -d '\n')" || return 1
-  ssh "${SSH_OPTS[@]}" "${DEPLOY_SSH_TARGET}" bash -s -- "${DEPLOY_COMPOSE_DIR}" "${entry_b64}" "${attempt:--}" <<'REMOTE_LEDGER'
+  local nonce ack
+  nonce="$(python3 -c 'import secrets; print(secrets.token_hex(16))')" || return 1
+  ack="$(ssh "${SSH_OPTS[@]}" "${DEPLOY_SSH_TARGET}" bash -s -- "${DEPLOY_COMPOSE_DIR}" "${entry_b64}" "${attempt:--}" "${expected_history:--}" "${nonce}" <<'REMOTE_LEDGER'
 set -euo pipefail
 mkdir -p "$1"
-python3 - "$1/release-history.jsonl" "$2" "$3" <<'PY'
-import base64, json, os, stat, sys
+python3 - "$1/release-history.jsonl" "$2" "$3" "$4" "$5" <<'PY'
+import base64, fcntl, hashlib, json, os, stat, sys
 from pathlib import Path
 
 ledger_path, payload_b64 = sys.argv[1], sys.argv[2]
@@ -320,12 +323,23 @@ if os.path.lexists(ledger_path):
     st = os.lstat(ledger_path)
     if not stat.S_ISREG(st.st_mode) or not (st.st_mode & 0o222):
         raise PermissionError(f"release-history.jsonl is not writable: {ledger_path}")
-with open(ledger_path, "a", encoding="utf-8") as f:
+with open(ledger_path, "a+", encoding="utf-8") as f:
+    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    if sys.argv[4] != "-" and row["result"] == "succeeded":
+        f.seek(0)
+        raw = f.read()
+        rows = [json.loads(line) for line in raw.splitlines() if line.strip()]
+        expected = hashlib.sha256(json.dumps(rows, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        if not raw.endswith("\n") or expected != sys.argv[4]:
+            raise ValueError("release history changed during startup")
     f.write(entry.rstrip("\r\n") + "\n")
     f.flush()
     os.fsync(f.fileno())
+print(sys.argv[5])
 PY
 REMOTE_LEDGER
+)" || return 1
+  [[ "${ack}" == "${nonce}" ]]
 }
 
 record_failed_attempt() {
@@ -470,7 +484,7 @@ wait_for_health_and_verify() {
       return 1
     fi
     read -r running restart_count status_str <<< "${inspect_out}"
-    if [[ "${running}" != "true" || "${restart_count}" -gt 0 ]]; then
+    if [[ "${inspect_out}" != "true 0 running" ]]; then
       echo "qsuited 发生异常退出或重启 (running=${running}, status=${status_str}, restart_count=${restart_count})，立即中止等待" >&2
       docker logs --tail 80 qsuited >&2 || true
       return 1
@@ -524,7 +538,8 @@ PY
   actual_image="$(docker inspect --format '{{.Image}}' qsuited)"
   final_running="$(docker inspect --format '{{.State.Running}}' qsuited)"
   final_restarts="$(docker inspect --format '{{.RestartCount}}' qsuited)"
-  if [[ "${actual_image}" != "${expected_image}" || "${final_running}" != "true" || "${final_restarts}" -ne 0 ]]; then
+  if [[ ! "${expected_image}" =~ ^sha256:[0-9a-f]{64}$ || "${actual_image}" != "${expected_image}" ||
+        "${final_running}" != "true" || "${final_restarts}" != 0 ]]; then
     echo "qsuited 验收后状态异常 (image_match=$([[ "${actual_image}" == "${expected_image}" ]] && echo yes || echo no), running=${final_running}, restart_count=${final_restarts})" >&2
     docker logs --tail 80 qsuited >&2 || true
     return 1
@@ -1289,6 +1304,7 @@ PY
   log "开始回滚生产版本: ${CURRENT_SHA:0:12} -> ${PREV_SHORT} (build_id=${PREV_BUILD_ID}, timeout=${ROLLBACK_TIMEOUT}s)"
 
   restore_context="-"
+  pull_nonce="-"
   if [[ "${AFTER_DB_RESTORE}" -eq 1 ]]; then
     python3 "${SNAPSHOT}" bundle > "${TMP_DIR}/guard.py"
     if [[ -n "${rollback_material}" ]]; then
@@ -1300,7 +1316,12 @@ PY
         < "${TMP_DIR}/guard.py" > "${TMP_DIR}/restore.json"
     fi
     unset rollback_material
-    python3 "${GATE}" before_start - < "${TMP_DIR}/restore.json"
+    python3 "${SNAPSHOT}" check-context "${PREV_SHA}" "${CURRENT_SHA}" < "${TMP_DIR}/restore.json"
+    expected_history="$(python3 "${SNAPSHOT}" result-history "${TMP_DIR}")"
+    decision="$(python3 "${GATE}" before_start - < "${TMP_DIR}/restore.json")"
+    read -r QSUITE_MIGRATION_GATE_ID pull_nonce <<< "$decision"
+    [[ "$QSUITE_MIGRATION_GATE_ID" =~ ^[a-f0-9]{64}$ && "$pull_nonce" =~ ^[a-f0-9]{32}$ ]] || exit 1
+    export QSUITE_MIGRATION_GATE_ID
     restore_context="$(base64 < "${TMP_DIR}/restore.json" | tr -d '\n')"
   fi
   rb_remote_err="${TMP_DIR}/rollback-remote.stderr"
@@ -1312,6 +1333,7 @@ PY
     fi
     cat <<'REMOTE_ROLLBACK'
 set -euo pipefail
+exec 3>&1 1>&2
 COMPOSE_DIR="$1"
 PREV_SHORT="$2"
 PREV_BUILD_ID="$3"
@@ -1322,8 +1344,10 @@ AFTER_DB_RESTORE_REMOTE="$7"
 EXPECTED_CURRENT_BUILD_ID="$8"
 STOP_SENTINEL_TOKEN="$9"
 RESTORE_CONTEXT="${10}"
+PHASE="${11}"
 cd "${COMPOSE_DIR}"
 
+if [[ "$PHASE" != start ]]; then
 # 远端停服前二次复核：台账可写性 +（未停服时）线上运行版本 Fail-Closed 校验（外部 build_id 强制 repr 转义）
 python3 - "${COMPOSE_DIR}" "${AFTER_DB_RESTORE_REMOTE}" "${EXPECTED_CURRENT_BUILD_ID}" "${PREV_BUILD_ID}" <<'PY'
 import json, os, stat, sys, urllib.request
@@ -1392,25 +1416,45 @@ printf 'services:\n  qsuited:\n    image: 127.0.0.1:5000/%s:%s\n' "${MASTER_REPO
 docker compose -f docker-compose.yml -f "${override}" pull qsuited
 if [[ "${AFTER_DB_RESTORE_REMOTE}" == 1 ]]; then
   checked="$(migration_guard rollback "${COMPOSE_DIR}" before-start "${RESTORE_CONTEXT}")"
-  [[ "${checked}" == guard-ok:before-start ]] || exit 1
+  [[ "${checked}" == guard-ok:before-start && "$PHASE" == prepare ]] || exit 1
+  printf 'QSUITE_CHECKED:%s:%s\n' "${12}" "${13}" >&3
+  exit 0
+fi
+else
+  [[ "${AFTER_DB_RESTORE_REMOTE}" == 1 ]] || exit 1
+  checked="$(migration_guard rollback "${COMPOSE_DIR}" ready "${RESTORE_CONTEXT}")"
+  [[ "${checked}" == guard-ok:ready ]] || exit 1
 fi
 printf '\nQSUITE_STOP_SERVICE_BEGIN:%s\n' "${STOP_SENTINEL_TOKEN}" >&2
-docker compose -f docker-compose.yml -f "${override}" up -d qsuited
+printf 'services:\n  qsuited:\n    image: 127.0.0.1:5000/%s:%s\n' "${MASTER_REPO}" "${PREV_SHORT}" |
+  docker compose -f docker-compose.yml -f - up -d qsuited
+printf 'QSUITE_STARTED:%s:%s\n' "${STOP_SENTINEL_TOKEN}" "${PREV_BUILD_ID}" >&3
 expected_image="$(docker image inspect --format '{{.Id}}' "127.0.0.1:5000/${MASTER_REPO}:${PREV_SHORT}")"
 wait_for_health_and_verify "${PREV_BUILD_ID}" "${expected_image}" "${TIMEOUT_SECS}"
 
 printf '%s\n' "${PREV_SHORT}" > .last_deployed_sha.tmp
 mv .last_deployed_sha.tmp .last_deployed_sha
+printf 'QSUITE_READY:%s:%s\n' "${STOP_SENTINEL_TOKEN}" "${PREV_BUILD_ID}" >&3
 REMOTE_ROLLBACK
   } > "${TMP_DIR}/rollback.sh"
-  set +e
-  ssh "${SSH_OPTS[@]}" "${DEPLOY_SSH_TARGET}" bash -s -- \
-    "${DEPLOY_COMPOSE_DIR}" "${PREV_SHORT}" "${PREV_BUILD_ID}" \
-    "${MASTER_REPO}" "${WORKER_REPO}" "${ROLLBACK_TIMEOUT}" \
-    "${AFTER_DB_RESTORE}" "${CURRENT_BUILD_ID}" "${ROLLBACK_STOP_TOKEN}" @ \
-    < "${TMP_DIR}/rollback.sh" 2>"${rb_remote_err}"
-  rb_ssh_rc=$?
-  set -e
+  rollback_remote() {
+    ssh "${SSH_OPTS[@]}" "${DEPLOY_SSH_TARGET}" bash -s -- \
+      "${DEPLOY_COMPOSE_DIR}" "${PREV_SHORT}" "${PREV_BUILD_ID}" \
+      "${MASTER_REPO}" "${WORKER_REPO}" "${ROLLBACK_TIMEOUT}" \
+      "${AFTER_DB_RESTORE}" "${CURRENT_BUILD_ID}" "${ROLLBACK_STOP_TOKEN}" @ "$1" "$pull_nonce" "${PREV_SHA}" \
+      < "${TMP_DIR}/rollback.sh" 2>>"${rb_remote_err}"
+  }
+  rb_ssh_rc=0
+  if [[ "${AFTER_DB_RESTORE}" == 1 ]]; then
+    # A second, fresh decision on the DevBox follows the last pull and
+    # container checks. Only the final read-only guard and up may follow.
+    rollback_remote prepare >"${TMP_DIR}/prepared" &&
+      checked="$(python3 "${SNAPSHOT}" check-prepared "$pull_nonce" "${PREV_SHA}" <"${TMP_DIR}/prepared")" &&
+      python3 "${GATE}" before_start - "$checked" <"${TMP_DIR}/restore.json" >/dev/null &&
+      rollback_remote start >"${TMP_DIR}/rollback.out" || rb_ssh_rc=$?
+  else
+    rollback_remote single >"${TMP_DIR}/rollback.out" || rb_ssh_rc=$?
+  fi
   if [[ -s "${rb_remote_err}" ]]; then
     cat "${rb_remote_err}" >&2
   fi
@@ -1433,7 +1477,15 @@ sys.exit(0 if any(line.rstrip(b"\r") == expected for line in raw.splitlines()) e
     mv "${QSUITE_STOP_MARKER_FILE}.tmp" "${QSUITE_STOP_MARKER_FILE}"
   fi
 
+  if [[ "${rb_ssh_rc}" -eq 0 ]] && ! python3 "${SNAPSHOT}" check-start "${ROLLBACK_STOP_TOKEN}" "${PREV_BUILD_ID}" < "${TMP_DIR}/rollback.out"; then
+    rb_ssh_rc=1
+  fi
   if [[ "${rb_ssh_rc}" -eq 0 ]]; then
+    if [[ "${AFTER_DB_RESTORE}" -eq 1 && -n "${QSUITE_STOP_MARKER_FILE:-}" ]]; then
+      # The agent performs an independent health check before committing the rollback.
+      cp "${TMP_DIR}/rollback.out" "${QSUITE_STOP_MARKER_FILE}.ready"
+      exit 0
+    fi
     if ! append_remote_ledger "rollback" "${PREV_SHA}" "${PREV_SHORT}" "${PREV_BUILD_ID}" "${CURRENT_SHA}" 0 "${PREV_HAS_MIG}" "${PREV_BACKUP}" 0 "succeeded"; then
       fail "回滚切流完成但追加 release-history.jsonl 台账失败，请立即人工核实线上状态并补录台账"
     fi
@@ -1448,7 +1500,9 @@ sys.exit(0 if any(line.rstrip(b"\r") == expected for line in raw.splitlines()) e
     fi
     exit 2
   else
-    append_remote_ledger "rollback" "${PREV_SHA}" "${PREV_SHORT}" "${PREV_BUILD_ID}" "${CURRENT_SHA}" 0 "${PREV_HAS_MIG}" "${PREV_BACKUP}" 0 "failed" || true
+    if [[ "${AFTER_DB_RESTORE}" -eq 0 ]]; then
+      append_remote_ledger "rollback" "${PREV_SHA}" "${PREV_SHORT}" "${PREV_BUILD_ID}" "${CURRENT_SHA}" 0 "${PREV_HAS_MIG}" "${PREV_BACKUP}" 0 "failed" || true
+    fi
     fail "回滚失败，请检查上述容器日志"
   fi
 fi
@@ -1585,6 +1639,13 @@ PY
     RELEASE_ID="${RELEASE_ID_ARG}"
   else
     RELEASE_ID="$(printf '%s-%s' "${RELEASE_STARTED_AT//[-:]/}" "${BUILD_SHA}")"
+  fi
+  if [[ "${LIVE_SHA}" == "${TARGET_SHA}" ]]; then
+    # Read the previous terminal state before preflight replaces it.
+    python3 "${SNAPSHOT}" bundle > "${TMP_DIR}/guard.py"
+    ssh "${SSH_OPTS[@]}" "${DEPLOY_SSH_TARGET}" python3 - redeploy \
+      "${DEPLOY_COMPOSE_DIR}" "${TARGET_SHA}" "${INHERIT_HAS_MIGRATION}" \
+      < "${TMP_DIR}/guard.py" > "${TMP_DIR}/redeploy.json"
   fi
   PROGRESS_ACTIVE=1
   update_remote_release_progress "preflight"
@@ -1852,35 +1913,46 @@ if [[ "${NEED_PRE_MIGRATION_BACKUP}" -eq 1 ]]; then
   attempt="$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
   preparation="${DEPLOY_COMPOSE_DIR}/backups/migration-${attempt}.db"
   python3 "${SNAPSHOT}" bundle > "${TMP_DIR}/guard.py"
-  if versions="$(python3 "${SNAPSHOT}" versions "${LIVE_SHA}")" &&
+  if versions="$(python3 "${SNAPSHOT}" versions "${LIVE_SHA}" "${TARGET_SHA}")" &&
     ssh "${SSH_OPTS[@]}" "${DEPLOY_SSH_TARGET}" python3 - create \
       "${DEPLOY_COMPOSE_DIR}" "${LIVE_SHA}" "${TARGET_SHA}" "${versions}" "${attempt}" "${RELEASE_ID}" "${DEPLOY_PRE_RELEASE_BACKUP_KEEP}" \
       < "${TMP_DIR}/guard.py" > "${TMP_DIR}/snapshot.json" &&
-    SNAPSHOT_TOKEN="$(python3 "${SNAPSHOT}" check-reply "${attempt}" "${preparation}" "${LIVE_SHA}" "${TARGET_SHA}" < "${TMP_DIR}/snapshot.json")" &&
+    SNAPSHOT_TOKEN="$(python3 "${SNAPSHOT}" check-reply "${attempt}" "${preparation}" "${LIVE_SHA}" "${TARGET_SHA}" "${versions}" "${TMP_DIR}/release-history.jsonl" < "${TMP_DIR}/snapshot.json")" &&
     [[ "${SNAPSHOT_TOKEN}" =~ ^[A-Za-z0-9+/]+=*$ ]] &&
     python3 "${GATE}" before_stop "${TMP_DIR}/identity" < "${TMP_DIR}/snapshot.json" &&
     { printf "ENCODED_CONTEXT = '%s'\n" "${SNAPSHOT_TOKEN}" && cat "${TMP_DIR}/guard.py"; } |
       ssh "${SSH_OPTS[@]}" "${DEPLOY_SSH_TARGET}" python3 - stop \
         "${DEPLOY_COMPOSE_DIR}" "${LIVE_SHA}" "${TARGET_SHA}" @ > "${TMP_DIR}/stopped.json" &&
-    SNAPSHOT_TOKEN="$(python3 "${SNAPSHOT}" check-reply "${attempt}" "${preparation}" "${LIVE_SHA}" "${TARGET_SHA}" < "${TMP_DIR}/stopped.json")" &&
+    SNAPSHOT_TOKEN="$(python3 "${SNAPSHOT}" check-reply "${attempt}" "${preparation}" "${LIVE_SHA}" "${TARGET_SHA}" "${versions}" "${TMP_DIR}/release-history.jsonl" < "${TMP_DIR}/stopped.json")" &&
     [[ "${SNAPSHOT_TOKEN}" =~ ^[A-Za-z0-9+/]+=*$ ]] &&
     python3 "${GATE}" after_stop "${TMP_DIR}/identity" < "${TMP_DIR}/stopped.json" &&
     { printf "ENCODED_CONTEXT = '%s'\n" "${SNAPSHOT_TOKEN}" && cat "${TMP_DIR}/guard.py"; } |
       ssh "${SSH_OPTS[@]}" "${DEPLOY_SSH_TARGET}" python3 - finalize \
         "${DEPLOY_COMPOSE_DIR}" "${LIVE_SHA}" "${TARGET_SHA}" @ > "${TMP_DIR}/final.json" &&
-    SNAPSHOT_TOKEN="$(python3 "${SNAPSHOT}" check-reply "${attempt}" "${BACKUP_DEST}" "${LIVE_SHA}" "${TARGET_SHA}" < "${TMP_DIR}/final.json")" &&
+    SNAPSHOT_TOKEN="$(python3 "${SNAPSHOT}" check-reply "${attempt}" "${BACKUP_DEST}" "${LIVE_SHA}" "${TARGET_SHA}" "${versions}" "${TMP_DIR}/release-history.jsonl" < "${TMP_DIR}/final.json")" &&
     [[ "${SNAPSHOT_TOKEN}" =~ ^[A-Za-z0-9+/]+=*$ ]] &&
-    python3 "${GATE}" before_start "${TMP_DIR}/identity" < "${TMP_DIR}/final.json"
+    pull_nonce="$(python3 "${GATE}" before_start "${TMP_DIR}/identity" < "${TMP_DIR}/final.json")" &&
+    [[ "$pull_nonce" =~ ^[a-f0-9]{32}$ ]]
   then
     log "旧服务已正常停止，切换前将登记核验通过的快照"
+    expected_history="$(python3 "${SNAPSHOT}" result-history "${TMP_DIR}" "${TMP_DIR}/final.json")"
   else
     record_failed_attempt ""
     update_remote_release_progress "halted" "pre-migration backup failed before cutover"
     PROGRESS_TERMINAL=1
     fail "迁移保护失败，已在切流前中止。若已停服，保留现场并核实状态"
   fi
-elif [[ "${INHERIT_HAS_MIGRATION}" -eq 1 && "${LIVE_SHA}" == "${TARGET_SHA}" ]]; then
-  [[ -n "${INHERIT_BACKUP_PATH}" && -n "${LEDGER_PREV_SHA}" ]] || fail "缺少原迁移记录，禁止同版本重发"
+elif [[ "${LIVE_SHA}" == "${TARGET_SHA}" ]]; then
+  if [[ "${INHERIT_HAS_MIGRATION}" -eq 1 ]]; then
+    [[ "${PREV_HEALTHY_RELIABLE}" == 1 && -n "${INHERIT_BACKUP_PATH}" && -n "${LEDGER_PREV_SHA}" ]] || fail "缺少原迁移记录，禁止同版本重发"
+  fi
+  redeploy_context="$(python3 "${SNAPSHOT}" authorize-redeploy "${TARGET_SHA}" "${LEDGER_PREV_SHA:--}" \
+    "${INHERIT_HAS_MIGRATION}" "${RELEASE_ID}" "${TMP_DIR}/release-history.jsonl" < "${TMP_DIR}/redeploy.json")"
+  expected_history="$(python3 "${SNAPSHOT}" result-history "${TMP_DIR}")"
+  if [[ "${HAS_MIGRATION}" == 1 ]]; then
+    pull_nonce="$(cat "${TMP_DIR}/redeploy-nonce")"
+    [[ "$pull_nonce" =~ ^[a-f0-9]{32}$ ]] || exit 1
+  fi
   SNAPSHOT_TOKEN="inherit"
 elif [[ -z "${LIVE_SHA}" ]]; then
   SNAPSHOT_TOKEN="empty"
@@ -1893,10 +1965,11 @@ log "在 ${DEPLOY_SSH_TARGET} 上切换 latest 标签、平滑重启 qsuited 并
   registry_repair_and_push_script
   health_check_script
   if [[ "${SNAPSHOT_TOKEN}" != none ]]; then
-    migration_guard_script "${SNAPSHOT_TOKEN}"
+    migration_guard_script "${redeploy_context:-${SNAPSHOT_TOKEN}}"
   fi
   cat <<'REMOTE_RESTART'
 set -euo pipefail
+exec 3>&1 1>&2
 COMPOSE_DIR="$1"
 CURRENT_SHA="$2"
 BUILD_ID="$3"
@@ -1910,12 +1983,20 @@ PREV_HEALTHY_FULL="${10}"
 SNAPSHOT_TOKEN="${11}"
 LIVE_SHA="${12}"
 ATTEMPT="${13}"
+START_TOKEN="${15}"
+PHASE="${16}"
 cd "${COMPOSE_DIR}"
 
+prev_keep=""
+if [ "${PREV_HEALTHY_RELIABLE}" = "1" ] && [ -n "${PREV_HEALTHY_HINT}" ]; then
+  prev_keep="${PREV_HEALTHY_HINT}"
+fi
+
+if [[ "$PHASE" != start ]]; then
 case "${SNAPSHOT_TOKEN}" in
   none) ;;
   inherit)
-    verified="$(migration_guard inherit "${COMPOSE_DIR}" "${PREV_HEALTHY_FULL}" "${CURRENT_FULL_SHA}" "${14}")"
+    verified="$(migration_guard inherit "${COMPOSE_DIR}" "${CURRENT_FULL_SHA}" "${14}" @)"
     [[ "${verified}" == inherited ]] || exit 1
     ;;
   empty)
@@ -1925,14 +2006,9 @@ case "${SNAPSHOT_TOKEN}" in
   *)
     verified="$(migration_guard before-switch "${COMPOSE_DIR}" "${LIVE_SHA}" "${CURRENT_FULL_SHA}" "${SNAPSHOT_TOKEN}")"
     [[ "${verified}" == "SNAPSHOT_VERIFIED:${ATTEMPT}" ]] || exit 1
-    printf '%s\n' "${verified}"
+    printf '%s\n' "${verified}" >&3
     ;;
 esac
-
-prev_keep=""
-if [ "${PREV_HEALTHY_RELIABLE}" = "1" ] && [ -n "${PREV_HEALTHY_HINT}" ]; then
-  prev_keep="${PREV_HEALTHY_HINT}"
-fi
 
 docker tag "127.0.0.1:5000/${MASTER_REPO}:${CURRENT_SHA}" "127.0.0.1:5000/${MASTER_REPO}:latest"
 docker tag "127.0.0.1:5000/${WORKER_REPO}:${CURRENT_SHA}" "127.0.0.1:5000/${WORKER_REPO}:latest"
@@ -1946,8 +2022,25 @@ docker compose -f docker-compose.yml -f "$override" pull qsuited
 if [[ "${ATTEMPT}" != - ]]; then
   checked="$(migration_guard before-up "${COMPOSE_DIR}" "${LIVE_SHA}" "${CURRENT_FULL_SHA}" "${SNAPSHOT_TOKEN}")"
   [[ "${checked}" == "${verified}" ]] || exit 1
+elif [[ "${SNAPSHOT_TOKEN}" == inherit ]]; then
+  checked="$(migration_guard inherit "${COMPOSE_DIR}" "${CURRENT_FULL_SHA}" "${14}" @)"
+  [[ "${checked}" == inherited ]] || exit 1
 fi
-docker compose -f docker-compose.yml -f "$override" up -d qsuited
+if [[ "$PHASE" == prepare ]]; then
+  printf 'QSUITE_CHECKED:%s:%s\n' "${17}" "${CURRENT_FULL_SHA}" >&3
+  exit 0
+fi
+[[ "$PHASE" == single && "$ATTEMPT" == - ]] || exit 1
+elif [[ "${ATTEMPT}" != - ]]; then
+  checked="$(migration_guard ready "${COMPOSE_DIR}" "${LIVE_SHA}" "${CURRENT_FULL_SHA}" "${SNAPSHOT_TOKEN}")"
+  [[ "${checked}" == "SNAPSHOT_VERIFIED:${ATTEMPT}" ]] || exit 1
+else
+  checked="$(migration_guard inherit-ready "${COMPOSE_DIR}" "${CURRENT_FULL_SHA}" "${14}" @)"
+  [[ "${checked}" == inherited ]] || exit 1
+fi
+printf 'services:\n  qsuited:\n    image: 127.0.0.1:5000/%s:%s\n' "$MASTER_REPO" "$CURRENT_SHA" |
+  docker compose -f docker-compose.yml -f - up -d qsuited
+printf 'QSUITE_STARTED:%s:%s\n' "${START_TOKEN}" "${CURRENT_FULL_SHA}" >&3
 expected_image=$(docker image inspect --format '{{.Id}}' "127.0.0.1:5000/${MASTER_REPO}:${CURRENT_SHA}")
 wait_for_health_and_verify "${BUILD_ID}" "${expected_image}" "${TIMEOUT_SECS}"
 
@@ -2096,19 +2189,40 @@ fi
 # 严禁在双仓校验全部通过前执行宿主机全局 docker image prune
 verify_repo_tags "${MASTER_REPO}" "${CURRENT_SHA}" "latest"
 verify_repo_tags "${WORKER_REPO}" "${CURRENT_SHA}" "latest"
+printf 'QSUITE_READY:%s:%s\n' "${START_TOKEN}" "${CURRENT_FULL_SHA}" >&3
 REMOTE_RESTART
 } > "${TMP_DIR}/cutover.sh"
+start_token="$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
 context_arg="${SNAPSHOT_TOKEN}"
 if [[ "${NEED_PRE_MIGRATION_BACKUP}" -eq 1 ]]; then
   context_arg="@"
 fi
-if ssh "${SSH_OPTS[@]}" "${DEPLOY_SSH_TARGET}" bash -s -- \
-  "${DEPLOY_COMPOSE_DIR}" "${BUILD_SHA}" "${BUILD_ID}" \
-  "${MASTER_REPO}" "${WORKER_REPO}" "${HEALTH_TIMEOUT}" \
-  "${PREV_HEALTHY_SHORT:--}" "${PREV_HEALTHY_RELIABLE}" \
-  "${TARGET_SHA}" "${PREV_HEALTHY_SHA:--}" "${context_arg}" "${LIVE_SHA:--}" "${attempt:--}" "${DEPLOY_PRE_RELEASE_BACKUP_KEEP}" \
-  < "${TMP_DIR}/cutover.sh" | tee "${TMP_DIR}/cutover.log" &&
-  { [[ "${NEED_PRE_MIGRATION_BACKUP}" -eq 0 ]] || grep -Fxq "SNAPSHOT_VERIFIED:${attempt}" "${TMP_DIR}/cutover.log"; }
+cutover_remote() {
+  ssh "${SSH_OPTS[@]}" "${DEPLOY_SSH_TARGET}" bash -s -- \
+    "${DEPLOY_COMPOSE_DIR}" "${BUILD_SHA}" "${BUILD_ID}" \
+    "${MASTER_REPO}" "${WORKER_REPO}" "${HEALTH_TIMEOUT}" \
+    "${PREV_HEALTHY_SHORT:--}" "${PREV_HEALTHY_RELIABLE}" \
+    "${TARGET_SHA}" "${PREV_HEALTHY_SHA:--}" "${context_arg}" "${LIVE_SHA:--}" "${attempt:--}" \
+    "${DEPLOY_PRE_RELEASE_BACKUP_KEEP}" "${start_token}" "$1" "${pull_nonce:--}" < "${TMP_DIR}/cutover.sh"
+}
+cutover() {
+  if [[ "${HAS_MIGRATION}" == 1 ]]; then
+    cutover_remote prepare >"${TMP_DIR}/cutover.log" || return 1
+    local checked
+    checked="$(python3 "${SNAPSHOT}" check-prepared "${pull_nonce}" "${TARGET_SHA}" "${attempt:--}" <"${TMP_DIR}/cutover.log")" || return 1
+    if [[ "${NEED_PRE_MIGRATION_BACKUP}" == 1 ]]; then
+      python3 "${GATE}" before_start "${TMP_DIR}/identity" "$checked" <"${TMP_DIR}/final.json" >/dev/null || return 1
+    else
+      python3 "${SNAPSHOT}" authorize-redeploy "${TARGET_SHA}" "${LEDGER_PREV_SHA}" 1 "${RELEASE_ID}" \
+        "${TMP_DIR}/release-history.jsonl" "$checked" <"${TMP_DIR}/redeploy.json" >/dev/null || return 1
+    fi
+    cutover_remote start >"${TMP_DIR}/started" || return 1
+  else
+    cutover_remote single >"${TMP_DIR}/started" || return 1
+  fi
+  python3 "${SNAPSHOT}" check-start "${start_token}" "${TARGET_SHA}" <"${TMP_DIR}/started"
+}
+if cutover
 then
   if [[ "${NEED_PRE_MIGRATION_BACKUP}" -eq 1 ]]; then
     BACKUP_PATH="${BACKUP_DEST}"
@@ -2131,7 +2245,7 @@ then
     log "提示: 本次发布涉及协议/HTTP 接口/CLI 变更，请核对 qworker 426 热重连状态（其他研究机请按需升级 qsuite CLI）。"
   fi
 else
-  if [[ "${NEED_PRE_MIGRATION_BACKUP}" -eq 1 ]] && grep -Fxq "SNAPSHOT_VERIFIED:${attempt}" "${TMP_DIR}/cutover.log"; then
+  if [[ "${NEED_PRE_MIGRATION_BACKUP}" -eq 1 ]] && [[ "$(grep -Fxc "SNAPSHOT_VERIFIED:${attempt}" "${TMP_DIR}/cutover.log")" == 1 ]]; then
     BACKUP_PATH="${BACKUP_DEST}"
   fi
   record_failed_attempt "${BACKUP_PATH}"

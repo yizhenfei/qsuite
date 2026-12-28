@@ -413,7 +413,7 @@ class DeployGuardsTest(unittest.TestCase):
             'docker() { if [[ $1 == inspect ]]; then echo "false 1 exited"; elif [[ $1 == logs ]]; then echo "boom log"; fi; }\n'
             'curl() { echo "should not be called" >&2; return 1; }\n'
             + fn_block
-            + '\nwait_for_health_and_verify "abc-linux-x86_64" "sha256:expected" 1800\n'
+            + '\nwait_for_health_and_verify "abc-linux-x86_64" "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee" 1800\n'
         )
         self.assertNotEqual(crash.returncode, 0)
         self.assertIn("立即中止等待", crash.stderr)
@@ -424,20 +424,20 @@ class DeployGuardsTest(unittest.TestCase):
             'docker() { if [[ $1 == inspect ]]; then echo "true 0 running"; elif [[ $1 == logs ]]; then echo "old log"; fi; }\n'
             'curl() { printf \'{"status":"ok","build_id":"wrong-linux-x86_64","protocol_version":24}\'; }\n'
             + fn_block
-            + '\nwait_for_health_and_verify "expected-linux-x86_64" "sha256:expected" 1800\n'
+            + '\nwait_for_health_and_verify "expected-linux-x86_64" "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee" 1800\n'
         )
         self.assertNotEqual(mismatch.returncode, 0)
         self.assertIn("build_id mismatch", mismatch.stderr)
 
         healthy = self.run_bash(
             "set -euo pipefail\n"
-            'docker() { if [[ $1 == inspect && $3 == "{{.Image}}" ]]; then echo "sha256:expected"; '
+            'docker() { if [[ $1 == inspect && $3 == "{{.Image}}" ]]; then echo "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"; '
             'elif [[ $1 == inspect && $3 == "{{.State.Running}}" ]]; then echo "true"; '
             'elif [[ $1 == inspect && $3 == "{{.RestartCount}}" ]]; then echo "0"; '
             'elif [[ $1 == inspect ]]; then echo "true 0 running"; fi; }\n'
             'curl() { printf \'{"status":"ok","build_id":"expected-linux-x86_64","protocol_version":24}\'; }\n'
             + fn_block
-            + '\nwait_for_health_and_verify "expected-linux-x86_64" "sha256:expected" 5\n'
+            + '\nwait_for_health_and_verify "expected-linux-x86_64" "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee" 5\n'
         )
         self.assertEqual(healthy.returncode, 0, healthy.stderr)
         self.assertIn("health verified: build_id=expected-linux-x86_64", healthy.stdout)

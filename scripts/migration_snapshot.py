@@ -20,18 +20,24 @@ from pathlib import Path
 # The caller ships the exact same checks over SSH as one self-contained program.
 if __name__ != "remote_guard":
     if __package__:
-        from .migration_history import selected_snapshot
-        from .migration_gate import snapshot_id
+        from .migration_history import history_id, selected_snapshot
+        from .migration_files import check_identity, check_moved, generation, raw_files, validate_files
+        from .migration_market import market_entries
+        from .migration_gate import Gate, checked_line, snapshot_id
     else:
-        from migration_history import selected_snapshot
-        from migration_gate import snapshot_id
+        from migration_history import history_id, selected_snapshot
+        from migration_files import check_identity, check_moved, generation, raw_files, validate_files
+        from migration_market import market_entries
+        from migration_gate import Gate, checked_line, snapshot_id
     DELTA = Path(__file__).with_name("migration_delta.py").read_text(encoding="utf-8")
 
 
 def bundle():
     history = Path(__file__).with_name("migration_history.py").read_text(encoding="utf-8")
     gate = Path(__file__).with_name("migration_gate.py").read_text(encoding="utf-8")
-    return ("__name__ = 'remote_guard'\n" + gate + "\n" + history + "\nDELTA = " + repr(DELTA) + "\n"
+    files = Path(__file__).with_name("migration_files.py").read_text(encoding="utf-8")
+    market = Path(__file__).with_name("migration_market.py").read_text(encoding="utf-8")
+    return ("__name__ = 'remote_guard'\n" + files + "\n" + market + "\n" + gate + "\n" + history + "\nDELTA = " + repr(DELTA) + "\n"
             + Path(__file__).read_text(encoding="utf-8"))
 
 
@@ -69,16 +75,39 @@ def versions(commit):
     """Use B's migration arrays. The C checkout may already be several versions ahead."""
     # An exporter that acquires the DB directory itself must never run
     # under an outer rotation lock. Its lock protocol needs separate review.
-    maintenance = run("git", "show", f"{commit}:crates/qsuite-jobs/src/maintenance.rs")
+    repo = Path(__file__).resolve().parents[1]
+    maintenance = run("git", "show", f"{commit}:crates/qsuite-jobs/src/maintenance.rs", cwd=repo)
     require("fn database_lock(" not in maintenance, "incompatible backup lock ordering")
-    result = []
-    for path in MIGRATIONS.values():
-        src = run("git", "show", f"{commit}:crates/{path}")
+    counts, checksums = [], []
+    for ns, path in MIGRATIONS.items():
+        src = run("git", "show", f"{commit}:crates/{path}", cwd=repo)
         array = src.split("_MIGRATIONS: &[Migration] = &[", 1)[1].split("\n];", 1)[0]
         sequence = [int(v) for v in re.findall(r"\bversion:\s*(\d+),", array)]
         require(sequence and sequence == list(range(1, len(sequence) + 1)), f"unknown migrations in {path}")
-        result.append(str(len(sequence)))
-    return ",".join(result)
+        # Match B's sqlite::applied_version. Hash SQL bytes, including trailing
+        # newlines from include_str! and Rust string line continuations.
+        sources = re.findall(r'\bsql:\s*(?:include_str!\("([\w.-]+\.sql)"\)|"([^"]*)")\s*[,}]', array)
+        require(len(sources) == len(sequence), f"unsupported migration SQL in {path}")
+        for version, (filename, literal) in zip(sequence, sources, strict=True):
+            if filename:
+                sql = subprocess.check_output(["git", "show", f"{commit}:crates/{Path(path).parent}/{filename}"],
+                                              cwd=repo, stderr=subprocess.PIPE)
+            else:
+                literal = re.sub(r"\\\n\s*", "", literal)
+                require("\\" not in literal, f"unsupported Rust SQL escape in {path}")
+                sql = literal.encode()
+            checksums.append((ns, version, hashlib.sha256(sql).hexdigest()))
+        counts.append(str(len(sequence)))
+    return ",".join(counts) + ":" + identifier(sorted(checksums))
+
+
+def schema_pair(prev, target):
+    return versions(prev) + ":" + versions(target)
+
+
+def check_source_schema(doc, expected):
+    actual = ":".join(doc[k] for k in ("schema", "schema_sha256", "target_schema", "target_schema_sha256"))
+    require(actual == expected, "release migration sources do not match the selected builds")
 
 
 def exists(path):
@@ -204,7 +233,7 @@ def source(root, db, prev):
                 db_dev=st.st_dev, db_ino=st.st_ino)
 
 
-def migration_rows(path, expected, *, live=False):
+def migration_rows(path, expected, checksums, *, live=False):
     # Do not hold a read transaction on the live WAL while checking large files.
     uri = path.as_uri() + "?mode=ro" + ("" if live else "&immutable=1")
     with closing(sqlite3.connect(uri, uri=True)) as conn:
@@ -216,6 +245,8 @@ def migration_rows(path, expected, *, live=False):
     require(all(v > 0 for v in counts.values()), "invalid baseline versions")
     require([(ns, v) for ns, v, *_ in rows] == sorted((ns, i) for ns, n in counts.items() for i in range(1, n + 1)),
             "database schema does not match the old release")
+    require(identifier([(ns, v, sha) for ns, v, _, sha, _ in rows]) == checksums,
+            "database migration checksum differs from baseline SQL")
     return rows
 
 
@@ -236,33 +267,34 @@ def lock_dependencies(stack, db, market, rotate):
         fcntl.flock(fd, mode | fcntl.LOCK_NB)
 
 
-def check_market_files(base, manifest, seen):
-    def walk(node):
-        if isinstance(node, list):
-            for value in node:
-                walk(value)
-        if not isinstance(node, dict):
-            return
-        if "path" in node or "sha256" in node:
-            path = base / node["path"]
-            require(path.is_relative_to(base) and ".." not in path.parts, "market file outside snapshot")
-            key = (path, node["sha256"], node["byte_size"])
-            if key not in seen:
-                require(regular(path).st_size == node["byte_size"] and digest(path) == node["sha256"],
-                        f"invalid market file: {path}")
-                seen.add(key)
-        else:
-            for value in node.values():
-                walk(value)
-
+def check_market_files(base, manifest, seen, *, crypto, research=False):
     doc = json.loads(manifest.read_bytes())
-    require(doc["schema_version"] == 1 and doc["tables"], "invalid market manifest")
-    walk(doc["tables"])
+    for entry in market_entries(doc, crypto=crypto, research=research):
+        path = base / entry["path"]
+        require(path.is_relative_to(base) and ".." not in path.parts, "market file outside snapshot")
+        key = (path, entry["sha256"], entry["byte_size"])
+        if key not in seen:
+            require(regular(path).st_size == entry["byte_size"] and digest(path) == entry["sha256"],
+                    f"invalid market file: {path}")
+            seen.add(key)
 
 
 def manifest_ids(market):
-    crypto = market / "crypto/manifest.json"
-    return [digest(market / "manifest.json"), digest(crypto) if exists(crypto) else None]
+    return [digest(p) if exists(p) else None for p in (market / "manifest.json", market / "crypto/manifest.json")]
+
+
+def used_markets(conn):
+    """A current dataset can be required even without an active checkpoint."""
+    used = set()
+    for table in ("factors", "factor_evals", "mining_arenas", "expr_candidates", "factor_curation_runs",
+                  "backtest_runs", "strategies", "studies"):
+        if conn.execute("SELECT 1 FROM pragma_table_info(?) WHERE name='market'", (table,)).fetchone():
+            used.update(m for m, in conn.execute(f"SELECT DISTINCT market FROM {table}"))
+        elif table == "factors":
+            # Releases predating market routing store only A-share factors.
+            used.add("cn_a")
+    require(used <= {"cn_a", "crypto"}, "unknown market in recovery data")
+    return used
 
 
 CAS_CHECK = """
@@ -286,6 +318,7 @@ def check_extra_dependencies(root, market, snapshot, as_of, image, mount):
     """Complete the old storage check with active checkpoints, exports, pins and crypto."""
     blobs, pins = set(), set()
     with closing(sqlite3.connect(snapshot.as_uri() + "?mode=ro&immutable=1", uri=True)) as conn:
+        used = used_markets(conn)
         require(not conn.execute("""
             SELECT 1 FROM tasks WHERE status IS NULL OR status NOT IN
             ('queued','running','pausing','paused','cancelling','completed','failed','cancelled') LIMIT 1
@@ -325,21 +358,25 @@ def check_extra_dependencies(root, market, snapshot, as_of, image, mount):
                      str(MOUNT / root.relative_to(mount)), input=json.dumps(sorted(blobs)))
         require(result == "verified", "CAS verification did not complete")
     current, crypto_id = manifest_ids(market)
-    crypto = market / "crypto/manifest.json"
+    crypto = market / "crypto"
     seen = set()
-    if crypto_id:
-        check_market_files(crypto.parent, crypto, seen)
+    for name, base, sha in (("cn_a", market, current), ("crypto", crypto, crypto_id)):
+        if sha is None:
+            require(name not in used and not any((base / "data").rglob("*.parquet"))
+                    and not any((base / "manifest.history").glob("*.json")), "missing current market manifest")
+            continue
+        check_market_files(base, base / "manifest.json", seen, crypto=name == "crypto", research=name in used)
     for pin in pins - {current, crypto_id}:
         require(re.fullmatch("[0-9a-f]{64}", pin), "invalid snapshot pin")
-        matches = [base for base in (market, crypto.parent) if exists(base / f"manifest.history/{pin}.json")]
+        matches = [base for base in (market, crypto) if exists(base / f"manifest.history/{pin}.json")]
         require(len(matches) == 1, "missing or ambiguous pinned manifest")
         manifest = matches[0] / f"manifest.history/{pin}.json"
         require(digest(manifest) == pin, "pinned manifest digest mismatch")
-        check_market_files(matches[0], manifest, seen)
+        check_market_files(matches[0], manifest, seen, crypto=matches[0] == crypto)
     return [current, crypto_id], identifier({"cas": sorted(primary | blobs), "pins": sorted(pins)})
 
 
-def storage_check(root, db, image, live):
+def storage_check(root, db, image, live, *, stock=True):
     # Hide live WAL/SHM from B. Its storage check canonicalizes the DB path,
     # uses immutable SQLite, checks FKs, model/fingerprint/archive CAS and A shares.
     with tempfile.TemporaryDirectory(dir=root / "backups") as tmp:
@@ -354,7 +391,9 @@ def storage_check(root, db, image, live):
     require(all(any(re.fullmatch(label + r" blobs: ok \(\d+ verified\)", line) for line in lines)
                 for label in ("Model", "Fingerprint", "Backtest archive"))
             and "Database integrity and foreign keys: ok" in lines and f"Database size: {db.stat().st_size} bytes" in lines
-            and any(line.startswith("Market snapshot: ok (") for line in lines), "old storage check did not verify snapshot")
+            and (any(line.startswith("Market snapshot: ok (") for line in lines) if stock
+                 else "Market snapshot: no manifest" in lines),
+            "old storage check did not verify snapshot")
 
 
 def headroom(db, snapshot, *, remaining=0):
@@ -391,13 +430,8 @@ def require_absent(path):
 
 def seal_generation(db):
     """Do not open SQLite here. In particular even mode=ro may modify a writable SHM."""
-    require(not exists(Path(str(db) + "-journal")), "unexpected rollback journal")
-    files = generation(db)
-    require((files[1] is None) == (files[2] is None), "incomplete WAL/SHM generation")
-    hashes = [digest(Path(str(db) + suffix)) if identity else None
-              for suffix, identity in zip(("", "-wal", "-shm"), files, strict=True)]
-    require(files == generation(db), "stopped generation changed during sealing")
-    return dict(files=files, sha256=hashes)
+    sealed = raw_files(db)
+    return dict(files=[f[:4] if f else None for f in sealed], sha256=[f[4] if f else None for f in sealed])
 
 
 def finalize(root, pre):
@@ -446,6 +480,8 @@ def finalize(root, pre):
 
 
 def create(root, prev, target, expected, attempt, release_id, keep):
+    expected, checksums, target_schema, target_checksums = expected.split(":")
+    prefix = history_id(read_history(root))
     final_path = snapshot_path(root, prev, target)
     path = preparation_path(root, attempt)
     config = configuration(root)
@@ -460,7 +496,7 @@ def create(root, prev, target, expected, attempt, release_id, keep):
         require(sum(1 for _ in path.parent.glob("pre-release-*.db")) < int(keep),
                 "retention would remove a historical recovery point")
         headroom(db, path.parent, remaining=2)
-        schema = migration_rows(db, expected, live=True)
+        schema = migration_rows(db, expected, checksums, live=True)
         manifests = manifest_ids(market)
         as_of = datetime.now(timezone.utc)
         dest = str(MOUNT / "backups" / path.name)
@@ -472,11 +508,13 @@ def create(root, prev, target, expected, attempt, release_id, keep):
         require(output == f"Backup: {dest}", "missing backup completion for requested destination")
         identity = isolated_db(path)
         require(identity[3] >= start and identity[:2] != [original["db_dev"], original["db_ino"]], "stale or aliased backup")
-        require(migration_rows(path, expected) == schema, "backup does not match live migration history")
+        require(migration_rows(path, expected, checksums) == schema, "backup does not match live migration history")
         completed = datetime.now(timezone.utc)
         sha = digest(path)
         doc = dict(role="preparation", preparation_id=None, preparation_sha256=None, attempt=attempt, release_id=release_id, prev_sha=prev, target_sha=target, path=str(path),
-                   sha256=sha, file=identity, source=original, schema=expected, config=config, db_id=identifier(str(db)),
+                   sha256=sha, file=identity, source=original, schema=expected, schema_sha256=checksums,
+                   target_schema=target_schema, target_schema_sha256=target_checksums,
+                   history_sha256=prefix, config=config, db_id=identifier(str(db)),
                    manifests=manifests, as_of=as_of.isoformat(), completed_at=completed.isoformat())
         doc["objects"] = verify_data(root, db, market, doc, path)
         require(source(root, db, prev) == original, "source changed during backup")
@@ -493,9 +531,12 @@ def check_receipt(doc, root, prev, target):
         require(doc["role"] == "final" and pre["role"] == "preparation"
                 and doc["preparation_id"] == snapshot_id(pre) and doc["preparation_sha256"] == pre["sha256"]
                 and all(doc[k] == pre[k] for k in ("attempt", "release_id", "source", "prev_sha", "target_sha",
-                                                  "schema", "db_id", "config", "stopped_files")),
+                                                  "schema", "schema_sha256", "target_schema", "target_schema_sha256",
+                                                  "history_sha256", "db_id", "config", "stopped_files")),
                 "unbound final snapshot")
         check_receipt(pre, root, prev, target)
+    require(all(re.fullmatch("[a-f0-9]{64}", doc[key]) for key in ("schema_sha256", "target_schema_sha256", "history_sha256")),
+            "missing migration source or history binding")
     require(doc["path"] == str(path) and doc["prev_sha"] == prev and doc["target_sha"] == target,
             "receipt does not match this migration")
     require(re.fullmatch("[0-9a-f]{32}", doc["attempt"]) and re.fullmatch("[0-9a-f]{64}", doc["sha256"]),
@@ -536,7 +577,7 @@ def record(root, doc):
             os.fsync(parent)
         finally:
             os.close(parent)
-        require(read_history(root)[-1] == record, "failed to persist migration snapshot")
+        verify_record(root, doc)
 
 
 def verify_data(root, db, market, doc, candidate):
@@ -546,8 +587,8 @@ def verify_data(root, db, market, doc, candidate):
     require(stat.S_IMODE(regular(backup).st_mode) == 0o600, "unexpected private backup permissions")
     image = old_image(doc["prev_sha"])
     require(image == doc["source"]["image_id"], "baseline image changed")
-    migration_rows(candidate, doc["schema"])
-    storage_check(root, candidate, image, db)
+    migration_rows(candidate, doc["schema"], doc["schema_sha256"])
+    storage_check(root, candidate, image, db, stock=doc["manifests"][0] is not None)
     manifests, objects = check_extra_dependencies(db.parent.parent, market, candidate,
                                                 datetime.fromisoformat(doc["as_of"]), image, root)
     require(manifests == doc["manifests"] == manifest_ids(market), "market generation changed")
@@ -586,12 +627,14 @@ def check_delta(root, db, doc, *, online, migrating=False):
             regular(path, unique=True)
     script = DELTA + """
 import sys
-check_no_delta(Path(sys.argv[1]), Path(sys.argv[2]), online=sys.argv[3] == '1', migrating=sys.argv[4] == '1')
+check_no_delta(Path(sys.argv[1]), Path(sys.argv[2]), online=sys.argv[3] == '1', migrating=sys.argv[4] == '1',
+               target_checksums=sys.argv[5])
 print("match")
 """
     result = run("docker", "run", "--rm", "--network", "none", "--read-only", "-v", f"{root}:{MOUNT}:ro",
                  "--entrypoint", "python3", doc["source"]["image_id"], "-c", script,
-                 str(MOUNT / db.relative_to(root)), str(MOUNT / backup.relative_to(root)), str(int(online)), str(int(migrating)))
+                 str(MOUNT / db.relative_to(root)), str(MOUNT / backup.relative_to(root)), str(int(online)), str(int(migrating)),
+                 doc["target_schema_sha256"])
     require(result == "match", "missing WAL comparison receipt")
 
 
@@ -613,6 +656,7 @@ def stop_baseline(root, doc):
         headroom(db, Path(doc["path"]), remaining=1)
         require(source(root, db, prev) == doc["source"], "baseline changed before stop")
         assert_instance(doc["source"], running=True)
+        selected_snapshot(read_history(root) + [{"migration_snapshot": doc}], prev, doc["target_sha"], preparing=True)
     # Do not hold maintenance locks across shutdown: the old process drains
     # in-flight maintenance before closing HTTP.
     run("docker", "compose", "-f", "docker-compose.yml", "stop", "qsuited", cwd=root)
@@ -627,19 +671,12 @@ def stop_baseline(root, doc):
         return stopped
 
 
-def generation(db):
-    files = []
-    for suffix in ("", "-wal", "-shm"):
-        path = Path(str(db) + suffix)
-        if suffix and not exists(path):
-            files.append(None)
-        else:
-            st = regular(path, unique=True)
-            files.append([st.st_dev, st.st_ino, st.st_size, st.st_ctime_ns])
-    return files
+def verify_record(root, doc):
+    selected, _ = selected_snapshot(read_history(root), doc["prev_sha"], doc["target_sha"], preparing=True)
+    require(selected == doc, "migration receipt changed before start")
 
 
-def before_switch(root, prev, target, encoded, *, start=False):
+def before_switch(root, prev, target, encoded, *, stage):
     doc = json.loads(base64.b64decode(encoded, validate=True))
     check_receipt(doc, root, prev, target)
     db, market, rotate = layout(root)
@@ -653,13 +690,20 @@ def before_switch(root, prev, target, encoded, *, start=False):
         pre = doc["preparation"]
         require(isolated_db(Path(pre["path"])) == pre["file"], "preparation snapshot lost")
         require(digest(Path(doc["path"])) == doc["sha256"], "final snapshot digest changed")
-        verify_data(root, db, market, doc, Path(doc["path"]))
+        if stage == "ready":
+            # Do not run a container or stage files after the last external
+            # volume/isolation check. Rebind the just-verified generation.
+            require(old_image(prev) == doc["source"]["image_id"] and seal_generation(db) == doc["stopped_files"],
+                    "baseline or files changed during final approval")
+        else:
+            verify_data(root, db, market, doc, Path(doc["path"]))
         require(generation(db) == doc["stopped_files"]["files"], "stopped generation changed before cutover")
         assert_instance(doc["source"], running=False)
-        if start:
-            require(read_history(root)[-1] == {"migration_snapshot": doc}, "migration receipt changed before start")
-        else:
+        check_files(root, db, market, doc)
+        if stage == "before-switch":
             record(root, doc)
+        else:
+            verify_record(root, doc)
         print("SNAPSHOT_VERIFIED:" + doc["attempt"])
 
 
@@ -676,15 +720,38 @@ def rollback_context(root, prev, target, live, expected, ledger_sha, rid):
     return dict(doc=doc, instance=current, ledger_sha=ledger_sha, rid=rid)
 
 
+def restore_binding(context):
+    return dict(instance=context["instance"], rid=context["rid"], ledger_sha=context["ledger_sha"],
+                snapshot_id=snapshot_id(context["doc"]), stopped_files=context["stopped_files"],
+                target_schema_sha256=context["doc"]["target_schema_sha256"])
+
+
+def read_archive(evidence):
+    path = evidence.parent / "stopped.json"
+    require(stat.S_IMODE(regular(path, unique=True).st_mode) == 0o600, "invalid restore evidence permissions")
+    return json.loads(path.read_bytes())
+
+
+def restored_headroom(db, evidence, files):
+    # The 1.5x allowance includes the staged copy, now installed as the live
+    # DB. C was renamed on the same filesystem and the private SHM is closed.
+    restored = regular(db, unique=True)
+    require(restored.st_dev == evidence.stat().st_dev, "restore evidence on different filesystem")
+    size = max(restored.st_size, sum(f[2] for f in files if f))
+    require(2 * (shutil.disk_usage(db.parent).free + restored.st_size) >= 3 * size,
+            "insufficient remaining space after restore")
+
+
 def rollback_guard(root, stage, context):
     doc = context["doc"]
     instance = context["instance"]
     db, market, rotate = layout(root)
     path = check_receipt(doc, root, doc["prev_sha"], doc["target_sha"])
+    ledger = root / "release-history.jsonl"
     require(history_snapshot(root, doc["prev_sha"], doc["target_sha"]) == doc and
-            digest(root / "release-history.jsonl") == context["ledger_sha"], "migration history changed")
+            digest(ledger) == context["ledger_sha"], "migration history changed")
     online = stage == "before-stop"
-    restored = stage in ("before-start", "after-restore")
+    restored = stage in ("before-start", "after-restore", "ready")
     assert_instance(instance, running=online)
     with ExitStack() as locks:
         if not online:
@@ -696,27 +763,46 @@ def rollback_guard(root, stage, context):
             require((st.st_dev, st.st_ino) == (instance["db_dev"], instance["db_ino"]),
                     "current database replaced")
             check_files(root, db, market, doc)
-            if not online:
-                seal_generation(db)
         if online:
             require(source(root, db, doc["target_sha"]) == instance, "wrong running release before rollback")
             check_delta(root, db, doc, online=True, migrating=True)
+        elif stage == "stopped":
+            # The only original C inventory. No SQLite opens between stop and this seal.
+            context["stopped_files"] = raw_files(db)
+            validate_files(context["stopped_files"], instance)
         elif stage == "before-restore":
+            require(raw_files(db) == context["stopped_files"], "stopped generation changed before restore")
             require(digest(path) == doc["sha256"], "backup digest changed before restore")
             verify_data(root, db, market, doc, path)
         elif restored:
-            before = isolated_db(db)
-            require(digest(path) == doc["sha256"] == digest(db), "restored database digest mismatch")
-            verify_data(root, db, market, doc, db)
-            require(before == isolated_db(db), "restored file changed before start")
             evidence = path.parent / ("rolled-back-" + context["rid"]) / db.name
-            st = regular(evidence, unique=True)
-            require((st.st_dev, st.st_ino) == (instance["db_dev"], instance["db_ino"]),
-                    "restore evidence does not belong to the stopped generation")
-            check_delta(root, evidence, doc, online=False, migrating=True)
+            receipt = read_archive(evidence)
+            require(receipt["binding"] == restore_binding(context), "wrong restore evidence")
+            files = receipt["archived"]
+            validate_files(files, instance)
+            check_moved(context["stopped_files"], files)
+            require(raw_files(evidence) == files, "archived generation changed")
+            before = isolated_db(db)
+            require(before == receipt["restored"] and digest(path) == doc["sha256"] == digest(db),
+                    "restored database identity or digest mismatch")
+            if stage == "ready":
+                require(old_image(doc["prev_sha"]) == doc["source"]["image_id"]
+                        and manifest_ids(market) == doc["manifests"] and isolated_db(path) == doc["file"],
+                        "restore dependencies changed during final approval")
+            else:
+                verify_data(root, db, market, doc, db)
+                check_delta(root, evidence, doc, online=False, migrating=True)
         else:
-            require(stage == "stopped", "unknown rollback stage")
+            raise ValueError("unknown rollback stage")
         assert_instance(instance, running=online)
+        if restored:
+            require(isolated_db(db) == before and read_archive(evidence) == receipt, "restore changed during verification")
+            check_identity(evidence, files)
+            restored_headroom(db, evidence, files)
+        elif not online:
+            check_identity(db, context["stopped_files"])
+        require(configuration(root) == doc["config"] and digest(ledger) == context["ledger_sha"],
+                "configuration or migration history changed during verification")
 
 
 def manual_context(root, prev, target, rid):
@@ -725,15 +811,69 @@ def manual_context(root, prev, target, rid):
     doc = history_snapshot(root, prev, target)
     db, _, _ = layout(root)
     evidence = Path(doc["path"]).parent / ("rolled-back-" + rid) / db.name
-    st = regular(evidence, unique=True)
-    cid, image, state, restarts = json.loads(run("docker", "inspect", "--format",
-        '[{{json .Id}},{{json .Image}},{{json .State}},{{json .RestartCount}}]', "qsuited"))
-    require(restarts == 0 and image == old_image(target), "invalid restored-from container")
-    instance = dict(container_id=cid, image_id=image, started_at=state["StartedAt"], restart_count=0,
-                    db_dev=st.st_dev, db_ino=st.st_ino)
-    context = dict(doc=doc, instance=instance, ledger_sha=digest(root / "release-history.jsonl"), rid=rid)
+    binding = read_archive(evidence)["binding"]
+    validate_files(binding["stopped_files"], binding["instance"])
+    context = dict(doc=doc, instance=binding["instance"], ledger_sha=digest(root / "release-history.jsonl"),
+                   rid=rid, stopped_files=binding["stopped_files"])
     rollback_guard(root, "before-start", context)
     return context
+
+
+def redeploy_context(root, target, inherited):
+    entries = read_history(root)
+    require(entries and entries[-1].get("result") == "succeeded" and entries[-1]["target_sha"] == target
+            and entries[-1].get("action", "deploy") == "deploy"
+            and entries[-1].get("has_migration") is inherited, "missing completed deployment for redeploy")
+    last = entries[-1]
+    require(last["build_id"] == target[:12] + "-linux-x86_64" and last["short_sha"] == target[:12],
+            "inconsistent redeploy version")
+    progress = root / "current_release.json"
+    if inherited or exists(progress):
+        regular(progress, unique=True)
+        prior = json.loads(progress.read_bytes())
+        require(prior["stage"] == "succeeded" and prior["target_sha"] == target
+                and prior["has_migration"] is inherited, "previous release is unresolved")
+    if inherited:
+        doc = history_snapshot(root, last["prev_sha"], target)
+        require(last["pre_migration_backup"] == doc["path"], "unbound migration redeploy")
+    else:
+        require(not any(row.get("migration_snapshot", {}).get("target_sha") == target
+                        or (row.get("target_sha") == target and (row.get("has_migration")
+                            or row.get("snapshot_attempt") or row.get("pre_migration_backup"))) for row in entries),
+                "migration cannot be redeployed as an ordinary build")
+        doc = None
+    db, _, _ = layout(root)
+    return dict(doc=doc, instance=source(root, db, target), config=configuration(root), history=history_id(entries))
+
+
+def verify_redeploy(root, target, keep, encoded, *, ready):
+    ctx = json.loads(base64.b64decode(encoded, validate=True))
+    doc = ctx["doc"]
+    if doc:
+        require(sum(1 for _ in (root / "backups").glob("pre-release-*.db")) <= int(keep),
+                "retention would remove a historical recovery point")
+        path = Path(doc["path"])
+        require(history_snapshot(root, doc["prev_sha"], target) == doc and digest(path) == doc["sha256"],
+                "redeploy snapshot changed")
+        pre = doc["preparation"]
+        require(isolated_db(Path(pre["path"])) == pre["file"] and digest(Path(pre["path"])) == pre["sha256"],
+                "preparation snapshot changed")
+        db, market, _ = layout(root)
+        if ready:
+            check_files(root, db, market, doc)
+        else:
+            rollback_context(root, doc["prev_sha"], target, db, doc["sha256"], "", "")
+    require(source(root, layout(root)[0], target) == ctx["instance"] and configuration(root) == ctx["config"]
+            and history_id(read_history(root)) == ctx["history"], "redeploy source or history changed")
+
+
+def prepared_receipt(token, target, attempt="-"):
+    prefix = "" if attempt == "-" else f"SNAPSHOT_VERIFIED:{attempt}\n"
+    return (prefix + checked_line(token, target) + "\n").encode()
+
+
+def start_receipt(token, target):
+    return f"QSUITE_STARTED:{token}:{target}\nQSUITE_READY:{token}:{target}\n".encode()
 
 
 def main():
@@ -741,39 +881,80 @@ def main():
     if action == "bundle":
         print(bundle() + "\nrun_main()")
         return
+    if action == "authorize-redeploy":
+        target, prev, inherited, rid, ledger, *receipt = args
+        ctx = json.load(sys.stdin)
+        require(ctx["history"] == history_id(read_history(Path(ledger).parent)), "redeploy history changed")
+        require(bool(ctx["doc"]) == (inherited == "1"), "redeploy migration flag changed")
+        if ctx["doc"]:
+            doc = ctx["doc"]
+            require(doc["prev_sha"] == prev and doc["target_sha"] == target, "wrong redeploy snapshot")
+            check_source_schema(doc, schema_pair(prev, target))
+            stamp = Path(ledger).parent / "redeploy-gate"
+            gate = Gate(stamp.read_text() if receipt else None)
+            nonce = gate.check(doc, "deploy", "before_start", rid, ctx["instance"],
+                               checked=receipt[0] if receipt else None)
+            if not receipt:
+                stamp.write_text(gate.identity)
+                (stamp.parent / "redeploy-nonce").write_text(nonce)
+        print(base64.b64encode(json.dumps(ctx).encode()).decode())
+        return
+    if action == "check-start":
+        require(sys.stdin.buffer.read() == start_receipt(*args), "missing or conflicting startup receipt")
+        return
+    if action == "check-prepared":
+        raw = sys.stdin.buffer.read()
+        require(raw == prepared_receipt(*args), "missing or conflicting preparation receipt")
+        print(raw.splitlines()[-1].decode("ascii"))
+        return
+    if action == "result-history":
+        entries = read_history(Path(args[0]))
+        if len(args) == 2:
+            entries.append({"migration_snapshot": json.loads(Path(args[1]).read_bytes())})
+        print(history_id(entries))
+        return
+    if action == "check-context":
+        check_source_schema(json.load(sys.stdin)["doc"], schema_pair(*args))
+        return
     if action == "versions":
-        print(versions(*args))
+        print(schema_pair(*args))
         return
     if action == "check-reply":
-        attempt, dest, prev, target = args
+        attempt, dest, prev, target, expected, ledger = args
         raw = sys.stdin.buffer.read()
         doc = json.loads(raw)
         check_receipt(doc, Path(dest).parent.parent, prev, target)
+        check_source_schema(doc, expected)
+        require(doc["history_sha256"] == history_id(read_history(Path(ledger).parent)), "release history changed")
         require(doc["attempt"] == attempt and doc["path"] == dest, "wrong backup attempt")
         print(base64.b64encode(raw).decode("ascii"))
         return
     root = Path(args.pop(0))
     if args and args[-1] == "@":
         args[-1] = globals()["ENCODED_CONTEXT"]
-    if action == "inherit":
-        prev, target, keep = args
-        doc = history_snapshot(root, prev, target)
-        require(sum(1 for _ in (root / "backups").glob("pre-release-*.db")) <= int(keep),
-                "retention would remove a historical recovery point")
-        rollback_context(root, prev, target, layout(root)[0], digest(Path(doc["path"])), "", "")
+    if action == "redeploy":
+        target, inherited = args
+        print(json.dumps(redeploy_context(root, target, inherited == "1")))
+    elif action in ("inherit", "inherit-ready"):
+        verify_redeploy(root, *args, ready=action == "inherit-ready")
         print("inherited")
     elif action == "rollback":
         stage, payload = args
         ctx = json.loads(base64.b64decode(payload, validate=True))
         rollback_guard(root, stage, ctx)
-        print("guard-ok:" + stage)
+        if stage == "stopped":
+            print(json.dumps(dict(token=ctx["stop_token"], stopped_files=ctx["stopped_files"])))
+        elif stage == "before-restore":
+            print(json.dumps(restore_binding(ctx), separators=(",", ":")))
+        else:
+            print("guard-ok:" + stage)
     elif action == "manual":
         print(json.dumps(manual_context(root, *args)))
     elif action == "empty":
         check_empty(root)
         print("empty")
-    elif action in ("before-switch", "before-up"):
-        before_switch(root, *args, start=action == "before-up")
+    elif action in ("before-switch", "before-up", "ready"):
+        before_switch(root, *args, stage=action)
     elif action == "create":
         print(json.dumps(create(root, *args), separators=(",", ":")))
     elif action in ("stop", "finalize"):
