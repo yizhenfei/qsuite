@@ -165,9 +165,9 @@ fn physical_schema_publish_verify_tamper_gc() {
     assert_eq!(store.verify_security_industry().unwrap(), merged);
     fs::write(&path, b"tamper").unwrap();
     let report = gc_unreferenced_parquet(store.root(), usize::MAX, Duration::ZERO).unwrap();
-    assert_eq!(report.deleted_parquet_files, 1);
+    assert_eq!((report.deleted_parquet_files, report.freed_bytes), (0, 0));
     assert_eq!(report.pruned_manifests, 1);
-    assert!(!path.exists());
+    assert_eq!(fs::read(path).unwrap(), b"tamper");
     fs::remove_dir_all(root).unwrap();
 }
 

@@ -1,4 +1,4 @@
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::ErrorKind;
 use std::time::{Duration, Instant};
 
@@ -6,7 +6,7 @@ use qsuite_core::{TradeDate, TradingCalendar};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use crate::raw_cache::atomic_write_bytes;
+use crate::raw_cache::install_new_bytes;
 use crate::{AuditEvent, AuditLog, IngestError, RawCache};
 
 const URL: &str = "https://api.tushare.pro";
@@ -345,15 +345,7 @@ impl TushareClient {
             return Err(api_error("Tushare", "invalid cache key"));
         }
         params.insert("limit".into(), json!(self.page_limit));
-        let lock_path = lock_path(cache, key);
-        fs::create_dir_all(lock_path.parent().expect("cache lock has a parent"))?;
-        let lock = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(lock_path)?;
-        lock.lock()?;
+        let writer = cache.writer(&done_rel(key))?;
         let marker = cache.data_path(&done_rel(key));
         let mut offset = 0;
         for idx in 0..MAX_PAGES {
@@ -370,13 +362,16 @@ impl TushareClient {
 
             self.redact(&mut response);
             if idx == 0 {
-                match fs::remove_file(&marker) {
-                    Ok(()) => {}
+                match fs::symlink_metadata(&marker) {
+                    Ok(info) if info.is_file() && cache_marker(cache, key)?.is_some() => {
+                        fs::remove_file(&marker)?;
+                    }
+                    Ok(_) => return Err(api_error("Tushare cache", "unowned completion marker")),
                     Err(error) if error.kind() == ErrorKind::NotFound => {}
                     Err(error) => return Err(error.into()),
                 }
             }
-            cache.write(
+            writer.write(
                 &page_rel(key, idx),
                 URL,
                 status,
@@ -396,7 +391,7 @@ impl TushareClient {
                             .and_then(Value::as_str)
                             .map(str::to_owned),
                     };
-                    atomic_write_bytes(&marker, &serde_json::to_vec(&done)?)?;
+                    install_new_bytes(&marker, &serde_json::to_vec(&done)?)?;
                 }
                 return Ok(completion);
             }
@@ -602,7 +597,7 @@ fn cache_marker(cache: &RawCache, key: &str) -> Result<Option<CacheMarker>, Inge
 fn lock_path(cache: &RawCache, key: &str) -> std::path::PathBuf {
     cache
         .data_path(&done_rel(key))
-        .with_file_name(".write.lock")
+        .with_file_name(crate::raw_cache::WRITE_LOCK)
 }
 
 pub(crate) fn read_pages(

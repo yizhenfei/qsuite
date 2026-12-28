@@ -177,12 +177,13 @@ fn publish_verify_and_gc_round_trip() {
         "{err}"
     );
 
-    // Restore valid manifest, add orphan parquet, and verify GC reclaims it
+    // The history can expire, but a Parquet file can be adopted by another store.
     let orphan = store.data_dir().join("orphan.parquet");
     std::fs::write(&orphan, b"stale").unwrap();
     let gc = gc_unreferenced_crypto_parquet(store.root(), 0, Duration::ZERO).unwrap();
-    assert!(gc.deleted_parquet_files >= 1);
-    assert!(!orphan.exists());
+    assert_eq!(gc.pruned_manifests, 1);
+    assert_eq!((gc.deleted_parquet_files, gc.freed_bytes), (0, 0));
+    assert_eq!(std::fs::read(orphan).unwrap(), b"stale");
     assert_eq!(
         validate_crypto_manifest(store.root())
             .unwrap()

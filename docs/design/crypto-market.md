@@ -22,7 +22,7 @@
    - 永续历史资金费率结算序列（`fundingRate`）；
    - 永续 `5m` 衍生品持仓与多空情绪序列（`metrics`，`2021-12-01` 起：总持仓量/额 Open Interest、大户持仓/账户多空比、全市场账户多空比、主动买卖量比）。
 3. **端到端全链路闭环**：打通 `qdata` 离线采集构建校验 → `qsuite-data-engine` 多周期面板 → `Study` 时序课题（LLM 公式挖掘 + LightGBM 合成 + GRU 时序神经网络训练/挖掘） → `qbacktest` / 全局策略库统一 USDT 保证金回测 → `qsuited` / `qworker` CAS 内网算力分发 → Web 控制台与远程 `qsuite` CLI。
-4. **运维与网络边界**：日常行情增量同步坚持与现有 A 股一致的**纯外部 `qdata` CLI / 宿主机 Cron 驱动**，`qsuited` 不耦合 `qdata` 子进程，仅动态热感知磁盘最新快照清单、纳管孤立 Parquet GC 并只读展示水位线；采集网络完全复用宿主机 Mihomo（TUN 透明代理）规则层分流币安域名，QSuite 代码与应用配置内零代理逻辑侵入。
+4. **运维与网络边界**：日常行情增量同步坚持与现有 A 股一致的**纯外部 `qdata` CLI / 宿主机 Cron 驱动**，`qsuited` 不耦合 `qdata` 子进程，仅动态热感知磁盘最新快照清单、维护独立仓的历史清单 并只读展示水位线；采集网络完全复用宿主机 Mihomo（TUN 透明代理）规则层分流币安域名，QSuite 代码与应用配置内零代理逻辑侵入。
 
 ### 1.2 关键架构取舍依据（Design Rationale）
 
@@ -160,7 +160,7 @@ flowchart TD
 ```
 
 - **GC 与开发沙盒联动**：
-  - `StorageMaintenanceWorker` 在每晚维护窗口同时对 `<market_dir>` 与 `<market_dir>/crypto`（若存在且非只读）执行 `gc_unreferenced_parquet`；
+  - `StorageMaintenanceWorker` 在外仓维护后对可写的 `<market_dir>/crypto` 调用独立的 `gc_unreferenced_crypto_parquet`。它与 `qdata --market crypto gc` 只按本仓规则裁剪可识别的历史清单。Parquet 与遗留 staging 全部保留。
   - `scripts/init-dev-home.sh` 在只读模式下天然共享 `<market_dir>/crypto`，在 `--writable-market` 模式下同步使用 `cp -c` / `--reflink=auto` 克隆 `crypto/{manifest.json,data,patches}`；
   - `qsuited` 内网 CAS 服务提供 `/internal/v1/cas/crypto/{manifest,manifests/{manifest_id},blobs/{sha256}}` 并放行 `crypto/data/*` 内容哈希校验读取；无公网 `qworker` 将清单与 Parquet 分片分别缓存于 `<cache_root>/crypto/manifests/<manifest_id>.json` 与 `<cache_root>/crypto/blobs/<sha256[..2]>/<sha256>.parquet`，由 `CryptoDataStore` 经 `MarketFileResolver` 统一解析并持读租约校验读取。
 
