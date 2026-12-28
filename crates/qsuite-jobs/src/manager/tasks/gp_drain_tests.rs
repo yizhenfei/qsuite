@@ -108,6 +108,7 @@ async fn drain_after_claim(manager: &TaskManager, arena: i64) -> TaskCheckpoint 
     let (_send, rx) = watch::channel(ControlSignal::Run);
     let (_stop, shutdown) = watch::channel(true);
     let ctx = TaskContext {
+        started: std::time::Instant::now(),
         task: task.clone(),
         manager: TaskManager {
             inner: manager.inner.clone(),

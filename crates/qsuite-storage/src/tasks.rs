@@ -25,6 +25,15 @@ fn normalize_hex_manifest_id(raw: &str) -> Result<String> {
 pub struct TaskStore {
     pool: SqlitePool,
 }
+
+const UNBOUND_MARKET_TASK: &str = "tasks.kind IN ('backtest','factor_eval')
+    AND NOT EXISTS (SELECT 1 FROM task_checkpoints c
+                    WHERE c.task_id=tasks.task_id AND c.snapshot_ref IS NOT NULL)";
+
+/// Stable task-event detail for a blocked first snapshot. The task can still be
+/// queued (no running wait projection or execution slot at that point).
+pub const MARKET_LOCK_WAIT: &str = r#"{"wake_on":"market_read_lock"}"#;
+
 impl TaskStore {
     pub fn from_pool(pool: SqlitePool) -> Self {
         Self { pool }
@@ -116,14 +125,62 @@ impl TaskStore {
         max_active_tasks: u32,
         now: &str,
     ) -> Result<Option<TaskRecord>> {
+        Self::claim_ready_task_in(tx, max_active_tasks, now, None)
+    }
+
+    /// Record the first conflict once per task, including across a restart.
+    /// A queued task has no running projection and must not claim an epoch.
+    pub fn record_market_waits_in(tx: &Transaction<'_>, now: &str) -> Result<bool> {
+        let pending = format!("FROM tasks WHERE status='queued' AND {UNBOUND_MARKET_TASK}");
+        if !tx
+            .prepare_cached(&format!("SELECT 1 {pending}"))?
+            .exists([])?
+        {
+            return Ok(false);
+        }
+        tx.execute(
+            &format!(
+                "INSERT INTO task_events(task_id,run_epoch,event_kind,wait_reason,detail_json,created_at)
+                 SELECT tasks.task_id,tasks.run_epoch,'wait','backoff',?1,?2 {pending}
+                 AND NOT EXISTS (SELECT 1 FROM task_events e WHERE e.task_id=tasks.task_id
+                                 AND e.event_kind='wait' AND e.detail_json=?1)"
+            ),
+            params![MARKET_LOCK_WAIT, now],
+        )?;
+        Ok(true)
+    }
+
+    /// While a publisher or GC holds the write lock, leave new backtests
+    /// and evaluations queued. Expired waits must still reach finalization.
+    pub fn claim_ready_task_in(
+        tx: &Transaction<'_>,
+        max_active_tasks: u32,
+        now: &str,
+        market_wait_cutoff: Option<&str>,
+    ) -> Result<Option<TaskRecord>> {
         let max_factor_evals = (max_active_tasks / 2).clamp(1, 8);
-        Self::claim_next_task_with_quotas_in(tx, max_active_tasks, max_factor_evals, now)
+        Self::claim_with_gate_in(
+            tx,
+            max_active_tasks,
+            max_factor_evals,
+            now,
+            market_wait_cutoff,
+        )
     }
     pub fn claim_next_task_with_quotas_in(
         tx: &Transaction<'_>,
         max_active_tasks: u32,
         max_active_factor_evals: u32,
         now: &str,
+    ) -> Result<Option<TaskRecord>> {
+        Self::claim_with_gate_in(tx, max_active_tasks, max_active_factor_evals, now, None)
+    }
+    fn claim_with_gate_in(
+        tx: &Transaction<'_>,
+        max_active_tasks: u32,
+        max_active_factor_evals: u32,
+        now: &str,
+        market_wait_cutoff: Option<&str>,
     ) -> Result<Option<TaskRecord>> {
         let has_seg_eval: bool = tx
             .prepare_cached(
@@ -173,6 +230,9 @@ impl TaskStore {
                     kind <> 'factor_eval'
                     OR (SELECT count(*) FROM tasks WHERE kind='factor_eval' AND status IN ('running','pausing','cancelling')) < ?3
                   )
+                  AND (?4 IS NULL OR NOT ({UNBOUND_MARKET_TASK})
+                      OR EXISTS (SELECT 1 FROM task_events e WHERE e.task_id=tasks.task_id
+                                 AND e.event_kind='wait' AND e.detail_json=?5 AND e.created_at<=?4))
                   {seg_eval_gate}
                   {seed_curation_gate}
                 ORDER BY priority DESC,enqueued_at ASC,task_id ASC LIMIT 1
@@ -182,7 +242,13 @@ impl TaskStore {
         Ok(tx
             .query_row(
                 &sql,
-                params![now, max_active_tasks, max_active_factor_evals],
+                params![
+                    now,
+                    max_active_tasks,
+                    max_active_factor_evals,
+                    market_wait_cutoff,
+                    MARKET_LOCK_WAIT
+                ],
                 TaskRecord::from_row,
             )
             .optional()?)

@@ -14,6 +14,11 @@ use std::{
 const PREVIEW_ITEMS_LIMIT: usize = 500;
 const SQL_BATCH_SIZE: usize = 500;
 
+mod dispatch;
+mod publication;
+pub use dispatch::StudyDispatchGuard;
+pub(super) use publication::BuildClock;
+
 #[derive(Clone)]
 struct PoolEntry {
     item: FactorSetItemSummary,
@@ -224,6 +229,40 @@ pub(super) const ELIGIBLE: &str = "f.kind='expr' AND (sf.status='accepted' OR
     (sf.status='evaluated' AND (c.factor_id IS NULL OR c.asset_scope IN ('universal', ?3))
      AND COALESCE(c.manual_override,'') != 'force_skip'
      AND (c.factor_id IS NULL OR c.manual_override='force_keep' OR c.verdict='keep')))";
+
+// A study may tighten its policy after sync. Apply its current segment to new
+// selections, independently of the PIT price window and the optional NULL-rejecting cap.
+fn study_discovery_end(study: &StudyRecord) -> Result<Option<TradeDate>> {
+    if study.ignore_discovery_watermark {
+        return Ok(None);
+    }
+    study
+        .current_segment()
+        .and_then(|seg| seg.end_date.as_deref())
+        .map(|raw| study::segment_end_trade_date(&study.market, raw))
+        .transpose()
+}
+
+fn static_eligible_sql(bound: &str) -> String {
+    format!(
+        "{ELIGIBLE} AND ({bound} IS NULL OR f.discovery_end_date IS NULL OR f.discovery_end_date <= {bound})"
+    )
+}
+
+fn validate_discovery_cap(
+    study: &StudyRecord,
+    spec: &FactorSetFilterSpec,
+) -> Result<Option<TradeDate>> {
+    let end = study_discovery_end(study)?;
+    if let (Some(max_wm), Some(seg_end)) = (spec.max_discovery_end_date, end)
+        && max_wm > seg_end
+    {
+        return Err(InvalidInput(format!(
+            "max_discovery_end_date {max_wm} exceeds current segment end {seg_end} in strict watermark study"
+        )));
+    }
+    Ok(end)
+}
 
 pub(super) fn scope(s: &StudyRecord) -> &'static str {
     if s.universe == "all-etf" {
@@ -548,19 +587,9 @@ fn validate(db: &Connection, study: &StudyRecord, s: &FactorSetFilterSpec) -> Re
             )));
         }
     }
-    if let Some(max_wm) = s.max_discovery_end_date
-        && !study.ignore_discovery_watermark
-        && let Some(raw_end) = study
-            .current_segment()
-            .and_then(|seg| seg.end_date.as_deref())
-    {
-        let seg_end = study::segment_end_trade_date(&study.market, raw_end)?;
-        if max_wm > seg_end {
-            return Err(InvalidInput(format!(
-                "max_discovery_end_date {max_wm} exceeds current segment end {seg_end} in strict watermark study"
-            )));
-        }
-    }
+    let study_end = validate_discovery_cap(study, s)?
+        .filter(|_| !s.is_rolling())
+        .map(|d| d.to_string());
     if s.is_rolling()
         && let Some(cap) = s.max_factors
     {
@@ -573,7 +602,8 @@ fn validate(db: &Connection, study: &StudyRecord, s: &FactorSetFilterSpec) -> Re
         }
     }
     if !s.include_ids.is_empty()
-        && (!s.sources.is_empty()
+        && (study_end.is_some()
+            || !s.sources.is_empty()
             || !s.exclude_sources.is_empty()
             || s.max_discovery_end_date.is_some()
             || !s.include_field_groups.is_empty()
@@ -617,6 +647,13 @@ fn validate(db: &Connection, study: &StudyRecord, s: &FactorSetFilterSpec) -> Re
                     return Err(InvalidInput(format!(
                         "include_ids factor #{id} violates max_discovery_end_date {}",
                         s.max_discovery_end_date.unwrap()
+                    )));
+                }
+                if let (Some(end), Some(date)) = (&study_end, &disc)
+                    && date > end
+                {
+                    return Err(InvalidInput(format!(
+                        "include_ids factor #{id} discovery_end_date {date} exceeds current segment end {end}"
                     )));
                 }
                 let groups = parse_field_groups_json(fg_raw)?;
@@ -701,6 +738,7 @@ fn load_best_evals(
     db: &Connection,
     s: &StudyRecord,
     eligible_pool: bool,
+    discovery_end: Option<&str>,
     set_id: Option<i64>,
     stop: Option<&AtomicBool>,
 ) -> Result<HashMap<i64, EvalScalar>> {
@@ -713,7 +751,8 @@ fn load_best_evals(
         format!(
             "AND a.factor_id IN (SELECT sf.factor_id FROM study_factors sf
             JOIN factors f ON f.id=sf.factor_id LEFT JOIN factor_curations c ON c.factor_id=f.id
-            WHERE sf.study_id=?1 AND {ELIGIBLE})"
+            WHERE sf.study_id=?1 AND {})",
+            static_eligible_sql("?6")
         )
     } else {
         "AND a.factor_id IN (SELECT i.factor_id FROM study_factor_set_items i
@@ -733,7 +772,8 @@ fn load_best_evals(
             end_bound,
             scope(s),
             s.current_segment_seq,
-            fee_bps
+            fee_bps,
+            discovery_end
         ])?
     } else {
         stmt.query(params![
@@ -791,12 +831,17 @@ fn pool(
     set_id: Option<i64>,
     stop: Option<&AtomicBool>,
 ) -> Result<Pool> {
-    let evals = load_best_evals(db, s, eligible_pool, set_id, stop)?;
+    let discovery_end = if eligible_pool {
+        study_discovery_end(s)?.map(|d| d.to_string())
+    } else {
+        None
+    };
+    let evals = load_best_evals(db, s, eligible_pool, discovery_end.as_deref(), set_id, stop)?;
     let filter = if eligible_pool {
-        ELIGIBLE
+        static_eligible_sql("?2")
     } else {
         "f.id IN (SELECT i.factor_id FROM study_factor_set_items i
-            JOIN study_factor_sets fs ON fs.id=i.set_id WHERE fs.study_id=?1 AND (?2 IS NULL OR i.set_id=?2))"
+            JOIN study_factor_sets fs ON fs.id=i.set_id WHERE fs.study_id=?1 AND (?2 IS NULL OR i.set_id=?2))".to_owned()
     };
     let mut stmt = db.prepare(&format!(
         "SELECT f.id,f.name,f.description,sf.status='accepted',c.rank_autocorr_1d,f.source,f.discovery_end_date,f.field_groups_json
@@ -804,11 +849,7 @@ fn pool(
         LEFT JOIN factor_curations c ON c.factor_id=f.id WHERE sf.study_id=?1 AND {filter}"
     ))?;
     let mut rows = if eligible_pool {
-        stmt.query(params![
-            s.id,
-            s.current_segment().and_then(|v| v.end_date.as_deref()),
-            scope(s)
-        ])?
+        stmt.query(params![s.id, discovery_end, scope(s)])?
     } else {
         stmt.query(params![s.id, set_id])?
     };
@@ -938,7 +979,6 @@ fn study_fingerprint_bounds(study: &StudyRecord) -> (&str, Option<&str>) {
 fn static_eligible_pool(
     db: &Connection,
     s: &StudyRecord,
-    end_bound: Option<&str>,
     spec: &FactorSetFilterSpec,
     stop: Option<&AtomicBool>,
 ) -> Result<BTreeMap<i64, bool>> {
@@ -946,9 +986,11 @@ fn static_eligible_pool(
     let mut stmt = db.prepare(&format!(
         "SELECT f.id, sf.status='accepted', f.source, f.discovery_end_date, f.field_groups_json
         FROM study_factors sf JOIN factors f ON f.id=sf.factor_id
-        LEFT JOIN factor_curations c ON c.factor_id=f.id WHERE sf.study_id=?1 AND {ELIGIBLE}"
+        LEFT JOIN factor_curations c ON c.factor_id=f.id WHERE sf.study_id=?1 AND {}",
+        static_eligible_sql("?2")
     ))?;
-    let mut rows = stmt.query(params![s.id, end_bound, scope(s)])?;
+    let discovery_end = study_discovery_end(s)?.map(|d| d.to_string());
+    let mut rows = stmt.query(params![s.id, discovery_end, scope(s)])?;
     let mut out = BTreeMap::new();
     let mut n = 0usize;
     while let Some(r) = rows.next()? {
@@ -2147,10 +2189,7 @@ impl FactorService {
             let (ids, frozen_candidates, metric_passed_count) = if is_rolling && build {
                 (BTreeSet::new(), Vec::new(), 0)
             } else if is_pit && build {
-                let end_bound = pit_window
-                    .and_then(|(_, end)| end)
-                    .map(|d| d.to_string());
-                let eligible = static_eligible_pool(db, &study, end_bound.as_deref(), spec, None)?;
+                let eligible = static_eligible_pool(db, &study, spec, None)?;
                 for &id in &spec.include_ids {
                     if !eligible.contains_key(&id) {
                         return Err(InvalidInput(format!(
@@ -2588,6 +2627,51 @@ fn build_study(db: &Connection, id: i64, segment: i32) -> Result<StudyRecord> {
     Ok(study)
 }
 
+// Recheck the entire frozen input, even when a late factor lost the ranking or
+// was folded into another member. Some older tasks also have unfrozen add-backs.
+fn check_static_build_watermarks(
+    db: &Connection,
+    task_id: i64,
+    study: &StudyRecord,
+    spec: &FactorSetFilterSpec,
+    items: &[(i64, usize)],
+) -> Result<()> {
+    let end = validate_discovery_cap(study, spec)?;
+    let Some(cutoff) = spec.max_discovery_end_date.or(end) else {
+        return Ok(());
+    };
+    let extra: Vec<_> = spec
+        .include_ids
+        .iter()
+        .copied()
+        .chain(items.iter().map(|i| i.0))
+        .collect();
+    let violation = db
+        .query_row(
+            "WITH inputs(id) AS (
+             SELECT factor_id FROM study_factor_set_inputs WHERE task_id=?1
+             UNION ALL SELECT value FROM json_each(?2)
+         )
+         SELECT f.id FROM inputs i JOIN factors f ON f.id=i.id
+         WHERE f.discovery_end_date > ?3 OR (?4 AND f.discovery_end_date IS NULL)
+         LIMIT 1",
+            params![
+                task_id,
+                serde_json::to_string(&extra)?,
+                cutoff.to_string(),
+                spec.max_discovery_end_date.is_some()
+            ],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?;
+    if let Some(id) = violation {
+        return Err(StudyBoundaryViolation(format!(
+            "factor #{id} violates discovery_end_date cutoff {cutoff} for factor set task #{task_id}"
+        )));
+    }
+    Ok(())
+}
+
 fn build_progress(
     cp: &TaskCheckpoint,
     inputs: &serde_json::Value,
@@ -2646,6 +2730,29 @@ fn retry_progress_in(
 }
 
 impl FactorService {
+    /// A loose study may have become strict while preparing a compute phase.
+    pub fn check_factor_set_dispatch(&self, plan: &FactorSetBuildPlan) -> Result<()> {
+        if !plan.study.ignore_discovery_watermark || plan.spec.is_rolling() {
+            return Ok(());
+        }
+        let mut db = self.initialized_reader()?;
+        let tx = db.transaction()?;
+        Self::check_factor_set_policy_in(&tx, plan)
+    }
+
+    fn check_factor_set_policy_in(tx: &Connection, plan: &FactorSetBuildPlan) -> Result<()> {
+        let still_loose: bool = tx.query_row(
+            "SELECT ignore_discovery_watermark FROM studies WHERE id=?",
+            [plan.study.id],
+            |row| row.get(0),
+        )?;
+        if still_loose {
+            return Ok(());
+        }
+        let study = build_study(tx, plan.study.id, plan.segment_seq)?;
+        check_static_build_watermarks(tx, plan.task_id, &study, &plan.spec, &[])
+    }
+
     pub fn prepare_factor_set_build(&self, task_id: i64) -> Result<FactorSetBuildPlan> {
         let mut db = self.initialized_reader()?;
         let tx = db.transaction()?;
@@ -2693,6 +2800,9 @@ impl FactorService {
             });
         }
         validate(&tx, &study, &spec)?;
+        if !spec.is_rolling() {
+            check_static_build_watermarks(&tx, task_id, &study, &spec, &[])?;
+        }
         let (progress, retry_progress, rolling_progress) = match (progress, retry_progress) {
             (None, None) => (None, None, None),
             (Some(SavedProgress::Orthogonal(p)), _) if !spec.is_rolling() => (Some(p), None, None),
@@ -2726,9 +2836,8 @@ impl FactorService {
                 field_groups: parse_field_groups_json(fg_raw)?,
             })
         };
-        if let Some((_, pit_end)) = pit_window {
-            let end_bound = pit_end.map(|d| d.to_string());
-            let eligible = static_eligible_pool(&tx, &study, end_bound.as_deref(), &spec, None)?;
+        if pit_window.is_some() {
+            let eligible = static_eligible_pool(&tx, &study, &spec, None)?;
             for (rank, factor_id) in frozen_ids.into_iter().enumerate() {
                 final_rank.insert(factor_id, rank);
                 if included.contains(&factor_id)
@@ -3017,6 +3126,24 @@ impl FactorService {
         evals: &[(i64, &qsuite_factor_types::eval::FactorEvalReport)],
         fps: &[(i64, &qsuite_factor_types::eval::CompressedFingerprint)],
     ) -> Result<()> {
+        self.save_window_batch(None, evals, fps)
+    }
+
+    pub fn save_static_factor_set_batch(
+        &self,
+        plan: &FactorSetBuildPlan,
+        evals: &[(i64, &qsuite_factor_types::eval::FactorEvalReport)],
+        fps: &[(i64, &qsuite_factor_types::eval::CompressedFingerprint)],
+    ) -> Result<()> {
+        self.save_window_batch(Some(plan), evals, fps)
+    }
+
+    fn save_window_batch(
+        &self,
+        plan: Option<&FactorSetBuildPlan>,
+        evals: &[(i64, &qsuite_factor_types::eval::FactorEvalReport)],
+        fps: &[(i64, &qsuite_factor_types::eval::CompressedFingerprint)],
+    ) -> Result<()> {
         if evals.is_empty() && fps.is_empty() {
             return Ok(());
         }
@@ -3037,6 +3164,9 @@ impl FactorService {
                 .map(|(id, fp, sha)| (*id, *fp, sha.as_str()))
                 .collect();
         self.write_tx(|tx| {
+            if let Some(plan) = plan.filter(|p| p.study.ignore_discovery_watermark) {
+                Self::check_factor_set_policy_in(tx, plan)?;
+            }
             for &(factor_id, report) in evals {
                 let expr_hash: String = tx.query_row(
                     "SELECT expr_hash FROM factors WHERE id=?",
@@ -3069,23 +3199,31 @@ impl FactorService {
     ) -> Result<bool> {
         let shortfalls_json = serialize_shortfalls_json(quota_shortfalls)?;
         self.write_tx(|db| {
-            let current = db
-                .prepare(
-                    "SELECT 1 FROM study_factor_set_tasks fst JOIN tasks t USING(task_id)
+            let current: Option<(String, i64)> = db
+                .query_row(
+                    "SELECT s.spec_json,t.state_version FROM study_factor_set_tasks fst JOIN tasks t USING(task_id)
+                 JOIN study_factor_sets s ON s.id=fst.set_id AND s.study_id=fst.study_id
                  WHERE fst.task_id=?1 AND t.status='running' AND fst.study_id=?2
                  AND fst.segment_seq=?3 AND fst.set_id=?4 AND t.run_epoch=?5
                  AND fst.task_id=(SELECT max(task_id) FROM study_factor_set_tasks WHERE set_id=?4)",
-                )?
-                .exists(params![task_id, study_id, segment_seq, set_id, run_epoch])?;
-            if !current {
+                    params![task_id, study_id, segment_seq, set_id, run_epoch],
+                    |row| Ok((row.get(0)?,row.get(1)?)),
+                )
+                .optional()?;
+            let Some((spec_json, version)) = current else {
                 return Ok(false);
-            }
-            build_study(db, study_id, segment_seq)?;
+            };
+            let study = build_study(db, study_id, segment_seq)?;
             if items.is_empty() {
                 return Err(InvalidInput(
                     "factor set must contain at least one factor".into(),
                 ));
             }
+            let spec: FactorSetFilterSpec = serde_json::from_str(&spec_json)?;
+            if spec.is_rolling() {
+                return Err(InvalidInput("expected a non-rolling factor set".into()));
+            }
+            check_static_build_watermarks(db, task_id, &study, &spec, items)?;
             db.execute(
                 "DELETE FROM study_factor_set_items WHERE set_id=?",
                 [set_id],
@@ -3095,6 +3233,7 @@ impl FactorService {
                 "UPDATE study_factor_sets SET factor_count=?1, eval_config_hash=?2, quota_shortfalls_json=?3, updated_at=?4 WHERE id=?5",
                 params![items.len(), eval_config_hash, shortfalls_json, now(), set_id],
             )?;
+            self.finish_static_build_in(db, task_id, run_epoch, version)?;
             Ok(true)
         })
     }

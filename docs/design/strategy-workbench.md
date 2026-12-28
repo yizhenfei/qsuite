@@ -219,7 +219,11 @@ CREATE INDEX idx_backtest_tasks_status ON backtest_tasks(status, id ASC);
   - `qsuited` 控制面仅从共享 `SqlitePool` 读取课题边界、策略构建二进制与挂载因子公式/折模型元数据，将策略 `.dylib`/`.so` 封装进 `QSW1` 帧原始二进制附件段（`BlobRef`，零 Base64 膨胀）派发至 `WorkerCluster`；
   - `qworker` 校验 `plugin_sha256` 后，先利用节点内常驻 **`ComputePool` + `SharedDataEngine`** 多核并行计算全部挂载公式因子（`Expr`）与 LightGBM 组合模型（`Lgbm`）的日频截面信号，再在临时沙盒文件上加载 `DynamicStrategy` 驱动 `BacktestEngine::run_with_options`（远程 Spot 算力机通过 `CasMarketStore` 透明按需拉取行情、分红配股与证券档案 Parquet 分片）；
   - 当主节点 `local_max_concurrent_jobs = 0` 且暂无远程 `qworker` 在线时，回测任务在 `WorkerCluster` 上安全挂起等待（自动向 `run.log` 写入等待算力提示，同时计入 `demand_cores` 触发 `CloudAutoscaler` 拉起云端算力机），**绝不回退在 `qsuited` 进程内硬算**；
-  - 支持毫秒级取消（通过 `MasterToWorker::Cancel` 置位 `qworker` 侧 `AtomicBool`，立即中断因子面板求值或逐日撮合循环）与 Spot 节点抢占断连自动透明重派；结果回传后由 `qsuited` 在单次 `SqlitePool` 写事务内原子完成 `backtest_runs` 落库与 `backtest_tasks` 完结（`save_and_complete_backtest_task`）。
+  - 支持毫秒级取消（通过 `MasterToWorker::Cancel` 置位 `qworker` 侧 `AtomicBool`，中断因子面板求值或逐日撮合循环）与 Spot 节点抢占断连自动重派。
+- **回测归档与恢复**：
+  - 先在事务外校验并保存持仓和日志压缩分块。在同一写事务中核对任务代次、运行状态、课题与样本段，写入回测、曲线、成交、分块引用和任务关联，更新进度并将全局任务置为 `completed`。先提交的取消阻止归档，已提交的终态不受后续停服信号影响。执行耗时仍由通用收尾记录一次。
+  - 恢复和首次领取之前，核对旧版 `running` 或已重新排队且有关联结果的回测。验证唯一关联、构建和来源、相位、结果明细及归档分块，文件校验在事务外执行。核验通过后只收尾原任务，保留原代次、结果与计量，不要求重新加载历史行情。无法核实的归档按任务恢复失败处理，保留旧记录供核对。
+  - 未保存结果的中断任务沿用原检查点重跑。用户主动重试按操作编号创建独立任务，保留原任务与结果。
 - **与课题推进（`Advance`）和作废（`Void`）的跨命名空间原子联动**：
   - `GET /api/studies/{target}` 计算 `advance_warnings` 时，若检测到本课题存在 `queued` / `running` 的回测任务，追加非阻断风险提示；
   - 执行 `POST /api/studies/{target}/advance` 或将课题更新为非活跃态时，在共享 `SqlitePool` 的同一写事务内调用 `BacktestStore::cancel_active_backtest_tasks_in` 原子取消在途回测任务并向 `WorkerCluster` 发送取消信号。

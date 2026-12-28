@@ -14054,6 +14054,18 @@ fn factor_set_watermark_and_source_filter_serde_validation_and_matrix() {
     ));
 
     // 4. Rolling candidate matrix across all 3 SQL branches (auto_import=true, parent_set_id, auto_import=false).
+    // Save the parent under the loose policy so it legitimately contains the 2025 factor.
+    let set_policy = |ignore| {
+        s.update_study(
+            &strict_study.name,
+            UpdateStudyInput {
+                ignore_discovery_watermark: Some(ignore),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    assert!(set_policy(true).ignore_discovery_watermark);
     let parent_set = s
         .create_study_factor_set(
             Some(&strict_study.id.to_string()),
@@ -14075,6 +14087,7 @@ fn factor_set_watermark_and_source_filter_serde_validation_and_matrix() {
         )
         .unwrap()
         .set;
+    assert!(!set_policy(false).ignore_discovery_watermark);
     let ids_of = |scope: &RollingSliceScope<'_>, spec: &FactorSetFilterSpec| {
         s.rolling_slice_candidates(scope, spec)
             .unwrap()

@@ -94,6 +94,7 @@ impl From<qsuite_factor_service::FactorServiceError> for JobsError {
     fn from(error: qsuite_factor_service::FactorServiceError) -> Self {
         use qsuite_factor_service::FactorServiceError::*;
         match error {
+            MarketLockTimeout(msg) => Self::External(msg),
             Conflict(msg) | Interrupted(msg) | StudyBoundaryViolation(msg) => Self::Conflict(msg),
             StudyNotFound(_) => Self::NotFound("study"),
             NotFound(_) => Self::NotFound("factor"),

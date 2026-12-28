@@ -450,30 +450,37 @@ impl TaskManager {
             }
         });
         tokio::pin!(work);
-        tokio::select! {
-            result = &mut work => result,
-            _ = crate::manager::control_requested(&mut control) => {
-                match *control.borrow() {
-                    tasks::ControlSignal::Pause => pause.store(true, Ordering::Release),
-                    tasks::ControlSignal::Cancel => cancel_source.cancel(),
-                    tasks::ControlSignal::Run => {}
-                }
-                let res = work.await;
-                if pause.load(Ordering::Acquire) {
-                    Ok(GpRunOutcome::Paused)
-                } else {
-                    let _ = res;
-                    Ok(GpRunOutcome::Cancelled)
-                }
+        loop {
+            // Pause takes effect between generations. An admitted batch may still
+            // be waiting for a worker, so keep listening for cancel and shutdown.
+            match *control.borrow_and_update() {
+                tasks::ControlSignal::Run => {}
+                tasks::ControlSignal::Pause => pause.store(true, Ordering::Release),
+                tasks::ControlSignal::Cancel => break,
             }
-            _ = crate::manager::shutdown_requested(shutdown) => {
-                pause.store(true, Ordering::Release);
-                drain.store(true, Ordering::Release);
-                self.inner.cluster.changed();
-                let _ = work.await;
-                Ok(GpRunOutcome::Paused)
+            tokio::select! {
+                result = &mut work => {
+                    return if pause.load(Ordering::Acquire) {
+                        Ok(GpRunOutcome::Paused)
+                    } else {
+                        result
+                    };
+                }
+                changed = control.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                }
+                _ = shutdown_requested(shutdown), if !drain.load(Ordering::Acquire) => {
+                    pause.store(true, Ordering::Release);
+                    drain.store(true, Ordering::Release);
+                    self.inner.cluster.changed();
+                }
             }
         }
+        cancel_source.cancel();
+        let _ = work.await;
+        Ok(GpRunOutcome::Cancelled)
     }
 }
 

@@ -14,7 +14,7 @@ import {
   miningArenaFactorStatusLabels,
   miningArenaStatusLabels,
 } from './ConsoleUI';
-import { barIntervalLabel, cryptoInstrumentLabel } from './crypto';
+import { barIntervalLabel, cryptoInstrumentLabel, factorSharpeOrIr } from './crypto';
 import FactorDrawer, { FactorKindPill, factorName, metric, percent } from './FactorDrawer';
 import MiningArenaModal from './MiningArenaModal';
 import NewGpRunModal from './NewGpRunModal';
@@ -275,7 +275,7 @@ function RangeFactors({
                     {miningArenaFactorStatusLabels[item.status]}
                   </td>
                 )}
-                <td className="numeric mono">{metric(item.eval.ir)}</td>
+                <td className="numeric mono">{metric(factorSharpeOrIr(r.market, item.eval))}</td>
                 <td className="numeric mono">{metric(item.eval.fitness)}</td>
                 <td className="numeric mono">{percent(item.eval.two_sided_turnover)}</td>
               </tr>

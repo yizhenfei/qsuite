@@ -248,9 +248,17 @@ pub struct MineRunSummary {
     pub stop_reason: String,
 }
 
+type CreateJobRun<'a> =
+    dyn Fn(CreateMiningRunInput<'_>) -> Result<MiningRunRecord, FactorServiceError> + 'a;
+
+struct MiningJob<'a> {
+    id: i64,
+    create_run: &'a CreateJobRun<'a>,
+}
+
 pub struct MineOrchestrator<'a> {
     mining_arena_id: Option<i64>,
-    job_id: Option<i64>,
+    job: Option<MiningJob<'a>>,
     backend: RefCell<Option<Box<dyn ComputeBackend + 'a>>>,
     factor_store: &'a FactorService,
     config: MineConfig,
@@ -713,7 +721,7 @@ impl<'a> MineOrchestrator<'a> {
     ) -> Self {
         Self {
             mining_arena_id: None,
-            job_id: None,
+            job: None,
             backend: RefCell::new(Some(Box::new(backend))),
             factor_store,
             config,
@@ -742,7 +750,7 @@ impl<'a> MineOrchestrator<'a> {
     ) -> Self {
         Self {
             mining_arena_id: None,
-            job_id: None,
+            job: None,
             backend: RefCell::new(None),
             factor_store,
             config,
@@ -774,7 +782,7 @@ impl<'a> MineOrchestrator<'a> {
     ) -> Self {
         Self {
             mining_arena_id: None,
-            job_id: None,
+            job: None,
             backend: RefCell::new(None),
             factor_store,
             config,
@@ -805,8 +813,8 @@ impl<'a> MineOrchestrator<'a> {
         self
     }
 
-    pub fn with_job_id(mut self, job_id: i64) -> Self {
-        self.job_id = Some(job_id);
+    pub fn with_job(mut self, id: i64, create_run: &'a CreateJobRun<'a>) -> Self {
+        self.job = Some(MiningJob { id, create_run });
         self
     }
 
@@ -1041,15 +1049,18 @@ impl<'a> MineOrchestrator<'a> {
         let config_hash = self.config.config_hash();
         let mut run = match existing {
             Some(run) => run,
-            None => store.create_mining_run_in_arena(
-                range.id,
-                CreateMiningRunInput {
+            None => {
+                let input = CreateMiningRunInput {
                     model: &self.config.llm.model,
                     endpoint: &self.config.llm.endpoint,
                     config_hash: &config_hash,
                     config_toml: &self.audit_config_toml(),
-                },
-            )?,
+                };
+                match &self.job {
+                    Some(job) => (job.create_run)(input)?,
+                    None => store.create_mining_run_in_arena(range.id, input)?,
+                }
+            }
         };
         if run.config_hash != config_hash {
             return Err(LlmError::Config("resume config hash mismatch".into()));
@@ -1497,7 +1508,6 @@ impl<'a> MineOrchestrator<'a> {
                             }
                         };
                         (round.generated, round.usage) = (candidates.len(), response.usage);
-                        run.total_generated += round.generated;
                         let offset = recorded
                             .feedback
                             .last()
@@ -1644,7 +1654,7 @@ impl<'a> MineOrchestrator<'a> {
                         session.finalize()?;
                         return Ok("stop_requested");
                     }
-                    if let Some(err @ LlmError::Parse(_)) = context_error {
+                    if let Some(err @ (LlmError::Parse(_) | LlmError::Compute(_))) = context_error {
                         session.round_fields = FieldSet::new();
                         let _ = session.finalize();
                         return Err(err);
@@ -1788,6 +1798,12 @@ impl<'a> MineOrchestrator<'a> {
         })();
         let result = match result {
             Err(_) if self.stop_flag.load(Ordering::Relaxed) => Ok("stop_requested"),
+            Err(LlmError::Compute(error))
+                if matches!(*error, qsuite_worker_proto::ProtoError::Cancelled)
+                    && self.drain_flag.load(Ordering::Acquire) =>
+            {
+                Ok("drain_requested")
+            }
             other => other,
         };
         run.status = match &result {
@@ -1795,6 +1811,13 @@ impl<'a> MineOrchestrator<'a> {
             Ok(_) => MiningRunStatus::Completed,
             Err(_) => MiningRunStatus::Failed,
         };
+        // A confirmed response may be followed by an interrupted first bind.
+        // Only committed attempts and assistant messages count against the run.
+        if run.status != MiningRunStatus::Completed {
+            (run.total_generated, run.total_accepted) = store.count_mining_attempts(run.id)?;
+            (usage.prompt_tokens, usage.completion_tokens) =
+                store.sum_mining_message_tokens(run.id)?;
+        }
         let saved = save_run(store, &run, usage);
         let stop_reason = result?.into();
         saved?;
@@ -2036,7 +2059,7 @@ impl<'a> MineOrchestrator<'a> {
                         tx,
                         qsuite_factor_service::SaveMinedFactorCmd {
                             arena_id: session.mining_arena_id,
-                            job_id: self.job_id,
+                            job_id: self.job.as_ref().map(|job| job.id),
                             factor: CreateFactorCmd {
                                 market: qsuite_core::MarketDomain::Crypto,
                                 name: None,
@@ -2130,7 +2153,7 @@ impl<'a> MineOrchestrator<'a> {
                         tx,
                         qsuite_factor_service::SaveArenaRejectionCmd {
                             arena_id: session.mining_arena_id,
-                            job_id: self.job_id,
+                            job_id: self.job.as_ref().map(|job| job.id),
                             checked: &compiled,
                             origin: qsuite_factor_service::ArenaRejectionOrigin::Llm,
                             source_model: Some(&self.config.llm.model),
@@ -2564,7 +2587,7 @@ impl<'a> MineOrchestrator<'a> {
                             tx,
                             qsuite_factor_service::SaveMinedFactorCmd {
                                 arena_id: session.mining_arena_id,
-                                job_id: self.job_id,
+                                job_id: self.job.as_ref().map(|job| job.id),
                                 factor: CreateFactorCmd {
                                     market,
                                     name: None,
@@ -2749,7 +2772,7 @@ impl<'a> MineOrchestrator<'a> {
                             tx,
                             qsuite_factor_service::SaveArenaRejectionCmd {
                                 arena_id: session.mining_arena_id,
-                                job_id: self.job_id,
+                                job_id: self.job.as_ref().map(|job| job.id),
                                 checked: &compiled,
                                 origin: qsuite_factor_service::ArenaRejectionOrigin::Llm,
                                 source_model: Some(&self.config.llm.model),
