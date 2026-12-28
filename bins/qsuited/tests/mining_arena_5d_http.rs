@@ -91,7 +91,7 @@ async fn mining_arena_5d_http_rbac_capabilities_and_pipeline_inheritance() {
     .unwrap();
     let router = build_router_with_auth(manager.clone(), tmp.path().join("web"), auth);
 
-    // 1. GET /api/capabilities exposes mining_arenas metadata cleanly (and protocol_version stays 50).
+    // 1. GET /api/capabilities exposes mining_arenas metadata cleanly.
     let (st, caps) = send(
         &router,
         Method::GET,
@@ -101,7 +101,10 @@ async fn mining_arena_5d_http_rbac_capabilities_and_pipeline_inheritance() {
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{caps}");
-    assert_eq!(caps["protocol_version"], 50);
+    assert_eq!(
+        caps["protocol_version"],
+        qsuite_worker_proto::PROTOCOL_VERSION
+    );
     assert_eq!(
         caps["mining_arenas"]["supported_ic_horizons"],
         json!([1, 5])
