@@ -253,4 +253,119 @@ async fn qworker_emits_manifest_failure_and_draining_rejection_rank_corr_rows() 
         assert_eq!(rc22["failed_phase"], "draining");
         assert_eq!(rc22["error_kind"], "DrainingRejected");
     }
+
+    // 3. Unsupported LightGBM Combine source records failed_phase = "pre_kernel" and CapabilityUnavailable.
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("worker-nolgbm.toml");
+        qsuite_storage::fs::atomic_write_str(
+            &path,
+            &format!(
+                "[node]\nmaster='ws://{}'\nauth_token='secret'\n[cas]\ncache_dir='{}'\n[lightgbm]\nlibrary_path='/nonexistent/qsuite.so'\n[worker]\ncompute_threads=2\nidle_timeout_secs=0\n",
+                listener.local_addr().unwrap(),
+                dir.path().join("cache").display()
+            ),
+        )
+        .unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_qworker"))
+            .arg("--config")
+            .arg(path)
+            .env("QSUITE_TAIL_SECS", "300")
+            .env("QSUITE_TAIL_EVERY", "1")
+            .env("QSUITE_TAIL_RANK", "1")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let eval = EvalConfig::new("2024-01-02".parse().unwrap());
+        let train_benchmark = eval.resolved_benchmark();
+        let lgbm_payload = ComputeRequest::EvalGru(EvalGruRequest {
+            eval,
+            fp: FingerprintConfig::default(),
+            task: GruEvalTask::CorrMatrix {
+                queries: vec![(
+                    1,
+                    WireFactorSource::Combine {
+                        model_kind: qsuite_factor_types::combine::CombineModelKind::Lgbm,
+                        preprocess: qsuite_factor_types::combine::FeaturePreprocess::None,
+                        sampling: None,
+                        signal_ema_halflife: None,
+                        post_neutralize: None,
+                        winsor_clip_sigma: None,
+                        train_universe: qsuite_eval::UniverseSpec::AllStock,
+                        train_benchmark,
+                        train_min_list_days: 0,
+                        input_exprs: vec!["[steps]\noutput = 'close'".into()],
+                        extra_exprs: vec![],
+                        ts_norm_window: None,
+                        ts_zscore_col_indices: vec![],
+                        model_sha256: "0".repeat(64),
+                        model_blob: BlobRef { offset: 0, len: 0 },
+                    },
+                )],
+                targets: vec![],
+            },
+            blobs: Vec::new(),
+        });
+        let stderr = timeout(Duration::from_secs(10), async {
+            let mut ws = WebSocket::server(listener.accept().await.unwrap().0)
+                .await
+                .unwrap();
+            assert!(matches!(ws.recv().await.unwrap(), WsMessage::Binary(_)));
+            let req = MasterToWorker::Request {
+                req_id: 23,
+                manifest_id: None,
+                estimated_core_secs: None,
+                payload: lgbm_payload,
+            };
+            ws.send(WsMessage::Binary(encode_frame(&req, &[]).unwrap()))
+                .await
+                .unwrap();
+            let mut got_cap_err = false;
+            while let Ok(WsMessage::Binary(frame)) = ws.recv().await {
+                if let WorkerToMaster::Response { req_id, result, .. } =
+                    WorkerToMaster::decode(&frame).unwrap()
+                {
+                    assert_eq!(req_id, 23);
+                    assert_eq!(result.unwrap_err().kind, ErrorKind::CapabilityUnavailable);
+                    got_cap_err = true;
+                    break;
+                }
+            }
+            assert!(got_cap_err, "expected CapabilityUnavailable response");
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            ws.send(WsMessage::Binary(
+                encode_frame(&MasterToWorker::Drain { grace_secs: 1 }, &[]).unwrap(),
+            ))
+            .await
+            .unwrap();
+            while let Ok(msg) = ws.recv().await {
+                if matches!(msg, WsMessage::Close(_)) {
+                    break;
+                }
+            }
+            assert!(child.wait().await.unwrap().success());
+            let mut stderr = Vec::new();
+            child
+                .stderr
+                .take()
+                .unwrap()
+                .read_to_end(&mut stderr)
+                .await
+                .unwrap();
+            stderr
+        })
+        .await
+        .unwrap();
+        let rows = parse_rank_rows(&stderr);
+        let row23 = rows
+            .iter()
+            .find(|r| r["data"]["fields"]["key"]["req_id"] == 23)
+            .unwrap_or_else(|| panic!("missing req 23 in {}", String::from_utf8_lossy(&stderr)));
+        let rc23 = &row23["data"]["fields"]["rank_corr"];
+        assert_eq!(rc23["failed_phase"], "pre_kernel");
+        assert_eq!(rc23["error_kind"], "CapabilityUnavailable");
+    }
 }

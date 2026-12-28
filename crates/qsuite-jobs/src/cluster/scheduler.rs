@@ -2356,18 +2356,10 @@ impl ComputeScheduler {
             // task/shard can run wider on an already-online idle surplus worker
             // (letting EFT pick).
             let item_idx = c.map_or(b.cursor, |chunk| chunk.range.start);
-            let (is_combine, payload_action) = b
+            let is_combine = b
                 .input
-                .with_request(item_idx, |req| {
-                    (
-                        combine_eft_parallelism(req, 1).is_some(),
-                        observe::rank_corr_action(req),
-                    )
-                })
-                .unwrap_or((false, None));
-            if obs_this && let Some(cap) = rank_obs.as_deref_mut() {
-                cap.payload_action = payload_action;
-            }
+                .with_request(item_idx, |req| combine_eft_parallelism(req, 1).is_some())
+                .unwrap_or(false);
             let wider_par_for = |threads: usize| -> Option<usize> {
                 if !is_ordered
                     && matches!(&b.input.payload, ComputeRequest::RunBacktest(r) if r.estimated_parallelism() > 1)
@@ -3900,6 +3892,12 @@ impl ComputeScheduler {
         s
     }
 }
+type AllocatedAttempt = (
+    Attempt,
+    oneshot::Receiver<Reply>,
+    Option<observation::PendingRankPlacement>,
+);
+
 impl WorkerCluster {
     pub(crate) fn scaling_snapshot(
         &self,
@@ -4035,11 +4033,21 @@ impl WorkerCluster {
             tracing::warn!(error=%e,"compute cost persistence failed");
         }
     }
+    #[cfg(test)]
     pub(super) fn allocate(
         &self,
         batch: u64,
         progress_tx: Option<mpsc::UnboundedSender<KernelProgress>>,
     ) -> Result<Option<(Attempt, oneshot::Receiver<Reply>)>, ProtoError> {
+        Ok(self
+            .allocate_observed(batch, progress_tx)?
+            .map(|(a, rx, _pending)| (a, rx)))
+    }
+    pub(super) fn allocate_observed(
+        &self,
+        batch: u64,
+        progress_tx: Option<mpsc::UnboundedSender<KernelProgress>>,
+    ) -> Result<Option<AllocatedAttempt>, ProtoError> {
         let sec_hint = self.security_count_hint();
         let locking = observe::enabled().then(Instant::now);
         let mut rank_cap = locking
@@ -4192,10 +4200,13 @@ impl WorkerCluster {
         self.updates.send_replace(());
         drop(nodes);
         drop(scheduler);
-        if let (Some(cap), Some(scan)) = (rank_cap, rank_scan) {
-            cap.emit_outside_lock(&scan, Some(&a.session_id));
-        }
-        Ok(Some((a, rx)))
+        let pending = match (rank_cap, rank_scan) {
+            (Some(cap), Some(scan)) if cap.captured => {
+                Some(observation::PendingRankPlacement::new(cap, scan))
+            }
+            _ => None,
+        };
+        Ok(Some((a, rx, pending)))
     }
     pub(super) fn set_backpressure(&self, batch: u64, paused: bool) {
         let mut s = self.scheduler.lock().unwrap();

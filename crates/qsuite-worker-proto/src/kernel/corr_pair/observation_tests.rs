@@ -480,7 +480,7 @@ fn rank_corr_error_paths_cover_spill_entry_reserve_and_gru_project() {
     };
     let train_benchmark = eval.resolved_benchmark();
     let gru_req = ComputeRequest::EvalGru(EvalGruRequest {
-        eval,
+        eval: eval.clone(),
         fp: FingerprintConfig::default(),
         task: GruEvalTask::CorrMatrix {
             queries: vec![(
@@ -533,4 +533,62 @@ fn rank_corr_error_paths_cover_spill_entry_reserve_and_gru_project() {
     assert!(gs.ext_busy_us.is_some());
     assert!(gs.ext_queue_us.is_some());
     assert_eq!(gs.completed_sources, 0);
+
+    // 5. Post-entry_reserve spill failure: valid 2-factor CorrPairSpill fails during scratch.reserve()
+    // -> failed_phase = "spill", error_kind = InsufficientTemporaryDisk, base_prepare_wall_us recorded, sync_wall_us = None.
+    let spill_req = ComputeRequest::EvalGru(EvalGruRequest {
+        eval: eval.clone(),
+        fp: FingerprintConfig::default(),
+        task: GruEvalTask::CorrPairSpill {
+            left: (1, "[steps]\noutput = 'close'".into()),
+            right: (2, "[steps]\noutput = 'volume'".into()),
+        },
+        blobs: Vec::new(),
+    });
+    let mut spill_probe = Probe {
+        rank_corr: crate::observe::RankCorrObservation::for_request(&spill_req),
+        ..Default::default()
+    };
+    let mut spill_stats = ChunkExecStats::default();
+    let tiny_scratch = Arc::new(crate::memory::ScratchDiskGuard::with_probe(Some(0), |_| {
+        Some(qsuite_combine::ScratchVolumeStats {
+            volume_id: "vol-full".into(),
+            total_bytes: 100,
+            available_bytes: 0,
+        })
+    }));
+    let spill_guard = Arc::new(
+        IncrementalMemoryGuard::new(&make_hello(), || {}).with_scratch_for_test(tiny_scratch),
+    );
+    let spill_res = kernel.execute_chunk_observed(
+        spill_req,
+        ChunkContext {
+            req_id: 13,
+            stop: Arc::default(),
+            drain: Arc::default(),
+            manifest: None,
+            guard: spill_guard,
+        },
+        None,
+        &mut spill_stats,
+        Some(&mut spill_probe),
+    );
+    assert!(matches!(
+        spill_res,
+        Err(ProtoError::InsufficientTemporaryDisk(_))
+    ));
+    let spill_obs = spill_probe.rank_corr.unwrap();
+    assert_eq!(spill_obs.failed_phase, Some("spill"));
+    assert_eq!(
+        spill_obs.error_kind,
+        Some(ErrorKind::InsufficientTemporaryDisk)
+    );
+    let sp = spill_obs
+        .spill
+        .as_ref()
+        .expect("spill stats attached on error");
+    assert!(!sp.same_factor);
+    assert!(sp.base_prepare_wall_us.is_some());
+    assert!(sp.sync_wall_us.is_none());
+    assert_eq!(sp.pairs_completed, 0);
 }

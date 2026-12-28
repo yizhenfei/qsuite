@@ -341,7 +341,7 @@ impl Action {
             ComputeRequest::EvalSeeds(r) => a.expressions = Some(r.items.len()),
             ComputeRequest::EvalGru(r) => match &r.task {
                 crate::GruEvalTask::CorrMatrix { queries, targets } => {
-                    a.action = "corr_matrix";
+                    a.action = rank_corr_action(req).unwrap_or("request");
                     a.queries = Some(queries.len());
                     a.targets = Some(targets.len());
                     let pairs = if targets.is_empty() {
@@ -358,7 +358,7 @@ impl Action {
                     a.pairs = Some(pairs);
                 }
                 crate::GruEvalTask::CorrPairSpill { left, right } => {
-                    a.action = "corr_pair_spill";
+                    a.action = rank_corr_action(req).unwrap_or("request");
                     a.queries = Some(1);
                     a.targets = Some(usize::from(left.0 != right.0));
                     a.pairs = Some(1);

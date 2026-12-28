@@ -234,3 +234,75 @@ fn rank_corr_probe_respects_flags_omits_non_rank_and_keeps_is_selected_pure() {
         }
     }
 }
+
+#[test]
+fn proto_error_kind_covers_all_variants_and_action_shares_rank_corr_action() {
+    use crate::{ErrorKind, ProtoError};
+    let cases = [
+        (ProtoError::Cancelled, ErrorKind::Cancelled),
+        (ProtoError::DrainingRejected, ErrorKind::DrainingRejected),
+        (
+            ProtoError::CapabilityUnavailable("no".into()),
+            ErrorKind::CapabilityUnavailable,
+        ),
+        (
+            ProtoError::AbiMismatch("abi".into()),
+            ErrorKind::AbiMismatch,
+        ),
+        (
+            ProtoError::PluginCacheMiss("miss".into()),
+            ErrorKind::PluginCacheMiss,
+        ),
+        (
+            ProtoError::InsufficientMemory("mem".into()),
+            ErrorKind::InsufficientMemory,
+        ),
+        (
+            ProtoError::ResourceBusy("busy".into()),
+            ErrorKind::ResourceBusy,
+        ),
+        (
+            ProtoError::ResourceLimitExceeded("lim".into()),
+            ErrorKind::ResourceLimitExceeded,
+        ),
+        (
+            ProtoError::InsufficientTemporaryDisk("disk".into()),
+            ErrorKind::InsufficientTemporaryDisk,
+        ),
+        (
+            ProtoError::ManifestMismatch("mf".into()),
+            ErrorKind::ManifestMismatch,
+        ),
+        (ProtoError::Storage("io".into()), ErrorKind::Transient),
+        (
+            ProtoError::Io(std::io::Error::other("io")),
+            ErrorKind::Transient,
+        ),
+        (ProtoError::Invalid("bad"), ErrorKind::DeterministicInput),
+    ];
+    for (err, expected) in cases {
+        assert_eq!(err.error_kind(), expected);
+    }
+
+    let mat = eval_gru(GruEvalTask::CorrMatrix {
+        queries: vec![expr(1)],
+        targets: vec![],
+    });
+    let spill = eval_gru(GruEvalTask::CorrPairSpill {
+        left: (1, "[steps]\noutput = 'close'".into()),
+        right: (2, "[steps]\noutput = 'volume'".into()),
+    });
+    assert_eq!(Action::new(&mat).action, rank_corr_action(&mat).unwrap());
+    assert_eq!(
+        Action::new(&spill).action,
+        rank_corr_action(&spill).unwrap()
+    );
+    assert_eq!(
+        RankCorrObservation::for_request(&mat).unwrap().mode,
+        Action::new(&mat).action
+    );
+    assert_eq!(
+        RankCorrObservation::for_request(&spill).unwrap().mode,
+        Action::new(&spill).action
+    );
+}

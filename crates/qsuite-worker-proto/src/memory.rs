@@ -462,6 +462,11 @@ impl IncrementalMemoryGuard {
         self
     }
     #[cfg(test)]
+    pub(crate) fn with_scratch_for_test(mut self, scratch: Arc<ScratchDiskGuard>) -> Self {
+        self.scratch = scratch;
+        self
+    }
+    #[cfg(test)]
     pub(crate) fn test_tight_512m_guard() -> Arc<IncrementalMemoryGuard> {
         Arc::new(Self {
             state: Mutex::default(),

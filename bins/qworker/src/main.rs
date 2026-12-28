@@ -550,6 +550,18 @@ impl SessionReports {
     }
 }
 
+fn apply_rank_corr_error_fallback(
+    sample: &mut Option<WorkerSample>,
+    result: &Result<ComputeResponse, ProtoError>,
+) {
+    if let Err(err) = result
+        && let Some(rc) = sample.as_mut().and_then(|s| s.probe.rank_corr.as_mut())
+    {
+        rc.error_kind.get_or_insert_with(|| err.error_kind());
+        rc.failed_phase.get_or_insert("panic");
+    }
+}
+
 struct Worker {
     kernel: ComputeKernel,
     cas: Option<Arc<CasMarketStore>>,
@@ -815,12 +827,7 @@ impl Worker {
                 rc.error_kind = error_kind;
             }
         }
-        if let Err(err) = &result
-            && let Some(rc) = sample.as_mut().and_then(|s| s.probe.rank_corr.as_mut())
-        {
-            rc.error_kind.get_or_insert_with(|| err.error_kind());
-            rc.failed_phase.get_or_insert("panic");
-        }
+        apply_rank_corr_error_fallback(&mut sample, &result);
         let end = Instant::now();
         stats.worker_elapsed_ms = end.duration_since(started).as_millis() as u64;
         let status = match &result {
@@ -1241,6 +1248,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     std::process::exit(code)
 }
+
+#[cfg(test)]
+mod rank_corr_tests;
 
 #[cfg(test)]
 mod session_report_tests {

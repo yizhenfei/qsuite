@@ -361,6 +361,8 @@ pub(super) enum RankFrameOutcome {
     Paused,
     HardError,
     MissingSpec,
+    SendFailed,
+    NotDispatched,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
@@ -632,7 +634,6 @@ pub(super) struct RankPlacementCapture {
     pub deadline_ms: u64,
     pub winning_other_batch_id: Option<u64>,
     pub entered_cross_flow: bool,
-    pub payload_action: Option<&'static str>,
 }
 
 impl RankPlacementCapture {
@@ -681,7 +682,6 @@ impl RankPlacementCapture {
             deadline_ms: 0,
             winning_other_batch_id: None,
             entered_cross_flow: false,
-            payload_action: None,
         }
     }
 
@@ -690,7 +690,6 @@ impl RankPlacementCapture {
         self.concentrate = None;
         self.unit_core_secs = None;
         self.entered_cross_flow = false;
-        self.payload_action = None;
         self.total_nodes = 0;
         self.recorded_nodes = 0;
         self.truncated_nodes = 0;
@@ -886,6 +885,17 @@ impl RankPlacementCapture {
     }
 
     pub(super) fn emit_outside_lock(self, scan: &Scan, winner_session: Option<&str>) {
+        debug_assert_ne!(self.outcome, RankFrameOutcome::Granted);
+        self.emit_resolved(scan, winner_session, None, None);
+    }
+
+    fn emit_resolved(
+        self,
+        scan: &Scan,
+        winner_session: Option<&str>,
+        action: Option<&'static str>,
+        sampled_override: Option<bool>,
+    ) {
         if self.truncated_nodes > 0 {
             scan.rank_truncated_frames.fetch_add(1, Relaxed);
         }
@@ -899,7 +909,9 @@ impl RankPlacementCapture {
             scan.rank_granted_frames.fetch_add(1, Relaxed);
             let session = winner_session.unwrap_or_default();
             let key = Key::new(session, self.req_id);
-            if !observe::is_selected(&key, ComputeKind::RankCorrelation) {
+            let selected = sampled_override
+                .unwrap_or_else(|| observe::is_selected(&key, ComputeKind::RankCorrelation));
+            if !selected {
                 return;
             }
             let identifiable = !session.is_empty()
@@ -935,19 +947,7 @@ impl RankPlacementCapture {
             )
         };
         let frame_id = RANK_FRAME_SEQ.fetch_add(1, Relaxed);
-        let action = if granted {
-            if let Some(t) = self.tile {
-                Some(if t.spill {
-                    "corr_pair_spill"
-                } else {
-                    "corr_matrix"
-                })
-            } else {
-                self.payload_action
-            }
-        } else {
-            None
-        };
+        let action = granted.then_some(action).flatten();
         event("rank_placement", || {
             let views = materialized.unwrap_or_else(|| self.materialize_candidates());
             let candidates: Vec<serde_json::Value> = views.iter().map(candidate_json).collect();
@@ -1005,5 +1005,57 @@ impl RankPlacementCapture {
                 "candidates": candidates,
             })
         });
+    }
+}
+
+/// Defers emitting a `RankCorrelation` placement frame until `Dispatch::send`
+/// has constructed the final transmitted payload outside all locks, so
+/// `rank_placement.action`, `dispatch.request.action`, and `attempt.request.action`
+/// come from the exact same `Action::new(&payload)` instance.
+pub(super) struct PendingRankPlacement {
+    cap: Option<Box<RankPlacementCapture>>,
+    scan: Arc<Scan>,
+}
+
+impl PendingRankPlacement {
+    pub(super) fn new(cap: Box<RankPlacementCapture>, scan: Arc<Scan>) -> Self {
+        Self {
+            cap: Some(cap),
+            scan,
+        }
+    }
+
+    pub(super) fn emit_dispatched(
+        mut self,
+        session_id: &str,
+        action: &observe::Action,
+        sampled: bool,
+    ) {
+        if let Some(mut cap) = self.cap.take() {
+            cap.outcome = RankFrameOutcome::Granted;
+            cap.emit_resolved(
+                &self.scan,
+                Some(session_id),
+                Some(action.action),
+                Some(sampled),
+            );
+        }
+    }
+
+    pub(super) fn emit_failed(mut self, outcome: RankFrameOutcome) {
+        debug_assert_ne!(outcome, RankFrameOutcome::Granted);
+        if let Some(mut cap) = self.cap.take() {
+            cap.outcome = outcome;
+            cap.emit_resolved(&self.scan, None, None, None);
+        }
+    }
+}
+
+impl Drop for PendingRankPlacement {
+    fn drop(&mut self) {
+        if let Some(mut cap) = self.cap.take() {
+            cap.outcome = RankFrameOutcome::NotDispatched;
+            cap.emit_resolved(&self.scan, None, None, None);
+        }
     }
 }

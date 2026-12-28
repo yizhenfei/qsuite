@@ -290,6 +290,7 @@ fn captures_exclusion_states_screening_failures_and_truncates_over_32_nodes() {
     no_gap.pending.insert(
         9001,
         Pending {
+            cancel_requested: false,
             sampled: false,
             load: Some(Load {
                 estimate: 8.0 * WINDOW,
@@ -334,22 +335,42 @@ fn captures_exclusion_states_screening_failures_and_truncates_over_32_nodes() {
     assert_eq!(view_of(5).state, CandidateState::ExcludedCurrentMemory);
     assert_eq!(view_of(6).state, CandidateState::ExcludedNoGap);
     // Unevaluated fields remain explicitly None (never filled with false or 0).
-    // Note: gaps() runs for all nodes matching `local || n.remote()`, so draining (1) and
-    // incapable (3) are visited by in_dispatch_pool() during gap filtering, while local_disabled (2) is not.
-    assert!(view_of(2).in_dispatch_pool.is_none());
-    assert!(view_of(2).has_gap.is_none());
-    for wid in [1, 2, 3] {
+    // Note: gaps() runs for nodes matching `local || n.remote()` whose `Node::gap()` returns Some
+    // (active with effective_threads > 0 and open refill window). Thus draining (1, !active())
+    // and local_disabled (2, skipped by filter) are absent from `gaps`, while remote active
+    // incapable (3), idle-memory-excluded (4), and current-memory-excluded (5) are visited.
+    for wid in [1, 2] {
         let v = view_of(wid);
+        assert!(v.in_dispatch_pool.is_none());
+        assert!(v.has_gap.is_none());
         assert!(v.mem_pressured.is_none());
         assert!(v.demand_memory_mb.is_none());
         assert!(v.avoid.is_none());
+        assert!(v.fetch_secs.is_none());
+        assert!(v.scoring_parallelism.is_none());
+        assert!(v.finish_secs.is_none());
     }
+    {
+        let v = view_of(3);
+        assert_eq!(v.in_dispatch_pool, Some(true));
+        assert_eq!(v.has_gap, Some(true));
+        assert!(v.mem_pressured.is_none());
+        assert!(v.demand_memory_mb.is_none());
+        assert!(v.avoid.is_none());
+        assert!(v.fetch_secs.is_none());
+        assert!(v.scoring_parallelism.is_none());
+        assert!(v.finish_secs.is_none());
+    }
+    assert_eq!(view_of(4).in_dispatch_pool, Some(true));
     assert_eq!(view_of(4).has_gap, Some(true));
     assert!(view_of(4).avoid.is_none());
+    assert!(view_of(4).fetch_secs.is_none());
+    assert!(view_of(4).scoring_parallelism.is_none());
     assert!(view_of(4).finish_secs.is_none());
     assert_eq!(view_of(5).in_dispatch_pool, Some(true));
     assert_eq!(view_of(5).has_gap, Some(true));
     assert!(view_of(5).avoid.is_none());
+    assert!(view_of(6).in_dispatch_pool.is_none());
     assert_eq!(view_of(6).has_gap, Some(false));
     assert!(view_of(6).in_dispatch_pool.is_none());
     assert!(view_of(6).gap_secs.is_none());
@@ -1111,10 +1132,31 @@ fn allocate_preserves_failure_outcomes_and_distinguishes_true_lost_cross_flow() 
         }
         assert!(c.allocate(304, None).unwrap().is_none());
 
-        // 4. Normal success: batch 301 granted.
-        assert!(c.allocate(301, None).unwrap().is_some());
+        // 4. Normal success: batch 301 allocated, payload built, dispatched from single Action source.
+        let (a301, _rx301, pending301) = c.allocate_observed(301, None).unwrap().unwrap();
+        let payload301 = input.slice_observed(a301.chunk.range.clone(), None);
+        let action301 = observe::Action::new(&payload301);
+        pending301
+            .unwrap()
+            .emit_dispatched(&a301.session_id, &action301, true);
 
-        // Allow detached tail-log thread to flush all 4 emitted events.
+        // 5. Allocated but dropped without dispatch -> emits not_dispatched (non-granted, null action).
+        let (_dir5, c5) = cluster();
+        let _rx5 = attach(&c5, 2);
+        let mut b305 = corr_batch(4, 305, input.clone());
+        b305.task_id = WorkloadId::FactorSetBuild(4);
+        c5.scheduler
+            .lock()
+            .unwrap()
+            .submit(b305, TaskPriority::Normal);
+        let pending305 = {
+            let (a305, _rx305, p305) = c5.allocate_observed(305, None).unwrap().unwrap();
+            assert_eq!(a305.batch_id, 305);
+            p305.unwrap()
+        };
+        drop(pending305);
+
+        // Allow detached tail-log thread to flush all 5 emitted events.
         std::thread::sleep(Duration::from_millis(200));
         return;
     }
@@ -1162,9 +1204,17 @@ fn allocate_preserves_failure_outcomes_and_distinguishes_true_lost_cross_flow() 
 
     let r301 = by_batch(301);
     assert_eq!(r301["outcome"], "granted");
+    assert_eq!(r301["action"], "corr_matrix");
     assert!(r301["winning_other_batch_id"].is_null());
     assert_eq!(r301["identifiable"], true);
     assert!(r301["winner"]["details"].is_object());
+
+    let r305 = by_batch(305);
+    assert_eq!(r305["outcome"], "not_dispatched");
+    assert!(r305["action"].is_null());
+    assert!(r305["key"].is_null());
+    assert!(r305["winner"].is_null());
+    assert_eq!(r305["identifiable"], false);
 }
 
 #[test]
@@ -1692,5 +1742,341 @@ async fn three_frame_pairing_matches_direct_spill_tile_spill_matrix_and_failed_f
             "tile_spill": {"paired": tile_spill.0, "total": tile_spill.1},
             "failed_unidentifiable": failed_unidentifiable,
         })
+    );
+}
+
+#[tokio::test]
+async fn send_errors_undispatched_and_timeout_retry_preserve_single_source_and_denominators() {
+    use qsuite_worker_proto::{EvalGruResponse, MasterToWorker, SignedCorrPair};
+
+    if std::env::var_os("QSUITE_TEST_SEND_ERR_CHILD").is_some() {
+        let (_dir, c) = cluster();
+        let _setup = backend(&c);
+        let rx1 = attach(&c, 1);
+        let rx2 = attach(&c, 2);
+        {
+            let mut nodes = c.nodes.lock().unwrap();
+            for wid in [1u64, 2u64] {
+                let n = nodes.get_mut(&wid).unwrap();
+                n.hello
+                    .capabilities
+                    .compute_kinds
+                    .push(ComputeKind::RankCorrelation);
+                n.hello.memory_limit_mb = 8192;
+                n.telemetry.memory_safe_limit_mb = 8192;
+                n.telemetry.report_seq = 1;
+                n.telemetry.scratch_probe_ok = true;
+                n.telemetry.scratch_total_bytes = 100_000_000;
+                n.telemetry.scratch_available_bytes = 100_000_000;
+            }
+        }
+        let d = ClusterComputeBackend::new(
+            c.clone(),
+            WorkloadId::FactorEval(1),
+            watch::channel(false).1,
+            Arc::default(),
+        )
+        .with_observation_claim(Some((1, 1)));
+
+        // 1. tile.request() failure inside Dispatch::send -> send_failed (no dispatch, attempt request=null).
+        let scan1 = Arc::new(Scan {
+            scope: observe::Scope::task(1, 1),
+            batch_id: 951,
+            ..Default::default()
+        });
+        let input1 = ordered_corr_input(1, 16);
+        let mut b1 = corr_batch(1, 951, input1.clone());
+        b1.scan = Some(scan1.clone());
+        assert!(b1.shrink_matrix(0, false));
+        c.scheduler.lock().unwrap().submit(b1, TaskPriority::Normal);
+        let (mut a1, _r1, p1) = c.allocate_observed(951, None).unwrap().unwrap();
+        assert!(a1.tile.is_some());
+        // Release the ordered item so tile.request() fails cleanly on missing item.
+        input1.release_ordered_item(0);
+        let mut t1 = Trace::start(&Some(scan1.clone()), &a1);
+        let err = d
+            .send_for_test(&input1, &mut a1, t1.as_deref_mut(), p1)
+            .unwrap_err();
+        assert!(matches!(err, ProtoError::Invalid(_)));
+        if let Some(t) = &mut t1 {
+            t.status = "send_error";
+        }
+        drop(t1);
+        assert_eq!(scan1.rank_granted_frames.load(Ordering::Relaxed), 0);
+        assert_eq!(scan1.rank_failed_frames.load(Ordering::Relaxed), 1);
+
+        // 2. Worker channel closed before enqueue inside Dispatch::send -> not_dispatched.
+        let scan2 = Arc::new(Scan {
+            scope: observe::Scope::task(1, 1),
+            batch_id: 952,
+            ..Default::default()
+        });
+        let input2 = Arc::new(Input::new(corr_req(2), None).unwrap());
+        let mut b2 = corr_batch(1, 952, input2.clone());
+        b2.scan = Some(scan2.clone());
+        b2.pinned_worker = Some(1);
+        c.scheduler.lock().unwrap().submit(b2, TaskPriority::Normal);
+        let (mut a2, _r2, p2) = c.allocate_observed(952, None).unwrap().unwrap();
+        drop(rx1);
+        let mut t2 = Trace::start(&Some(scan2.clone()), &a2);
+        d.send_for_test(&input2, &mut a2, t2.as_deref_mut(), p2)
+            .unwrap();
+        drop(t2);
+        assert_eq!(scan2.rank_granted_frames.load(Ordering::Relaxed), 0);
+        assert_eq!(scan2.rank_failed_frames.load(Ordering::Relaxed), 1);
+
+        // 3. Timeout on worker 1 (or 2) -> #314 cancel_pending -> retry on other worker -> both attempts paired 1:1:1.
+        // Use a fresh cluster so prior failed batches 951/952 cannot hold leases or compete.
+        drop(rx2);
+        let (_dir3, c3) = cluster();
+        let _setup3 = backend(&c3);
+        let mut rx1_det = attach(&c3, 1);
+        let mut rx2_det = attach(&c3, 2);
+        {
+            let mut nodes = c3.nodes.lock().unwrap();
+            for wid in [1u64, 2u64] {
+                let n = nodes.get_mut(&wid).unwrap();
+                n.hello
+                    .capabilities
+                    .compute_kinds
+                    .push(ComputeKind::RankCorrelation);
+                n.hello.memory_limit_mb = 8192;
+                n.telemetry.memory_safe_limit_mb = 8192;
+                n.telemetry.report_seq = 1;
+                n.telemetry.scratch_probe_ok = true;
+                n.telemetry.scratch_total_bytes = 100_000_000;
+                n.telemetry.scratch_available_bytes = 100_000_000;
+            }
+        }
+        let mut d_retry = ClusterComputeBackend::new(
+            c3.clone(),
+            WorkloadId::FactorEval(1),
+            watch::channel(false).1,
+            Arc::default(),
+        )
+        .with_observation_claim(Some((1, 1)));
+        d_retry.expire_attempts(1, Duration::from_millis(80));
+        // Clean deterministic server: drop timed-out first request, answer all subsequent requests
+        // on whichever worker receives them, and count #314 Cancel frames.
+        let c_det = c3.clone();
+        let (done_tx, mut done_rx) = oneshot::channel::<()>();
+        let det_task = tokio::spawn(async move {
+            let mut dropped_first = false;
+            let mut cancel_seen = 0usize;
+            loop {
+                let (wid, frame) = tokio::select! {
+                    _ = &mut done_rx => break,
+                    Some((_, WsMessage::Binary(f))) = rx1_det.recv() => (1u64, f),
+                    Some((_, WsMessage::Binary(f))) = rx2_det.recv() => (2u64, f),
+                    else => break,
+                };
+                match MasterToWorker::decode(&frame).unwrap() {
+                    MasterToWorker::Cancel { .. } => {
+                        cancel_seen += 1;
+                    }
+                    MasterToWorker::Request {
+                        req_id, payload, ..
+                    } => {
+                        if !dropped_first {
+                            dropped_first = true;
+                            continue;
+                        }
+                        let ComputeRequest::EvalGru(eg) = payload else {
+                            panic!("expected EvalGru");
+                        };
+                        let pairs = match eg.task {
+                            GruEvalTask::CorrMatrix { queries, targets } => {
+                                let mut out = Vec::new();
+                                for (i, &(left_id, _)) in queries.iter().enumerate() {
+                                    let row = if targets.is_empty() {
+                                        &queries[i..]
+                                    } else {
+                                        targets.as_slice()
+                                    };
+                                    for &(right_id, _) in row {
+                                        if !targets.is_empty() && left_id == right_id {
+                                            continue;
+                                        }
+                                        out.push(SignedCorrPair {
+                                            left_id,
+                                            right_id,
+                                            mean_rank_corr: Some(if left_id == right_id {
+                                                1.0
+                                            } else {
+                                                0.5
+                                            }),
+                                            overlap_days: 10,
+                                        });
+                                    }
+                                }
+                                out
+                            }
+                            GruEvalTask::CorrPairSpill { left, right } => vec![SignedCorrPair {
+                                left_id: left.0,
+                                right_id: right.0,
+                                mean_rank_corr: Some(if left.0 == right.0 { 1.0 } else { 0.5 }),
+                                overlap_days: 10,
+                            }],
+                            other => panic!("unexpected task {other:?}"),
+                        };
+                        let units = pairs.len() as u64;
+                        let (pending, session) = {
+                            let mut nodes = c_det.nodes.lock().unwrap();
+                            let n = nodes.get_mut(&wid).unwrap();
+                            (
+                                n.pending.remove(&req_id).unwrap(),
+                                n.hello.session_id.clone(),
+                            )
+                        };
+                        c_det.release_lease_by_req(wid, &session, req_id);
+                        pending
+                            .reply
+                            .send((
+                                Ok(ComputeResponse::EvalGru(Box::new(
+                                    EvalGruResponse::CorrPairs(pairs),
+                                ))),
+                                ChunkExecStats {
+                                    completed_units: units,
+                                    compute_core_secs: 0.5,
+                                    ..Default::default()
+                                },
+                            ))
+                            .unwrap();
+                        c_det.changed();
+                    }
+                    _ => {}
+                }
+            }
+            cancel_seen
+        });
+        let res = tokio::time::timeout(Duration::from_secs(10), d_retry.compute(corr_req(2), None))
+            .await
+            .expect("retry timed out")
+            .expect("retry on second worker succeeds");
+        assert!(matches!(res, ComputeResponse::EvalGru(_)));
+        let _ = done_tx.send(());
+        let cancel_seen = det_task.await.unwrap();
+        assert!(
+            cancel_seen >= 1,
+            "expected #314 Cancel frame on timed-out worker"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        return;
+    }
+
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "cluster::scheduler::tests::observation_tests::rank_corr_observation::send_errors_undispatched_and_timeout_retry_preserve_single_source_and_denominators",
+            "--nocapture",
+        ])
+        .env("QSUITE_TEST_SEND_ERR_CHILD", "1")
+        .env("QSUITE_TAIL_SECS", "60")
+        .env("QSUITE_TAIL_EVERY", "1")
+        .env("QSUITE_TAIL_RANK", "1")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(out.status.success(), "{stderr}");
+    let rows: Vec<serde_json::Value> = stderr
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|v| v["qsuite_tail"] == 1)
+        .collect();
+    let events = |name: &str| -> Vec<&serde_json::Value> {
+        rows.iter()
+            .filter(|r| r["data"]["event"] == name)
+            .map(|r| &r["data"]["fields"])
+            .collect()
+    };
+    let placements = events("rank_placement");
+    let dispatches = events("dispatch");
+    let attempts = events("attempt");
+
+    // 1. Batch 951: tile.request() failure -> send_failed, no dispatch, attempt request=null.
+    let p951 = placements
+        .iter()
+        .find(|p| p["batch_id"] == 951)
+        .expect("missing 951 placement");
+    assert_eq!(p951["outcome"], "send_failed");
+    assert!(p951["action"].is_null());
+    assert!(p951["key"].is_null());
+    assert_eq!(p951["identifiable"], false);
+    assert!(dispatches.iter().all(|d| d["batch_id"] != 951));
+    let a951 = attempts
+        .iter()
+        .find(|a| a["batch_id"] == 951)
+        .expect("missing 951 attempt");
+    assert_eq!(a951["status"], "send_error");
+    assert!(a951["request"].is_null());
+
+    // 2. Batch 952: worker closed before enqueue -> not_dispatched, no dispatch.
+    let p952 = placements
+        .iter()
+        .find(|p| p["batch_id"] == 952)
+        .expect("missing 952 placement");
+    assert_eq!(p952["outcome"], "not_dispatched");
+    assert!(p952["action"].is_null());
+    assert!(p952["key"].is_null());
+    assert_eq!(p952["identifiable"], false);
+    assert!(dispatches.iter().all(|d| d["batch_id"] != 952));
+
+    // 3. Timeout + #314 Cancel + shrink-retry tiles -> all granted placements paired 1:1:1.
+    let granted_retry: Vec<_> = placements
+        .iter()
+        .filter(|p| p["batch_id"] != 951 && p["batch_id"] != 952 && p["outcome"] == "granted")
+        .collect();
+    assert!(
+        granted_retry.len() >= 2,
+        "expected initial timeout attempt + retry tile attempts: {placements:?}"
+    );
+    let key4 = |v: &serde_json::Value, action: &serde_json::Value| {
+        (
+            v["key"]["session"].as_str().unwrap().to_owned(),
+            v["key"]["req_id"].as_u64().unwrap(),
+            "RankCorrelation".to_owned(),
+            action.as_str().unwrap().to_owned(),
+        )
+    };
+    let mut saw_timeout = false;
+    let mut saw_tile_or_retry = false;
+    let mut saw_inserted = false;
+    for p in granted_retry {
+        assert_eq!(p["identifiable"], true);
+        assert_eq!(p["action"], "corr_matrix");
+        let k = key4(p, &p["action"]);
+        let dm: Vec<_> = dispatches
+            .iter()
+            .filter(|d| {
+                d["identifiable"] == true
+                    && d["request"]["kind"] == "RankCorrelation"
+                    && key4(d, &d["request"]["action"]) == k
+            })
+            .collect();
+        let am: Vec<_> = attempts
+            .iter()
+            .filter(|a| {
+                a["identifiable"] == true
+                    && a["request"]["kind"] == "RankCorrelation"
+                    && key4(a, &a["request"]["action"]) == k
+            })
+            .collect();
+        assert_eq!(dm.len(), 1);
+        assert_eq!(am.len(), 1);
+        if am[0]["status"] == "timeout" {
+            assert_eq!(am[0]["disposition"], "retry");
+            saw_timeout = true;
+        }
+        if p["is_retry"] == true && p["tile"].is_object() {
+            saw_tile_or_retry = true;
+        }
+        if am[0]["disposition"] == "inserted" {
+            assert_eq!(p["is_retry"], true);
+            saw_inserted = true;
+        }
+    }
+    assert!(
+        saw_timeout && saw_tile_or_retry && saw_inserted,
+        "expected timeout + shrunk retry tile + inserted retry"
     );
 }

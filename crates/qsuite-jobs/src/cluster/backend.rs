@@ -805,37 +805,74 @@ impl Dispatch {
         input: &Input,
         a: &mut Attempt,
         mut trace: Option<&mut Trace>,
+        mut placement: Option<observation::PendingRankPlacement>,
     ) -> Result<(), ProtoError> {
         a.started_at = Instant::now();
         let payload = if let Some(tile) = &a.tile {
-            tile.request(input, a.chunk.range.start)?
+            match tile.request(input, a.chunk.range.start) {
+                Ok(p) => p,
+                Err(e) => {
+                    if let Some(p) = placement.take() {
+                        p.emit_failed(observation::RankFrameOutcome::SendFailed);
+                    }
+                    return Err(e);
+                }
+            }
         } else {
             input.slice_observed(a.chunk.range.clone(), trace.as_mut().map(|t| &mut t.model))
         };
         a.kind = payload.kind();
+        let mut fallback_action = None;
         if let Some(t) = trace.as_deref_mut() {
             t.rtt = Some(a.started_at);
             t.action = Some(observe::Action::new(&payload));
             t.sampled = observe::sample(&t.key, a.kind, false);
+        } else if placement.is_some() {
+            fallback_action = Some(observe::Action::new(&payload));
         }
-        let frame = MasterToWorker::Request {
+        let frame = match (MasterToWorker::Request {
             req_id: a.req_id,
             manifest_id: input.manifest_id.clone(),
             estimated_core_secs: Some(a.chunk.estimate),
             payload,
-        }
-        .encode()?;
+        })
+        .encode()
+        {
+            Ok(frame) => frame,
+            Err(e) => {
+                if let Some(p) = placement.take() {
+                    p.emit_failed(observation::RankFrameOutcome::SendFailed);
+                }
+                return Err(e);
+            }
+        };
         if let Some(t) = trace.as_deref_mut() {
             t.encoded = Some(Instant::now());
         }
         let bytes = frame.len() as u64;
-        let mut nodes = self.dispatch_nodes()?;
+        let mut nodes = match self.dispatch_nodes() {
+            Ok(n) => n,
+            Err(e) => {
+                if let Some(p) = placement.take() {
+                    p.emit_failed(observation::RankFrameOutcome::SendFailed);
+                }
+                return Err(e.into());
+            }
+        };
         let Some(n) = nodes.get_mut(&a.worker) else {
+            drop(nodes);
+            if let Some(p) = placement.take() {
+                p.emit_failed(observation::RankFrameOutcome::NotDispatched);
+            }
             return Ok(());
         };
         if !n.active() || n.hello.session_id != a.session_id {
             n.complete(a.req_id, self.cluster.grace);
             self.cluster.updates.send_replace(());
+            drop(nodes);
+            if let Some(p) = placement.take() {
+                p.emit_failed(observation::RankFrameOutcome::NotDispatched);
+            }
             return Ok(());
         }
         let sampled = trace.as_ref().is_some_and(|t| t.sampled);
@@ -854,14 +891,31 @@ impl Dispatch {
         if let Some(guard) = &self.study {
             let sender = n.tx.clone();
             drop(nodes);
-            if !self.enqueue_study(
+            let sent = match self.enqueue_study(
                 guard,
                 sender,
                 message,
                 a.kind == ComputeKind::PrepareSeedEval,
                 enqueued,
-            )? {
-                let mut nodes = self.dispatch_nodes()?;
+            ) {
+                Ok(v) => v,
+                Err(e) => {
+                    if let Some(p) = placement.take() {
+                        p.emit_failed(observation::RankFrameOutcome::SendFailed);
+                    }
+                    return Err(e);
+                }
+            };
+            if !sent {
+                let mut nodes = match self.dispatch_nodes() {
+                    Ok(n) => n,
+                    Err(e) => {
+                        if let Some(p) = placement.take() {
+                            p.emit_failed(observation::RankFrameOutcome::SendFailed);
+                        }
+                        return Err(e.into());
+                    }
+                };
                 if nodes
                     .get(&a.worker)
                     .is_some_and(|node| node.hello.session_id == a.session_id)
@@ -869,11 +923,19 @@ impl Dispatch {
                     nodes.remove(&a.worker);
                     self.cluster.changed();
                 }
+                drop(nodes);
+                if let Some(p) = placement.take() {
+                    p.emit_failed(observation::RankFrameOutcome::NotDispatched);
+                }
                 return Ok(());
             }
         } else if !Self::enqueue(&n.tx, message, enqueued) {
             nodes.remove(&a.worker);
             self.cluster.changed();
+            drop(nodes);
+            if let Some(p) = placement.take() {
+                p.emit_failed(observation::RankFrameOutcome::NotDispatched);
+            }
             return Ok(());
         } else {
             drop(nodes);
@@ -881,12 +943,19 @@ impl Dispatch {
         a.request_bytes = bytes;
         if let Some(t) = trace {
             t.status = "abandoned";
+            if let (Some(p), Some(action)) = (placement.take(), t.action.as_ref()) {
+                p.emit_dispatched(&a.session_id, action, t.sampled);
+            }
             if t.sampled {
                 observe::event(
                     "dispatch",
                     || json!({"scope":t.scope(),"identifiable":t.identifiable,"key":t.key,"request":t.action,"worker_id":t.worker,"attempt_id":t.attempt,"batch_id":a.batch_id,"chunk_id":t.chunk,"range":t.range}),
                 );
             }
+        } else if let (Some(p), Some(action)) = (placement.take(), fallback_action.as_ref()) {
+            let key = observe::Key::new(&a.session_id, a.req_id);
+            let selected = observe::is_selected(&key, a.kind);
+            p.emit_dispatched(&a.session_id, action, selected);
         }
         if let WorkloadId::MiningJob(job) = self.workload
             && let Some(last) = self.cluster.last_job_workers.lock().unwrap().get_mut(&job)
@@ -1627,14 +1696,16 @@ impl Dispatch {
                 if let (Some(s), Some(start)) = (&ticket.2, ready) {
                     let _ = s.ready.set((start, Instant::now()));
                 }
-                if let Some((mut a, rx)) = cluster.allocate(ticket.1, progress.clone())? {
+                if let Some((mut a, rx, placement)) =
+                    cluster.allocate_observed(ticket.1, progress.clone())?
+                {
                     let mut trace = Trace::start(&ticket.2, &a);
                     state.set(None);
                     if let Some(t) = &mut trace {
                         t.cleared = Some(Instant::now());
                     }
                     wait_tracker.flush();
-                    if let Err(e) = self.send(&input, &mut a, trace.as_deref_mut()) {
+                    if let Err(e) = self.send(&input, &mut a, trace.as_deref_mut(), placement) {
                         if let Some(t) = &mut trace {
                             t.status = "send_error";
                         }
@@ -1931,7 +2002,9 @@ impl Dispatch {
                     now,
                 )?;
                 let (ptx, mut prx) = mpsc::unbounded_channel();
-                if let Some((mut a, rx)) = cluster.allocate(ticket.1, Some(ptx))? {
+                if let Some((mut a, rx, placement)) =
+                    cluster.allocate_observed(ticket.1, Some(ptx))?
+                {
                     let mut trace = Trace::start(&ticket.2, &a);
                     state.set(None);
                     if let Some(t) = &mut trace {
@@ -1941,7 +2014,7 @@ impl Dispatch {
                     let idx = a.chunk.range.start;
                     let attempt_id = a.attempt_id;
                     active_attempts.insert(idx, attempt_id);
-                    if let Err(e) = self.send(&input, &mut a, trace.as_deref_mut()) {
+                    if let Err(e) = self.send(&input, &mut a, trace.as_deref_mut(), placement) {
                         if let Some(t) = &mut trace {
                             t.status = "send_error";
                         }
@@ -2277,6 +2350,16 @@ impl ClusterComputeBackend {
         self.finalized = true;
         self.dispatch.affinity = None;
         Ok(ComputeResponse::RoundFinalized)
+    }
+    #[cfg(test)]
+    pub(super) fn send_for_test(
+        &self,
+        input: &Input,
+        a: &mut Attempt,
+        trace: Option<&mut Trace>,
+        placement: Option<observation::PendingRankPlacement>,
+    ) -> Result<(), ProtoError> {
+        self.dispatch.send(input, a, trace, placement)
     }
     #[cfg(test)]
     pub(super) fn set_test_manifest(&mut self, manifest_id: impl Into<String>) {
