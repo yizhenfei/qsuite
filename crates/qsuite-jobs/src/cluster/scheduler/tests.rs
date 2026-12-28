@@ -4,6 +4,7 @@ mod adaptive;
 mod autoscaler_demand;
 mod autoscaler_fast_forward;
 mod autoscaler_precision;
+mod cancel_pending;
 mod combine_demand;
 mod gru_occupancy;
 mod observation_tests;
@@ -599,6 +600,7 @@ fn resource_update_waits_for_last_batch_and_cannot_be_resumed() {
         .insert(
             10,
             Pending {
+                cancel_requested: false,
                 sampled: false,
                 load: None,
                 progress_tx: None,
@@ -774,6 +776,7 @@ async fn logical_screen_stream_avoids_training_worker_and_fails_over_on_drain() 
         n2.pending.insert(
             99,
             Pending {
+                cancel_requested: false,
                 sampled: false,
                 workload: WorkloadId::CombineRun(42),
                 reply,
@@ -894,6 +897,7 @@ fn screen_worker_rank_prefers_idle_multithread_remote_over_warm_busy_local() {
     local_busy.pending.insert(
         1,
         Pending {
+            cancel_requested: false,
             sampled: false,
             workload: WorkloadId::BacktestTask(1),
             reply,
@@ -908,6 +912,7 @@ fn screen_worker_rank_prefers_idle_multithread_remote_over_warm_busy_local() {
     remote_headroom_16.pending.insert(
         2,
         Pending {
+            cancel_requested: false,
             sampled: false,
             workload: WorkloadId::BacktestTask(2),
             reply: reply_r,
@@ -925,6 +930,7 @@ fn screen_worker_rank_prefers_idle_multithread_remote_over_warm_busy_local() {
     remote_sat_16.pending.insert(
         3,
         Pending {
+            cancel_requested: false,
             sampled: false,
             workload: WorkloadId::MiningJob(1),
             reply: reply_s,
@@ -1061,6 +1067,7 @@ async fn logical_screen_spills_from_busy_warm_local_to_idle_remote_and_defers_sa
     local_node.pending.insert(
         99,
         Pending {
+            cancel_requested: false,
             sampled: false,
             workload: WorkloadId::BacktestTask(787),
             reply,
@@ -1769,6 +1776,7 @@ fn exact_waves_spread_before_reusing_a_warm_worker_with_overdue_requests() {
         warm.pending.insert(
             i,
             Pending {
+                cancel_requested: false,
                 sampled: false,
                 workload: WorkloadId::FactorSetBuild(9),
                 load: Some(Load {
@@ -1800,6 +1808,7 @@ fn exact_work_avoids_training_even_when_the_trainer_has_a_free_slot() {
     nodes.get_mut(&1).unwrap().pending.insert(
         99,
         Pending {
+            cancel_requested: false,
             sampled: false,
             workload: WorkloadId::CombineRun(2),
             load: Some(Load {
@@ -1950,6 +1959,7 @@ fn reserve_hysteresis_serial_capacity_and_monotonic_demand() {
     n.pending.insert(
         999,
         Pending {
+            cancel_requested: false,
             sampled: false,
             load: Some(Load {
                 estimate: 100.,
@@ -2780,6 +2790,7 @@ fn active_task_ids_tracks_all_task_kinds_and_retire_waits_for_inflight() {
     c.nodes.lock().unwrap().get_mut(&2).unwrap().pending.insert(
         77,
         Pending {
+            cancel_requested: false,
             sampled: false,
             load: Some(Load {
                 estimate: 100.,
@@ -4323,6 +4334,7 @@ fn unresolved_overrun_floor_caps_full_worker_at_two_attempts_and_keeps_serial_op
     n.pending.insert(
         10,
         Pending {
+            cancel_requested: false,
             sampled: false,
             workload: WorkloadId::SeedRun(1),
             load: Some(mk(160., 16, false)),
@@ -4341,6 +4353,7 @@ fn unresolved_overrun_floor_caps_full_worker_at_two_attempts_and_keeps_serial_op
     n.pending.insert(
         11,
         Pending {
+            cancel_requested: false,
             sampled: false,
             workload: WorkloadId::SeedRun(1),
             load: Some(mk(160., 16, false)),
@@ -4363,6 +4376,7 @@ fn unresolved_overrun_floor_caps_full_worker_at_two_attempts_and_keeps_serial_op
     n.pending.insert(
         12,
         Pending {
+            cancel_requested: false,
             sampled: false,
             workload: WorkloadId::BacktestTask(1),
             load: Some(mk(100., 1, true)),
@@ -4796,6 +4810,7 @@ fn open_ended_gru_uses_latest_market_date_blocks_gap_and_sets_worker_wait() {
     nodes.get_mut(&1).unwrap().pending.insert(
         10,
         Pending {
+            cancel_requested: false,
             sampled: false,
             workload: WorkloadId::SegmentLgbmEval(1, 1, 2),
             load: Some(a.load),
@@ -4834,6 +4849,7 @@ fn open_ended_gru_uses_latest_market_date_blocks_gap_and_sets_worker_wait() {
         n4.pending.insert(
             req_id,
             Pending {
+                cancel_requested: false,
                 sampled: false,
                 workload: WorkloadId::SegmentLgbmEval(1, 1, 2),
                 load: Some(Load {
@@ -4856,6 +4872,7 @@ fn open_ended_gru_uses_latest_market_date_blocks_gap_and_sets_worker_wait() {
     n64.pending.insert(
         22,
         Pending {
+            cancel_requested: false,
             sampled: false,
             workload: WorkloadId::SegmentLgbmEval(1, 1, 2),
             load: Some(Load {
@@ -4877,6 +4894,7 @@ fn open_ended_gru_uses_latest_market_date_blocks_gap_and_sets_worker_wait() {
     n_shared.pending.insert(
         30,
         Pending {
+            cancel_requested: false,
             sampled: false,
             workload: WorkloadId::SeedRun(1),
             load: Some(Load {
@@ -4917,6 +4935,7 @@ async fn saturated_worker_projects_worker_wait_and_preserves_backoff_precedence(
     w.pending.insert(
         99,
         Pending {
+            cancel_requested: false,
             sampled: false,
             workload: WorkloadId::SegmentLgbmEval(99, 1, 2),
             load: Some(Load {
@@ -5187,6 +5206,7 @@ fn attach_pending(node: &mut Node, req_id: u64, workload: WorkloadId, load: Load
     node.pending.insert(
         req_id,
         Pending {
+            cancel_requested: false,
             sampled: false,
             workload,
             load: Some(load),
