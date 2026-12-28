@@ -375,12 +375,27 @@ pub(super) enum OccupancyKind {
     CpuTraining,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 pub(super) struct NodeScalar {
     pub worker_id: u64,
-    pub remote: bool,
-    pub effective_threads: u32,
+    pub kind: qsuite_worker_proto::WorkerKind,
     pub state: CandidateState,
+}
+
+impl Default for NodeScalar {
+    fn default() -> Self {
+        Self {
+            worker_id: 0,
+            kind: qsuite_worker_proto::WorkerKind::Local,
+            state: CandidateState::default(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct GapThreadScalar {
+    pub worker_id: u64,
+    pub effective_threads: u32,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -420,10 +435,10 @@ pub(super) struct ScoredScalar {
     pub units: u32,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 pub(super) struct WinnerDetail {
     pub worker_id: u64,
-    pub remote: bool,
+    pub kind: qsuite_worker_proto::WorkerKind,
     pub effective_threads: u32,
     pub mem_pressured: bool,
     pub demand_memory_mb: u64,
@@ -432,13 +447,28 @@ pub(super) struct WinnerDetail {
     pub scored: ScoredScalar,
 }
 
+impl Default for WinnerDetail {
+    fn default() -> Self {
+        Self {
+            worker_id: 0,
+            kind: qsuite_worker_proto::WorkerKind::Local,
+            effective_threads: 0,
+            mem_pressured: false,
+            demand_memory_mb: 0,
+            current_mem_avail_mb: 0,
+            idle_mem_limit_mb: 0,
+            scored: ScoredScalar::default(),
+        }
+    }
+}
+
 /// Materialized outside locks by merging the bounded, sorted append-only stage arrays.
 /// Any field whose stage was not evaluated for this node remains explicitly `None`.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct CandidateView {
     pub worker_id: u64,
     pub remote: bool,
-    pub effective_threads: u32,
+    pub effective_threads: Option<u32>,
     pub state: CandidateState,
     pub scored: bool,
     pub in_dispatch_pool: Option<bool>,
@@ -465,8 +495,8 @@ impl CandidateView {
     fn from_node(n: NodeScalar) -> Self {
         Self {
             worker_id: n.worker_id,
-            remote: n.remote,
-            effective_threads: n.effective_threads,
+            remote: n.kind == qsuite_worker_proto::WorkerKind::Remote,
+            effective_threads: None,
             state: n.state,
             scored: false,
             in_dispatch_pool: None,
@@ -494,8 +524,8 @@ impl CandidateView {
         let s = w.scored;
         Self {
             worker_id: w.worker_id,
-            remote: w.remote,
-            effective_threads: w.effective_threads,
+            remote: w.kind == qsuite_worker_proto::WorkerKind::Remote,
+            effective_threads: Some(w.effective_threads),
             state: CandidateState::Scored,
             scored: true,
             in_dispatch_pool: Some(true),
@@ -613,6 +643,8 @@ pub(super) struct RankPlacementCapture {
     pub recorded_nodes: u16,
     pub truncated_nodes: u32,
     max_recorded_id: u64,
+    gap_threads: [GapThreadScalar; MAX_RANK_CANDIDATES],
+    gap_threads_count: u8,
     nodes: [NodeScalar; MAX_RANK_CANDIDATES],
     budgets: [BudgetScalar; MAX_RANK_CANDIDATES],
     budget_count: u16,
@@ -661,6 +693,8 @@ impl RankPlacementCapture {
             recorded_nodes: 0,
             truncated_nodes: 0,
             max_recorded_id: 0,
+            gap_threads: [GapThreadScalar::default(); MAX_RANK_CANDIDATES],
+            gap_threads_count: 0,
             nodes: [NodeScalar::default(); MAX_RANK_CANDIDATES],
             budgets: [BudgetScalar::default(); MAX_RANK_CANDIDATES],
             budget_count: 0,
@@ -700,6 +734,23 @@ impl RankPlacementCapture {
         self.mem_retry_excluded_count = 0;
         self.scored_count = 0;
         self.winner_candidate = None;
+    }
+
+    #[inline]
+    pub(super) fn reset_gap_threads(&mut self) {
+        self.gap_threads_count = 0;
+    }
+
+    #[inline]
+    pub(super) fn push_gap_threads(&mut self, worker_id: u64, effective_threads: u32) {
+        let idx = usize::from(self.gap_threads_count);
+        if idx < MAX_RANK_CANDIDATES {
+            self.gap_threads[idx] = GapThreadScalar {
+                worker_id,
+                effective_threads,
+            };
+            self.gap_threads_count = self.gap_threads_count.saturating_add(1);
+        }
     }
 
     #[inline]
@@ -771,10 +822,12 @@ impl RankPlacementCapture {
     /// Merges the sorted bounded stage slices outside any lock in a single linear pass.
     pub(super) fn materialize_candidates(&self) -> Vec<CandidateView> {
         let n_len = usize::from(self.recorded_nodes);
+        let gt_len = usize::from(self.gap_threads_count);
         let b_len = usize::from(self.budget_count);
         let g_len = usize::from(self.gap_visit_count);
         let m_len = usize::from(self.mem_retry_excluded_count);
         let s_len = usize::from(self.scored_count);
+        let mut gti = 0usize;
         let mut bi = 0usize;
         let mut gi = 0usize;
         let mut mi = 0usize;
@@ -783,6 +836,13 @@ impl RankPlacementCapture {
         for &node in &self.nodes[..n_len] {
             let wid = node.worker_id;
             let mut view = CandidateView::from_node(node);
+            while gti < gt_len && self.gap_threads[gti].worker_id < wid {
+                gti += 1;
+            }
+            if gti < gt_len && self.gap_threads[gti].worker_id == wid {
+                view.effective_threads = Some(self.gap_threads[gti].effective_threads);
+                gti += 1;
+            }
             while bi < b_len && self.budgets[bi].worker_id < wid {
                 bi += 1;
             }
@@ -837,7 +897,7 @@ impl RankPlacementCapture {
             if si < s_len && self.scored[si].worker_id == wid {
                 let s = self.scored[si];
                 si += 1;
-                view.effective_threads = s.effective_threads;
+                view.effective_threads = Some(s.effective_threads);
                 view.state = CandidateState::Scored;
                 view.scored = true;
                 view.avoid = Some(s.avoid);
@@ -879,7 +939,7 @@ impl RankPlacementCapture {
         for c in materialized {
             h = fnv1a_u64(h, c.worker_id);
             h = fnv1a_byte(h, c.state as u8);
-            h = fnv1a_u64(h, u64::from(c.effective_threads));
+            h = fnv1a_u64(h, c.effective_threads.map_or(u64::MAX, u64::from));
         }
         h
     }
@@ -954,7 +1014,7 @@ impl RankPlacementCapture {
             let winner = if granted {
                 let mut w = json!({
                     "worker_id": self.winner_worker_id,
-                    "remote": self.winner_candidate.map(|c| c.remote),
+                    "remote": self.winner_candidate.map(|c| c.kind == qsuite_worker_proto::WorkerKind::Remote),
                     "effective_threads": self.winner_candidate.map(|c| c.effective_threads),
                     "reserved_threads": self.reserved_threads,
                     "occupancy": self.occupancy,

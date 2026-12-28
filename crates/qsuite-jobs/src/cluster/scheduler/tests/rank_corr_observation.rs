@@ -142,7 +142,7 @@ fn replay_winner(cap: &RankPlacementCapture, use_alt_par: bool) -> Option<u64> {
     let mut best: Option<(u64, f64)> = None;
     for c in scored {
         let par = if use_alt_par {
-            c.item_max_parallelism?.min(c.effective_threads).max(1)
+            c.item_max_parallelism?.min(c.effective_threads?).max(1)
         } else {
             c.scoring_parallelism?.max(1)
         };
@@ -339,6 +339,12 @@ fn captures_exclusion_states_screening_failures_and_truncates_over_32_nodes() {
     // (active with effective_threads > 0 and open refill window). Thus draining (1, !active())
     // and local_disabled (2, skipped by filter) are absent from `gaps`, while remote active
     // incapable (3), idle-memory-excluded (4), and current-memory-excluded (5) are visited.
+    // `effective_threads` is recorded only when evaluated in `gap()` or scoring, so node 2
+    // (local_disabled with local=false) stays None while nodes 1,3,4,5,6 record Some(8).
+    assert!(view_of(2).effective_threads.is_none());
+    for wid in [1, 3, 4, 5, 6] {
+        assert_eq!(view_of(wid).effective_threads, Some(8));
+    }
     for wid in [1, 2] {
         let v = view_of(wid);
         assert!(v.in_dispatch_pool.is_none());
@@ -690,6 +696,14 @@ fn off_vs_on_call_counts_and_short_circuits_are_identical_across_all_scenarios()
             "fetch_secs": cnt_on.fetch_secs as i64 - cnt_off.fetch_secs as i64,
             "avoid_check": cnt_on.avoid_check as i64 - cnt_off.avoid_check as i64,
             "matrices_get": cnt_on.matrices_get as i64 - cnt_off.matrices_get as i64,
+            "effective_threads": cnt_on.effective_threads as i64 - cnt_off.effective_threads as i64,
+            "remote": cnt_on.remote as i64 - cnt_off.remote as i64,
+            "idle_mem_cmp": cnt_on.idle_mem_cmp as i64 - cnt_off.idle_mem_cmp as i64,
+            "idle_slot_cmp": cnt_on.idle_slot_cmp as i64 - cnt_off.idle_slot_cmp as i64,
+            "idle_scratch_cmp": cnt_on.idle_scratch_cmp as i64 - cnt_off.idle_scratch_cmp as i64,
+            "current_mem_cmp": cnt_on.current_mem_cmp as i64 - cnt_off.current_mem_cmp as i64,
+            "current_slot_cmp": cnt_on.current_slot_cmp as i64 - cnt_off.current_slot_cmp as i64,
+            "current_scratch_cmp": cnt_on.current_scratch_cmp as i64 - cnt_off.current_scratch_cmp as i64,
         });
         println!(
             "CALL_COUNTS_SCENARIO:{}",
@@ -709,12 +723,20 @@ fn off_vs_on_call_counts_and_short_circuits_are_identical_across_all_scenarios()
         (cap, cnt_on)
     };
 
-    // 1. Original 2-node idle eligible no-surplus counterexample.
+    // 1. Original 2-node idle eligible no-surplus counterexample (demand.memory_mb = 37, matching QA 522 Case 1).
     let input = ordered_corr_input(3, 16);
+    let make_b1 = || {
+        let mut b = corr_batch(1, 101, input.clone());
+        b.explicit_demand = Some(ResourceDemand {
+            memory_mb: 37,
+            ..Default::default()
+        });
+        b
+    };
     let mut s1_off = ComputeScheduler::default();
     let mut s1_on = ComputeScheduler::default();
-    s1_off.submit(corr_batch(1, 101, input.clone()), TaskPriority::Normal);
-    s1_on.submit(corr_batch(1, 101, input.clone()), TaskPriority::Normal);
+    s1_off.submit(make_b1(), TaskPriority::Normal);
+    s1_on.submit(make_b1(), TaskPriority::Normal);
     let two = || {
         BTreeMap::from([
             (1, make_node(1, WorkerKind::Local, 4, 8192, true)),
@@ -732,12 +754,20 @@ fn off_vs_on_call_counts_and_short_circuits_are_identical_across_all_scenarios()
     );
     assert_eq!(cap1.recorded_nodes, 2);
     assert_eq!(cap1.truncated_nodes, 0);
-    // Exact OFF/ON parity with Tinglan's reported baseline (no duplicates).
+    // Exact OFF/ON parity with unmodified 6329b6c4 and 522fd4a4 baselines (25 counters).
     assert_eq!(cnt1.idle_fits, 5);
+    assert_eq!(cnt1.idle_mem_cmp, 5);
+    assert_eq!(cnt1.idle_slot_cmp, 5);
     assert_eq!(cnt1.now_fits, 3);
+    assert_eq!(cnt1.current_mem_cmp, 3);
+    assert_eq!(cnt1.current_slot_cmp, 3);
     assert_eq!(cnt1.can_admit, 2);
     assert_eq!(cnt1.rejected, 2);
     assert_eq!(cnt1.gap, 2);
+    assert_eq!(cnt1.effective_threads, 4);
+    assert_eq!(cnt1.remote, 2);
+    assert_eq!(cnt1.any_budget_elem_cmp, 3);
+    assert_eq!(cnt1.find_budget_elem_cmp, 1);
 
     // 2. Short-circuit paths (draining, local_disabled, !idle_fits, !now_fits, rejected, surplus concentrate).
     let short_nodes = || {
@@ -791,7 +821,7 @@ fn off_vs_on_call_counts_and_short_circuits_are_identical_across_all_scenarios()
         s.submit(b, TaskPriority::Normal);
         s
     };
-    let (cap2, _) = check_pair(
+    let (cap2, cnt2) = check_pair(
         "short_circuits_and_concentrate",
         make_s2(),
         make_s2(),
@@ -800,10 +830,12 @@ fn off_vs_on_call_counts_and_short_circuits_are_identical_across_all_scenarios()
         102,
         false,
     );
+    assert_eq!(cnt2.remote, 14);
     let v2 = cap2.materialize_candidates();
     let v2_of = |wid: u64| v2.iter().find(|c| c.worker_id == wid).unwrap();
     assert_eq!(v2_of(1).state, CandidateState::IneligibleDraining);
     assert_eq!(v2_of(2).state, CandidateState::IneligibleLocalDisabled);
+    assert!(v2_of(2).effective_threads.is_none());
     assert_eq!(v2_of(3).state, CandidateState::ExcludedIdleMemory);
     assert_eq!(v2_of(4).state, CandidateState::ExcludedCurrentMemory);
     assert_eq!(v2_of(5).state, CandidateState::ExcludedRejectedMemory);
@@ -822,6 +854,10 @@ fn off_vs_on_call_counts_and_short_circuits_are_identical_across_all_scenarios()
     let make_s3 = || {
         let mut s = ComputeScheduler::default();
         let mut b = corr_batch(3, 103, input.clone());
+        b.explicit_demand = Some(ResourceDemand {
+            memory_mb: 37,
+            ..Default::default()
+        });
         b.retries.push(Chunk {
             chunk_id: 0,
             range: 0..1,
@@ -837,7 +873,7 @@ fn off_vs_on_call_counts_and_short_circuits_are_identical_across_all_scenarios()
         s.submit(b, TaskPriority::Normal);
         s
     };
-    let (cap3, _) = check_pair(
+    let (cap3, cnt3) = check_pair(
         "memory_retry",
         make_s3(),
         make_s3(),
@@ -846,6 +882,13 @@ fn off_vs_on_call_counts_and_short_circuits_are_identical_across_all_scenarios()
         103,
         true,
     );
+    assert_eq!(cnt3.idle_mem_cmp, 5);
+    assert_eq!(cnt3.idle_slot_cmp, 5);
+    assert_eq!(cnt3.current_mem_cmp, 3);
+    assert_eq!(cnt3.current_slot_cmp, 3);
+    assert_eq!(cnt3.effective_threads, 3);
+    assert_eq!(cnt3.remote, 1);
+    assert_eq!(cnt3.memory_retry_score, 4);
     let v3 = cap3.materialize_candidates();
     assert_eq!(v3[0].state, CandidateState::ExcludedMemoryRetry);
     assert!(v3[0].finish_secs.is_none());
@@ -868,13 +911,15 @@ fn off_vs_on_call_counts_and_short_circuits_are_identical_across_all_scenarios()
     };
     let make_s4 = || {
         let mut s = ComputeScheduler::default();
-        s.submit(
-            corr_batch(4, 104, single_input.clone()),
-            TaskPriority::Normal,
-        );
+        let mut b = corr_batch(4, 104, single_input.clone());
+        b.explicit_demand = Some(ResourceDemand {
+            memory_mb: 37,
+            ..Default::default()
+        });
+        s.submit(b, TaskPriority::Normal);
         s
     };
-    let (mut cap4, _) = check_pair(
+    let (mut cap4, cnt4) = check_pair(
         "truncate_35_all_scored_winner_35",
         make_s4(),
         make_s4(),
@@ -883,13 +928,348 @@ fn off_vs_on_call_counts_and_short_circuits_are_identical_across_all_scenarios()
         104,
         true,
     );
+    assert_eq!(cnt4.idle_fits, 71);
+    assert_eq!(cnt4.idle_mem_cmp, 71);
+    assert_eq!(cnt4.idle_slot_cmp, 71);
+    assert_eq!(cnt4.now_fits, 36);
+    assert_eq!(cnt4.current_mem_cmp, 36);
+    assert_eq!(cnt4.current_slot_cmp, 36);
+    assert_eq!(cnt4.effective_threads, 70);
+    assert_eq!(cnt4.remote, 35);
+    assert_eq!(cnt4.any_budget_elem_cmp, 630);
+    assert_eq!(cnt4.find_budget_elem_cmp, 36);
     assert_eq!(cap4.total_nodes, 35);
     assert_eq!(usize::from(cap4.recorded_nodes), MAX_RANK_CANDIDATES);
     assert_eq!(cap4.truncated_nodes, 3);
-    assert_eq!(cap4.winner_candidate.unwrap().worker_id, 35);
-    assert_eq!(cap4.winner_candidate.unwrap().effective_threads, 32);
+    let w4 = cap4.winner_candidate.unwrap();
+    assert_eq!(w4.worker_id, 35);
+    assert_eq!(w4.effective_threads, 32);
+    assert_eq!(w4.kind, WorkerKind::Remote);
     cap4.outcome = RankFrameOutcome::Granted;
     assert_eq!(replay_winner(&cap4, false), None);
+
+    // 4b. > 32 nodes pinned to winner #35 (QA 522 Case 8).
+    let make_s4b = || {
+        let mut s = ComputeScheduler::default();
+        let mut b = corr_batch(40, 140, single_input.clone());
+        b.pinned_worker = Some(35);
+        b.explicit_demand = Some(ResourceDemand {
+            memory_mb: 37,
+            ..Default::default()
+        });
+        s.submit(b, TaskPriority::Normal);
+        s
+    };
+    let (cap4b, cnt4b) = check_pair(
+        "truncate_35_pinned_winner_35",
+        make_s4b(),
+        make_s4b(),
+        many_scored(),
+        many_scored(),
+        140,
+        true,
+    );
+    assert_eq!(cnt4b.effective_threads, 36);
+    assert_eq!(cnt4b.remote, 1);
+    assert_eq!(cnt4b.idle_mem_cmp, 3);
+    assert_eq!(cnt4b.idle_slot_cmp, 3);
+    assert_eq!(cnt4b.current_mem_cmp, 2);
+    assert_eq!(cnt4b.current_slot_cmp, 2);
+    assert_eq!(cap4b.winner_candidate.unwrap().worker_id, 35);
+
+    // 4c. Idle memory rejection short-circuit (QA 522 Case 17).
+    let idle_mem_nodes = || {
+        BTreeMap::from([
+            (1, make_node(1, WorkerKind::Local, 4, 8192, true)),
+            (2, make_node(2, WorkerKind::Remote, 16, 16, true)),
+        ])
+    };
+    let make_s4c = || {
+        let mut s = ComputeScheduler::default();
+        let mut b = corr_batch(17, 117, input.clone());
+        b.explicit_demand = Some(ResourceDemand {
+            memory_mb: 37,
+            ..Default::default()
+        });
+        s.submit(b, TaskPriority::Normal);
+        s
+    };
+    let (_, cnt4c) = check_pair(
+        "reject_idle_mem_short_circuit",
+        make_s4c(),
+        make_s4c(),
+        idle_mem_nodes(),
+        idle_mem_nodes(),
+        117,
+        true,
+    );
+    assert_eq!(cnt4c.idle_mem_cmp, 4);
+    assert_eq!(cnt4c.idle_slot_cmp, 3);
+    assert_eq!(cnt4c.current_mem_cmp, 2);
+    assert_eq!(cnt4c.current_slot_cmp, 2);
+    assert_eq!(cnt4c.effective_threads, 3);
+    assert_eq!(cnt4c.remote, 1);
+
+    // 4d. Current memory rejection short-circuit (QA 522 Case 18).
+    let current_mem_nodes = || {
+        let mut n2 = make_node(2, WorkerKind::Remote, 16, 8192, true);
+        n2.telemetry.memory_used_mb = 8170;
+        BTreeMap::from([(1, make_node(1, WorkerKind::Local, 4, 8192, true)), (2, n2)])
+    };
+    let make_s4d = || {
+        let mut s = ComputeScheduler::default();
+        let mut b = corr_batch(18, 118, input.clone());
+        b.explicit_demand = Some(ResourceDemand {
+            memory_mb: 37,
+            ..Default::default()
+        });
+        s.submit(b, TaskPriority::Normal);
+        s
+    };
+    let (_, cnt4d) = check_pair(
+        "reject_current_mem_short_circuit",
+        make_s4d(),
+        make_s4d(),
+        current_mem_nodes(),
+        current_mem_nodes(),
+        118,
+        true,
+    );
+    assert_eq!(cnt4d.idle_mem_cmp, 5);
+    assert_eq!(cnt4d.idle_slot_cmp, 5);
+    assert_eq!(cnt4d.current_mem_cmp, 3);
+    assert_eq!(cnt4d.current_slot_cmp, 2);
+    assert_eq!(cnt4d.effective_threads, 3);
+    assert_eq!(cnt4d.remote, 1);
+
+    // 4e. Idle slot rejection short-circuit.
+    let idle_slot_nodes = || {
+        let mut n1 = make_node(1, WorkerKind::Remote, 8, 8192, true);
+        n1.hello.combine_slots = 2;
+        let n2 = make_node(2, WorkerKind::Remote, 8, 8192, true);
+        BTreeMap::from([(1, n1), (2, n2)])
+    };
+    let make_s4e = || {
+        let mut s = ComputeScheduler::default();
+        let mut b = corr_batch(19, 119, input.clone());
+        b.explicit_demand = Some(ResourceDemand {
+            memory_mb: 37,
+            combine_slots: 2,
+            ..Default::default()
+        });
+        s.submit(b, TaskPriority::Normal);
+        s
+    };
+    let (cap4e, cnt4e) = check_pair(
+        "reject_idle_slot",
+        make_s4e(),
+        make_s4e(),
+        idle_slot_nodes(),
+        idle_slot_nodes(),
+        119,
+        true,
+    );
+    assert_eq!(
+        cap4e
+            .materialize_candidates()
+            .iter()
+            .find(|c| c.worker_id == 2)
+            .unwrap()
+            .state,
+        CandidateState::ExcludedIdleSlot
+    );
+    assert_eq!(cnt4e.idle_scratch_cmp, 0);
+    assert_eq!(cnt4e.current_scratch_cmp, 0);
+
+    // 4f. Current slot rejection short-circuit.
+    let cur_slot_nodes = || {
+        let n1 = make_node(1, WorkerKind::Remote, 8, 8192, true);
+        let mut n2 = make_node(2, WorkerKind::Remote, 8, 8192, true);
+        n2.telemetry.combine_slots_used = 1;
+        BTreeMap::from([(1, n1), (2, n2)])
+    };
+    let make_s4f = || {
+        let mut s = ComputeScheduler::default();
+        let mut b = corr_batch(20, 120, input.clone());
+        b.explicit_demand = Some(ResourceDemand {
+            memory_mb: 37,
+            combine_slots: 1,
+            ..Default::default()
+        });
+        s.submit(b, TaskPriority::Normal);
+        s
+    };
+    let (cap4f, cnt4f) = check_pair(
+        "reject_current_slot",
+        make_s4f(),
+        make_s4f(),
+        cur_slot_nodes(),
+        cur_slot_nodes(),
+        120,
+        true,
+    );
+    assert_eq!(
+        cap4f
+            .materialize_candidates()
+            .iter()
+            .find(|c| c.worker_id == 2)
+            .unwrap()
+            .state,
+        CandidateState::ExcludedCurrentSlot
+    );
+    assert_eq!(cnt4f.idle_scratch_cmp, 0);
+    assert_eq!(cnt4f.current_scratch_cmp, 0);
+
+    // 4g. Idle scratch rejection short-circuit.
+    let idle_scratch_nodes = || {
+        let mut n1 = make_node(1, WorkerKind::Remote, 8, 8192, true);
+        n1.hello.scratch_total_bytes = 10_000;
+        n1.telemetry.scratch_total_bytes = 10_000;
+        n1.telemetry.scratch_available_bytes = 10_000;
+        let mut n2 = make_node(2, WorkerKind::Remote, 8, 8192, true);
+        n2.hello.scratch_total_bytes = 100;
+        n2.telemetry.scratch_total_bytes = 100;
+        n2.telemetry.scratch_available_bytes = 100;
+        BTreeMap::from([(1, n1), (2, n2)])
+    };
+    let make_s4g = || {
+        let mut s = ComputeScheduler::default();
+        let mut b = corr_batch(21, 121, input.clone());
+        b.explicit_demand = Some(ResourceDemand {
+            memory_mb: 37,
+            scratch_bytes: 1000,
+            ..Default::default()
+        });
+        s.submit(b, TaskPriority::Normal);
+        s
+    };
+    let (cap4g, cnt4g) = check_pair(
+        "reject_idle_scratch",
+        make_s4g(),
+        make_s4g(),
+        idle_scratch_nodes(),
+        idle_scratch_nodes(),
+        121,
+        true,
+    );
+    assert_eq!(
+        cap4g
+            .materialize_candidates()
+            .iter()
+            .find(|c| c.worker_id == 2)
+            .unwrap()
+            .state,
+        CandidateState::ExcludedIdleScratch
+    );
+    assert!(cnt4g.idle_scratch_cmp > 0);
+    assert!(cnt4g.current_scratch_cmp > 0);
+
+    // 4h. Current scratch rejection short-circuit.
+    let cur_scratch_nodes = || {
+        let mut n1 = make_node(1, WorkerKind::Remote, 8, 8192, true);
+        n1.hello.scratch_total_bytes = 10_000;
+        n1.telemetry.scratch_total_bytes = 10_000;
+        n1.telemetry.scratch_available_bytes = 10_000;
+        let mut n2 = make_node(2, WorkerKind::Remote, 8, 8192, true);
+        n2.hello.scratch_total_bytes = 10_000;
+        n2.telemetry.scratch_total_bytes = 10_000;
+        n2.telemetry.scratch_available_bytes = 500;
+        n2.telemetry.scratch_written_bytes = 9500;
+        BTreeMap::from([(1, n1), (2, n2)])
+    };
+    let make_s4h = || {
+        let mut s = ComputeScheduler::default();
+        let mut b = corr_batch(22, 122, input.clone());
+        b.explicit_demand = Some(ResourceDemand {
+            memory_mb: 37,
+            scratch_bytes: 1000,
+            ..Default::default()
+        });
+        s.submit(b, TaskPriority::Normal);
+        s
+    };
+    let (cap4h, cnt4h) = check_pair(
+        "reject_current_scratch",
+        make_s4h(),
+        make_s4h(),
+        cur_scratch_nodes(),
+        cur_scratch_nodes(),
+        122,
+        true,
+    );
+    assert_eq!(
+        cap4h
+            .materialize_candidates()
+            .iter()
+            .find(|c| c.worker_id == 2)
+            .unwrap()
+            .state,
+        CandidateState::ExcludedCurrentScratch
+    );
+    assert!(cnt4h.idle_scratch_cmp > 0);
+    assert!(cnt4h.current_scratch_cmp > 0);
+
+    // 4i. Scratch unknown short-circuit (!scratch_known).
+    let scratch_unknown_nodes = || {
+        let mut n1 = make_node(1, WorkerKind::Remote, 8, 8192, true);
+        n1.hello.scratch_total_bytes = 10_000;
+        n1.telemetry.scratch_total_bytes = 10_000;
+        n1.telemetry.scratch_available_bytes = 10_000;
+        let mut n2 = make_node(2, WorkerKind::Remote, 8, 8192, true);
+        n2.telemetry.scratch_probe_ok = false;
+        BTreeMap::from([(1, n1), (2, n2)])
+    };
+    let make_s4i = || {
+        let mut s = ComputeScheduler::default();
+        let mut b = corr_batch(23, 123, input.clone());
+        b.explicit_demand = Some(ResourceDemand {
+            memory_mb: 37,
+            scratch_bytes: 1000,
+            ..Default::default()
+        });
+        s.submit(b, TaskPriority::Normal);
+        s
+    };
+    let (cap4i, _) = check_pair(
+        "reject_scratch_unknown",
+        make_s4i(),
+        make_s4i(),
+        scratch_unknown_nodes(),
+        scratch_unknown_nodes(),
+        123,
+        true,
+    );
+    assert_eq!(
+        cap4i
+            .materialize_candidates()
+            .iter()
+            .find(|c| c.worker_id == 2)
+            .unwrap()
+            .state,
+        CandidateState::ExcludedCurrentScratch
+    );
+
+    // 4j. Zero memory short-circuit (demand.memory_mb == 0 skips current_mem_cmp).
+    let make_s4j = || {
+        let mut s = ComputeScheduler::default();
+        let mut b = corr_batch(24, 124, input.clone());
+        b.explicit_demand = Some(ResourceDemand {
+            memory_mb: 0,
+            ..Default::default()
+        });
+        s.submit(b, TaskPriority::Normal);
+        s
+    };
+    let (_, cnt4j) = check_pair(
+        "zero_memory_short_circuit",
+        make_s4j(),
+        make_s4j(),
+        two(),
+        two(),
+        124,
+        true,
+    );
+    assert_eq!(cnt4j.current_mem_cmp, 0);
 
     // 5. Exact tie-break (worker_id 2 < 5).
     let tie_nodes = || {
@@ -1412,8 +1792,7 @@ fn covers_remaining_scheduler_and_observation_branches() {
     cap_missing.outcome = RankFrameOutcome::Granted;
     cap_missing.push_node(crate::cluster::observation::NodeScalar {
         worker_id: 1,
-        remote: false,
-        effective_threads: 4,
+        kind: WorkerKind::Local,
         state: CandidateState::EligiblePendingBudget,
     });
     assert_eq!(replay_winner(&cap_missing, false), None);
@@ -2079,4 +2458,158 @@ async fn send_errors_undispatched_and_timeout_retry_preserve_single_source_and_d
         saw_timeout && saw_tile_or_retry && saw_inserted,
         "expected timeout + shrunk retry tile + inserted retry"
     );
+}
+
+#[test]
+fn allocate_observed_double_lock_off_vs_on_zero_delta_and_identical_decision() {
+    if let Ok(mode) = std::env::var("QSUITE_TEST_DOUBLE_LOCK_CASE") {
+        let (_dir, c) = cluster();
+        let count_nodes = if mode == "35" { 35u64 } else { 2u64 };
+        let mut rxs = Vec::new();
+        for wid in 1..=count_nodes {
+            rxs.push(attach(&c, wid));
+        }
+        {
+            let mut nodes = c.nodes.lock().unwrap();
+            for wid in 1..=count_nodes {
+                let n = nodes.get_mut(&wid).unwrap();
+                n.hello.kind = if wid == 1 && count_nodes == 2 {
+                    WorkerKind::Local
+                } else {
+                    WorkerKind::Remote
+                };
+                n.hello.cpu_cores = if count_nodes == 35 && wid == 35 {
+                    32
+                } else if count_nodes == 2 && wid == 2 {
+                    16
+                } else {
+                    4
+                };
+                n.hello.compute_threads = n.hello.cpu_cores;
+                n.telemetry.effective_threads = n.hello.cpu_cores;
+                n.hello
+                    .capabilities
+                    .compute_kinds
+                    .push(ComputeKind::RankCorrelation);
+                n.hello.memory_limit_mb = 8192;
+                n.telemetry.memory_safe_limit_mb = 8192;
+                n.telemetry.report_seq = 1;
+                n.telemetry.scratch_probe_ok = true;
+            }
+        }
+        let input = if count_nodes == 35 {
+            Arc::new(Input::new(corr_req(4), None).unwrap())
+        } else {
+            ordered_corr_input(3, 16)
+        };
+        let mut b = corr_batch(1, 501, input);
+        b.explicit_demand = Some(ResourceDemand {
+            memory_mb: 37,
+            ..Default::default()
+        });
+        c.scheduler.lock().unwrap().submit(b, TaskPriority::Normal);
+        let (res, cnt) = measure_next_calls(|| c.allocate_observed(501, None).unwrap().unwrap());
+        let (a, _rx, pending) = res;
+        let payload_info = if let Some(p) = pending {
+            let dummy = Input::new(corr_req(2), None)
+                .unwrap()
+                .slice_observed(0..1, None);
+            let act = observe::Action::new(&dummy);
+            p.emit_dispatched(&a.session_id, &act, false);
+            true
+        } else {
+            false
+        };
+        let service_bits = c
+            .scheduler
+            .lock()
+            .unwrap()
+            .flows
+            .values()
+            .next()
+            .map_or(0u64, |f| f.service.to_bits());
+        let out = serde_json::json!({
+            "counts": cnt,
+            "has_pending": payload_info,
+            "decision": {
+                "worker": a.worker,
+                "batch": a.batch_id,
+                "threads": a.load.threads,
+                "requested_mb": a.requested_mb,
+                "occupancy": format!("{:?}", a.load.occupancy),
+                "deadline_ms": a.deadline.saturating_duration_since(a.started_at).as_millis() as u64,
+                "lease_mb": a.requested_mb,
+                "service_bits": service_bits,
+            }
+        });
+        println!("DOUBLE_LOCK_RESULT:{out}");
+        return;
+    }
+
+    let run_mode = |case: &str, on: bool| -> serde_json::Value {
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "--exact",
+            "cluster::scheduler::tests::observation_tests::rank_corr_observation::allocate_observed_double_lock_off_vs_on_zero_delta_and_identical_decision",
+            "--nocapture",
+        ])
+        .env("QSUITE_TEST_DOUBLE_LOCK_CASE", case);
+        if on {
+            cmd.env("QSUITE_TAIL_SECS", "60")
+                .env("QSUITE_TAIL_EVERY", "1")
+                .env("QSUITE_TAIL_RANK", "1");
+        } else {
+            cmd.env_remove("QSUITE_TAIL_SECS")
+                .env_remove("QSUITE_TAIL_EVERY")
+                .env_remove("QSUITE_TAIL_RANK");
+        }
+        let out = cmd.output().unwrap();
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            out.status.success(),
+            "case={case} on={on}\n{stdout}\n{stderr}"
+        );
+        let line = stdout
+            .lines()
+            .find_map(|l| l.strip_prefix("DOUBLE_LOCK_RESULT:"))
+            .unwrap_or_else(|| panic!("missing DOUBLE_LOCK_RESULT in {stdout}\n{stderr}"));
+        serde_json::from_str(line).unwrap()
+    };
+
+    for case in ["2", "35"] {
+        let off = run_mode(case, false);
+        let on = run_mode(case, true);
+        assert_eq!(off["has_pending"], false);
+        assert_eq!(on["has_pending"], true);
+        assert_eq!(
+            off["counts"], on["counts"],
+            "double-lock count mismatch for case={case}"
+        );
+        assert_eq!(off["decision"]["worker"], on["decision"]["worker"]);
+        assert_eq!(off["decision"]["batch"], on["decision"]["batch"]);
+        assert_eq!(off["decision"]["threads"], on["decision"]["threads"]);
+        assert_eq!(
+            off["decision"]["requested_mb"],
+            on["decision"]["requested_mb"]
+        );
+        assert_eq!(off["decision"]["occupancy"], on["decision"]["occupancy"]);
+        assert_eq!(off["decision"]["lease_mb"], on["decision"]["lease_mb"]);
+        assert_eq!(
+            off["decision"]["service_bits"],
+            on["decision"]["service_bits"]
+        );
+        // deadline_ms is derived from Instant::now() inside allocate_observed vs started_at;
+        // verify it stayed within 50ms of the identical base deadline.
+        let dm_off = off["decision"]["deadline_ms"].as_u64().unwrap();
+        let dm_on = on["decision"]["deadline_ms"].as_u64().unwrap();
+        assert!(
+            dm_off.abs_diff(dm_on) <= 50,
+            "case={case} deadline_ms off={dm_off} on={dm_on}"
+        );
+        println!(
+            "DOUBLE_LOCK_CASE:{{\"case\":\"{case}\",\"off\":{},\"on\":{},\"decision_off\":{},\"decision_on\":{}}}",
+            off["counts"], on["counts"], off["decision"], on["decision"]
+        );
+    }
 }

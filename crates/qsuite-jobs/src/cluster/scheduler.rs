@@ -34,6 +34,24 @@ pub(super) struct NextCallCounts {
     fetch_secs: u64,
     avoid_check: u64,
     matrices_get: u64,
+    effective_threads: u64,
+    remote: u64,
+    idle_mem_cmp: u64,
+    idle_slot_cmp: u64,
+    idle_scratch_cmp: u64,
+    current_mem_cmp: u64,
+    current_slot_cmp: u64,
+    current_scratch_cmp: u64,
+}
+
+#[cfg(test)]
+pub(super) fn count_remote() {
+    count_next(|c| c.remote += 1);
+}
+
+#[cfg(test)]
+pub(super) fn count_effective_threads() {
+    count_next(|c| c.effective_threads += 1);
 }
 
 #[cfg(test)]
@@ -786,9 +804,13 @@ impl Node {
             .div_ceil(self.effective_threads().max(1))
     }
     fn gap(&mut self) -> Option<(f64, f64)> {
-        let threads = self.effective_threads() as f64;
+        self.gap_with_threads().1
+    }
+    fn gap_with_threads(&mut self) -> (usize, Option<(f64, f64)>) {
+        let threads_usize = self.effective_threads();
+        let threads = threads_usize as f64;
         if !self.active() || threads == 0. {
-            return None;
+            return (threads_usize, None);
         }
         let mut used = 0.;
         let mut count = 0;
@@ -813,7 +835,7 @@ impl Node {
                 && (self.telemetry.memory_pressure
                     || self.telemetry.wait_reason.as_deref() == Some("memory")))
         {
-            return None;
+            return (threads_usize, None);
         }
         let seconds = used / threads;
         if seconds < WORKER_REFILL_SECS || training {
@@ -822,7 +844,10 @@ impl Node {
         if seconds >= WINDOW {
             self.refilling = false;
         }
-        self.refilling.then_some((threads * WINDOW - used, seconds))
+        (
+            threads_usize,
+            self.refilling.then_some((threads * WINDOW - used, seconds)),
+        )
     }
 }
 pub(super) struct ComputeScheduler {
@@ -880,25 +905,73 @@ struct NodeBudget {
 }
 
 impl NodeBudget {
-    fn idle_fits(self) -> bool {
+    fn idle_rejection(self) -> Option<observation::CandidateState> {
         #[cfg(test)]
         count_next(|c| c.idle_fits += 1);
         let d = self.demand;
-        d.memory_mb <= self.idle_mem_limit_mb
-            && d.combine_slots <= self.idle_slots_limit
-            && (d.scratch_bytes == 0
-                || !self.scratch_known
-                || d.scratch_bytes <= self.idle_scratch_limit)
+        #[cfg(test)]
+        count_next(|c| c.idle_mem_cmp += 1);
+        if d.memory_mb > self.idle_mem_limit_mb {
+            return Some(observation::CandidateState::ExcludedIdleMemory);
+        }
+        #[cfg(test)]
+        count_next(|c| c.idle_slot_cmp += 1);
+        if d.combine_slots > self.idle_slots_limit {
+            return Some(observation::CandidateState::ExcludedIdleSlot);
+        }
+        if d.scratch_bytes > 0 && self.scratch_known {
+            #[cfg(test)]
+            count_next(|c| c.idle_scratch_cmp += 1);
+            if d.scratch_bytes > self.idle_scratch_limit {
+                return Some(observation::CandidateState::ExcludedIdleScratch);
+            }
+        }
+        None
     }
-    fn now_fits(self) -> bool {
+    fn idle_fits(self) -> bool {
+        self.idle_rejection().is_none()
+    }
+    fn now_rejection(self) -> Option<observation::GapOutcome> {
         #[cfg(test)]
         count_next(|c| c.now_fits += 1);
+        if let Some(idle_rej) = self.idle_rejection() {
+            return Some(match idle_rej {
+                observation::CandidateState::ExcludedIdleMemory => {
+                    observation::GapOutcome::ExcludedCurrentMemory
+                }
+                observation::CandidateState::ExcludedIdleSlot => {
+                    observation::GapOutcome::ExcludedCurrentSlot
+                }
+                _ => observation::GapOutcome::ExcludedCurrentScratch,
+            });
+        }
         let d = self.demand;
-        self.idle_fits()
-            && (d.memory_mb == 0 || d.memory_mb <= self.current_mem_avail_mb)
-            && d.combine_slots <= self.slots_avail
-            && (d.scratch_bytes == 0
-                || (self.scratch_known && d.scratch_bytes <= self.current_scratch_avail))
+        if d.memory_mb > 0 {
+            #[cfg(test)]
+            count_next(|c| c.current_mem_cmp += 1);
+            if d.memory_mb > self.current_mem_avail_mb {
+                return Some(observation::GapOutcome::ExcludedCurrentMemory);
+            }
+        }
+        #[cfg(test)]
+        count_next(|c| c.current_slot_cmp += 1);
+        if d.combine_slots > self.slots_avail {
+            return Some(observation::GapOutcome::ExcludedCurrentSlot);
+        }
+        if d.scratch_bytes > 0 {
+            if !self.scratch_known {
+                return Some(observation::GapOutcome::ExcludedCurrentScratch);
+            }
+            #[cfg(test)]
+            count_next(|c| c.current_scratch_cmp += 1);
+            if d.scratch_bytes > self.current_scratch_avail {
+                return Some(observation::GapOutcome::ExcludedCurrentScratch);
+            }
+        }
+        None
+    }
+    fn now_fits(self) -> bool {
+        self.now_rejection().is_none()
     }
 }
 
@@ -1980,13 +2053,20 @@ impl ComputeScheduler {
         now: Instant,
         mut rank_obs: Option<&mut observation::RankPlacementCapture>,
     ) -> Result<Option<Choice>, ProtoError> {
+        if let Some(cap) = rank_obs.as_deref_mut() {
+            cap.reset_gap_threads();
+        }
         let gaps: BTreeMap<_, _> = nodes
             .iter_mut()
             .filter(|(_, n)| local || n.remote())
             .filter_map(|(&id, n)| {
                 #[cfg(test)]
                 count_next(|c| c.gap += 1);
-                n.gap().map(|g| (id, g))
+                let (threads, gap) = n.gap_with_threads();
+                if let Some(cap) = rank_obs.as_deref_mut() {
+                    cap.push_gap_threads(id, threads.min(u32::MAX as usize) as u32);
+                }
+                gap.map(|g| (id, g))
             })
             .collect();
         let mut choices: HashMap<FlowKey, Choice> = HashMap::new();
@@ -2222,8 +2302,7 @@ impl ComputeScheduler {
                     #[cfg(test)]
                     count_next(|c| c.usable += 1);
                     let active = n.active();
-                    let remote = n.remote();
-                    let usable = active && (local || remote);
+                    let usable = active && (local || n.remote());
                     let mut ineligible = None;
                     let eligible = if !usable {
                         ineligible = Some(if !active {
@@ -2248,8 +2327,7 @@ impl ComputeScheduler {
                     if obs_this && let Some(cap) = rank_obs.as_deref_mut() {
                         cap.push_node(observation::NodeScalar {
                             worker_id: id,
-                            remote,
-                            effective_threads: n.effective_threads().min(u32::MAX as usize) as u32,
+                            kind: n.hello.kind,
                             state: ineligible
                                 .unwrap_or(observation::CandidateState::EligiblePendingBudget),
                         });
@@ -2286,17 +2364,9 @@ impl ComputeScheduler {
                 .iter()
                 .copied()
                 .filter(|&(id, budget)| {
-                    let fits = budget.idle_fits();
+                    let excluded_idle = budget.idle_rejection();
+                    let fits = excluded_idle.is_none();
                     if obs_this && let Some(cap) = rank_obs.as_deref_mut() {
-                        let excluded_idle = (!fits).then_some(
-                            if budget.demand.memory_mb > budget.idle_mem_limit_mb {
-                                observation::CandidateState::ExcludedIdleMemory
-                            } else if budget.demand.combine_slots > budget.idle_slots_limit {
-                                observation::CandidateState::ExcludedIdleSlot
-                            } else {
-                                observation::CandidateState::ExcludedIdleScratch
-                            },
-                        );
                         cap.push_budget(observation::BudgetScalar {
                             worker_id: id,
                             demand_memory_mb: budget.demand.memory_mb,
@@ -2314,16 +2384,8 @@ impl ComputeScheduler {
             let check_admit = |id: u64, budget: NodeBudget| -> observation::GapOutcome {
                 #[cfg(test)]
                 count_next(|c| c.can_admit += 1);
-                if !budget.now_fits() {
-                    return if budget.demand.memory_mb > 0
-                        && budget.demand.memory_mb > budget.current_mem_avail_mb
-                    {
-                        observation::GapOutcome::ExcludedCurrentMemory
-                    } else if budget.demand.combine_slots > budget.slots_avail {
-                        observation::GapOutcome::ExcludedCurrentSlot
-                    } else {
-                        observation::GapOutcome::ExcludedCurrentScratch
-                    };
+                if let Some(rej) = budget.now_rejection() {
+                    return rej;
                 }
                 if let Some(reason) = rejected(id) {
                     return match reason {
@@ -2833,7 +2895,7 @@ impl ComputeScheduler {
                         }
                         cap.winner_candidate = Some(observation::WinnerDetail {
                             worker_id: id,
-                            remote: n.remote(),
+                            kind: n.hello.kind,
                             effective_threads: threads.min(u32::MAX as usize) as u32,
                             mem_pressured: budget.mem_pressured,
                             demand_memory_mb: budget.demand.memory_mb,

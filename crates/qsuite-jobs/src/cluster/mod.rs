@@ -213,6 +213,8 @@ impl Node {
         Some(pending)
     }
     fn remote(&self) -> bool {
+        #[cfg(test)]
+        scheduler::count_remote();
         self.hello.kind == WorkerKind::Remote
     }
     fn active(&self) -> bool {
@@ -222,6 +224,8 @@ impl Node {
         self.active() && (local || self.remote())
     }
     fn effective_threads(&self) -> usize {
+        #[cfg(test)]
+        scheduler::count_effective_threads();
         match self.telemetry.effective_threads {
             0 => self.hello.compute_threads,
             n => n.min(self.hello.compute_threads),
