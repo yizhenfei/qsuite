@@ -1,5 +1,7 @@
 #[path = "support/qworker.rs"]
 mod qworker;
+#[path = "support/qworker_dirs_tests.rs"]
+mod qworker_dirs_tests;
 use qsuite_storage::{PathSource, StorageLayout};
 use qsuite_strategy_compiler::{
     CompileOutcome, StrategyCacheGcPolicy, StrategyCacheGcReport, StrategyCompiler,
