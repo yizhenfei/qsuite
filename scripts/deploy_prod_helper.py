@@ -40,7 +40,7 @@ def _is_migration_path(path: str) -> bool:
         )
     if path.startswith("crates/qsuite-storage/src/"):
         name = Path(path).name
-        return name == "sqlite.rs" or fnmatch.fnmatch(name, "*schema*.sql")
+        return name in {"sqlite.rs", "migration.rs"} or fnmatch.fnmatch(name, "*schema*.sql")
     return False
 
 
@@ -210,6 +210,21 @@ def select_rollback(
     if latest_succeeded_idx < 0:
         return 1, None, "release-history.jsonl 中没有可用的成功发布记录，无法回滚"
     current = entries[latest_succeeded_idx]
+    trailing = entries[latest_succeeded_idx + 1:]
+    if any("migration_snapshot" in e or (e.get("action") == "deploy" and
+            e.get("result") == "failed" and (e.get("has_migration") or current.get("has_migration")))
+           for e in trailing):
+        return 4, None, "拒绝按上一成功记录回退，存在未完成的迁移尝试"
+    if any("migration_snapshot" in e for e in entries):
+        if __package__:
+            from .migration_history import normalize_attempts
+        else:
+            from migration_history import normalize_attempts
+        try:
+            entries = normalize_attempts(entries)
+        except (KeyError, ValueError, TypeError, AttributeError) as exc:
+            return 4, None, f"拒绝使用矛盾的迁移记录 ({exc})"
+        latest_succeeded_idx = len(entries) - len(trailing) - 1
 
     locked_target = locked_target_sha.strip()
     locked_bid = locked_build_id.strip()
@@ -359,7 +374,7 @@ def select_rollback(
                 f"拒绝执行裸镜像回滚：当前版本 {curr_short_norm} 含 SQLite Schema 迁移（has_migration=true）。",
                 "旧版二进制打开新版 Schema 会被 schema_migrations 校验拒启。请选择以下合规恢复路径：",
                 "  1. 首选（Roll-Forward）：创建 hotfix 分支提 PR 合入 main，通过 CI 后执行 scripts/deploy-prod.sh 向前修复。",
-                f"  2. 极端停服回档：停止 qsuited 容器 -> 使用备份 {backup_hint} 恢复 qsuite.db 并清理旧 -wal/-shm -> 执行 scripts/deploy-prod.sh --rollback --after-db-restore。",
+                f"  2. 迁移事故走 ops/release-agent/rollback.py 核验最终点 {backup_hint}、原库与 WAL、SHM 和外部依赖，缺证时保全现场。",
             ]
         )
         return 3, None, msg
@@ -414,7 +429,7 @@ def format_status(
     health_raw: str,
     behind_count: str,
 ) -> str:
-    entries = parse_ledger(raw_ledger)
+    entries = [row for row in parse_ledger(raw_ledger) if "migration_snapshot" not in row]
     current = latest_succeeded(entries)
     lines: list[str] = ["=== QSuite Production Status ==="]
     try:

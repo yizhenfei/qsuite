@@ -25,6 +25,14 @@ SHA_C = "222222222222" + "0" * 52
 SHA_D = "333333333333" + "0" * 52
 
 
+@pytest.fixture(autouse=True)
+def _isolated_migration_gate(tmp_path, monkeypatch):
+    gate = tmp_path / "gate"
+    gate.write_text(f"#!{sys.executable}\nimport json,sys\nd=json.load(sys.stdin)\nprint(d['stage'],d['nonce'])\n")
+    gate.chmod(0o700)
+    monkeypatch.setenv("QSUITE_MIGRATION_GATE", str(gate))
+
+
 def _seed_valid_qsuite_db(path: Path, item_value: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(path)
@@ -139,6 +147,17 @@ def _preflight_payload(
         "backup_ino": backup_ino,
         "backup_sha256": backup_sha256,
         "backup_error": backup_error,
+        "snapshot_context": {
+            "ledger_sha": ledger_sha256, "rid": rid, "instance": {},
+            "doc": {
+                "prev_sha": prev_sha, "target_sha": target_sha, "path": bk_path, "sha256": backup_sha256,
+                "source": {}, "schema": "26,3,39,12", "file": [backup_dev, backup_ino, backup_size, 1, 1],
+                "config": "2" * 64, "manifests": ["3" * 64, None], "objects": "4" * 64,
+                "attempt": "0" * 32, "release_id": "forward", "role": "final",
+                "preparation_id": "b" * 64, "preparation_sha256": "c" * 64,
+                "as_of": "2026-01-01T00:00:00Z", "completed_at": "2026-01-01T00:01:00Z",
+            },
+        },
         "live_db_size_bytes": live_db_size,
         "disk_root": "/data",
         "free_bytes": free_bytes,
@@ -2334,7 +2353,7 @@ __LEDGER_WRITABLE_END__
 EOF
     elif [[ "$call_n" -eq 2 ]]; then
       # Extract 9th positional arg (STOP_SENTINEL_TOKEN) passed after bash -s --
-      tok="${*: -1}"
+      tok="${*: -2:1}"
       # Simulate docker compose pull writing progress WITHOUT trailing newline, then nonce sentinel, then up failing!
       printf 'progress' >&2
       printf '\\nQSUITE_STOP_SERVICE_BEGIN:%s\\n' "$tok" >&2
