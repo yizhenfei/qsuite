@@ -1,4 +1,6 @@
 mod common;
+#[path = "factor_set_explicit/connections.rs"]
+mod connections;
 #[path = "factor_set_explicit/numeric.rs"]
 mod numeric;
 
@@ -62,6 +64,13 @@ struct Fixture {
 
 impl Fixture {
     async fn new() -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        Self::with_listener(listener).await
+    }
+
+    async fn with_listener(
+        listener: impl axum::serve::Listener<Addr = std::net::SocketAddr>,
+    ) -> Self {
         let (tmp, manager, _) = common::fixture(None);
         seed(&manager);
         let token = |name: &str, role| ApiTokenConfig {
@@ -84,7 +93,6 @@ impl Fixture {
         .unwrap();
         let store = manager.factor_service();
         let router = build_router_with_auth(manager.clone(), tmp.path().join("web"), auth);
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (stop, shutdown) = tokio::sync::oneshot::channel();
         let server = tokio::spawn(async move {
@@ -103,12 +111,7 @@ impl Fixture {
             server,
             build_tasks: Vec::new(),
             url: format!("http://{addr}/api/studies/26/factor-sets"),
-            http: ureq::Agent::config_builder()
-                .proxy(None)
-                .http_status_as_error(false)
-                .timeout_global(Some(std::time::Duration::from_secs(10)))
-                .build()
-                .into(),
+            http: common::loopback_agent(std::time::Duration::from_secs(10)),
         }
     }
 
@@ -132,7 +135,7 @@ impl Fixture {
             .header("Authorization", format!("Bearer {role}"))
             .header("Content-Type", "application/json")
             .send(body.as_bytes())
-            .unwrap();
+            .unwrap_or_else(|err| panic!("POST {}{path} expected {expected}: {err:?}", self.url));
         let result: Value =
             serde_json::from_slice(&response.body_mut().read_to_vec().unwrap()).unwrap();
         assert_eq!(response.status(), expected, "{path} {body} -> {result}");

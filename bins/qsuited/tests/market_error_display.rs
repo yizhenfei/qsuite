@@ -52,12 +52,7 @@ async fn market_errors_in_task_and_business_views() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    let http: ureq::Agent = ureq::Agent::config_builder()
-        .proxy(None)
-        .http_status_as_error(false)
-        .timeout_global(Some(Duration::from_secs(90)))
-        .build()
-        .into();
+    let http = common::loopback_agent(Duration::from_secs(90));
     let api = |role: &str, path: &str, body: Option<Value>, status: u16| -> Value {
         let endpoint = format!("{url}{path}");
         let bearer = format!("Bearer {role}");
@@ -69,7 +64,7 @@ async fn market_errors_in_task_and_business_views() {
                 .header("Content-Type", "application/json")
                 .send(body.to_string()),
         }
-        .unwrap();
+        .unwrap_or_else(|err| panic!("{path} expected {status}: {err:?}"));
         let raw = response.body_mut().read_to_string().unwrap();
         assert_eq!(response.status(), status, "{role} {path}: {raw}");
         serde_json::from_str(&raw).unwrap()
