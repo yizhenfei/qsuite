@@ -247,15 +247,14 @@ pub fn run(Command::Storage(operation): Command) -> Result<()> {
                 }
             }
             let prefix = if dry_run { "Dry run, " } else { "" };
-            let active_blobs = {
-                let tx = db.transaction()?;
-                qsuite_jobs::maintenance::active_blob_hashes_in(&tx)?
-            };
-            let blobs_report = qsuite_storage::blobs::gc_unreferenced_blobs(
-                &layout.blobs_dir(),
-                &active_blobs,
-                qsuite_jobs::maintenance::MODEL_BLOB_GC_MIN_AGE,
+            let blobs_report = qsuite_jobs::maintenance::collect_live_blobs(
+                &layout,
+                &sqlite_cfg,
                 dry_run,
+                || {
+                    let tx = db.transaction()?;
+                    qsuite_jobs::maintenance::active_blob_hashes_in(&tx)
+                },
             )?;
             println!(
                 "{prefix}model blobs: {} files, {} bytes",

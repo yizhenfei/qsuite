@@ -2549,6 +2549,7 @@ dependencies = [
  "qsuite-worker-proto",
  "rusqlite",
  "rust_decimal",
+ "rustix",
  "serde",
  "serde_json",
  "serde_path_to_error",

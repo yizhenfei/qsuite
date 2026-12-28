@@ -227,7 +227,7 @@ python3 ops/release-agent/install_cli.py \
 - **路径 B（含迁移，`has_migration == true` — 不可乱序 7 步原子规程）**：
   1. **参数前置校验与三元组定位**：校验 `--health-timeout > 0`、`release_id` 字符白名单（防 `..`/路径穿越），确认留证目录 `rolled-back-<release_id>` 尚不存在，核对台账模式、私有 registry `{qsuite,qsuite-worker}:<B_short>` 完整性，并通过 `realpath` 锁定位于 `<compose_dir>/backups/` 内的非空常规备份文件 `pre-release-<B_short>-to-<C_short>.db`（绝不误取 `B` 的 `pre-release-A-to-B.db`）；任一项不满足立即返回 `status="halted"`（`qsuited` 未停服）；
   2. **停服前容器验真**：以本地旧版镜像 `127.0.0.1:5000/qsuite:<prev_short>` 启动只读临时容器挂载备份目录（`:ro`），以百分号转义的 `mode=ro&immutable=1` URI 打开并校验 `PRAGMA quick_check == ok` 及核心表（`schema_migrations` / `factors`）存在且非空；校验失败立刻中止并返回 `status="halted"`，**绝不停服**；
-  3. **停服前二次磁盘余量预检**：紧邻停服前实时复检 `/data` 剩余可用空间 `>= 1.5 * max(live_db_size, backup_size)`（测量 `<compose_dir>/db/qsuite.db{,-wal,-shm}`）；空间不足立刻中止并返回 `status="halted"`，**绝不停服**；
+  3. **停服前二次磁盘余量预检**：紧邻停服前实时复检 `/data` 剩余可用空间 `>= 1.5 * max(live_db_size, backup_size)`（测量 `<compose_dir>/db/qsuite.db{,-wal,-shm}`，与托管热备共用[回滚空间倍率百分数](../../data/rollback-safety-percent.txt)）；空间不足立刻中止并返回 `status="halted"`，**绝不停服**；
   4. **停止写入**：执行 `docker compose -f docker-compose.yml stop qsuited` 优雅停服；
   5. **一次性容器原子恢复与留证**：以 `127.0.0.1:5000/qsuite:<prev_short>` 挂载 `/data/qsuite`，使用与 Step 2 **完全同一的已解析真实备份文件**（校验 `size` / `ino` 一致）执行原子恢复：
      - 从原 `/data/qsuite/db/qsuite.db` 通过 `os.stat` 动态读取属主 `(uid, gid)`（**严禁硬编码 UID**）；

@@ -100,6 +100,7 @@ sqlite_busy_timeout_ms = 10000
 sqlite_cache_size_kb = 65536
 maintenance_hour_utc = 19
 quick_check_interval_days = 7
+# 托管热备延后时保留恢复点，服务在整点或重启时自动补做。
 backup_enabled = true
 backup_keep_daily = 7
 backup_keep_weekly = 4
@@ -107,6 +108,7 @@ job_log_max_bytes = 52428800
 job_log_compress_after_days = 3
 job_log_retain_days = 90
 market_snapshots_keep = 5
+# 托管热备取下列两项的较大值作为业务水位，另计临时写入与在线库回滚空间。
 disk_warn_free_bytes = 10737418240
 disk_warn_free_percent = 15
 

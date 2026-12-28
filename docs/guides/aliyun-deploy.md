@@ -29,6 +29,12 @@
 
 `allow_pay_as_you_go_fallback` 默认开启。若预算仅允许竞价实例，在启用扩容前关闭按量回退并检查生效设置。在「全站配置」核对运行时覆盖，在「任务与算力 → 自动扩缩容」查看请求、退避与回收记录。新增资源须在授权预算内。
 
+## 处理托管热备延后
+
+1. 在维护事件页或 `GET /api/status` 的 `storage.active_alerts` 查看 `backup_failed`。核对 UTC 日、ISO 周、失败路径和字节缺口 `shortfall`。即使尚未触发 `disk_low_space`，业务水位之上的空间也可能不足以覆盖[临时写入与回滚需求](../design/storage-architecture.md#空间预算)。
+2. 分别核对在线库、日备、周备和备份 CAS 所在卷的普通用户可用空间。探测失败时先检查挂载与权限。恢复空间时保留已有日备、周备、发布前快照及其依赖的在线和备份 `blobs/`。遇到 SQLite 旁文件或校验错误时，先排查写入者和恢复依赖。
+3. 服务在下个 UTC 整点或重启时复核并补做，已有有效快照可供另一档复用。缺少原快照时按实际采集时间落盘。确认告警自动关闭并核对恢复点和 `storage.last_backup_at`。人工确认告警仍会保留待办，手动 `qsuited storage backup` 会刷新当期文件。
+
 ## 生产发布与升级检查
 
 发布遵循 [Always-Shippable `main` 发布模型](../design/release-model.md)：所有变更先通过 PR 合入 `main`，再由 `scripts/deploy-prod.sh` 执行机械护航发布。
@@ -36,7 +42,7 @@
 1. **常规发布**：切换到 `origin/main` 目标提交（工作区干净），直接执行 `./scripts/deploy-prod.sh`。脚本会自动完成：
    - 校验目标提交严格位于 `origin/main` 的 `--first-parent` 主线链上（拒绝分支中间提交），且本地 `HEAD` 与目标提交一致；
    - 通过 `gh` 校验该精确提交的 GitHub Actions `push` CI 已 `completed + success`（应急可使用 `--skip-ci-check`，台账记录 `ci_verified=false`）；
-   - 读取生产机 `release-history.jsonl`（首次兼容 `.last_deployed_sha`）并按 `LIVE_SHA..TARGET_SHA` 净差异自适应护航：触及 `Dockerfile`/`.dockerignore`/`deploy/` 自动开启 `--full-image`；触及 SQLite Schema/迁移路径则在切换容器前强制执行 `qsuited storage backup --dest <backup_dir>/pre-release-*.db`（备份失败立即中止发布、容器不切换）；触及协议/HTTP/CLI 变更时收尾提醒核对 `qworker` `426` 热重连与研究机 CLI 升级。
+   - 读取生产机 `release-history.jsonl`（首次兼容 `.last_deployed_sha`）并按 `LIVE_SHA..TARGET_SHA` 净差异自适应护航：触及 `Dockerfile`/`.dockerignore`/`deploy/` 自动开启 `--full-image`；触及 SQLite Schema/迁移路径则在切换容器前强制执行 `qsuited storage backup --dest <compose_dir>/backups/pre-release-*.db`（备份失败立即中止发布、容器不切换）；触及协议/HTTP/CLI 变更时收尾提醒核对 `qworker` `426` 热重连与研究机 CLI 升级。
 2. **镜像构建与真冒烟**：在 Linux x86_64 增量构建主镜像与 worker 镜像并推入 `127.0.0.1:5000`；校验不可变版本标签后切换 `latest`、平滑重启 `qsuited`（`stop_grace_period: 330s`）。发后轮询 `/api/health` 严格断言 `status == "ok"` 且 `build_id == "${BUILD_ID}"`：
    - 无迁移默认等待 `120s`，含迁移自动放宽至 `1800s`，并可用 `--health-timeout <secs>` 显式覆盖；
    - 轮询前同步检查容器状态，一旦退出或发生重启立即快失败并打印最近 `80` 行日志；等待超过 `30s` 后每 `30s` 打印日志进度尾部；

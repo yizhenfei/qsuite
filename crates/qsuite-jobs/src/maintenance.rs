@@ -2,7 +2,10 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, ErrorKind},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -13,10 +16,15 @@ use qsuite_storage::{
     sqlite::{self, SqliteConfig},
 };
 use serde::{Deserialize, Serialize};
-use tempfile::{TempDir, TempPath};
+use tempfile::TempDir;
 use tokio::sync::watch;
 
 use crate::{JobManager, JobsError, Result, Store, maintain_job_logs};
+
+mod backup;
+mod headroom;
+
+use backup::{BackupPlan, PendingBackups};
 
 #[cfg(test)]
 #[path = "maintenance_tests.rs"]
@@ -33,6 +41,7 @@ pub(crate) struct MaintenanceState {
     last_daily_date: Option<NaiveDate>,
     pub(crate) last_quick_check_at: Option<DateTime<Utc>>,
     wal_failure_days: u32,
+    pending_backups: PendingBackups,
 }
 
 pub struct MaintenanceTimestamps {
@@ -44,6 +53,8 @@ pub struct StorageMaintenanceWorker {
     manager: JobManager,
     settings: StorageSettings,
     alert_sink: Option<Arc<dyn StorageAlertSink>>,
+    first_tick: AtomicBool,
+    backup_probe: headroom::Probe,
 }
 
 impl StorageMaintenanceWorker {
@@ -52,6 +63,8 @@ impl StorageMaintenanceWorker {
             manager,
             settings,
             alert_sink: None,
+            first_tick: AtomicBool::new(true),
+            backup_probe: headroom::volume,
         }
     }
 
@@ -106,34 +119,88 @@ impl StorageMaintenanceWorker {
         if settings.quick_check_interval_days == 0 {
             self.resolve_disabled(DB_INTEGRITY_ERROR, "SQLite quick check disabled");
         }
-        if now.hour() < u32::from(self.settings.maintenance_hour_utc) {
-            return;
-        }
 
         let layout = self.manager.layout();
         let store = self.manager.store();
         let mut state = match store.get_maintenance_state() {
             Ok(state) => state,
             Err(error) => {
-                tracing::warn!(%error,"could not read storage maintenance state");
+                update_alert(
+                    self.alert_sink(),
+                    BACKUP_FAILED,
+                    &[format!(
+                        "could not read storage maintenance state: {error}; retry at next UTC hour or restart"
+                    )],
+                );
                 return;
             }
         };
         let today = now.date_naive();
-        if state.last_daily_date.is_some_and(|date| date >= today) {
+        let in_window = now.hour() >= u32::from(settings.maintenance_hour_utc);
+        let daily = in_window && state.last_daily_date.is_none_or(|date| date < today);
+        let startup = self.first_tick.load(Ordering::Relaxed);
+        let previous = state.pending_backups;
+        if settings.backup_enabled {
+            state.pending_backups.schedule(
+                settings,
+                today,
+                daily || (startup && in_window && state.last_daily_date == Some(today)),
+            );
+        } else {
+            state.pending_backups = PendingBackups::default();
+        }
+        if !state.pending_backups.is_empty() {
+            state.pending_backups.attempted_at = Some(now);
+        } else if !previous.is_empty() && settings.backup_enabled {
+            self.resolve_disabled(BACKUP_FAILED, "Pending SQLite backup tier disabled");
+        }
+        let pending = state.pending_backups;
+        // Save the bounded intent before VACUUM. A crash (including one after
+        // rename) must not lose a Sunday backup when the next start is Monday.
+        if pending != previous
+            && let Err(error) = store.set_maintenance_state(&state)
+        {
+            update_alert(
+                self.alert_sink(),
+                BACKUP_FAILED,
+                &[format!(
+                    "could not persist backup schedule: {error}; retry at next UTC hour or restart"
+                )],
+            );
             return;
         }
 
-        let wal_issue = self.checkpoint_and_optimize(today, &mut state);
-        if self.settings.backup_enabled && !backup_tiers(layout, &self.settings, today).is_empty() {
-            let failures = match backup_now_with_store(store, layout, &self.settings, now, None) {
+        self.first_tick.store(false, Ordering::Relaxed);
+        let wal_issue = daily
+            .then(|| self.checkpoint_and_optimize(today, &mut state))
+            .flatten();
+        if !pending.is_empty() {
+            let plan = BackupPlan::new(layout, settings, Some(store), now, self.backup_probe);
+            match plan.publish(&mut state, true) {
                 Ok(paths) => {
-                    tracing::info!(?paths, "SQLite backup published");
-                    Vec::new()
+                    tracing::info!(?paths, "scheduled SQLite backups verified");
+                    if update_alert(self.alert_sink(), BACKUP_FAILED, &[]) {
+                        state.pending_backups = PendingBackups::default();
+                    }
                 }
-                Err(error) => vec![error.to_string()],
-            };
-            update_alert(self.alert_sink(), BACKUP_FAILED, &failures);
+                Err(error) => {
+                    update_alert(
+                        self.alert_sink(),
+                        BACKUP_FAILED,
+                        &[format!(
+                            "SQLite backup deferred ({pending}): {error}. Restore free space or correct the reported fault; automatic retry at next UTC hour or restart."
+                        )],
+                    );
+                }
+            }
+        }
+        if !daily {
+            if state.pending_backups != pending
+                && let Err(error) = store.set_maintenance_state(&state)
+            {
+                tracing::error!(%error, "could not save storage backup state");
+            }
+            return;
         }
         if quick_check_due(&state, &self.settings, today) {
             self.check_integrity(now, &mut state);
@@ -267,16 +334,15 @@ impl StorageMaintenanceWorker {
     }
 
     fn collect_model_blobs(&self) -> Result<()> {
-        let keep = {
-            let db = self.manager.db_pool().read();
-            let tx = db.unchecked_transaction()?;
-            active_blob_hashes_in(&tx)?
-        };
-        qsuite_storage::blobs::gc_unreferenced_blobs(
-            &self.manager.layout().blobs_dir(),
-            &keep,
-            MODEL_BLOB_GC_MIN_AGE,
+        collect_live_blobs(
+            self.manager.layout(),
+            &(&self.settings).into(),
             false,
+            || {
+                let db = self.manager.db_pool().read();
+                let tx = db.unchecked_transaction()?;
+                active_blob_hashes_in(&tx)
+            },
         )?;
         Ok(())
     }
@@ -448,7 +514,7 @@ impl StorageAlertSink for Store {
     }
 }
 
-fn update_alert(sink: &dyn StorageAlertSink, alert: StorageAlert, details: &[String]) {
+fn update_alert(sink: &dyn StorageAlertSink, alert: StorageAlert, details: &[String]) -> bool {
     let kind = alert.kind;
     let result = if details.is_empty() {
         sink.resolve(&alert)
@@ -462,7 +528,9 @@ fn update_alert(sink: &dyn StorageAlertSink, alert: StorageAlert, details: &[Str
     };
     if let Err(error) = result {
         tracing::error!(event_type = kind, %error, "could not update storage alert");
+        return false;
     }
+    true
 }
 
 pub fn backup_now(
@@ -491,129 +559,56 @@ fn backup_impl(
     now: DateTime<Utc>,
     dest: Option<&Path>,
 ) -> Result<Vec<PathBuf>> {
-    let date = now.date_naive();
-    let tiers = backup_tiers(layout, settings, date);
-    let targets = if let Some(dest) = dest {
-        vec![dest.to_path_buf()]
-    } else {
-        tiers
-            .iter()
-            .map(|tier| {
-                tier.dir
-                    .join(format!("qsuite-{}.db", date.format(tier.format)))
-            })
-            .collect()
-    };
-    if targets.is_empty() {
-        return Err(JobsError::Invalid(
-            "no backup tier is enabled for this date".into(),
-        ));
+    let plan = BackupPlan::new(layout, settings, store, now, headroom::volume);
+    if let Some(dest) = dest {
+        plan.export(dest)?;
+        return Ok(vec![dest.to_owned()]);
     }
+    let mut state = MaintenanceState::default();
+    state
+        .pending_backups
+        .schedule(settings, now.date_naive(), true);
+    plan.publish(&mut state, false)
+}
 
-    let _lock = dest.is_none().then(|| backup_lock(layout)).transpose()?;
-    let mut stages = Vec::new();
-    let replace = dest.is_none();
-    for target in &targets {
-        let parent = backup_parent(target);
-        if replace {
-            ensure_dir(parent, 0o700)?;
-        }
-        validate_backup_target(target, replace)?;
-        stages.push(
-            tempfile::Builder::new()
-                .prefix(".backup.")
-                .tempdir_in(parent)?,
-        );
-    }
+// Serialize managed backups, independent --dest exports (including deploy),
+// and live CAS GC without creating files in an external export directory.
+fn database_lock(layout: &StorageLayout) -> Result<File> {
+    let dir = File::open(layout.db_dir())?;
+    dir.lock()?;
+    Ok(dir)
+}
 
-    let source = staged_backup(&stages[0]);
-    let config = SqliteConfig::from(settings);
-    {
-        // VACUUM writes the destination. The source stays SQLITE_OPEN_READONLY.
-        let path = layout.db_path();
-        let db_path = store.map_or(path.as_path(), |s| s.pool().path());
-        let connection = sqlite::open_read_only(db_path, &config)?;
-        connection.pragma_update(None, "query_only", false)?;
-        sqlite::vacuum_into(&connection, &source)?;
+fn release_blob_hashes(
+    layout: &StorageLayout,
+    config: &SqliteConfig,
+) -> Result<std::collections::BTreeSet<String>> {
+    let mut keep = std::collections::BTreeSet::new();
+    for path in headroom::release_backups(layout)? {
+        require_no_sidecars(&path)?;
+        keep.extend(active_blob_hashes_in(&sqlite::open_read_only(
+            &path, config,
+        )?)?);
     }
-    if replace {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&source, fs::Permissions::from_mode(0o644))?;
-        }
-        let staged = sqlite::open_read_only(&source, &config)?;
-        let active = active_blob_hashes_in(&staged)?;
-        qsuite_storage::blobs::sync_blobs_incremental(
-            &layout.blobs_dir(),
-            &layout.backup_blobs_dir(),
-            &active,
-        )?;
-    }
-    for stage in &stages[1..] {
-        let copy = staged_backup(stage);
-        fs::copy(&source, &copy)?;
-        #[cfg(unix)]
-        if replace {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&copy, fs::Permissions::from_mode(0o644))?;
-        }
-        let copied = File::open(&copy)?;
-        qsuite_storage::fs::sync_file_for_path(&copied, &copy)?;
-    }
+    Ok(keep)
+}
 
-    let expired = if replace {
-        tiers
-            .iter()
-            .zip(&targets)
-            .map(|(tier, target)| expired_backups(tier, target, date))
-            .collect::<Result<Vec<_>>>()?
-    } else {
-        Vec::new()
-    };
-    #[cfg(unix)]
-    let parents = targets
-        .iter()
-        .map(|target| File::open(backup_parent(target)))
-        .collect::<io::Result<Vec<_>>>()?;
-
-    for target in &targets {
-        validate_backup_target(target, replace)?;
-    }
-    if replace {
-        for (stage, target) in stages.iter().zip(&targets) {
-            fs::rename(staged_backup(stage), target)?;
-        }
-    } else {
-        TempPath::try_from_path(source)?
-            .persist_noclobber(&targets[0])
-            .map_err(|error| error.error)?;
-    }
-    #[cfg(unix)]
-    for (parent, target) in parents.iter().zip(&targets) {
-        qsuite_storage::fs::sync_file_for_path(parent, backup_parent(target))?;
-    }
-
-    if !replace {
-        return Ok(targets);
-    }
-    for (tier, expired) in tiers.iter().zip(expired) {
-        if let Err(error) = rotate_backups(&tier.dir, expired) {
-            tracing::warn!(path = %tier.dir.display(), %error, "could not rotate SQLite backups");
-            break;
-        }
-    }
-    if let Err(error) = prune_backup_blobs(layout, &config) {
-        tracing::warn!(%error,"could not prune backup blobs");
-    }
-    let recorded = match store {
-        Some(store) => store.set_last_backup_at(now),
-        None => Store::open(layout, settings, false).and_then(|s| s.set_last_backup_at(now)),
-    };
-    if let Err(error) = recorded {
-        tracing::warn!(%error,"could not record SQLite backup time");
-    }
-    Ok(targets)
+/// A pre-release database is restored without replacing the live CAS.
+pub fn collect_live_blobs(
+    layout: &StorageLayout,
+    config: &SqliteConfig,
+    dry_run: bool,
+    live: impl FnOnce() -> Result<std::collections::BTreeSet<String>>,
+) -> Result<qsuite_storage::blobs::BlobGcReport> {
+    let _lock = database_lock(layout)?;
+    let mut keep = live()?;
+    keep.extend(release_blob_hashes(layout, config)?);
+    Ok(qsuite_storage::blobs::gc_unreferenced_blobs(
+        &layout.blobs_dir(),
+        &keep,
+        MODEL_BLOB_GC_MIN_AGE,
+        dry_run,
+    )?)
 }
 
 pub fn active_blob_hashes_in(
@@ -627,7 +622,7 @@ pub fn active_blob_hashes_in(
 }
 
 fn prune_backup_blobs(layout: &StorageLayout, config: &SqliteConfig) -> Result<()> {
-    let mut keep = std::collections::BTreeSet::new();
+    let mut keep = release_blob_hashes(layout, config)?;
     for dir in [layout.backup_daily_dir(), layout.backup_weekly_dir()] {
         if !dir.try_exists()? {
             continue;
@@ -638,6 +633,7 @@ fn prune_backup_blobs(layout: &StorageLayout, config: &SqliteConfig) -> Result<(
             let name = name.to_string_lossy();
             if entry.file_type()?.is_file() && name.starts_with("qsuite-") && name.ends_with(".db")
             {
+                require_no_sidecars(&entry.path())?;
                 let conn = sqlite::open_read_only(&entry.path(), config)?;
                 keep.extend(active_blob_hashes_in(&conn)?);
             }
@@ -662,29 +658,6 @@ struct BackupTier {
     dir: PathBuf,
     keep: usize,
     format: &'static str,
-}
-
-fn backup_tiers(
-    layout: &StorageLayout,
-    settings: &StorageSettings,
-    date: NaiveDate,
-) -> Vec<BackupTier> {
-    let mut tiers = Vec::new();
-    if settings.backup_keep_daily > 0 {
-        tiers.push(BackupTier {
-            dir: layout.backup_daily_dir(),
-            keep: settings.backup_keep_daily,
-            format: DAILY_FORMAT,
-        });
-    }
-    if date.weekday() == Weekday::Sun && settings.backup_keep_weekly > 0 {
-        tiers.push(BackupTier {
-            dir: layout.backup_weekly_dir(),
-            keep: settings.backup_keep_weekly,
-            format: WEEKLY_FORMAT,
-        });
-    }
-    tiers
 }
 
 fn backup_lock(layout: &StorageLayout) -> Result<File> {
