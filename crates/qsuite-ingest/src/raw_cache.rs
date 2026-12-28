@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::fs::{self, File};
-use std::io::{ErrorKind, Read, Write};
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -14,6 +14,18 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::error::IngestError;
+
+mod coordination;
+#[cfg(test)]
+mod coordination_tests;
+mod publication;
+mod reclamation;
+pub(crate) use coordination::WRITE_LOCK;
+use coordination::{MaintenanceLocks, ReadWindow, Source, changed, missing, owner};
+use publication::PendingFile;
+#[cfg(test)]
+mod reclamation_tests;
+use reclamation::{RawReclaimPlan, belongs_to_market, raw_payload_matches_meta};
 
 const META_EXTENSION: &str = "meta.json";
 const GENERATIONS_DIR: &str = ".generations";
@@ -54,6 +66,7 @@ pub struct RawMaintenanceReport {
     pub deleted_generations: usize,
     pub saved_bytes: u64,
     pub freed_bytes: u64,
+    /// Direct generation file bytes at entry, excluding reclaimable pairs.
     pub uneligible_bytes: u64,
     pub warnings: Vec<String>,
 }
@@ -102,18 +115,17 @@ fn temp_sibling(target: &Path, suffix: &str) -> PathBuf {
     target.with_file_name(format!(".{name}.{suffix}.{}.{}", std::process::id(), seq))
 }
 
+pub(crate) fn install_new_bytes(target: &Path, bytes: &[u8]) -> Result<(), IngestError> {
+    PendingFile::stage(target, bytes)?.install(target)?;
+    Ok(())
+}
+
 pub(crate) fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> Result<(), IngestError> {
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)?;
     }
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = target.with_extension(format!("tmp.{}.{}", std::process::id(), seq));
-    {
-        let mut f = File::create(&tmp)?;
-        f.write_all(bytes)?;
-        qsuite_store::sync_file_for_path(&f, &tmp)?;
-    }
-    fs::rename(&tmp, target)?;
+    let pending = PendingFile::stage(target, bytes)?;
+    fs::rename(&pending.0, target)?;
     Ok(())
 }
 
@@ -147,7 +159,12 @@ fn verify_payload_and_read(
     }
     match meta.compression.as_deref() {
         None => {
-            let (size, sha256) = hash_and_size_file(payload_path)?;
+            let bytes = load_bytes.then(|| fs::read(payload_path)).transpose()?;
+            let (size, sha256) = if let Some(buf) = &bytes {
+                (buf.len() as u64, sha256_hex(buf))
+            } else {
+                hash_and_size_file(payload_path)?
+            };
             if size != meta.byte_size || sha256 != meta.sha256 {
                 return Err(IngestError::RawIntegrityMismatch {
                     path: label.to_owned(),
@@ -157,11 +174,7 @@ fn verify_payload_and_read(
                     ),
                 });
             }
-            if load_bytes {
-                Ok(Some(fs::read(payload_path)?))
-            } else {
-                Ok(None)
-            }
+            Ok(bytes)
         }
         Some("gzip") => {
             let (c_size, c_sha) = hash_and_size_file(payload_path)?;
@@ -219,10 +232,14 @@ fn verify_payload_and_read(
     }
 }
 
-fn write_meta_atomic(meta_path: &Path, meta: &RawMeta) -> Result<(), IngestError> {
+fn meta_bytes(meta: &RawMeta) -> Result<Vec<u8>, IngestError> {
     let mut meta_bytes = serde_json::to_vec_pretty(meta)?;
     meta_bytes.push(b'\n');
-    atomic_write_bytes(meta_path, &meta_bytes)
+    Ok(meta_bytes)
+}
+
+fn write_meta_atomic(meta_path: &Path, meta: &RawMeta) -> Result<(), IngestError> {
+    atomic_write_bytes(meta_path, &meta_bytes(meta)?)
 }
 
 impl RawCache {
@@ -266,72 +283,7 @@ impl RawCache {
         body: &[u8],
         now: DateTime<Utc>,
     ) -> Result<RawMeta, IngestError> {
-        let new_sha = sha256_hex(body);
-        let data_path = self.data_path(rel_path);
-        let meta_path = self.meta_path(rel_path);
-        let mut next_generation = 1u64;
-        let mut stale_payload_to_remove: Option<PathBuf> = None;
-
-        if let Ok(prev_meta) = self.read_meta(rel_path) {
-            next_generation = prev_meta.generation.unwrap_or(1).saturating_add(1);
-            let prev_payload = resolve_payload_path(&data_path, &prev_meta);
-            if prev_meta.sha256 != new_sha
-                && verify_payload_and_read(rel_path, &prev_payload, &prev_meta, false).is_ok()
-            {
-                let parent = data_path.parent().unwrap_or(&self.root);
-                let gen_dir = parent
-                    .join(GENERATIONS_DIR)
-                    .join(prev_meta.sha256.to_ascii_lowercase());
-                fs::create_dir_all(&gen_dir)?;
-                let payload_name = prev_payload
-                    .file_name()
-                    .ok_or_else(|| IngestError::RawIntegrityMismatch {
-                        path: rel_path.to_owned(),
-                        detail: "missing payload file name".into(),
-                    })?
-                    .to_owned();
-                let gen_payload = gen_dir.join(&payload_name);
-                if !gen_payload.exists() {
-                    let bytes = fs::read(&prev_payload)?;
-                    atomic_write_bytes(&gen_payload, &bytes)?;
-                }
-                let mut sealed = prev_meta.clone();
-                sealed.payload_file = Some(payload_name.to_string_lossy().into_owned());
-                sealed.sealed_at = Some(now.format("%Y-%m-%dT%H:%M:%SZ").to_string());
-                let meta_name =
-                    meta_path
-                        .file_name()
-                        .ok_or_else(|| IngestError::RawIntegrityMismatch {
-                            path: rel_path.to_owned(),
-                            detail: "missing meta file name".into(),
-                        })?;
-                let gen_meta = gen_dir.join(meta_name);
-                write_meta_atomic(&gen_meta, &sealed)?;
-                if prev_payload != data_path {
-                    stale_payload_to_remove = Some(prev_payload);
-                }
-            }
-        }
-
-        let meta = RawMeta {
-            url: url.to_owned(),
-            fetched_at: now.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
-            status,
-            byte_size: body.len() as u64,
-            sha256: new_sha,
-            compression: None,
-            payload_file: None,
-            compressed_size: None,
-            compressed_sha256: None,
-            generation: Some(next_generation),
-            sealed_at: None,
-        };
-        atomic_write_bytes(&data_path, body)?;
-        write_meta_atomic(&meta_path, &meta)?;
-        if let Some(old) = stale_payload_to_remove {
-            let _ = fs::remove_file(old);
-        }
-        Ok(meta)
+        self.publish(rel_path, url, status, body, now, None)
     }
 
     /// Reads and parses `*.meta.json` for `rel_path`.
@@ -393,110 +345,164 @@ impl RawCache {
 
 fn find_plain_sibling_for_meta(meta_path: &Path) -> Option<PathBuf> {
     let dir = meta_path.parent()?;
-    let meta_name = meta_path.file_name()?.to_str()?;
-    let stem = meta_name.strip_suffix(".meta.json")?;
-    for entry in fs::read_dir(dir).ok()?.flatten() {
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
+    let mut found = None;
+    for entry in fs::read_dir(dir).ok()? {
+        let path = entry.ok()?.path();
         let name = match path.file_name().and_then(|n| n.to_str()) {
             Some(n) => n,
             None => continue,
         };
-        if name.ends_with(".meta.json")
-            || name.ends_with(".gz")
-            || name.ends_with(".lock")
-            || name.contains(".tmp.")
-        {
+        if name.ends_with(".gz") || name.contains(".tmp.") {
             continue;
         }
-        if path.with_extension(META_EXTENSION) == meta_path
-            || path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .is_some_and(|s| s == stem)
-        {
-            return Some(path);
+        if raw_payload_matches_meta(meta_path, &path) {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(path);
         }
     }
-    None
+    found
 }
 
-fn compress_and_verify_raw_entry(
-    raw_root: &Path,
-    meta_path: &Path,
-    plain_path: &Path,
-    meta: &RawMeta,
+struct Maintenance<'a> {
+    root: &'a Path,
+    now: DateTime<Utc>,
+    archive: Option<&'a ArchiveStore>,
+    compress_and_seal: bool,
     dry_run: bool,
-    report: &mut RawMaintenanceReport,
-) -> Result<RawMeta, IngestError> {
-    let rel_label = meta_path
-        .strip_prefix(raw_root)
-        .unwrap_or(meta_path)
-        .display()
-        .to_string();
-    // Verify plaintext before compressing.
-    verify_payload_and_read(&rel_label, plain_path, meta, false)?;
-    let gz_path = gzip_sibling_path(plain_path);
-    let gz_name = gz_path
-        .file_name()
-        .ok_or_else(|| IngestError::RawIntegrityMismatch {
-            path: rel_label.clone(),
-            detail: "missing gz filename".into(),
-        })?
-        .to_string_lossy()
-        .into_owned();
+    locks: &'a mut MaintenanceLocks,
+    archived_plain: &'a HashSet<PathBuf>,
+}
 
-    if dry_run {
-        report.compressed_files += 1;
-        return Ok(meta.clone());
-    }
+impl Maintenance<'_> {
+    fn compress_and_verify_raw_entry(
+        &mut self,
+        meta_path: &Path,
+        plain_path: &Path,
+        meta: &RawMeta,
+        report: &mut RawMaintenanceReport,
+    ) -> Result<RawMeta, IngestError> {
+        let raw_root = self.root;
+        let rel_label = meta_path
+            .strip_prefix(raw_root)
+            .unwrap_or(meta_path)
+            .display()
+            .to_string();
+        let gz_path = gzip_sibling_path(plain_path);
+        if !missing(&gz_path)
+            || meta.compression.is_some()
+            || plain_path.extension().is_some_and(|ext| ext == "gz")
+        {
+            return Err(changed(&gz_path));
+        }
+        let mut window = ReadWindow::start(&[meta_path, plain_path])?;
+        let source = Source::read(meta_path, plain_path, meta)?;
+        verify_payload_and_read(&rel_label, plain_path, meta, false)?;
+        let dir = owner(meta_path);
+        if self.dry_run {
+            let _lock = self
+                .locks
+                .acquire(dir, true, report)
+                .ok_or_else(|| changed(dir))?;
+            if !source.matches(raw_root, meta_path, plain_path)
+                || !missing(&gz_path)
+                || !window.unchanged()
+            {
+                return Err(changed(plain_path));
+            }
+            report.compressed_files += 1;
+            return Ok(meta.clone());
+        }
 
-    let tmp_gz = temp_sibling(&gz_path, "gz.tmp");
-    {
+        let (pending, out) = PendingFile::create(&gz_path, "gz.tmp")?;
         let mut input = File::open(plain_path)?;
-        let out_file = File::create(&tmp_gz)?;
-        let mut encoder = GzEncoder::new(out_file, Compression::default());
+        let mut encoder = GzEncoder::new(out, Compression::default());
         std::io::copy(&mut input, &mut encoder)?;
-        let out_file = encoder.finish()?;
-        qsuite_store::sync_file_for_path(&out_file, &tmp_gz)?;
+        let out = encoder.finish()?;
+        qsuite_store::sync_file_for_path(&out, &pending.0)?;
+        drop(out);
+        window.watch(&pending.0)?;
+        let (compressed_size, compressed_sha256) = hash_and_size_file(&pending.0)?;
+        let mut updated = meta.clone();
+        updated.compression = Some("gzip".into());
+        updated.payload_file = Some(
+            gz_path
+                .file_name()
+                .ok_or_else(|| changed(&gz_path))?
+                .to_string_lossy()
+                .into_owned(),
+        );
+        updated.compressed_size = Some(compressed_size);
+        updated.compressed_sha256 = Some(compressed_sha256);
+        verify_payload_and_read(&rel_label, &pending.0, &updated, false)?;
+        let metadata = PendingFile::stage(meta_path, &meta_bytes(&updated)?)?;
+        let _lock = self
+            .locks
+            .acquire(dir, false, report)
+            .ok_or_else(|| changed(dir))?;
+        if !source.matches(raw_root, meta_path, plain_path) || !window.unchanged() {
+            return Err(changed(plain_path));
+        }
+        pending.install(&gz_path)?;
+        fs::rename(&metadata.0, meta_path)?;
+        qsuite_store::sync_dir_for_path(meta_path.parent().ok_or_else(|| changed(meta_path))?)?;
+        fs::remove_file(plain_path)?;
+        report.compressed_files += 1;
+        report.saved_bytes = report
+            .saved_bytes
+            .saturating_add(meta.byte_size.saturating_sub(compressed_size));
+        Ok(updated)
     }
 
-    let (compressed_size, compressed_sha256) = hash_and_size_file(&tmp_gz)?;
-    let mut updated = meta.clone();
-    updated.compression = Some("gzip".into());
-    updated.payload_file = Some(gz_name);
-    updated.compressed_size = Some(compressed_size);
-    updated.compressed_sha256 = Some(compressed_sha256);
-
-    // Read-back decompress & verify SHA-256 before atomic swap.
-    if let Err(err) = verify_payload_and_read(&rel_label, &tmp_gz, &updated, false) {
-        let _ = fs::remove_file(&tmp_gz);
-        return Err(err);
+    // The compressed pair AND the extra plaintext must still be the files
+    // verified outside the lock. Never use the digest of a stale open handle.
+    fn verify_and_deduplicate(
+        &mut self,
+        sidecar: &Path,
+        gzip: &Path,
+        meta: &RawMeta,
+        report: &mut RawMaintenanceReport,
+    ) -> Result<(), IngestError> {
+        let source = Source::read(sidecar, gzip, meta)?;
+        let name = gzip
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|s| s.strip_suffix(".gz"))
+            .ok_or_else(|| changed(gzip))?;
+        let plain = gzip.with_file_name(name);
+        let duplicate = if raw_payload_matches_meta(sidecar, &plain) {
+            Some(ReadWindow::start(&[sidecar, gzip, &plain])?)
+        } else {
+            None
+        };
+        verify_payload_and_read(&gzip.display().to_string(), gzip, meta, false)?;
+        if let Some(duplicate) = duplicate {
+            let (size, sha) = hash_and_size_file(&plain)?;
+            if size != meta.byte_size || sha != meta.sha256 {
+                return Err(changed(&plain));
+            }
+            let dir = owner(sidecar);
+            let _lock = self
+                .locks
+                .acquire(dir, self.dry_run, report)
+                .ok_or_else(|| changed(dir))?;
+            if !source.matches(self.root, sidecar, gzip) || !duplicate.unchanged() {
+                return Err(changed(&plain));
+            }
+            if !self.dry_run {
+                fs::remove_file(&plain)?;
+            }
+            report.deduplicated_files += 1;
+        }
+        Ok(())
     }
-
-    fs::rename(&tmp_gz, &gz_path)?;
-    write_meta_atomic(meta_path, &updated)?;
-    if let Some(parent) = meta_path.parent() {
-        let _ = qsuite_store::sync_dir_for_path(parent);
-    }
-    match fs::remove_file(plain_path) {
-        Ok(()) => {}
-        Err(err) if err.kind() == ErrorKind::NotFound => {}
-        Err(err) => return Err(err.into()),
-    }
-    report.compressed_files += 1;
-    report.saved_bytes = report
-        .saved_bytes
-        .saturating_add(meta.byte_size.saturating_sub(compressed_size));
-    Ok(updated)
 }
 
 /// Offline maintenance for `<data_root>/raw/`: compresses sealed/active plaintext entries with
 /// read-back verification, handles crash-recovery duplicate plaintext cleanup, archives sealed
 /// generations when `archive` is configured, and deletes superseded generations ONLY when sealed
-/// for >= 30 days AND verified in the archive manifest AND not active.
+/// for >= 30 days AND already archived at entry AND inactive. Re-read both copies before removal.
 pub fn maintain_raw_cache(
     raw_root: &Path,
     now: DateTime<Utc>,
@@ -523,28 +529,32 @@ pub fn maintain_raw_cache(
         }
         Ok(_) => {}
     }
-    maintain_raw_dir(
-        raw_root,
-        raw_root,
+    // Freeze the deletion set before any compression or archive publication.
+    // A newly verified archive can authorize reclamation only on a later pass.
+    let mut plan = RawReclaimPlan::collect(raw_root, now, archive, &mut report)?;
+    let mut maintenance = Maintenance {
+        root: raw_root,
         now,
         archive,
         compress_and_seal,
         dry_run,
-        &mut report,
-    )?;
+        locks: &mut plan.locks,
+        archived_plain: &plan.archived_plain,
+    };
+    maintain_raw_dir(&mut maintenance, raw_root, &mut report)?;
+    plan.apply(raw_root, now, archive, dry_run, &mut report)?;
     Ok(report)
 }
 
 fn maintain_raw_dir(
-    raw_root: &Path,
+    run: &mut Maintenance<'_>,
     dir: &Path,
-    now: DateTime<Utc>,
-    archive: Option<&ArchiveStore>,
-    compress_and_seal: bool,
-    dry_run: bool,
     report: &mut RawMaintenanceReport,
 ) -> Result<(), IngestError> {
-    let mut active_shas = HashSet::new();
+    let raw_root = run.root;
+    if belongs_to_market(dir) {
+        return Ok(());
+    }
     let mut meta_files = Vec::new();
     let mut payload_files = Vec::new();
     let mut subdirs = Vec::new();
@@ -553,7 +563,13 @@ fn maintain_raw_dir(
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
-        let meta = fs::symlink_metadata(&path)?;
+        if entry.file_name().to_string_lossy().contains(".tmp.") {
+            continue;
+        }
+        let meta = match fs::symlink_metadata(&path) {
+            Err(err) if err.kind() == ErrorKind::NotFound => continue,
+            other => other?,
+        };
         if meta.file_type().is_symlink() {
             report
                 .warnings
@@ -577,14 +593,25 @@ fn maintain_raw_dir(
         let name = entry.file_name().to_string_lossy().into_owned();
         if name.ends_with(".meta.json") {
             meta_files.push(path);
-        } else if name != ".write.lock" && !name.ends_with(".done.json") && !name.contains(".tmp.")
-        {
+        } else if name != WRITE_LOCK && !name.ends_with(".done.json") && !name.contains(".tmp.") {
             payload_files.push(path);
         }
     }
 
+    if (!meta_files.is_empty() || gen_dir.is_some())
+        && run.locks.acquire(dir, true, report).is_none()
+    {
+        // A busy parent does not own the locks of ordinary subdirectories.
+        for sub in subdirs {
+            maintain_raw_dir(run, &sub, report)?;
+        }
+        return Ok(());
+    }
     let mut known_payloads = HashSet::new();
     for meta_path in meta_files {
+        if run.locks.skipped(dir) {
+            break;
+        }
         let rel_label = meta_path
             .strip_prefix(raw_root)
             .unwrap_or(&meta_path)
@@ -596,13 +623,12 @@ fn maintain_raw_dir(
                 .push(format!("unreadable raw metadata: {rel_label}"));
             continue;
         };
-        let Ok(mut parsed) = serde_json::from_slice::<RawMeta>(&bytes) else {
+        let Ok(parsed) = serde_json::from_slice::<RawMeta>(&bytes) else {
             report
                 .warnings
                 .push(format!("corrupt raw metadata: {rel_label}"));
             continue;
         };
-        active_shas.insert(parsed.sha256.to_ascii_lowercase());
 
         let plain_candidate = find_plain_sibling_for_meta(&meta_path);
         if let Some(ref plain) = plain_candidate {
@@ -626,55 +652,33 @@ fn maintain_raw_dir(
                 }
             },
         };
+        if !raw_payload_matches_meta(&meta_path, &payload_path) {
+            report
+                .warnings
+                .push(format!("unpaired raw payload: {rel_label}"));
+            continue;
+        }
         known_payloads.insert(payload_path.clone());
 
         if parsed.compression.as_deref() == Some("gzip") {
-            match verify_payload_and_read(&rel_label, &payload_path, &parsed, false) {
-                Ok(_) => {
-                    // Crash recovery: remove duplicate verified plaintext if still present.
-                    if let Some(plain) = plain_candidate
-                        && plain != payload_path
-                        && plain.is_file()
-                        && let Ok((psize, psha)) = hash_and_size_file(&plain)
-                        && psize == parsed.byte_size
-                        && psha == parsed.sha256
-                    {
-                        if !dry_run {
-                            let _ = fs::remove_file(&plain);
-                        }
-                        report.deduplicated_files += 1;
-                    }
-                }
-                Err(err) => {
-                    report.warnings.push(format!(
-                        "raw gzip integrity check failed for {rel_label}: {err}"
-                    ));
-                }
+            if let Err(err) = run.verify_and_deduplicate(&meta_path, &payload_path, &parsed, report)
+            {
+                report.warnings.push(format!(
+                    "raw gzip integrity check failed for {rel_label}: {err}"
+                ));
             }
-        } else if compress_and_seal {
-            match compress_and_verify_raw_entry(
-                raw_root,
-                &meta_path,
-                &payload_path,
-                &parsed,
-                dry_run,
-                report,
-            ) {
-                Ok(updated) => {
-                    parsed = updated;
-                    let _ = parsed;
-                }
-                Err(err) => {
-                    report
-                        .warnings
-                        .push(format!("failed to compress raw entry {rel_label}: {err}"));
-                }
-            }
+        } else if run.compress_and_seal
+            && let Err(err) =
+                run.compress_and_verify_raw_entry(&meta_path, &payload_path, &parsed, report)
+        {
+            report
+                .warnings
+                .push(format!("failed to compress raw entry {rel_label}: {err}"));
         }
     }
 
     for payload in payload_files {
-        if !known_payloads.contains(&payload) {
+        if !run.locks.skipped(dir) && !known_payloads.contains(&payload) {
             report.warnings.push(format!(
                 "preserved raw payload without matching metadata: {}",
                 payload.display()
@@ -682,47 +686,28 @@ fn maintain_raw_dir(
         }
     }
 
-    if let Some(gen_dir) = gen_dir {
-        maintain_raw_generations(
-            raw_root,
-            &gen_dir,
-            &active_shas,
-            now,
-            archive,
-            compress_and_seal,
-            dry_run,
-            report,
-        )?;
+    if let Some(gen_dir) = gen_dir
+        && !run.locks.skipped(dir)
+        && !belongs_to_market(&gen_dir)
+    {
+        maintain_raw_generations(run, &gen_dir, report)?;
     }
-
     for sub in subdirs {
-        maintain_raw_dir(
-            raw_root,
-            &sub,
-            now,
-            archive,
-            compress_and_seal,
-            dry_run,
-            report,
-        )?;
+        maintain_raw_dir(run, &sub, report)?;
     }
-
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn maintain_raw_generations(
-    raw_root: &Path,
+    run: &mut Maintenance<'_>,
     gen_dir: &Path,
-    active_shas: &HashSet<String>,
-    now: DateTime<Utc>,
-    archive: Option<&ArchiveStore>,
-    compress_and_seal: bool,
-    dry_run: bool,
     report: &mut RawMaintenanceReport,
 ) -> Result<(), IngestError> {
-    let min_age = chrono::TimeDelta::seconds(RAW_GENERATION_MIN_RETENTION.as_secs() as i64);
+    let raw_root = run.root;
     for entry in fs::read_dir(gen_dir)? {
+        if gen_dir.parent().is_some_and(|dir| run.locks.skipped(dir)) {
+            break;
+        }
         let entry = entry?;
         let gpath = entry.path();
         let gmeta = fs::symlink_metadata(&gpath)?;
@@ -733,7 +718,7 @@ fn maintain_raw_generations(
             ));
             continue;
         }
-        if !gmeta.is_dir() {
+        if !gmeta.is_dir() || belongs_to_market(&gpath) {
             continue;
         }
         let mut meta_file = None;
@@ -742,7 +727,10 @@ fn maintain_raw_generations(
         for fentry in fs::read_dir(&gpath)? {
             let fentry = fentry?;
             let fp = fentry.path();
-            let fm = fs::symlink_metadata(&fp)?;
+            let fm = match fs::symlink_metadata(&fp) {
+                Err(err) if err.kind() == ErrorKind::NotFound => continue,
+                other => other?,
+            };
             if fm.file_type().is_symlink() {
                 has_symlink = true;
                 report.warnings.push(format!(
@@ -765,12 +753,13 @@ fn maintain_raw_generations(
         if has_symlink {
             continue;
         }
+        // Use pre-compression sizes so preview and execution describe the same input.
+        report.uneligible_bytes = report.uneligible_bytes.saturating_add(dir_bytes);
         let Some(meta_file) = meta_file else {
             report.warnings.push(format!(
                 "preserved raw generation without metadata: {}",
                 gpath.display()
             ));
-            report.uneligible_bytes = report.uneligible_bytes.saturating_add(dir_bytes);
             continue;
         };
         let rel_label = meta_file
@@ -782,14 +771,12 @@ fn maintain_raw_generations(
             report
                 .warnings
                 .push(format!("unreadable raw generation metadata: {rel_label}"));
-            report.uneligible_bytes = report.uneligible_bytes.saturating_add(dir_bytes);
             continue;
         };
         let Ok(mut meta) = serde_json::from_slice::<RawMeta>(&raw_bytes) else {
             report
                 .warnings
                 .push(format!("corrupt raw generation metadata: {rel_label}"));
-            report.uneligible_bytes = report.uneligible_bytes.saturating_add(dir_bytes);
             continue;
         };
 
@@ -797,27 +784,23 @@ fn maintain_raw_generations(
             report
                 .warnings
                 .push(format!("raw generation missing payload_file: {rel_label}"));
-            report.uneligible_bytes = report.uneligible_bytes.saturating_add(dir_bytes);
             continue;
         };
         let mut payload_path = gpath.join(&payload_name);
-        if verify_payload_and_read(&rel_label, &payload_path, &meta, false).is_err() {
+        if !raw_payload_matches_meta(&meta_file, &payload_path)
+            || gpath.file_name() != Some(std::ffi::OsStr::new(&meta.sha256))
+        {
             report
                 .warnings
                 .push(format!("preserved corrupt raw generation: {rel_label}"));
-            report.uneligible_bytes = report.uneligible_bytes.saturating_add(dir_bytes);
             continue;
         }
 
-        if meta.compression.is_none() && compress_and_seal {
-            match compress_and_verify_raw_entry(
-                raw_root,
-                &meta_file,
-                &payload_path,
-                &meta,
-                dry_run,
-                report,
-            ) {
+        if run.archived_plain.contains(&payload_path) {
+            continue;
+        }
+        if meta.compression.is_none() && run.compress_and_seal {
+            match run.compress_and_verify_raw_entry(&meta_file, &payload_path, &meta, report) {
                 Ok(updated) => {
                     meta = updated;
                     if let Some(new_name) = meta.payload_file.as_deref() {
@@ -828,27 +811,26 @@ fn maintain_raw_generations(
                     report.warnings.push(format!(
                         "failed to compress raw generation {rel_label}: {err}"
                     ));
+                    continue;
                 }
             }
-        } else if meta.compression.as_deref() == Some("gzip")
-            && let Some(plain_name) = payload_name.strip_suffix(".gz")
-        {
-            let plain = gpath.join(plain_name);
-            if plain.is_file()
-                && let Ok((psize, psha)) = hash_and_size_file(&plain)
-                && psize == meta.byte_size
-                && psha == meta.sha256
-            {
-                if !dry_run {
-                    let _ = fs::remove_file(&plain);
-                }
-                report.deduplicated_files += 1;
+        } else if meta.compression.as_deref() == Some("gzip") {
+            if let Err(err) = run.verify_and_deduplicate(&meta_file, &payload_path, &meta, report) {
+                report.warnings.push(format!(
+                    "preserved corrupt raw generation {rel_label}: {err}"
+                ));
+                continue;
             }
+        } else if verify_payload_and_read(&rel_label, &payload_path, &meta, false).is_err() {
+            report
+                .warnings
+                .push(format!("preserved corrupt raw generation: {rel_label}"));
+            continue;
         }
 
-        if let Some(store) = archive
-            && compress_and_seal
-            && !dry_run
+        if let Some(store) = run.archive
+            && run.compress_and_seal
+            && !run.dry_run
         {
             let already = store
                 .has_verified_entry(&meta.sha256)
@@ -859,45 +841,60 @@ fn maintain_raw_generations(
                     .unwrap_or(&payload_path)
                     .display()
                     .to_string();
-                store
-                    .archive_file(
-                        &payload_path,
+                let Ok(source) = Source::read(&meta_file, &payload_path, &meta) else {
+                    report
+                        .warnings
+                        .push(format!("preserved changed raw generation: {rel_label}"));
+                    continue;
+                };
+                let dir = owner(&meta_file);
+                if run.locks.acquire(dir, true, report).is_none() {
+                    continue;
+                }
+                let staged = match store.stage_file(&payload_path) {
+                    Ok(staged) => staged,
+                    Err(_) if !source.matches(raw_root, &meta_file, &payload_path) => {
+                        report
+                            .warnings
+                            .push(format!("preserved changed raw generation: {rel_label}"));
+                        continue;
+                    }
+                    Err(err) => return Err(std::io::Error::other(err).into()),
+                };
+                let blob = qsuite_store::blob_path(&store.blobs_dir(), staged.stored_sha256())
+                    .map_err(std::io::Error::other)?;
+                let Ok(window) = ReadWindow::start(&[&blob, &meta_file, &payload_path]) else {
+                    report.warnings.push(format!(
+                        "preserved unobservable raw generation: {rel_label}"
+                    ));
+                    continue;
+                };
+                let Some(_guard) = run.locks.acquire(dir, false, report) else {
+                    continue;
+                };
+                if !source.matches(raw_root, &meta_file, &payload_path)
+                    || meta.compressed_sha256.as_deref() != Some(staged.stored_sha256())
+                    || meta.compressed_size != Some(staged.stored_size())
+                    || !window.unchanged()
+                {
+                    report
+                        .warnings
+                        .push(format!("preserved changed raw generation: {rel_label}"));
+                    continue;
+                }
+                staged
+                    .publish(
                         ArchiveKind::RawGeneration,
                         &rel_payload,
                         &meta.sha256,
                         meta.byte_size,
-                        meta.compression.as_deref() == Some("gzip"),
-                        now,
+                        true,
+                        run.now,
                     )
-                    .map_err(|e| IngestError::Io(std::io::Error::other(e.to_string())))?;
+                    .map_err(std::io::Error::other)?;
                 report.archived_generations += 1;
             }
         }
-
-        let sha = meta.sha256.to_ascii_lowercase();
-        let sealed_ok = meta
-            .sealed_at
-            .as_deref()
-            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-            .is_some_and(|dt| now.signed_duration_since(dt.with_timezone(&Utc)) >= min_age);
-        let archived_ok = match archive {
-            Some(store) => store
-                .has_verified_entry(&sha)
-                .map_err(|e| IngestError::Io(std::io::Error::other(e.to_string())))?,
-            None => false,
-        };
-        if active_shas.contains(&sha) || !sealed_ok || !archived_ok {
-            let size = meta.compressed_size.unwrap_or(meta.byte_size);
-            report.uneligible_bytes = report.uneligible_bytes.saturating_add(size);
-            continue;
-        }
-        let freed = fs::metadata(&payload_path).map(|m| m.len()).unwrap_or(0)
-            + fs::metadata(&meta_file).map(|m| m.len()).unwrap_or(0);
-        if !dry_run {
-            fs::remove_dir_all(&gpath)?;
-        }
-        report.deleted_generations += 1;
-        report.freed_bytes = report.freed_bytes.saturating_add(freed);
     }
     Ok(())
 }

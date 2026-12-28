@@ -30,7 +30,7 @@ qsuite backtest run --strategy rolling --factor signal=123 --param rebalance_day
 扫描自动开启归因。普通运行可加 `--holdings-attribution`，归档后用 `qsuite backtest show RUN_ID --json` 查看 `summary.holdings_attribution`。
 
 - 非空仓日等权，日内按持仓市值加权。`cap_weights` 依次为流通市值低于 50、50 至不足 200、200 至不足 500 和至少 500 亿元的仓位占比。未知部分计入覆盖缺口，四档之和等于流通市值覆盖率。
-- 行业统计按当日可见的申万一级分类。日均前三、单行业峰值以全部持仓为分母。结合行业覆盖率判断缺失影响。
+- 行业统计按当日匹配的申万一级分类，可能含[静态回填](../design/qdata.md#5-securityindustry证券申万行业分类)。日均前三、单行业峰值以全部持仓为分母。结合行业覆盖率判断缺失影响。
 - 流动性按含当日的 20 个交易日平均成交额计算，单位万元。停牌计零，历史不足留空。日内加权均值和分位数仅用有效观测。
 - 容量取各票各日的参与率上限乘日均成交额，除以双边成交额占期初权益比例，再取全期最小。默认参与率 10%。清仓成交也约束容量。观察 `capacity_limit_symbol` 和 `capacity_limit_date` 定位约束。无交易、关闭参与率或数据不足时查看 `capacity_unavailable`。
 - `index_exposures` 按 000300.SH、000852.SH 列出有效配对数、相关系数和 Beta。缺失日不跨日补齐，分母为零的指标为空。

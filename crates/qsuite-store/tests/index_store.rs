@@ -239,7 +239,13 @@ fn publish_verify_atomic_replacement_and_gc() {
     assert_eq!(store.read_index_daily_bar().unwrap(), bars);
     assert_eq!(store.read_index_constituent().unwrap(), members);
     let report = gc_unreferenced_parquet(store.root(), 0, Duration::ZERO).unwrap();
-    assert_eq!(report.deleted_parquet_files, 5);
+    assert_eq!((report.deleted_parquet_files, report.freed_bytes), (0, 0));
+    assert!(
+        second
+            .referenced_paths()
+            .iter()
+            .all(|path| store.root().join(path).is_file())
+    );
     assert_eq!(store.verify_index_daily_bar().unwrap(), bars);
     assert_eq!(store.verify_index_constituent().unwrap(), members);
 

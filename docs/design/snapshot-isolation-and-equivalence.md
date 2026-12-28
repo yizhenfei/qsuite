@@ -33,7 +33,7 @@ sequenceDiagram
     participant Worker as "qworker (CasMarketStore + SharedDataEngine)"
 
     Exec->>Pin: "pin_current_manifest(workload) -> ManifestPin { manifest_id }"
-    Note over Pin: "登记内存活跃引用计数 + 阻塞市场数据 GC 回收被锁定历史 manifest 与分片"
+    Note over Pin: "登记内存活跃引用计数 + 保护仍被使用的历史 manifest"
     Exec->>Sched: "submit(ComputeBatch { manifest_id: pin.id })"
     Note over Sched: "拆分、流式递归、故障重派全程冻结同一 manifest_id，严禁再读磁盘 manifest.json"
     Sched->>Worker: "MasterToWorker::Request { manifest_id, payload }"
@@ -57,7 +57,7 @@ sequenceDiagram
 
 - **锁定粒度**：
   - `ClusterComputeBackend` 在构造后首次执行（或显式轮次边界 `FinalizeRound` 完成后新一轮开始时）通过 `WorkerCluster::pin_current_manifest` 一次性锁定 `ManifestPin`，全程冻结 `dispatch.manifest`，移除 `execute_on` / `execute_exact_stream` / `execute_request_stream` 中每次 RPC 及递归拆流隐式覆写 `manifest` 的行为。
-  - `WorkerCluster` 维护内存 `ManifestPinRegistry`（`HashMap<String, usize>` 引用计数），提供 `active_pinned_manifests()` 查询接口，供行情 GC（`gc_unreferenced_parquet_with_pins`）在清理旧 `manifest.history/*.json` 及独享分片时跳过仍在引用中的历史快照。
+  - `WorkerCluster` 维护内存 `ManifestPinRegistry`（`HashMap<String, usize>` 引用计数），提供 `active_pinned_manifests()` 查询接口，供行情 GC 在裁剪 `manifest.history/*.json` 时跳过仍在引用中的历史快照。行情仓的 Parquet 全部保留。
 - **历史 Manifest 分发端点**：
   - 在 `crates/qsuite-jobs/src/cluster/server.rs` 中新增内部端点 `GET /internal/v1/cas/manifests/{manifest_id}`：从当前 `manifest.json` 或 `manifest.history/*.json` 中按内容 SHA-256 匹配返回精确历史 manifest 字节流；保留 `GET /internal/v1/cas/manifest` 作为当前最新指针。
   - 远端 `CasMarketStore::sync_manifest(expected: Option<&str>)` 当 `expected = Some(id)` 时直接请求 `/internal/v1/cas/manifests/{id}`，验证响应 SHA-256 严格等于 `id` 后再落盘，彻底解决边同步行情边派发远端历史快照时的 `ManifestMismatch` 死循环。

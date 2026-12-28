@@ -1,4 +1,4 @@
-use std::{collections::HashSet, fs};
+use std::collections::HashSet;
 
 use qsuite_core::{
     CoreError, Decimal, SecurityId, SecurityInfo, SecurityType, ShareCapital, TradeDate,
@@ -194,12 +194,10 @@ fn fetch_eastmoney_year(
         remaining.push((page, response));
     }
     let first_path = eastmoney_path(year, 1);
-    match fs::remove_file(cache.meta_path(&first_path)) {
-        Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err.into()),
-        _ => {}
-    }
+    let mut writer = cache.writer(&first_path)?;
+    writer.withdraw_first_page(&first_path)?;
     for (page, response) in remaining.into_iter().chain([(1, first)]) {
-        cache.write(
+        writer.write(
             &eastmoney_path(year, page),
             &response.url,
             response.status,
