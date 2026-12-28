@@ -82,6 +82,8 @@ pub(super) struct Tile {
 
 impl Tile {
     pub fn units(&self) -> usize {
+        #[cfg(test)]
+        super::scheduler::count_tile_units();
         let n = self.rows.len();
         if self.columns.is_empty() {
             n.saturating_mul(n.saturating_add(1)) / 2
@@ -275,6 +277,8 @@ impl Plan {
     }
 
     pub fn tile(&self) -> &Tile {
+        #[cfg(test)]
+        super::scheduler::count_plan_tile();
         self.pending.last().expect("unfinished matrix")
     }
 
@@ -394,14 +398,20 @@ pub(super) struct TileIdentity {
 }
 
 impl Tile {
-    pub(super) fn identity(&self) -> TileIdentity {
+    pub(super) fn identity_from_units(&self, units: usize) -> TileIdentity {
         TileIdentity {
             rows_start: self.rows.start,
             rows_end: self.rows.end,
             cols_start: self.columns.start,
             cols_end: self.columns.end,
             spill: self.spill,
-            units: self.units(),
+            units,
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn identity(&self) -> TileIdentity {
+        super::scheduler::count_tile_identity();
+        self.identity_from_units(self.units())
     }
 }

@@ -42,6 +42,12 @@ pub(super) struct NextCallCounts {
     current_mem_cmp: u64,
     current_slot_cmp: u64,
     current_scratch_cmp: u64,
+    tile_units: u64,
+    plan_tile: u64,
+    tile_identity: u64,
+    outside_lock_tile_units: u64,
+    outside_lock_plan_tile: u64,
+    outside_lock_tile_identity: u64,
 }
 
 #[cfg(test)]
@@ -55,8 +61,67 @@ pub(super) fn count_effective_threads() {
 }
 
 #[cfg(test)]
+pub(super) fn count_tile_units() {
+    let post_drop = ALLOCATE_POST_DROP.with(|cell| cell.get());
+    count_next(|c| {
+        c.tile_units += 1;
+        if post_drop {
+            c.outside_lock_tile_units += 1;
+        }
+    });
+}
+
+#[cfg(test)]
+pub(super) fn count_plan_tile() {
+    let post_drop = ALLOCATE_POST_DROP.with(|cell| cell.get());
+    count_next(|c| {
+        c.plan_tile += 1;
+        if post_drop {
+            c.outside_lock_plan_tile += 1;
+        }
+    });
+}
+
+#[cfg(test)]
+pub(super) fn count_tile_identity() {
+    let post_drop = ALLOCATE_POST_DROP.with(|cell| cell.get());
+    count_next(|c| {
+        c.tile_identity += 1;
+        if post_drop {
+            c.outside_lock_tile_identity += 1;
+        }
+    });
+}
+
+#[cfg(test)]
 std::thread_local! {
     static NEXT_CALL_COUNTS: std::cell::Cell<Option<NextCallCounts>> = const { std::cell::Cell::new(None) };
+    static ALLOCATE_POST_DROP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn set_allocate_post_drop(value: bool) {
+    ALLOCATE_POST_DROP.with(|cell| cell.set(value));
+}
+
+#[cfg(test)]
+struct PostDropGuard {
+    prev: bool,
+}
+
+#[cfg(test)]
+impl PostDropGuard {
+    fn new() -> Self {
+        let prev = ALLOCATE_POST_DROP.with(|cell| cell.replace(false));
+        Self { prev }
+    }
+}
+
+#[cfg(test)]
+impl Drop for PostDropGuard {
+    fn drop(&mut self) {
+        ALLOCATE_POST_DROP.with(|cell| cell.set(self.prev));
+    }
 }
 
 #[cfg(test)]
@@ -883,11 +948,6 @@ impl Default for ComputeScheduler {
             cloud_enabled: false,
         }
     }
-}
-
-struct BudgetsWithTile {
-    budgets: Vec<(u64, NodeBudget)>,
-    tile: Option<correlation::TileIdentity>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1917,7 +1977,6 @@ impl ComputeScheduler {
     /// Use the worker's pool size, not the number of nodes, for the peak
     /// concurrent projections. Recompute after each bisection until a node
     /// fits. A full cluster should finish its current work before spilling.
-    #[cfg(test)]
     fn budgets(
         &mut self,
         bid: u64,
@@ -1926,24 +1985,12 @@ impl ComputeScheduler {
         nodes: &BTreeMap<u64, Node>,
         now: Instant,
     ) -> Result<Vec<(u64, NodeBudget)>, ProtoError> {
-        self.budgets_with_tile(bid, retry, eligible, nodes, now)
-            .map(|res| res.budgets)
-    }
-
-    fn budgets_with_tile(
-        &mut self,
-        bid: u64,
-        retry: Option<usize>,
-        eligible: &[u64],
-        nodes: &BTreeMap<u64, Node>,
-        now: Instant,
-    ) -> Result<BudgetsWithTile, ProtoError> {
         let batch = self.batches.get_mut(&bid).unwrap();
         let idx = retry.map_or(batch.cursor, |i| batch.retries[i].range.start);
         // Reconsider this pair when capacity changes. The only available
         // disk might be full while another node can hold both panels.
         let mut reconsider = batch.spilling(idx) && !eligible.is_empty();
-        let mut ram_fallback: Option<BudgetsWithTile> = None;
+        let mut ram_fallback = None;
         let training =
             batch.input.kind() == ComputeKind::RunCombine && batch.explicit_demand.is_none();
         if reconsider {
@@ -1953,7 +2000,6 @@ impl ComputeScheduler {
             let chunk = retry.map(|i| &batch.retries[i]);
             let mut budgets = Vec::with_capacity(eligible.len());
             let mut sizes = HashMap::new();
-            let mut tile = None;
             for &id in eligible {
                 let node = &nodes[&id];
                 let threads = node.hello.compute_threads.max(1);
@@ -1974,14 +2020,13 @@ impl ComputeScheduler {
                     )?),
                 };
                 let mut budget = node_budget(id, node, nodes, &self.leases, demand);
-                if let Some(plan) = batch.matrices.get(&idx) {
-                    if tile.is_none() {
-                        tile = Some(plan.tile().identity());
-                    }
-                    if let Some(cap) = plan.tile_limit(id, &node.hello.session_id) {
-                        budget.idle_mem_limit_mb = budget.idle_mem_limit_mb.min(cap);
-                        budget.current_mem_avail_mb = budget.current_mem_avail_mb.min(cap);
-                    }
+                if let Some(cap) = batch
+                    .matrices
+                    .get(&idx)
+                    .and_then(|p| p.tile_limit(id, &node.hello.session_id))
+                {
+                    budget.idle_mem_limit_mb = budget.idle_mem_limit_mb.min(cap);
+                    budget.current_mem_avail_mb = budget.current_mem_avail_mb.min(cap);
                 }
                 budgets.push((id, budget));
             }
@@ -1990,7 +2035,7 @@ impl ComputeScheduler {
                     b.now_fits()
                         && chunk.is_none_or(|c| c.blocked(*id, &nodes[id], now, true).is_none())
                 }) {
-                    return Ok(BudgetsWithTile { budgets, tile });
+                    return Ok(budgets);
                 }
                 batch.matrices.get_mut(&idx).unwrap().set_spill(false);
                 return Ok(ram);
@@ -2006,7 +2051,7 @@ impl ComputeScheduler {
                 }
             }
             if budgets.is_empty() {
-                return Ok(BudgetsWithTile { budgets, tile });
+                return Ok(budgets);
             }
             if budgets.iter().any(|(_, b)| b.now_fits()) {
                 // Don't make every sibling pay for the same failed load.
@@ -2018,10 +2063,10 @@ impl ComputeScheduler {
                     })
                 }) && batch.shrink_matrix(idx, true)
                 {
-                    ram_fallback = Some(BudgetsWithTile { budgets, tile });
+                    ram_fallback = Some(budgets);
                     continue;
                 }
-                return Ok(BudgetsWithTile { budgets, tile });
+                return Ok(budgets);
             }
             let no_idle_fit = budgets.iter().all(|(_, b)| !b.idle_fits());
             let idle_memory_shortage = budgets.iter().any(|(id, b)| {
@@ -2031,7 +2076,7 @@ impl ComputeScheduler {
             // limit because of non-evictable allocations. Do not wait forever
             // for those bytes when a disk-backed pair would already fit.
             if !(no_idle_fit || idle_memory_shortage) || !batch.shrink_matrix(idx, true) {
-                return Ok(BudgetsWithTile { budgets, tile });
+                return Ok(budgets);
             }
         }
     }
@@ -2335,11 +2380,8 @@ impl ComputeScheduler {
                     eligible.then_some(id)
                 })
                 .collect();
-            let BudgetsWithTile {
-                budgets: eligible_budgets,
-                tile: budget_tile,
-            } = match self.budgets_with_tile(bid, retry, &eligible_ids, nodes, now) {
-                Ok(res) => res,
+            let eligible_budgets = match self.budgets(bid, retry, &eligible_ids, nodes, now) {
+                Ok(budgets) => budgets,
                 Err(error) => {
                     if obs_this && let Some(cap) = rank_obs.as_deref_mut() {
                         cap.outcome = observation::RankFrameOutcome::HardError;
@@ -2350,9 +2392,6 @@ impl ComputeScheduler {
             };
             let b = &self.batches[&bid];
             let c = retry.map(|i| &b.retries[i]);
-            if obs_this && let Some(cap) = rank_obs.as_deref_mut() {
-                cap.tile = budget_tile;
-            }
             let rejected = |id| {
                 #[cfg(test)]
                 count_next(|c| c.rejected += 1);
@@ -2796,7 +2835,12 @@ impl ComputeScheduler {
                 #[cfg(test)]
                 count_next(|c| c.matrices_get += 1);
                 let matrix_plan = b.matrices.get(&c.map_or(b.cursor, |c| c.range.start));
-                let estimate = matrix_plan.map_or(estimate, |p| p.tile().units() as f64 * unit);
+                let tile_eval = matrix_plan.map(|p| {
+                    let tile = p.tile();
+                    (tile, tile.units())
+                });
+                let estimate =
+                    tile_eval.map_or(estimate, |(_, tile_units)| tile_units as f64 * unit);
                 let open_ended_gru_uses_gpu = device_pref.is_some_and(|p| {
                     matches!(p, DevicePreference::Cuda | DevicePreference::Metal)
                         || (p == DevicePreference::Auto
@@ -2891,7 +2935,8 @@ impl ComputeScheduler {
                         && let Some(scored) = scored_snap
                     {
                         if cap.tile.is_none() {
-                            cap.tile = matrix_plan.map(|p| p.tile().identity());
+                            cap.tile = tile_eval
+                                .map(|(tile, tile_units)| tile.identity_from_units(tile_units));
                         }
                         cap.winner_candidate = Some(observation::WinnerDetail {
                             worker_id: id,
@@ -4110,6 +4155,8 @@ impl WorkerCluster {
         batch: u64,
         progress_tx: Option<mpsc::UnboundedSender<KernelProgress>>,
     ) -> Result<Option<AllocatedAttempt>, ProtoError> {
+        #[cfg(test)]
+        let _post_drop_guard = PostDropGuard::new();
         let sec_hint = self.security_count_hint();
         let locking = observe::enabled().then(Instant::now);
         let mut rank_cap = locking
@@ -4148,6 +4195,8 @@ impl WorkerCluster {
              override_outcome: Option<(observation::RankFrameOutcome, Option<u64>)>| {
                 drop(nodes);
                 drop(scheduler);
+                #[cfg(test)]
+                set_allocate_post_drop(true);
                 if let (Some(mut cap), Some(scan)) = (rank_cap, rank_scan)
                     && cap.captured
                 {
@@ -4218,28 +4267,6 @@ impl WorkerCluster {
         }
         let n = nodes.get_mut(&c.worker).unwrap();
         let mut a = scheduler.charge(c, n, self.next_id(), self.next_id(), now);
-        if capture_rank
-            && let Some(cap) = rank_cap.as_deref_mut()
-            && cap.captured
-        {
-            cap.outcome = observation::RankFrameOutcome::Granted;
-            cap.attempt_id = a.attempt_id;
-            cap.req_id = a.req_id;
-            cap.winner_worker_id = a.worker;
-            cap.run_epoch = a.run_epoch;
-            cap.reserved_threads = a.load.threads.min(u32::MAX as usize) as u32;
-            cap.occupancy = match a.load.occupancy {
-                Occupancy::Shared => observation::OccupancyKind::Shared,
-                Occupancy::Serial => observation::OccupancyKind::Serial,
-                Occupancy::CpuTraining => observation::OccupancyKind::CpuTraining,
-            };
-            cap.requested_mb = a.requested_mb;
-            cap.chunk_id = Some(a.chunk.chunk_id);
-            cap.range_start = Some(a.chunk.range.start);
-            cap.range_end = Some(a.chunk.range.end);
-            cap.tile = a.tile.as_ref().map(correlation::Tile::identity);
-            cap.deadline_ms = a.deadline.saturating_duration_since(now).as_millis() as u64;
-        }
         let (reply, rx) = oneshot::channel();
         let workload = scheduler.batches[&batch].task_id;
         if let Some(s) = &scheduler.batches[&batch].scan {
@@ -4262,8 +4289,27 @@ impl WorkerCluster {
         self.updates.send_replace(());
         drop(nodes);
         drop(scheduler);
-        let pending = match (rank_cap, rank_scan) {
-            (Some(cap), Some(scan)) if cap.captured => {
+        #[cfg(test)]
+        set_allocate_post_drop(true);
+        let pending = match (capture_rank, rank_cap, rank_scan) {
+            (true, Some(mut cap), Some(scan)) if cap.captured => {
+                debug_assert_eq!(cap.tile.is_some(), a.tile.is_some());
+                cap.outcome = observation::RankFrameOutcome::Granted;
+                cap.attempt_id = a.attempt_id;
+                cap.req_id = a.req_id;
+                cap.winner_worker_id = a.worker;
+                cap.run_epoch = a.run_epoch;
+                cap.reserved_threads = a.load.threads.min(u32::MAX as usize) as u32;
+                cap.occupancy = match a.load.occupancy {
+                    Occupancy::Shared => observation::OccupancyKind::Shared,
+                    Occupancy::Serial => observation::OccupancyKind::Serial,
+                    Occupancy::CpuTraining => observation::OccupancyKind::CpuTraining,
+                };
+                cap.requested_mb = a.requested_mb;
+                cap.chunk_id = Some(a.chunk.chunk_id);
+                cap.range_start = Some(a.chunk.range.start);
+                cap.range_end = Some(a.chunk.range.end);
+                cap.deadline_ms = a.deadline.saturating_duration_since(now).as_millis() as u64;
                 Some(observation::PendingRankPlacement::new(cap, scan))
             }
             _ => None,

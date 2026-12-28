@@ -704,6 +704,12 @@ fn off_vs_on_call_counts_and_short_circuits_are_identical_across_all_scenarios()
             "current_mem_cmp": cnt_on.current_mem_cmp as i64 - cnt_off.current_mem_cmp as i64,
             "current_slot_cmp": cnt_on.current_slot_cmp as i64 - cnt_off.current_slot_cmp as i64,
             "current_scratch_cmp": cnt_on.current_scratch_cmp as i64 - cnt_off.current_scratch_cmp as i64,
+            "tile_units": cnt_on.tile_units as i64 - cnt_off.tile_units as i64,
+            "plan_tile": cnt_on.plan_tile as i64 - cnt_off.plan_tile as i64,
+            "tile_identity": cnt_on.tile_identity as i64 - cnt_off.tile_identity as i64,
+            "outside_lock_tile_units": cnt_on.outside_lock_tile_units as i64 - cnt_off.outside_lock_tile_units as i64,
+            "outside_lock_plan_tile": cnt_on.outside_lock_plan_tile as i64 - cnt_off.outside_lock_plan_tile as i64,
+            "outside_lock_tile_identity": cnt_on.outside_lock_tile_identity as i64 - cnt_off.outside_lock_tile_identity as i64,
         });
         println!(
             "CALL_COUNTS_SCENARIO:{}",
@@ -1312,7 +1318,7 @@ fn off_vs_on_call_counts_and_short_circuits_are_identical_across_all_scenarios()
         s.submit(b, TaskPriority::Normal);
         s
     };
-    let (cap6, _) = check_pair(
+    let (cap6, cnt6) = check_pair(
         "failed_screening_no_candidate",
         make_s6(),
         make_s6(),
@@ -1322,7 +1328,162 @@ fn off_vs_on_call_counts_and_short_circuits_are_identical_across_all_scenarios()
         true,
     );
     assert_eq!(cap6.outcome, RankFrameOutcome::NoCandidate);
+    assert!(cap6.tile.is_none());
+    assert_eq!(cnt6.tile_units, 0);
+    assert_eq!(cnt6.plan_tile, 3);
+    assert_eq!(cnt6.tile_identity, 0);
+    assert_eq!(cnt6.outside_lock_tile_units, 0);
+    assert_eq!(cnt6.outside_lock_plan_tile, 0);
+    assert_eq!(cnt6.outside_lock_tile_identity, 0);
     assert_eq!(replay_winner(&cap6, false), None);
+
+    // 7. Shrink retry (QA 538 extended.tsv line 17: units=3, plan_tile=7, identity=0).
+    let make_shrink_retry = || {
+        let mut s = ComputeScheduler::default();
+        let mut b = corr_batch(7, 107, input.clone());
+        assert!(b.shrink_matrix(0, false));
+        b.explicit_demand = Some(ResourceDemand {
+            memory_mb: 37,
+            ..Default::default()
+        });
+        b.retries.push(Chunk {
+            chunk_id: 0,
+            range: 0..1,
+            estimate: 10.,
+            retry_at: now,
+            memory_retry: false,
+            min_memory_mb: 0,
+            min_scratch_bytes: 0,
+            busy_retries: 2,
+            rejected: HashMap::new(),
+            avoid: Some(1),
+        });
+        b.cursor = 2;
+        s.submit(b, TaskPriority::Normal);
+        s
+    };
+    let expected_tile = {
+        let mut b_ref = corr_batch(7, 107, input.clone());
+        assert!(b_ref.shrink_matrix(0, false));
+        b_ref.matrices[&0].tile().identity()
+    };
+    let (cap7, cnt7) = check_pair(
+        "shrink_retry",
+        make_shrink_retry(),
+        make_shrink_retry(),
+        two(),
+        two(),
+        107,
+        true,
+    );
+    assert_eq!(cnt7.tile_units, 3);
+    assert_eq!(cnt7.plan_tile, 7);
+    assert_eq!(cnt7.tile_identity, 0);
+    assert_eq!(cnt7.outside_lock_tile_units, 0);
+    assert_eq!(cnt7.outside_lock_plan_tile, 0);
+    assert_eq!(cnt7.outside_lock_tile_identity, 0);
+    assert_eq!(cap7.tile, Some(expected_tile));
+
+    // 8. Shrink retry with 35 nodes truncated (ordered range len 1 -> tie at parallel=1, strict < picks worker 2).
+    let shrink35_input = ordered_corr_input(3, 32);
+    let expected_tile_35 = {
+        let mut b_ref = corr_batch(8, 108, shrink35_input.clone());
+        assert!(b_ref.shrink_matrix(0, false));
+        b_ref.matrices[&0].tile().identity()
+    };
+    let make_shrink_35 = || {
+        let mut s = ComputeScheduler::default();
+        let mut b = corr_batch(8, 108, shrink35_input.clone());
+        assert!(b.shrink_matrix(0, false));
+        b.explicit_demand = Some(ResourceDemand {
+            memory_mb: 37,
+            ..Default::default()
+        });
+        b.retries.push(Chunk {
+            chunk_id: 0,
+            range: 0..1,
+            estimate: 10.,
+            retry_at: now,
+            memory_retry: false,
+            min_memory_mb: 0,
+            min_scratch_bytes: 0,
+            busy_retries: 2,
+            rejected: HashMap::new(),
+            avoid: Some(1),
+        });
+        b.cursor = 2;
+        s.submit(b, TaskPriority::Normal);
+        s
+    };
+    let (mut cap8, cnt8) = check_pair(
+        "shrink_retry_35_truncated_winner_outside_cap",
+        make_shrink_35(),
+        make_shrink_35(),
+        many_scored(),
+        many_scored(),
+        108,
+        true,
+    );
+    assert_eq!(cnt8.tile_units, 36);
+    assert_eq!(cnt8.plan_tile, 73);
+    assert_eq!(cnt8.tile_identity, 0);
+    assert_eq!(cnt8.outside_lock_tile_units, 0);
+    assert_eq!(cnt8.outside_lock_plan_tile, 0);
+    assert_eq!(cnt8.outside_lock_tile_identity, 0);
+    assert_eq!(cap8.tile, Some(expected_tile_35));
+    assert_eq!(cap8.truncated_nodes, 3);
+    assert_eq!(cap8.winner_candidate.unwrap().worker_id, 2);
+    cap8.outcome = RankFrameOutcome::Granted;
+    assert_eq!(replay_winner(&cap8, false), None);
+
+    // 9. Shrink retry with 35 nodes truncated & winner truly outside 32 cap (worker 35 via non-ordered single_input).
+    let expected_tile_35_w35 = {
+        let mut b_ref = corr_batch(9, 109, single_input.clone());
+        assert!(b_ref.shrink_matrix(0, false));
+        b_ref.matrices[&0].tile().identity()
+    };
+    let make_shrink_35_w35 = || {
+        let mut s = ComputeScheduler::default();
+        let mut b = corr_batch(9, 109, single_input.clone());
+        assert!(b.shrink_matrix(0, false));
+        b.explicit_demand = Some(ResourceDemand {
+            memory_mb: 37,
+            ..Default::default()
+        });
+        b.retries.push(Chunk {
+            chunk_id: 0,
+            range: 0..1,
+            estimate: 10.,
+            retry_at: now,
+            memory_retry: false,
+            min_memory_mb: 0,
+            min_scratch_bytes: 0,
+            busy_retries: 2,
+            rejected: HashMap::new(),
+            avoid: Some(1),
+        });
+        b.cursor = 1;
+        s.submit(b, TaskPriority::Normal);
+        s
+    };
+    let (mut cap9, cnt9) = check_pair(
+        "shrink_retry_35_single_input_winner_35",
+        make_shrink_35_w35(),
+        make_shrink_35_w35(),
+        many_scored(),
+        many_scored(),
+        109,
+        true,
+    );
+    assert_eq!(cnt9.tile_identity, 0);
+    assert_eq!(cnt9.outside_lock_tile_units, 0);
+    assert_eq!(cnt9.outside_lock_plan_tile, 0);
+    assert_eq!(cnt9.outside_lock_tile_identity, 0);
+    assert_eq!(cap9.tile, Some(expected_tile_35_w35));
+    assert_eq!(cap9.truncated_nodes, 3);
+    assert_eq!(cap9.winner_candidate.unwrap().worker_id, 35);
+    cap9.outcome = RankFrameOutcome::Granted;
+    assert_eq!(replay_winner(&cap9, false), None);
 }
 
 #[test]
@@ -2464,7 +2625,13 @@ async fn send_errors_undispatched_and_timeout_retry_preserve_single_source_and_d
 fn allocate_observed_double_lock_off_vs_on_zero_delta_and_identical_decision() {
     if let Ok(mode) = std::env::var("QSUITE_TEST_DOUBLE_LOCK_CASE") {
         let (_dir, c) = cluster();
-        let count_nodes = if mode == "35" { 35u64 } else { 2u64 };
+        let count_nodes = if mode == "35" {
+            35u64
+        } else if mode == "backoff_tiled" {
+            1u64
+        } else {
+            2u64
+        };
         let mut rxs = Vec::new();
         for wid in 1..=count_nodes {
             rxs.push(attach(&c, wid));
@@ -2491,62 +2658,117 @@ fn allocate_observed_double_lock_off_vs_on_zero_delta_and_identical_decision() {
                     .capabilities
                     .compute_kinds
                     .push(ComputeKind::RankCorrelation);
-                n.hello.memory_limit_mb = 8192;
-                n.telemetry.memory_safe_limit_mb = 8192;
+                n.hello.memory_limit_mb = if mode == "failed_shrink" && wid == 2 {
+                    1
+                } else {
+                    8192
+                };
+                n.telemetry.memory_safe_limit_mb = n.hello.memory_limit_mb;
+                if mode == "failed_shrink" && wid == 1 {
+                    n.telemetry.memory_used_mb = 8190;
+                }
                 n.telemetry.report_seq = 1;
                 n.telemetry.scratch_probe_ok = true;
             }
         }
-        let input = if count_nodes == 35 {
+        let now = Instant::now();
+        let input = if mode == "35" {
             Arc::new(Input::new(corr_req(4), None).unwrap())
+        } else if mode == "non_rank" {
+            Arc::new(Input::new(seeds(1), None).unwrap())
         } else {
             ordered_corr_input(3, 16)
         };
-        let mut b = corr_batch(1, 501, input);
+        let mut b = if mode == "non_rank" {
+            let mut nb = batch(1, 501, input);
+            nb.task_id = WorkloadId::FactorEval(1);
+            nb.scan = Some(Arc::new(Scan {
+                scope: observe::Scope::task(1, 1),
+                batch_id: 501,
+                ..Default::default()
+            }));
+            nb
+        } else {
+            corr_batch(1, 501, input)
+        };
+        if mode == "tile" {
+            assert!(b.shrink_matrix(0, false));
+        } else if mode == "backoff_tiled" {
+            assert!(b.shrink_matrix(0, false));
+            b.cursor = 3;
+            b.retries.push(Chunk {
+                chunk_id: 0,
+                range: 0..1,
+                estimate: 10.,
+                retry_at: now + Duration::from_secs(30),
+                memory_retry: false,
+                min_memory_mb: 0,
+                min_scratch_bytes: 0,
+                busy_retries: 2,
+                rejected: HashMap::new(),
+                avoid: Some(1),
+            });
+        }
         b.explicit_demand = Some(ResourceDemand {
-            memory_mb: 37,
+            memory_mb: if mode == "failed_shrink" { 16 } else { 37 },
             ..Default::default()
         });
         c.scheduler.lock().unwrap().submit(b, TaskPriority::Normal);
-        let (res, cnt) = measure_next_calls(|| c.allocate_observed(501, None).unwrap().unwrap());
-        let (a, _rx, pending) = res;
-        let payload_info = if let Some(p) = pending {
-            let dummy = Input::new(corr_req(2), None)
+        let (res, cnt) = measure_next_calls(|| c.allocate_observed(501, None).unwrap());
+        let mut emit_cnt = NextCallCounts::default();
+        let (payload_info, decision) = if let Some((a, _rx, pending)) = res {
+            let has_pending = if let Some(p) = pending {
+                let dummy = Input::new(corr_req(2), None)
+                    .unwrap()
+                    .slice_observed(0..1, None);
+                let act = observe::Action::new(&dummy);
+                let (_, ec) = measure_next_calls(|| {
+                    p.emit_dispatched(&a.session_id, &act, true);
+                });
+                emit_cnt = ec;
+                std::thread::sleep(Duration::from_millis(120));
+                true
+            } else {
+                false
+            };
+            let service_bits = c
+                .scheduler
+                .lock()
                 .unwrap()
-                .slice_observed(0..1, None);
-            let act = observe::Action::new(&dummy);
-            p.emit_dispatched(&a.session_id, &act, false);
-            true
+                .flows
+                .values()
+                .next()
+                .map_or(0u64, |f| f.service.to_bits());
+            (
+                has_pending,
+                serde_json::json!({
+                    "granted": true,
+                    "worker": a.worker,
+                    "batch": a.batch_id,
+                    "threads": a.load.threads,
+                    "requested_mb": a.requested_mb,
+                    "occupancy": format!("{:?}", a.load.occupancy),
+                    "deadline_ms": a.deadline.saturating_duration_since(a.started_at).as_millis() as u64,
+                    "lease_mb": a.requested_mb,
+                    "service_bits": service_bits,
+                    "has_tile": a.tile.is_some(),
+                }),
+            )
         } else {
-            false
+            std::thread::sleep(Duration::from_millis(120));
+            (false, serde_json::json!({ "granted": false }))
         };
-        let service_bits = c
-            .scheduler
-            .lock()
-            .unwrap()
-            .flows
-            .values()
-            .next()
-            .map_or(0u64, |f| f.service.to_bits());
         let out = serde_json::json!({
             "counts": cnt,
+            "emit_counts": emit_cnt,
             "has_pending": payload_info,
-            "decision": {
-                "worker": a.worker,
-                "batch": a.batch_id,
-                "threads": a.load.threads,
-                "requested_mb": a.requested_mb,
-                "occupancy": format!("{:?}", a.load.occupancy),
-                "deadline_ms": a.deadline.saturating_duration_since(a.started_at).as_millis() as u64,
-                "lease_mb": a.requested_mb,
-                "service_bits": service_bits,
-            }
+            "decision": decision,
         });
         println!("DOUBLE_LOCK_RESULT:{out}");
         return;
     }
 
-    let run_mode = |case: &str, on: bool| -> serde_json::Value {
+    let run_mode = |case: &str, on: bool| -> (serde_json::Value, Vec<serde_json::Value>) {
         let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
         cmd.args([
             "--exact",
@@ -2574,42 +2796,127 @@ fn allocate_observed_double_lock_off_vs_on_zero_delta_and_identical_decision() {
             .lines()
             .find_map(|l| l.strip_prefix("DOUBLE_LOCK_RESULT:"))
             .unwrap_or_else(|| panic!("missing DOUBLE_LOCK_RESULT in {stdout}\n{stderr}"));
-        serde_json::from_str(line).unwrap()
+        let placements: Vec<serde_json::Value> = stderr
+            .lines()
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .filter(|v| v["qsuite_tail"] == 1 && v["data"]["event"] == "rank_placement")
+            .map(|v| v["data"]["fields"].clone())
+            .collect();
+        (serde_json::from_str(line).unwrap(), placements)
     };
 
-    for case in ["2", "35"] {
-        let off = run_mode(case, false);
-        let on = run_mode(case, true);
+    for case in [
+        "2",
+        "35",
+        "tile",
+        "failed_shrink",
+        "backoff_tiled",
+        "non_rank",
+    ] {
+        let (off, off_events) = run_mode(case, false);
+        let (on, on_events) = run_mode(case, true);
+        assert!(off_events.is_empty(), "case={case} unexpected OFF events");
         assert_eq!(off["has_pending"], false);
-        assert_eq!(on["has_pending"], true);
+        let expect_pending = matches!(case, "2" | "35" | "tile");
+        assert_eq!(on["has_pending"], expect_pending, "case={case}");
         assert_eq!(
             off["counts"], on["counts"],
             "double-lock count mismatch for case={case}"
         );
-        assert_eq!(off["decision"]["worker"], on["decision"]["worker"]);
-        assert_eq!(off["decision"]["batch"], on["decision"]["batch"]);
-        assert_eq!(off["decision"]["threads"], on["decision"]["threads"]);
         assert_eq!(
-            off["decision"]["requested_mb"],
-            on["decision"]["requested_mb"]
+            on["emit_counts"]["tile_units"], 0,
+            "case={case} emit_dispatched called Tile::units"
         );
-        assert_eq!(off["decision"]["occupancy"], on["decision"]["occupancy"]);
-        assert_eq!(off["decision"]["lease_mb"], on["decision"]["lease_mb"]);
         assert_eq!(
-            off["decision"]["service_bits"],
-            on["decision"]["service_bits"]
+            on["emit_counts"]["plan_tile"], 0,
+            "case={case} emit_dispatched called Plan::tile"
         );
-        // deadline_ms is derived from Instant::now() inside allocate_observed vs started_at;
-        // verify it stayed within 50ms of the identical base deadline.
-        let dm_off = off["decision"]["deadline_ms"].as_u64().unwrap();
-        let dm_on = on["decision"]["deadline_ms"].as_u64().unwrap();
-        assert!(
-            dm_off.abs_diff(dm_on) <= 50,
-            "case={case} deadline_ms off={dm_off} on={dm_on}"
+        assert_eq!(
+            on["emit_counts"]["tile_identity"], 0,
+            "case={case} emit_dispatched called Tile::identity"
         );
+        assert_eq!(
+            on["counts"]["tile_identity"], 0,
+            "case={case} allocate_observed called Tile::identity"
+        );
+        assert_eq!(
+            on["counts"]["outside_lock_tile_units"], 0,
+            "case={case} outside-lock Tile::units"
+        );
+        assert_eq!(
+            on["counts"]["outside_lock_plan_tile"], 0,
+            "case={case} outside-lock Plan::tile"
+        );
+        assert_eq!(
+            on["counts"]["outside_lock_tile_identity"], 0,
+            "case={case} outside-lock Tile::identity"
+        );
+        assert_eq!(off["decision"]["granted"], on["decision"]["granted"]);
+        if on["decision"]["granted"] == true {
+            assert_eq!(off["decision"]["worker"], on["decision"]["worker"]);
+            assert_eq!(off["decision"]["batch"], on["decision"]["batch"]);
+            assert_eq!(off["decision"]["threads"], on["decision"]["threads"]);
+            assert_eq!(
+                off["decision"]["requested_mb"],
+                on["decision"]["requested_mb"]
+            );
+            assert_eq!(off["decision"]["occupancy"], on["decision"]["occupancy"]);
+            assert_eq!(off["decision"]["lease_mb"], on["decision"]["lease_mb"]);
+            assert_eq!(
+                off["decision"]["service_bits"],
+                on["decision"]["service_bits"]
+            );
+            assert_eq!(off["decision"]["has_tile"], on["decision"]["has_tile"]);
+            // deadline_ms is derived from Instant::now() inside allocate_observed vs started_at;
+            // verify it stayed within 50ms of the identical base deadline.
+            let dm_off = off["decision"]["deadline_ms"].as_u64().unwrap();
+            let dm_on = on["decision"]["deadline_ms"].as_u64().unwrap();
+            assert!(
+                dm_off.abs_diff(dm_on) <= 50,
+                "case={case} deadline_ms off={dm_off} on={dm_on}"
+            );
+        }
+        match case {
+            "tile" => {
+                assert_eq!(on["counts"]["tile_units"], 3);
+                assert_eq!(on["counts"]["plan_tile"], 7);
+                assert_eq!(on_events.len(), 1);
+                let p = &on_events[0];
+                assert_eq!(p["outcome"], "granted");
+                assert_eq!(p["tile"]["rows"], serde_json::json!([0, 2]));
+                assert_eq!(p["tile"]["cols"], serde_json::json!([0, 0]));
+                assert_eq!(p["tile"]["spill"], false);
+                assert_eq!(p["tile"]["units"], 3);
+            }
+            "failed_shrink" => {
+                assert_eq!(on["counts"]["tile_units"], 0);
+                assert_eq!(on["counts"]["plan_tile"], 3);
+                assert_eq!(on_events.len(), 1);
+                let p = &on_events[0];
+                assert_eq!(p["outcome"], "no_candidate");
+                assert!(p["tile"].is_null());
+                assert_eq!(p["identifiable"], false);
+            }
+            "backoff_tiled" => {
+                assert_eq!(on["counts"]["tile_units"], 0);
+                assert_eq!(on["counts"]["plan_tile"], 0);
+                assert_eq!(on_events.len(), 1);
+                let p = &on_events[0];
+                assert_eq!(p["outcome"], "backoff");
+                assert_eq!(p["chunk_id"], 0);
+                assert_eq!(p["busy_retries"], 2);
+                assert_eq!(p["avoid_worker"], 1);
+                assert!(p["tile"].is_null());
+                assert_eq!(p["identifiable"], false);
+            }
+            "non_rank" => {
+                assert!(on_events.is_empty());
+            }
+            _ => {}
+        }
         println!(
-            "DOUBLE_LOCK_CASE:{{\"case\":\"{case}\",\"off\":{},\"on\":{},\"decision_off\":{},\"decision_on\":{}}}",
-            off["counts"], on["counts"], off["decision"], on["decision"]
+            "DOUBLE_LOCK_CASE:{{\"case\":\"{case}\",\"off\":{},\"on\":{},\"emit_on\":{},\"decision_off\":{},\"decision_on\":{}}}",
+            off["counts"], on["counts"], on["emit_counts"], off["decision"], on["decision"]
         );
     }
 }
