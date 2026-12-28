@@ -52,6 +52,10 @@ pub struct Observation {
     pub effective_date: Option<TradeDate>,
 }
 impl Observation {
+    fn visible_on(&self, date: TradeDate) -> bool {
+        self.effective_date.is_none_or(|start| start <= date)
+    }
+
     fn new(
         security_id: SecurityId,
         source: IndustrySource,
@@ -152,7 +156,7 @@ impl Pages<'_> {
         parse(&bytes)
     }
 }
-fn collect(mut pages: Pages<'_>) -> Result<IndustryInputs> {
+fn collect(mut pages: Pages<'_>, cutoff: TradeDate) -> Result<IndustryInputs> {
     let mut inputs = IndustryInputs::default();
     for (level, key, size) in [
         (IndustryLevel::Sector, "sector", 50),
@@ -183,7 +187,9 @@ fn collect(mut pages: Pages<'_>) -> Result<IndustryInputs> {
                         ),
                         |bytes| parse_sw_components(bytes, &node),
                     )?;
-                    inputs.observations.extend(rows);
+                    inputs
+                        .observations
+                        .extend(rows.into_iter().filter(|r| r.visible_on(cutoff)));
                     if page * 100 >= count {
                         break;
                     }
@@ -223,12 +229,20 @@ fn collect(mut pages: Pages<'_>) -> Result<IndustryInputs> {
             }
         }
     }
-    let covered: BTreeSet<SecurityId> = inputs
+    // F10 is a static fallback, but its cross-check vote only exists once
+    // there is a sector to check. This gates the vote, never the F10
+    // mapping below, which has no membership date of its own.
+    let mut covered = BTreeMap::<SecurityId, Option<TradeDate>>::new();
+    for r in inputs
         .observations
         .iter()
         .filter(|r| r.level == IndustryLevel::Sector)
-        .map(|r| r.security_id)
-        .collect();
+    {
+        covered
+            .entry(r.security_id)
+            .and_modify(|first| *first = (*first).min(r.effective_date))
+            .or_insert(r.effective_date);
+    }
     for page in 1.. {
         let (total_pages, rows) = pages.read(
             "eastmoney_f10",
@@ -240,7 +254,7 @@ fn collect(mut pages: Pages<'_>) -> Result<IndustryInputs> {
             parse_industry_f10_page,
         )?;
         for (id, em, csrc) in rows {
-            if covered.contains(&id)
+            if let Some(&first_sector) = covered.get(&id)
                 && let Some((sector, _)) = build::em_mapping(&em)
             {
                 inputs.observations.push(Observation {
@@ -248,7 +262,7 @@ fn collect(mut pages: Pages<'_>) -> Result<IndustryInputs> {
                     source: IndustrySource::Eastmoney,
                     level: IndustryLevel::Sector,
                     name: sector.into(),
-                    effective_date: None,
+                    effective_date: first_sector,
                 });
             }
             inputs.f10.insert(id, (em, csrc));
@@ -275,7 +289,7 @@ pub fn fetch_industry_raw_with_progress(
     factory: &mut BaoStockFactory<'_>,
     cache: &RawCache,
     _securities: &[SecurityInfo],
-    _date: TradeDate,
+    date: TradeDate,
     force: bool,
     mut on_progress: impl FnMut(IndustryFetchProgress<'_>),
 ) -> Result<()> {
@@ -287,7 +301,7 @@ pub fn fetch_industry_raw_with_progress(
         index: std::cell::Cell::new(0),
         on_progress: &mut on_progress,
     };
-    collect(pages)?;
+    collect(pages, date)?;
     let fresh = cache.is_fresh_on(BAO_REL, today, force);
     let fetched = match (!fresh).then(|| factory().and_then(|mut c| c.query_stock_industry(None))) {
         Some(Err(e)) if crate::is_baostock_blacklisted(&e) => None,
@@ -316,12 +330,15 @@ pub fn prepare_security_industry(
     mut audit: Option<&mut crate::AuditLog>,
 ) -> Result<Vec<qsuite_core::SecurityIndustry>> {
     let mut noop = |_: IndustryFetchProgress<'_>| {};
-    let mut inputs = collect(Pages {
-        cache,
-        fetch: None,
-        index: std::cell::Cell::new(0),
-        on_progress: &mut noop,
-    })?;
+    let mut inputs = collect(
+        Pages {
+            cache,
+            fetch: None,
+            index: std::cell::Cell::new(0),
+            on_progress: &mut noop,
+        },
+        cutoff,
+    )?;
     if cache.data_path(BAO_REL).exists() || cache.meta_path(BAO_REL).exists() {
         inputs.baostock = serde_json::from_slice(&read_cached(cache, BAO_REL)?)?;
     } else if let Some(log) = audit.as_deref_mut() {
