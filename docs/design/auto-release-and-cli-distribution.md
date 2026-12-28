@@ -191,6 +191,8 @@ python3 ops/release-agent/install_cli.py \
 - SQLite 只读视图（`light` 默认）：16 字节 SQLite 魔数头与 `-wal` 体积；`O(1)` 页/WAL/Schema 元数据（`page_count`/`page_size`/`freelist_count`/`journal_mode`/`schema_version`）；`sqlite_master` 与 `schema_migrations` 汇总（含迁移时强制校验非空并支持 `--expect-schema namespace=ver` 精确相等断言 `actual == expected`）；骨干表拆分标量子查询 `SELECT (SELECT MIN(rowid) FROM <tbl>), (SELECT MAX(rowid) FROM <tbl>)` `O(log N)` 边界点查；常态采集 `worker_metrics`（`1m` 活跃节点与 426 收敛）、`tasks`、`task_events`，以及无 `LIMIT 20` 截断的独立完整性告警裁决查询（同时覆盖 `maintenance_events` 中 `is_storage_alert=1 AND status='pending' AND event_type='db_integrity_error'` 与 `system_alerts` 中 `status='active' AND alert_reason='db_integrity_error'`，发版后任意命中直接触发 `hard_rollback`）；
 - 宿主机资源：`/proc/meminfo` 内存使用率与 `/data` 磁盘使用率。
 
+调用方必须解析观察器 JSON 的 `verdict`、`reasons`、实际轮数和时间跨度。退出 0 也可能是 `hard_rollback`，此时进入事故核查。按 60 秒间隔观察 12 分钟至少采 13 轮，首尾差须达到 720 秒。
+
 三态确定性裁决矩阵：
 
 | 裁决 (`verdict`) | 触发条件 | 后续动作 |
@@ -211,7 +213,7 @@ python3 ops/release-agent/install_cli.py \
 
 - **与 `dev -> main` 批量发版的衔接**：常规研发与性能优化 PR 默认先合入 `dev` 集成分支（`strict: false` + 6 项必检项），**不触发生产发布**；在开发项密集期以**距上一班生产切流约 1 小时**为参考节律（仍完全零定时纯事件驱动，仅在存在已过 QA 待发项且避开线上冲突任务时发车，**无待发项不空转**），由苏禾批量发起并合入 `dev -> main` 发版 PR（紧急故障允许直合 `main` hotfix PR，随后由 `.github/workflows/sync-main-to-dev.yml` 以 Fail-Closed 且不强推覆盖人工提交的方式自动回并 `dev`）。
 - **零定时即时触发与分流收尾**：彻底取消原 5 分钟发版轮询与 60 分钟兜底定时任务，无待发项零唤醒空转；每次 `main` 完成合入后，由苏禾即时等待该主线提交的 `push` CI 绿灯并执行 `path_classifier.py` 分流：
-  - `full_release`：先生成统一 `<release_id>` 与 `<started_at>`，执行 `scripts/deploy-prod.sh --host qsuite-prod --defer-terminal-stage --skip-local-cli --release-id <release_id>`（停留在 `cutting_over` 交棒，且脚本内 `EXIT` trap 覆盖全部后续步骤，异常非零退出自动回写 `halted`）→ **12 分钟** `ops/release-agent/observer.py observe --host qsuite-prod --deploy-ts <started_at> --expected-build-id <target_short>-linux-x86_64 --update-remote-progress --release-id <release_id> --target-sha <target_sha> --from-sha <from_sha> --started-at <started_at> --rounds 12 --interval-secs 60`（收敛为 `healthy`；遇 `needs_review` 自动写 `halted`）→ `ops/release-agent/state.py update-release --host qsuite-prod --stage cli_updating --release-id <release_id> --target-sha <target_sha> --from-sha <from_sha> --started-at <started_at>` → 双端（`qsuite-devbox` + Mac mini）`install_cli.py` 原子更新 + `qsuite version --json` 核验一致 → 双端均确认后执行 `ops/release-agent/state.py update-release --host qsuite-prod --stage succeeded --release-id <release_id> --target-sha <target_sha> --from-sha <from_sha> --started-at <started_at>` 收口终态 → `state.py` 有界 GC；
+  - `full_release`：先生成统一 `<release_id>` 与 `<started_at>`，执行 `scripts/deploy-prod.sh --host qsuite-prod --defer-terminal-stage --skip-local-cli --release-id <release_id>`（停留在 `cutting_over` 交棒，且脚本内 `EXIT` trap 覆盖全部后续步骤，异常非零退出自动回写 `halted`）→ **12 分钟** `ops/release-agent/observer.py observe --host qsuite-prod --deploy-ts <started_at> --expected-build-id <target_short>-linux-x86_64 --update-remote-progress --release-id <release_id> --target-sha <target_sha> --from-sha <from_sha> --started-at <started_at> --rounds 13 --interval-secs 60`（收敛为 `healthy`；遇 `needs_review` 自动写 `halted`）→ `ops/release-agent/state.py update-release --host qsuite-prod --stage cli_updating --release-id <release_id> --target-sha <target_sha> --from-sha <from_sha> --started-at <started_at>` → 双端（`qsuite-devbox` + Mac mini）`install_cli.py` 原子更新 + `qsuite version --json` 核验一致 → 双端均确认后执行 `ops/release-agent/state.py update-release --host qsuite-prod --stage succeeded --release-id <release_id> --target-sha <target_sha> --from-sha <from_sha> --started-at <started_at>` 收口终态 → `state.py` 有界 GC；
   - `cli_only`：**跳过服务端割接与 12 分钟观察**，直接执行双端 `install_cli.py` 原子安装 + `qsuite version --json` 核验一致 + 通知林溪 + `state.py` 有界 GC 即完成收尾；
   - `skip`（纯文档/非运行时改动）：静默跳过，不打扰。
 - **两节点进度播报**：
@@ -224,18 +226,16 @@ python3 ops/release-agent/install_cli.py \
   1. 停服前核对台账模式与私有 registry `{qsuite,qsuite-worker}:<B_short>` 完整性；
   2. 若 `C` 已写入 `succeeded` 且 `prev_sha == B`，调用 `scripts/deploy-prod.sh --host qsuite-prod --rollback --health-timeout 180`；若 `B→C` 切流失败尚未将 `C` 写入 `succeeded`（台账末条仍为 `B`），直接回切至目标 `B` 镜像（严禁误调用 `--rollback` 退回 `A`）；台账或镜像不符则直接返回 `status="halted"`；
   3. 通过独立只读 SSH 请求 `/api/health` 二次核验 `build_id == prev_build_id`。
-- **路径 B（含迁移，`has_migration == true` — 不可乱序 7 步原子规程）**：
-  1. **参数前置校验与三元组定位**：校验 `--health-timeout > 0`、`release_id` 字符白名单（防 `..`/路径穿越），确认留证目录 `rolled-back-<release_id>` 尚不存在，核对台账模式、私有 registry `{qsuite,qsuite-worker}:<B_short>` 完整性，并通过 `realpath` 锁定位于 `<compose_dir>/backups/` 内的非空常规备份文件 `pre-release-<B_short>-to-<C_short>.db`（绝不误取 `B` 的 `pre-release-A-to-B.db`）；任一项不满足立即返回 `status="halted"`（`qsuited` 未停服）；
-  2. **停服前容器验真**：以本地旧版镜像 `127.0.0.1:5000/qsuite:<prev_short>` 启动只读临时容器挂载备份目录（`:ro`），以百分号转义的 `mode=ro&immutable=1` URI 打开并校验 `PRAGMA quick_check == ok` 及核心表（`schema_migrations` / `factors`）存在且非空；校验失败立刻中止并返回 `status="halted"`，**绝不停服**；
-  3. **停服前二次磁盘余量预检**：紧邻停服前实时复检 `/data` 剩余可用空间 `>= 1.5 * max(live_db_size, backup_size)`（测量 `<compose_dir>/db/qsuite.db{,-wal,-shm}`）；空间不足立刻中止并返回 `status="halted"`，**绝不停服**；
-  4. **停止写入**：执行 `docker compose -f docker-compose.yml stop qsuited` 优雅停服；
-  5. **一次性容器原子恢复与留证**：以 `127.0.0.1:5000/qsuite:<prev_short>` 挂载 `/data/qsuite`，使用与 Step 2 **完全同一的已解析真实备份文件**（校验 `size` / `ino` 一致）执行原子恢复：
-     - 从原 `/data/qsuite/db/qsuite.db` 通过 `os.stat` 动态读取属主 `(uid, gid)`（**严禁硬编码 UID**）；
-     - 原子创建 `/data/qsuite/backups/rolled-back-<release_id>/`（若已存在直接拒绝覆盖），将原 `db/qsuite.db`、`db/qsuite.db-wal`、`db/qsuite.db-shm` 改名留证（绝不 `rm`）；
-     - 自动 GC `/data/qsuite/backups/rolled-back-*` 目录，仅保留最新 **2** 份（保护当前留证目录）；
-     - 拷贝备份至 `db/` 同目录临时文件 → `chmod 0600` → `chown(orig_uid, orig_gid)` → `fsync` → `os.replace` 覆盖 `/data/qsuite/db/qsuite.db` → 复检 `PRAGMA quick_check == ok` 与核心表存在；
-  6. **切回目标 `B` 镜像并启动**：按 Step 1 判定的模式执行 `scripts/deploy-prod.sh --host qsuite-prod --rollback --after-db-restore --health-timeout 180`（`C` 已入台账）或直接回切目标 `B` 镜像（`B→C` 失败未入台账）；
-  7. **二次验活**：独立验证 `/api/health` 返回 `status == "ok"` 且 `build_id == prev_build_id`。
+- **路径 B（含迁移，两个选版分支共用以下检查）**
+  1. 以 B、C 完整 SHA 和事故 `release_id` 锁定唯一最终点及旧双镜像。核对切流前的独立台账凭据、原发布尝试、路径、摘要和文件身份。预备点不能用于回退。C 已成功入账走 `ledger_rollback_from_target`。末条成功仍为 B 时，若能确认运行 C，走 `direct_restore_to_baseline` 直接锁定 B。此时普通选版可能退至 A，禁止调用。未就绪、实例或版本证据不清时暂停自动恢复。
+  2. 使用 B 镜像只读打开无旁车的最终点，核 `quick_check`、外键、`schema_migrations`、`factors`、配置、CAS 和行情。旧迁移记录缺证或矛盾均在停服前中止。
+  3. 复核台账、证据目录未占用、实际数据库文件系统可用空间不低于 `1.5 × max(主库及 WAL、SHM, 最终备份)`，另留私有 SHM 和外部取证余量。
+  4. `rollback/before_stop` 重新核准外部隔离、计量和副作用。仓内以同一连接分表读取当前 WAL 一致视图，跨读检查 `data_version` 和文件身份。任何提交、换库或增量均拒绝停服。仅允许完全相同的迁移历史或已知 jobs v26 → v27 补触发器差异，所有业务表含遥测逐行逐类型核实。停 C 后确认原实例干净退出、锁释放。
+  5. `rollback/before_restore` 独立保全原三件及外部依赖，在首次离线打开前核实。临时容器持实例及数据库目录锁，复核同一快照、当前三件身份和摘要，保存 SHM 原始内容，以额外只读挂载核一致视图。暂存还库文件按原属主、0600 权限校验后，同卷改名保留 C 三件至 `backups/rolled-back-<事故ID>/` 并原子替换主库，沿用原留证保留规则。复验还库摘要、B 读通、外部依赖和留证。
+  6. `rollback/before_start` 独立验真。按第 1 步选定的入口切回 B，两条路径均在 Compose pull 与 up 之间再次核验。已还库后独立执行 `deploy-prod.sh --rollback --after-db-restore` 须给相同事故 `--release-id`，并重新验证原留证及依赖。
+  7. 独立核验 `/api/health` 状态和 B 的 `build_id`。停服前拒绝返回 2，进入停服后失败返回 1。失败保全原容器、现存三件及恢复点，禁止异常处理自动启动或换用其他路径。
+
+**事故处置**。监听失败前可能已迁移并改写任务。裸主库仍显示 v26 时，含 WAL 的已提交视图可能已是 v27。禁止启动任一版本试探，禁止对带 WAL 的库使用 `immutable=1`。在隔离后对照最终点检查任务、事件、进度和检查点、快照引用、按轮次计量和外部回执。任务最大编号不变也可能有计量增量。发现任何差异、强停、外部副作用不明或证据不足时保全现场，优先前向修复。
 
 ### 4.5 全链路有界滚动保留策略（Bounded Rolling Retention Policy）
 

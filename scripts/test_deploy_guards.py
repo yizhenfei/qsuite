@@ -569,6 +569,10 @@ git() {
 
         with tempfile.TemporaryDirectory() as tmp:
             compose_dir = Path(tmp) / "compose"
+            compose_dir.mkdir()
+            proof = {"migration_snapshot": {"target_sha": expected_doc["target_sha"],
+                     "path": expected_doc["pre_migration_backup"], "attempt": "a" * 32, "sha256": "b" * 64}}
+            (compose_dir / "release-history.jsonl").write_text(json.dumps(proof) + "\n")
             harness = (
                 "set -euo pipefail\n"
                 f"HELPER={str(HELPER)!r}\n"
@@ -602,8 +606,10 @@ git() {
             ledger_path = compose_dir / "release-history.jsonl"
             self.assertTrue(ledger_path.is_file())
             lines = ledger_path.read_text(encoding="utf-8").splitlines()
-            self.assertEqual(len(lines), 1)
-            actual_doc = json.loads(lines[0])
+            self.assertEqual(len(lines), 2)
+            self.assertEqual(json.loads(lines[0]), proof)
+            actual_doc = json.loads(lines[1])
+            self.assertEqual(actual_doc["snapshot_attempt"], "a" * 32)
             self.assertEqual(actual_doc["target_sha"], expected_doc["target_sha"])
             self.assertEqual(actual_doc["short_sha"], expected_doc["short_sha"])
             self.assertEqual(actual_doc["build_id"], expected_doc["build_id"])
