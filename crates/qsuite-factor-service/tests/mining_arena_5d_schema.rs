@@ -1243,7 +1243,7 @@ fn v37_to_v38_to_v39_sequential_upgrade_preserves_job_id_and_ic_horizon_columns_
     drop(conn);
 
     // 2. Step to v38 (PR #275 mining_lineage_attribution) and stamp a v38 job_id on the rejection.
-    let mut conn38 = FactorService::open_at_version(&db_path, 38).unwrap();
+    let conn38 = FactorService::open_at_version(&db_path, 38).unwrap();
     conn38
         .execute(
             "UPDATE mining_arena_rejections SET job_id = 42 WHERE arena_id = 9 AND candidate_id = 901",
@@ -1252,15 +1252,15 @@ fn v37_to_v38_to_v39_sequential_upgrade_preserves_job_id_and_ic_horizon_columns_
         .unwrap();
 
     // 3. Step to v39 (PR #271 mining_arena_ic_horizon_and_rank_ic_gates).
-    migrate_factor_schema(&mut conn38).unwrap();
-    let ver: i32 = conn38
+    drop(conn38);
+    let mut conn39 = FactorService::open_at_version(&db_path, 39).unwrap();
+    let ver: i32 = conn39
         .query_row(
             "SELECT MAX(version) FROM schema_migrations WHERE namespace = 'factor'",
             [],
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(ver, qsuite_factor_service::CURRENT_DB_VERSION);
     assert_eq!(ver, 39);
 
     // Both PR #275 v38 partial job_id indexes remain intact after v39.
@@ -1268,7 +1268,7 @@ fn v37_to_v38_to_v39_sequential_upgrade_preserves_job_id_and_ic_horizon_columns_
         "idx_mining_arena_factors_arena_job",
         "idx_mining_arena_rejections_arena_job",
     ] {
-        let exists: i64 = conn38
+        let exists: i64 = conn39
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?1",
                 [idx],
@@ -1279,7 +1279,7 @@ fn v37_to_v38_to_v39_sequential_upgrade_preserves_job_id_and_ic_horizon_columns_
     }
 
     // Legacy rejection keeps its v38 job_id = 42 AND has v39 ic_horizon = NULL.
-    let (legacy_job_id, legacy_horizon): (Option<i64>, Option<i64>) = conn38
+    let (legacy_job_id, legacy_horizon): (Option<i64>, Option<i64>) = conn39
         .query_row(
             "SELECT job_id, ic_horizon FROM mining_arena_rejections WHERE arena_id = 9 AND candidate_id = 901",
             [],
@@ -1291,19 +1291,29 @@ fn v37_to_v38_to_v39_sequential_upgrade_preserves_job_id_and_ic_horizon_columns_
 
     // CHECK constraints reject invalid ic_horizon values on both mining_arenas and mining_arena_rejections.
     assert!(
-        conn38
+        conn39
             .execute("UPDATE mining_arenas SET ic_horizon = 3 WHERE id = 9", [])
             .is_err()
     );
     assert!(
-        conn38
+        conn39
             .execute(
                 "UPDATE mining_arena_rejections SET ic_horizon = 3 WHERE arena_id = 9 AND candidate_id = 901",
                 [],
             )
             .is_err()
     );
-    drop(conn38);
+    migrate_factor_schema(&mut conn39).unwrap();
+    assert_eq!(
+        qsuite_storage::sqlite::validate_migrations(
+            &mut conn39,
+            "factor",
+            qsuite_factor_service::FACTOR_MIGRATIONS
+        )
+        .unwrap(),
+        i64::from(qsuite_factor_service::CURRENT_DB_VERSION)
+    );
+    drop(conn39);
 
     // 4. Cross-horizon rejection rewrite on v39 MUST preserve existing non-null job_id (42)
     //    while updating ic_horizon to 1, so filtering list_arena_rejections by original job_id=42 still hits!

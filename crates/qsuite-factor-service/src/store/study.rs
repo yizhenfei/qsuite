@@ -1166,6 +1166,7 @@ impl FactorService {
                 "already at final segment; mark study completed instead".into(),
             ));
         }
+        lgbm::check_continuation(tx, &s, next)?;
         let stamp = now();
         tx.execute(
             "UPDATE study_segments SET unlocked_at=?

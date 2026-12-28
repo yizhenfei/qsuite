@@ -3531,196 +3531,19 @@ fn v22_jobs_v18_full_upgrade_preserves_tasks_checkpoints_and_dual_track_gru() {
     let (_dir, config) = fixture(|_| 1);
     let path = config.layout.db_path();
     fs::create_dir_all(path.parent().unwrap()).unwrap();
-    // Rewind a fresh database to factor v22 and jobs v18.
-    let mut db = Connection::open(&path).unwrap();
-    qsuite_jobs::store::initialize_shared_database(&mut db, None, true).unwrap();
+    drop(Store::open_at_version(&path, 18).unwrap());
+    let mut db = FactorService::open_at_version(&path, 22).unwrap();
+    assert_eq!(
+        sqlite::validate_migrations(&mut db, "jobs", JOBS_MIGRATIONS).unwrap(),
+        18
+    );
+    assert_eq!(
+        sqlite::validate_migrations(&mut db, "factor", qsuite_factor_service::FACTOR_MIGRATIONS)
+            .unwrap(),
+        22
+    );
     db.execute_batch(
-        "PRAGMA foreign_keys = OFF;
-         DROP VIEW IF EXISTS accepted_attempt_fitness;
-         DROP TRIGGER trg_factors_invalidate_top5_screens;
-         DROP TABLE factor_top5_screens;
-         DROP TRIGGER IF EXISTS trg_mining_range_factors_accepted_expr_insert;
-         DROP TRIGGER IF EXISTS trg_mining_range_factors_accepted_expr_update;
-         DROP TRIGGER IF EXISTS trg_mining_range_factors_accepted_expr_delete;
-         DROP TRIGGER IF EXISTS trg_mining_arena_factors_accepted_expr_insert;
-         DROP TRIGGER IF EXISTS trg_mining_arena_factors_accepted_expr_update;
-         DROP TRIGGER IF EXISTS trg_mining_arena_factors_accepted_expr_delete;
-         DROP TRIGGER IF EXISTS trg_factors_accepted_expr_update;
-         DROP INDEX IF EXISTS idx_factors_discovery_end;
-         DROP INDEX IF EXISTS idx_factor_combine_seg_models_blob;
-         DROP TABLE IF EXISTS factor_combine_segment_models;
-         DROP INDEX IF EXISTS idx_factor_gru_seg_models_blob;
-         DROP TABLE IF EXISTS factor_gru_segment_models;
-         DROP INDEX IF EXISTS idx_study_factor_set_slices_seg;
-         DROP TABLE IF EXISTS study_factor_set_slices;
-         ALTER TABLE study_factor_set_items DROP COLUMN active_slices;
-         ALTER TABLE study_factor_set_items DROP COLUMN total_slices;
-         ALTER TABLE studies DROP COLUMN ignore_discovery_watermark;
-         ALTER TABLE studies DROP COLUMN holdout_policy;
-         ALTER TABLE study_factor_sets DROP COLUMN eval_config_hash;
-         ALTER TABLE study_factor_sets DROP COLUMN quota_shortfalls_json;
-         ALTER TABLE factor_combine_specs DROP COLUMN extra_factors_json;
-         ALTER TABLE factor_combine_specs RENAME TO factor_lgbm_specs;
-         ALTER TABLE factors DROP COLUMN discovery_end_date;
-         ALTER TABLE factors DROP COLUMN field_groups_json;
-         ALTER TABLE factors ADD COLUMN is_composite INTEGER NOT NULL DEFAULT 0;
-         ALTER TABLE study_seed_runs DROP COLUMN firewall_blocked_count;
-         DROP INDEX IF EXISTS idx_study_combine_runs_study_archived;
-         DROP INDEX IF EXISTS idx_study_factor_sets_study_archived;
-         ALTER TABLE study_combine_runs DROP COLUMN tags_json;
-         ALTER TABLE study_combine_runs DROP COLUMN archived_at;
-         ALTER TABLE study_factor_sets DROP COLUMN tags_json;
-         ALTER TABLE study_factor_sets DROP COLUMN archived_at;
-         DROP TABLE IF EXISTS mining_arena_factors;
-         DROP TABLE IF EXISTS mining_range_factors;
-         DROP TABLE IF EXISTS factor_eval_tasks;
-         DROP TABLE IF EXISTS mining_arenas;
-         DROP TABLE IF EXISTS mining_ranges;
-         DROP TABLE IF EXISTS mining_runs;
-         CREATE TABLE mining_runs (
-             id                INTEGER PRIMARY KEY AUTOINCREMENT,
-             study_id          INTEGER REFERENCES studies(id),
-             model             TEXT NOT NULL,
-             endpoint          TEXT NOT NULL,
-             config_hash       TEXT NOT NULL,
-             config_toml       TEXT NOT NULL,
-             status            TEXT NOT NULL CHECK (status IN ('running', 'completed', 'stopped', 'failed')),
-             rounds_completed  INTEGER NOT NULL DEFAULT 0,
-             total_generated   INTEGER NOT NULL DEFAULT 0,
-             total_accepted    INTEGER NOT NULL DEFAULT 0,
-             prompt_tokens     INTEGER NOT NULL DEFAULT 0,
-             completion_tokens INTEGER NOT NULL DEFAULT 0,
-             started_at        TEXT NOT NULL,
-             updated_at        TEXT NOT NULL
-         );
-         DROP TABLE IF EXISTS gru_mining_runs;
-         CREATE TABLE gru_mining_runs (
-             task_id        INTEGER PRIMARY KEY REFERENCES tasks(task_id),
-             study_id       INTEGER NOT NULL REFERENCES studies(id),
-             segment_seq    INTEGER NOT NULL,
-             config_hash    TEXT NOT NULL,
-             config_toml    TEXT NOT NULL,
-             trials_total   INTEGER NOT NULL DEFAULT 0,
-             total_accepted INTEGER NOT NULL DEFAULT 0
-         );
-         DROP TABLE IF EXISTS study_phases;
-         CREATE TABLE study_phases (
-             study_id    INTEGER NOT NULL REFERENCES studies(id) ON DELETE CASCADE,
-             phase_kind  TEXT NOT NULL CHECK (phase_kind IN (
-                             'factor_mining', 'factor_combine', 'strategy_backtest', 'holdout_audit'
-                         )),
-             segment_seq INTEGER NOT NULL,
-             PRIMARY KEY (study_id, phase_kind),
-             FOREIGN KEY (study_id, segment_seq) REFERENCES study_segments(study_id, seq) ON DELETE CASCADE
-         );
-         DROP TABLE IF EXISTS jobs;
-         CREATE TABLE jobs(
-             task_id INTEGER PRIMARY KEY REFERENCES tasks(task_id),
-             kind TEXT NOT NULL DEFAULT 'factor_mine',
-             study_id INTEGER,
-             model_id INTEGER REFERENCES llm_models(id),
-             pricing_model TEXT NOT NULL,
-             reasoning_effort TEXT,
-             currency TEXT NOT NULL,
-             max_cost_per_factor TEXT NOT NULL,
-             window_secs INTEGER NOT NULL,
-             max_total_cost TEXT,
-             max_total_output_tokens INTEGER,
-             config_toml TEXT NOT NULL DEFAULT '',
-             total_cost TEXT NOT NULL DEFAULT '0',
-             total_rounds INTEGER NOT NULL DEFAULT 0,
-             total_generated INTEGER NOT NULL DEFAULT 0,
-             total_accepted INTEGER NOT NULL DEFAULT 0,
-             total_fitness REAL DEFAULT 0,
-             total_output_tokens INTEGER NOT NULL DEFAULT 0,
-             active_ms INTEGER NOT NULL DEFAULT 0,
-             active_secs INTEGER GENERATED ALWAYS AS (active_ms / 1000) VIRTUAL,
-             waves_completed INTEGER NOT NULL DEFAULT 0,
-             consecutive_failures INTEGER NOT NULL DEFAULT 0,
-             current_run_id INTEGER
-         );
-         CREATE TABLE study_factor_eval_tasks(
-             task_id INTEGER PRIMARY KEY REFERENCES tasks(task_id) ON DELETE CASCADE,
-             study_id INTEGER NOT NULL REFERENCES studies(id) ON DELETE CASCADE,
-             segment_seq INTEGER NOT NULL,
-             factor_id INTEGER REFERENCES factors(id) ON DELETE SET NULL,
-             target_kind TEXT NOT NULL CHECK (target_kind IN ('expr','lgbm','gru')),
-             request_json TEXT NOT NULL,
-             result_summary_json TEXT,
-             created_at TEXT NOT NULL,
-             updated_at TEXT NOT NULL
-         );
-         DROP TABLE IF EXISTS gp_mining_elites;
-         DROP TABLE IF EXISTS gp_generation_stats;
-         DROP TABLE IF EXISTS gp_mining_runs;
-         DROP TABLE IF EXISTS expr_candidates;
-         DROP TABLE IF EXISTS mining_arena_rejections;
-         DROP INDEX IF EXISTS idx_factor_curations_seed;
-         DROP INDEX IF EXISTS idx_factor_curations_oriented_h;
-         DROP INDEX IF EXISTS idx_factor_curations_canon_h;
-         DROP INDEX IF EXISTS idx_factor_curations_canonical;
-         DROP TABLE IF EXISTS factor_curations;
-         CREATE TABLE factor_curations (
-             factor_id INTEGER PRIMARY KEY REFERENCES factors(id) ON DELETE CASCADE,
-             curation_version INTEGER NOT NULL,
-             verdict TEXT NOT NULL CHECK (verdict IN (
-                 'keep', 'dup_algebraic', 'dup_rank_wrapper', 'dup_near_identical', 'dup_dense_param',
-                 'low_coverage', 'degenerate_ties', 'untradable_flicker', 'mixed_invalid', 'empirical_deadwood'
-             )),
-             manual_override TEXT CHECK (manual_override IN ('force_keep', 'force_skip')),
-             canonical_hash TEXT NOT NULL,
-             rank_equiv_hash TEXT NOT NULL,
-             skeleton_hash TEXT NOT NULL,
-             canonical_factor_id INTEGER REFERENCES factors(id),
-             canonical_corr REAL,
-             asset_scope TEXT NOT NULL CHECK (asset_scope IN ('universal','stock_only','etf_only','mixed_invalid')),
-             field_groups TEXT NOT NULL DEFAULT '',
-             has_outer_ind_neut INTEGER NOT NULL DEFAULT 0 CHECK (has_outer_ind_neut IN (0,1)),
-             has_standard_windows INTEGER NOT NULL DEFAULT 1 CHECK (has_standard_windows IN (0,1)),
-             ast_nodes INTEGER NOT NULL,
-             ast_depth INTEGER NOT NULL,
-             warmup_days INTEGER NOT NULL,
-             fp_config_hash TEXT,
-             evidence_start_date TEXT,
-             evidence_end_date TEXT,
-             coverage_ratio REAL,
-             max_tie_ratio REAL,
-             rank_autocorr_1d REAL,
-             anchor_max_abs_ic REAL,
-             curated_at TEXT NOT NULL,
-             CHECK (
-                 (verdict = 'keep' AND canonical_factor_id = factor_id)
-                 OR (verdict LIKE 'dup_%' AND canonical_factor_id IS NOT NULL AND canonical_factor_id != factor_id)
-                 OR (verdict != 'keep' AND verdict NOT LIKE 'dup_%' AND canonical_factor_id IS NULL)
-             )
-         );
-         DROP TABLE IF EXISTS factor_curation_runs;
-         CREATE TABLE factor_curation_runs (
-             id INTEGER PRIMARY KEY AUTOINCREMENT,
-             mode TEXT NOT NULL CHECK (mode IN ('incremental','full_rebuild')),
-             status TEXT NOT NULL DEFAULT 'completed' CHECK (status IN ('running','completed','failed')),
-             curation_version INTEGER NOT NULL,
-             stock_anchor_range TEXT NOT NULL,
-             etf_anchor_range TEXT,
-             stock_fp_hash TEXT NOT NULL,
-             etf_fp_hash TEXT,
-             scanned_from_id INTEGER NOT NULL,
-             scanned_to_id INTEGER NOT NULL,
-             scanned_count INTEGER NOT NULL,
-             kept_count INTEGER NOT NULL,
-             dup_count INTEGER NOT NULL,
-             low_quality_count INTEGER NOT NULL,
-             elapsed_ms INTEGER NOT NULL,
-             detail_json TEXT NOT NULL,
-             error_message TEXT,
-             started_at TEXT NOT NULL,
-             finished_at TEXT,
-             seed_run_id INTEGER REFERENCES study_seed_runs(task_id),
-             curation_task_id INTEGER REFERENCES curation_tasks(task_id)
-         );
-         DELETE FROM schema_migrations WHERE namespace='factor' AND version>=23;
-         DELETE FROM schema_migrations WHERE namespace='jobs' AND version>=19;
-         INSERT INTO studies(id,market,bar_interval,fee_bps,name,description,universe,benchmark,min_list_days,neutralize,exec_price,is_default,status,current_segment_seq,created_at,updated_at) VALUES
+        "INSERT INTO studies(id,market,bar_interval,fee_bps,name,description,universe,benchmark,min_list_days,neutralize,exec_price,is_default,status,current_segment_seq,created_at,updated_at) VALUES
            (1,'cn_a','1d',0.0,'cna_s','','000300.SH','000300.SH',60,'industry','open',1,'active',1,'2025-01-01','2025-01-01'),
            (2,'crypto','1h',5.0,'btc_s','','BTCUSDT','BTCUSDT',0,'none','open',0,'active',2,'2025-01-01','2025-01-01');
          INSERT INTO study_segments(study_id,seq,name,start_date,end_date) VALUES
@@ -3729,8 +3552,8 @@ fn v22_jobs_v18_full_upgrade_preserves_tasks_checkpoints_and_dual_track_gru() {
            (2,2,'C2','2024-07-01',NULL);
          INSERT INTO study_phases(study_id,phase_kind,segment_seq) VALUES
            (1,'factor_mining',1),(1,'factor_combine',1),(2,'factor_mining',1),(2,'factor_combine',2);
-         INSERT INTO factors(id,market,kind,name,expr_toml,expr_hash,canonical_hash,oriented_canonical_hash,source,created_at,updated_at) VALUES
-           (10,'cn_a','expr','f_expr','[steps]\noutput=\"close\"','h10','h10','h10','llm','2025-01-01','2025-01-01');
+         INSERT INTO factors(id,market,kind,name,expr_toml,expr_hash,canonical_hash,source,created_at,updated_at) VALUES
+           (10,'cn_a','expr','f_expr','[steps]\noutput=\"close\"','h10','h10','llm','2025-01-01','2025-01-01');
          INSERT INTO study_factors(study_id,factor_id,status,origin,added_at,updated_at) VALUES
            (1,10,'accepted','mined','2025-01-01','2025-01-01');
          INSERT INTO factor_evals(id,factor_id,eval_config_hash,market,bar_interval,fee_bps,data_latest_date,start_date,end_date,trading_days,universe,benchmark,min_list_days,neutralize,exec_price,truncation,decay,booksize,ic_horizon,param_overrides_json,ic_periods,excess_pnl,total_excess_return,ann_excess_return,ann_raw_return,max_drawdown,max_dd_days,win_days_ratio,avg_long_count,avg_pool_count,limit_up_blocked_count,limit_up_blocked_ratio,limit_down_blocked_count,suspended_blocked_count,detail_json,evaluated_at) VALUES
@@ -3753,8 +3576,7 @@ fn v22_jobs_v18_full_upgrade_preserves_tasks_checkpoints_and_dual_track_gru() {
          INSERT INTO study_factor_eval_tasks(task_id,study_id,segment_seq,factor_id,target_kind,request_json,created_at,updated_at) VALUES
            (4,1,1,10,'expr','{}','2025-01-01','2025-01-01');
          INSERT INTO task_checkpoints(task_id,schema_version,commit_seq,cursor_json,updated_at) VALUES
-           (2,1,1,'{\"segment\":1,\"config_hash\":\"gh2\",\"trials_total\":1}','2025-01-01');
-         PRAGMA foreign_keys = ON;",
+           (2,1,1,'{\"segment\":1,\"config_hash\":\"gh2\",\"trials_total\":1}','2025-01-01');",
     )
     .unwrap();
     drop(db);
@@ -3850,146 +3672,30 @@ fn v30_jobs_v19_to_v32_jobs_v20_arena_migration_lossless() {
     let (_dir, config) = fixture(|_| 1);
     let db_path = config.layout.db_path();
     std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
-    let mut conn = rusqlite::Connection::open(&db_path).unwrap();
-    // Rewind a fresh database to factor v30 and jobs v19.
-    qsuite_jobs::store::initialize_shared_database(&mut conn, Some(&config.layout), false).unwrap();
-    conn.execute_batch(
-        "PRAGMA foreign_keys = OFF;
-         DROP VIEW IF EXISTS accepted_attempt_fitness;
-         DROP TRIGGER trg_factors_invalidate_top5_screens;
-         DROP TABLE factor_top5_screens;
-         DROP TRIGGER IF EXISTS trg_mining_arena_factors_accepted_expr_insert;
-         DROP TRIGGER IF EXISTS trg_mining_arena_factors_accepted_expr_update;
-         DROP TRIGGER IF EXISTS trg_mining_arena_factors_accepted_expr_delete;
-         DROP TRIGGER IF EXISTS trg_factors_accepted_expr_update;
-         DROP TABLE IF EXISTS mining_arena_rejections;
-         DROP TABLE IF EXISTS expr_candidates;
-         ALTER TABLE factors ADD COLUMN is_composite INTEGER NOT NULL DEFAULT 0;
-         DROP INDEX IF EXISTS idx_mining_arenas_market;
-         DROP INDEX IF EXISTS idx_mining_arenas_status;
-         DROP INDEX IF EXISTS idx_mining_arenas_universe;
-         DROP TABLE IF EXISTS mining_arena_factors;
-         ALTER TABLE mining_arenas RENAME TO mining_ranges;
-         CREATE TABLE mining_range_factors (
-             range_id    INTEGER NOT NULL REFERENCES mining_ranges(id) ON DELETE CASCADE,
-             factor_id   INTEGER NOT NULL REFERENCES factors(id) ON DELETE CASCADE,
-             eval_id     INTEGER NOT NULL REFERENCES factor_evals(id),
-             status      TEXT NOT NULL CHECK (status IN ('accepted', 'rejected')),
-             status_note TEXT,
-             origin      TEXT NOT NULL CHECK (origin IN ('llm', 'gp', 'gru', 'manual')),
-             added_at    TEXT NOT NULL,
-             updated_at  TEXT NOT NULL,
-             PRIMARY KEY (range_id, factor_id)
-         );
-         DROP INDEX IF EXISTS jobs_arena;
-         ALTER TABLE jobs RENAME COLUMN mining_arena_id TO mining_range_id;
-         CREATE INDEX jobs_range ON jobs(mining_range_id, task_id);
-         DROP INDEX IF EXISTS idx_mining_runs_arena;
-         ALTER TABLE mining_runs RENAME COLUMN mining_arena_id TO mining_range_id;
-         CREATE INDEX idx_mining_runs_range ON mining_runs(mining_range_id, id DESC);
-         DROP INDEX IF EXISTS idx_gru_mining_runs_arena;
-         ALTER TABLE gru_mining_runs RENAME COLUMN mining_arena_id TO mining_range_id;
-         CREATE INDEX idx_gru_mining_runs_range ON gru_mining_runs(mining_range_id, task_id DESC);
-         DROP INDEX IF EXISTS idx_gp_mining_runs_arena;
-         ALTER TABLE gp_mining_runs RENAME COLUMN mining_arena_id TO mining_range_id;
-         CREATE INDEX idx_gp_mining_runs_range ON gp_mining_runs(mining_range_id, task_id DESC);
-         DROP INDEX IF EXISTS idx_factor_eval_tasks_arena;
-         ALTER TABLE factor_eval_tasks RENAME COLUMN mining_arena_id TO mining_range_id;
-         CREATE INDEX idx_factor_eval_tasks_range ON factor_eval_tasks(mining_range_id, task_id DESC);
-         CREATE VIEW accepted_attempt_fitness AS
-         SELECT a.run_id, a.round_no, r.mining_range_id, e.fitness
-         FROM mining_attempts a
-         JOIN mining_runs r ON r.id = a.run_id
-         JOIN mining_range_factors rf ON rf.range_id = r.mining_range_id AND rf.factor_id = a.factor_id
-         JOIN factor_evals e ON e.id = rf.eval_id
-         WHERE a.outcome = 'accepted';
-         DROP INDEX IF EXISTS idx_factor_curations_seed;
-         DROP INDEX IF EXISTS idx_factor_curations_oriented_h;
-         DROP INDEX IF EXISTS idx_factor_curations_canon_h;
-         DROP INDEX IF EXISTS idx_factor_curations_canonical;
-         DROP TABLE IF EXISTS factor_curations;
-         CREATE TABLE factor_curations (
-             factor_id INTEGER PRIMARY KEY REFERENCES factors(id) ON DELETE CASCADE,
-             curation_version INTEGER NOT NULL,
-             verdict TEXT NOT NULL CHECK (verdict IN (
-                 'keep', 'dup_algebraic', 'dup_rank_wrapper', 'dup_near_identical', 'dup_dense_param',
-                 'low_coverage', 'degenerate_ties', 'untradable_flicker', 'mixed_invalid', 'empirical_deadwood'
-             )),
-             manual_override TEXT CHECK (manual_override IN ('force_keep', 'force_skip')),
-             canonical_hash TEXT NOT NULL,
-             rank_equiv_hash TEXT NOT NULL,
-             skeleton_hash TEXT NOT NULL,
-             canonical_factor_id INTEGER REFERENCES factors(id),
-             canonical_corr REAL,
-             asset_scope TEXT NOT NULL CHECK (asset_scope IN ('universal','stock_only','etf_only','mixed_invalid')),
-             field_groups TEXT NOT NULL DEFAULT '',
-             has_outer_ind_neut INTEGER NOT NULL DEFAULT 0 CHECK (has_outer_ind_neut IN (0,1)),
-             has_standard_windows INTEGER NOT NULL DEFAULT 1 CHECK (has_standard_windows IN (0,1)),
-             ast_nodes INTEGER NOT NULL,
-             ast_depth INTEGER NOT NULL,
-             warmup_days INTEGER NOT NULL,
-             fp_config_hash TEXT,
-             evidence_start_date TEXT,
-             evidence_end_date TEXT,
-             coverage_ratio REAL,
-             max_tie_ratio REAL,
-             rank_autocorr_1d REAL,
-             anchor_max_abs_ic REAL,
-             curated_at TEXT NOT NULL,
-             CHECK (
-                 (verdict = 'keep' AND canonical_factor_id = factor_id)
-                 OR (verdict LIKE 'dup_%' AND canonical_factor_id IS NOT NULL AND canonical_factor_id != factor_id)
-                 OR (verdict != 'keep' AND verdict NOT LIKE 'dup_%' AND canonical_factor_id IS NULL)
-             )
-         );
-         DROP TABLE IF EXISTS factor_curation_runs;
-         CREATE TABLE factor_curation_runs (
-             id INTEGER PRIMARY KEY AUTOINCREMENT,
-             mode TEXT NOT NULL CHECK (mode IN ('incremental','full_rebuild')),
-             status TEXT NOT NULL DEFAULT 'completed' CHECK (status IN ('running','completed','failed')),
-             curation_version INTEGER NOT NULL,
-             stock_anchor_range TEXT NOT NULL,
-             etf_anchor_range TEXT,
-             stock_fp_hash TEXT NOT NULL,
-             etf_fp_hash TEXT,
-             scanned_from_id INTEGER NOT NULL,
-             scanned_to_id INTEGER NOT NULL,
-             scanned_count INTEGER NOT NULL,
-             kept_count INTEGER NOT NULL,
-             dup_count INTEGER NOT NULL,
-             low_quality_count INTEGER NOT NULL,
-             elapsed_ms INTEGER NOT NULL,
-             detail_json TEXT NOT NULL,
-             error_message TEXT,
-             started_at TEXT NOT NULL,
-             finished_at TEXT,
-             seed_run_id INTEGER REFERENCES study_seed_runs(task_id),
-             curation_task_id INTEGER REFERENCES curation_tasks(task_id)
-         );
-         DROP INDEX IF EXISTS idx_factor_gru_seg_models_blob;
-         DROP TABLE IF EXISTS factor_gru_segment_models;
-         ALTER TABLE mining_ranges DROP COLUMN max_two_sided_turnover;
-         ALTER TABLE mining_ranges DROP COLUMN min_margin_bps;
-         ALTER TABLE mining_ranges DROP COLUMN min_rank_autocorr_1d;
-         ALTER TABLE mining_ranges DROP COLUMN ic_horizon;
-         ALTER TABLE mining_ranges DROP COLUMN min_rank_ic;
-         ALTER TABLE mining_ranges DROP COLUMN min_rank_ic_ann_ir;
-         ALTER TABLE study_factor_sets DROP COLUMN quota_shortfalls_json;
-         ALTER TABLE study_factor_set_slices DROP COLUMN quota_shortfalls_json;
-         DELETE FROM schema_migrations WHERE (namespace='factor' AND version>=31) OR (namespace='jobs' AND version>=20);
-         PRAGMA foreign_keys = ON;",
-    )
-    .unwrap();
+    let mut conn = Store::open_at_version(&db_path, 19).unwrap();
+    assert_eq!(
+        sqlite::validate_migrations(&mut conn, "jobs", JOBS_MIGRATIONS).unwrap(),
+        19
+    );
+    assert_eq!(
+        sqlite::validate_migrations(
+            &mut conn,
+            "factor",
+            qsuite_factor_service::FACTOR_MIGRATIONS
+        )
+        .unwrap(),
+        30
+    );
     conn.execute_batch(
         "INSERT INTO mining_ranges(id,market,bar_interval,fee_bps,name,description,universe,benchmark,min_list_days,neutralize,exec_price,start_date,end_date,status,created_at,updated_at)
          VALUES(1,'cn_a','1d',0.0,'r_v30','','all-stock','000300.SH',60,'sector','open','2020-01-01','2024-12-31','active','2026-01-01','2026-01-01');
-         INSERT INTO factors(id,market,name,kind,expr_toml,expr_hash,canonical_hash,oriented_canonical_hash,source,is_composite,created_at,updated_at) VALUES
+         INSERT INTO factors(id,market,name,kind,expr_toml,expr_hash,canonical_hash,source,is_composite,created_at,updated_at) VALUES
            (1,'cn_a','f_llm','expr','[steps]
-output=''close''','h_llm','h_llm','oh_llm','llm',0,'2026-01-01','2026-01-01'),
+output=''close''','h_llm','h_llm','llm',0,'2026-01-01','2026-01-01'),
            (2,'cn_a','f_man','expr','[steps]
-output=''open''','h_man','h_man','oh_man','manual',0,'2026-01-01','2026-01-01'),
+output=''open''','h_man','h_man','manual',0,'2026-01-01','2026-01-01'),
            (3,'cn_a','f_dup','expr','[steps]
-output=''high''','h_dup','h_dup','oh_dup','manual',0,'2026-01-01','2026-01-01');
+output=''high''','h_dup','h_dup','manual',0,'2026-01-01','2026-01-01');
          INSERT INTO factor_curations(factor_id,curation_version,verdict,manual_override,canonical_hash,rank_equiv_hash,skeleton_hash,canonical_factor_id,canonical_corr,asset_scope,ast_nodes,ast_depth,warmup_days,evidence_start_date,evidence_end_date,anchor_max_abs_ic,curated_at) VALUES
            (1,1,'empirical_deadwood','force_keep','h_llm','r1','s1',NULL,NULL,'stock_only',1,1,0,'2024-01-01','2024-12-31',0.001,'2026-01-01'),
            (2,1,'dup_rank_wrapper',NULL,'h_man','r2','s2',1,1.0,'stock_only',1,1,0,NULL,NULL,NULL,'2026-01-01'),

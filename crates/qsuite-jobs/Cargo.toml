@@ -31,16 +31,20 @@ hmac.workspace = true
 percent-encoding = "2.3"
 base64.workspace = true
 qsuite-store.workspace = true
-rusqlite.workspace = true
+rusqlite = { workspace = true, features = ["hooks"] }
 rust_decimal.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
+serde_path_to_error = "0.1"
 tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 toml = { workspace = true, features = ["display"] }
 tracing = "0.1"
 ureq.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
 
 [dev-dependencies]
 qsuite-factor-types = { workspace = true, features = ["codec"] }

@@ -283,6 +283,12 @@ fn check_backup_and_gc_run_offline() {
     let seeded = SeededHome::new();
     fs::remove_dir_all(seeded.target.join("backups")).unwrap();
     let config = storage_config(seeded.root.path(), &seeded.target);
+    fs::write(
+        &config,
+        fs::read_to_string(&config).unwrap()
+            + "[storage]\ndisk_warn_free_bytes = 1048576\ndisk_warn_free_percent = 1\n",
+    )
+    .unwrap();
     let mut check = cli(seeded.root.path());
     let output = success(
         check
@@ -400,7 +406,7 @@ fn check_backup_and_gc_run_offline() {
     let dry = success(gc(true));
     assert!(dry.contains("1 compressed"), "{dry}");
     assert!(
-        dry.contains("1 files, 12 bytes, 1 manifests pruned"),
+        dry.contains("0 files, 0 bytes, 0 manifests pruned"),
         "{dry}"
     );
     assert!(malformed_archive.exists());
@@ -419,15 +425,15 @@ fn check_backup_and_gc_run_offline() {
     let result = success(gc(false));
     assert!(result.contains("1 compressed"), "{result}");
     assert!(
-        result.contains("1 files, 12 bytes, 1 manifests pruned"),
+        result.contains("0 files, 0 bytes, 0 manifests pruned"),
         "{result}"
     );
-    assert!(!malformed_archive.exists());
-    assert!(!orphan.exists());
+    assert_eq!(fs::read(malformed_archive).unwrap(), b"invalid JSON");
+    assert_eq!(fs::read(orphan).unwrap(), b"unreferenced");
     assert!(market.join(active_path).exists());
     assert_eq!(
         market.join("manifest.history").read_dir().unwrap().count(),
-        1
+        2
     );
     assert!(!job_log.exists());
     assert!(gzip.exists());
@@ -920,18 +926,18 @@ fn gc_honors_persistent_pins_instance_lock_and_aborts_on_corrupt_pin() {
         .set_modified(std::time::UNIX_EPOCH)
         .unwrap();
 
-    // Real GC preserves pinned v1 & its Parquet file while removing orphan (and migrates legacy name to <id>.json).
+    // Real GC preserves both pinned v1 and files with no proof of sole ownership.
     let out = success(gc(false));
     assert!(
-        out.contains("1 files, 12 bytes, 0 manifests pruned"),
+        out.contains("0 files, 0 bytes, 0 manifests pruned"),
         "{out}"
     );
-    assert!(!orphan.exists());
+    assert_eq!(fs::read(orphan).unwrap(), b"unreferenced");
     let v1_hex = history.join(format!("{v1_id}.json"));
     assert!(v1_hex.is_file());
     assert!(v1_parquet.is_file());
 
-    // Completing the task allows subsequent GC to reclaim v1.
+    // Completing the task allows only the v1 manifest to expire.
     let db = Connection::open(&db_path).unwrap();
     db.execute("UPDATE tasks SET status='completed' WHERE task_id=99", [])
         .unwrap();
@@ -939,6 +945,6 @@ fn gc_honors_persistent_pins_instance_lock_and_aborts_on_corrupt_pin() {
     let out = success(gc(false));
     assert!(out.contains("1 manifests pruned"), "{out}");
     assert!(!v1_hex.exists());
-    assert!(!v1_parquet.exists());
+    assert!(v1_parquet.is_file());
     let _ = store;
 }

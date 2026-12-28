@@ -113,6 +113,25 @@ pub struct PrepareStats {
     pub sim_build_ms: u64,
 }
 
+/// Canonical evaluation-window column projection for `FactorFingerprint` on
+/// `UniverseSpec::Index(_)` universes, mapping panel security indices to the
+/// warmup/decay-independent `[eval_start - 1, eval_end]` constituent axis.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FingerprintColumns {
+    width: usize,
+    panel_to_fp: Vec<Option<usize>>,
+}
+
+impl FingerprintColumns {
+    pub fn width(&self) -> usize {
+        self.width
+    }
+
+    pub fn map(&self, panel_col: usize) -> Option<usize> {
+        self.panel_to_fp.get(panel_col).copied().flatten()
+    }
+}
+
 #[derive(Clone)]
 pub struct DataView {
     pub sample_source: Option<Arc<SharedDataEngine>>,
@@ -126,6 +145,7 @@ pub struct DataView {
     pub eval_dates: Vec<TradeDate>,
     pub obs_dates: Vec<TradeDate>,
     pub panel: MarketPanel,
+    pub fingerprint_columns: Option<FingerprintColumns>,
     pub mask: UniverseMask,
     pub obs_groups: Vec<Vec<u16>>,
     pub first: usize,
@@ -694,6 +714,7 @@ impl JobDataSession {
         if let Some(grid::Grid {
             layout,
             securities,
+            fingerprint_columns,
             dates,
             latest,
             calendar_offset,
@@ -732,6 +753,7 @@ impl JobDataSession {
                 dates,
                 obs_dates: vec![],
                 panel,
+                fingerprint_columns,
                 mask,
                 obs_groups: vec![],
                 first: 0,

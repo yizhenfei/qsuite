@@ -283,30 +283,28 @@ impl JobManager {
                 }
             }
         }
-        let (status, stage) = match signal {
-            super::ControlSignal::Pause => (Paused, "已暂停"),
-            super::ControlSignal::Cancel => {
-                task.status = Cancelled;
-                task.stage = "已取消".into();
+        // The store saves wave metadata. The executor's result drives the
+        // epoch-checked lifecycle transition in TaskManager::finish.
+        let (status, stage, outcome) = match (signal, error) {
+            (super::ControlSignal::Pause, _) => (Paused, "已暂停", Ok(())),
+            (super::ControlSignal::Cancel, _) => {
                 task.error_message = None;
-                self.store()
-                    .finalize_background_task(task, Some(checkpoint))?;
-                return Ok(());
+                (Cancelled, "已取消", Ok(()))
             }
-            _ if drain => (Queued, "服务重启待自动续跑"),
-            _ if error.is_some() => {
-                task.error_message = error;
-                (Failed, "执行失败")
+            _ if drain => (Queued, "服务重启待自动续跑", Ok(())),
+            (_, Some(message)) => {
+                task.error_message = Some(message.clone());
+                (Failed, "执行失败", Err(JobsError::External(message)))
             }
             _ => {
                 task.progress_done = task.progress_total;
-                (Completed, "已完成")
+                (Completed, "已完成", Ok(()))
             }
         };
         task.status = status;
         task.stage = stage.into();
         self.store()
             .finalize_background_task(task, Some(checkpoint))?;
-        Ok(())
+        outcome
     }
 }

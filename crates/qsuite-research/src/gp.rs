@@ -1025,6 +1025,7 @@ fn is_isolatable_candidate_proto_error(err: &ProtoError) -> bool {
         | ProtoError::Json(_)
         | ProtoError::TooLarge
         | ProtoError::Storage(_)
+        | ProtoError::MarketLockTimeout(_)
         | ProtoError::InsufficientMemory(_)
         | ProtoError::ResourceBusy(_)
         | ProtoError::ResourceLimitExceeded(_)
@@ -2838,6 +2839,9 @@ pub fn execute_gp_run(
 
     Ok(GpRunOutcome::Completed)
 }
+
+#[cfg(test)]
+mod market_lock_tests;
 
 #[cfg(test)]
 mod tests {

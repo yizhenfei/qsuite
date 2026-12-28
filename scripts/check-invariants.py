@@ -127,6 +127,7 @@ LEAF_TYPES_DIRS: tuple[str, ...] = (
 UNIQUE_TABLE_INSERT_OWNERS: dict[str, set[str]] = {
     "factors": {"crates/qsuite-factor-service/src/store/register.rs"},
     "expr_candidates": {"crates/qsuite-factor-service/src/store/register.rs"},
+    "mining_arena_factors": {"crates/qsuite-factor-service/src/store/mining_arenas.rs"},
     "mining_arena_rejections": {"crates/qsuite-factor-service/src/store/mining_arenas.rs"},
 }
 FACTOR_SERVICE_OWNED_TABLES: frozenset[str] = frozenset(
@@ -147,6 +148,8 @@ FACTOR_SERVICE_OWNED_TABLES: frozenset[str] = frozenset(
         "mining_arenas",
         "mining_arena_factors",
         "mining_arena_rejections",
+        "mining_arena_import_runs",
+        "mining_arena_import_items",
         "mining_runs",
         "mining_attempts",
         "mining_messages",
@@ -892,7 +895,7 @@ def task_literals() -> tuple[set[str], set[str]]:
                 for block in re.findall(r"let next_stage = (.*?);", source, re.DOTALL):
                     stages.update(re.findall(r'Some\(\s*"([^"]+)"', block))
                 for block in re.findall(
-                    r"controlled_enum!\(\s*StudySeedRunPhase,(.*?)\);",
+                    r"controlled_enum!\(\s*(?:StudySeedRunPhase|ArenaImportRunPhase),(.*?)\);",
                     source,
                     re.DOTALL,
                 ):

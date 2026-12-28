@@ -2727,6 +2727,7 @@ fn run_folds_inner(
                     out.fold_summary
                         .pool
                         .as_ref()
+                        .filter(|p| p.days > 0)
                         .map(|p| p.log())
                         .unwrap_or_default()
                 )
@@ -2891,18 +2892,16 @@ fn run_folds_inner(
             .chain(fold.valid.clone().into_iter().flatten())
             .map(|r| fallbacks_per_row[r])
             .sum();
-        let pool_summary = if fold.train.is_empty() {
-            None
-        } else {
-            pool.as_ref().map(|p| {
-                p.summary(
-                    feature_start_idx,
-                    fold.train.clone(),
-                    fold.valid.clone(),
-                    &usable,
-                )
-            })
-        };
+        // Pool presence records sampling. Zero-parameter folds have no label
+        // days to summarize, but still apply the pool to predictions.
+        let pool_summary = pool.as_ref().map(|p| {
+            p.summary(
+                feature_start_idx,
+                fold.train.clone(),
+                fold.valid.clone(),
+                &usable,
+            )
+        });
         Ok(FoldJob {
             fold_index,
             slice_seq,

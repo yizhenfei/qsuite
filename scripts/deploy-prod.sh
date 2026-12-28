@@ -1774,8 +1774,26 @@ if [[ "${running}" != "true" ]]; then
   echo "qsuited 未在运行，跳过迁移前在线热备"
   exit 0
 fi
+# The ledger records a host path. The running qsuited sees its bind mount.
+mounts="$(docker inspect --format '{{json .Mounts}}' qsuited)"
+python3 - "${COMPOSE_DIR}" "${mounts}" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+root = Path(sys.argv[1]).resolve(strict=True)
+mounts = json.loads(sys.argv[2])
+target = Path("/data/qsuite")
+bindings = [m for m in mounts if Path(m["Destination"]) == target]
+if (len(bindings) != 1 or bindings[0]["Type"] != "bind" or not bindings[0]["RW"]
+        or Path(bindings[0]["Source"]).resolve(strict=True) != root):
+    sys.exit("cannot verify writable qsuited compose bind mount")
+for name in ("backups", "qsuited.toml"):
+    if (root / name).is_symlink() or any(Path(m["Destination"]) == target / name for m in mounts):
+        sys.exit(f"cannot verify qsuited compose path: {name}")
+PY
 mkdir -p "${COMPOSE_DIR}/backups"
-docker exec qsuited qsuited storage backup --config /data/qsuite/qsuited.toml --dest "${BACKUP_DEST}"
+docker exec qsuited qsuited storage backup --config /data/qsuite/qsuited.toml --dest "/data/qsuite/backups/${BACKUP_DEST##*/}"
 REMOTE_BACKUP
   then
     BACKUP_PATH="${BACKUP_DEST}"

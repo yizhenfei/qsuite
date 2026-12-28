@@ -65,6 +65,7 @@ fn compile_non_empty_candidates(
 #[cfg(test)]
 fn backfill(
     store: &FactorService,
+    plan: &FactorSetBuildPlan,
     backend: &mut dyn KernelBackend,
     prepared: &PrepareSeedEvalOutput,
     jobs: &[&Candidate],
@@ -72,15 +73,29 @@ fn backfill(
     progress: &mut dyn FnMut(&str, usize, usize) -> Result<()>,
 ) -> Result<()> {
     let warmup_days = jobs.iter().map(|c| c.warmup).max().unwrap_or_default();
-    backfill_with_warmup(store, backend, prepared, jobs, warmup_days, stop, progress).map(|_| ())
+    backfill_with_warmup(
+        store,
+        plan,
+        backend,
+        prepared,
+        FingerprintBatch { jobs, warmup_days },
+        stop,
+        progress,
+    )
+    .map(|_| ())
+}
+
+struct FingerprintBatch<'a> {
+    jobs: &'a [&'a Candidate],
+    warmup_days: usize,
 }
 
 fn backfill_with_warmup(
     store: &FactorService,
+    plan: &FactorSetBuildPlan,
     backend: &mut dyn KernelBackend,
     prepared: &PrepareSeedEvalOutput,
-    jobs: &[&Candidate],
-    warmup_days: usize,
+    FingerprintBatch { jobs, warmup_days }: FingerprintBatch<'_>,
     stop: Option<&AtomicBool>,
     progress: &mut dyn FnMut(&str, usize, usize) -> Result<()>,
 ) -> Result<Option<(usize, usize)>> {
@@ -88,6 +103,7 @@ fn backfill_with_warmup(
     let supply = SupplyClear(backend, ComputeKind::ComputeFingerprints);
     supply.0.report_supply(supply.1, total, total);
     progress("补齐截面指纹", 0, total)?;
+    store.check_factor_set_dispatch(plan)?;
     let req = ComputeFingerprintsBatch {
         eval: prepared.eval.clone(),
         fp: FingerprintConfig::default(),
@@ -120,7 +136,9 @@ fn backfill_with_warmup(
                 fps.push((id, wire.to_compressed(&out.blobs).map_err(proto_error)?));
             }
             check_stop(stop)?;
-            store.upsert_compressed_fingerprints(
+            store.save_static_factor_set_batch(
+                plan,
+                &[],
                 &fps.iter().map(|(id, fp)| (*id, fp)).collect::<Vec<_>>(),
             )?;
             progress("补齐截面指纹", range.end, total)
@@ -699,6 +717,7 @@ fn execute_exact_orthogonal(
         if !kept_snapshot.is_empty() {
             for target_chunk in kept_snapshot.chunks(EXACT_ORTH_TARGET_CHUNK) {
                 check_stop(stop)?;
+                store.check_factor_set_dispatch(&plan)?;
                 let targets = target_chunk
                     .iter()
                     .map(|&id| {
@@ -728,6 +747,7 @@ fn execute_exact_orthogonal(
         }
         if wave_entries.len() > 1 {
             check_stop(stop)?;
+            store.check_factor_set_dispatch(&plan)?;
             let pairs = dispatch_corr_matrix(
                 supply.0,
                 &prepared,
@@ -892,6 +912,7 @@ fn evaluate_pit_window_candidates(
         let supply = SupplyClear(backend, ComputeKind::EvalSeeds);
         supply.0.report_supply(ComputeKind::EvalSeeds, total, total);
         progress("时点截断评测", 0, total)?;
+        store.check_factor_set_dispatch(plan)?;
         let expected_items: HashMap<i64, (bool, bool)> = jobs
             .iter()
             .map(|j| (j.factor_id, (j.need_eval, j.need_fingerprint)))
@@ -949,7 +970,7 @@ fn evaluate_pit_window_candidates(
                 reports.iter().map(|(id, r)| (*id, r)).collect();
             let fp_refs: Vec<(i64, &qsuite_factor_types::eval::CompressedFingerprint)> =
                 fps.iter().map(|(id, fp)| (*id, fp)).collect();
-            store.upsert_window_evals_and_fingerprints(&report_refs, &fp_refs)?;
+            store.save_static_factor_set_batch(plan, &report_refs, &fp_refs)?;
             progress("时点截断评测", range.end, total)
         })?;
         eval_map = store.load_window_evals_by_hash(&prepared.eval_config_hash, &ordered_all)?;
@@ -1191,36 +1212,28 @@ pub(super) fn execute(
             .iter()
             .filter(|c| !existing_dims.contains_key(&c.id))
             .collect();
+        // Missing rows, live probes and stale dimensions share the same
+        // frozen plan and use the warmup of the full candidate set.
+        let mut refill = |jobs: &[&Candidate]| {
+            backfill_with_warmup(
+                store,
+                &plan,
+                backend,
+                &prepared,
+                FingerprintBatch {
+                    jobs,
+                    warmup_days: max_warmup,
+                },
+                stop,
+                progress,
+            )
+        };
         let (target_dims, probed_id) = if !missing_jobs.is_empty() {
-            (
-                backfill_with_warmup(
-                    store,
-                    backend,
-                    &prepared,
-                    &missing_jobs,
-                    max_warmup,
-                    stop,
-                    progress,
-                )?,
-                None,
-            )
+            (refill(&missing_jobs)?, None)
         } else {
-            // Never assume `unique_dims.max()` when all fingerprints already exist: probe one
-            // candidate at `max_warmup` to obtain the exact live `(security_count, sample_days)`
-            // for the current subset's warmup and index constituent set.
+            // Probe the live dimensions instead of guessing from historical rows.
             let probe = &compiled[0];
-            (
-                backfill_with_warmup(
-                    store,
-                    backend,
-                    &prepared,
-                    &[probe],
-                    max_warmup,
-                    stop,
-                    progress,
-                )?,
-                Some(probe.id),
-            )
+            (refill(&[probe])?, Some(probe.id))
         };
         if let Some(dims) = target_dims {
             let mismatched_jobs: Vec<_> = compiled
@@ -1230,15 +1243,7 @@ pub(super) fn execute(
                 })
                 .collect();
             if !mismatched_jobs.is_empty() {
-                backfill_with_warmup(
-                    store,
-                    backend,
-                    &prepared,
-                    &mismatched_jobs,
-                    max_warmup,
-                    stop,
-                    progress,
-                )?;
+                refill(&mismatched_jobs)?;
             }
         }
     }
@@ -1322,6 +1327,7 @@ pub(super) fn execute(
         if submitted == compiled.len() {
             return Ok(None);
         }
+        store.check_factor_set_dispatch(&plan)?;
         let remaining = compiled.len() - submitted;
         reps.forecast(backend, offset, remaining);
         let mut bytes = 0usize;
@@ -1672,24 +1678,31 @@ fn execute_rolling_factor_set(
         .rolling
         .as_ref()
         .ok_or_else(|| invalid("missing rolling spec"))?;
-    let (slices, last_hash) = build_rolling_slices_with_backend(
-        store,
-        &plan.study,
-        plan.set_id,
-        plan.segment_seq,
-        &plan.spec,
-        rolling,
-        &[],
-        Some(rolling::BuildTask {
-            id: task_id,
-            epoch: plan.run_epoch,
-            commit_seq: plan.commit_seq,
-            saved: plan.rolling_progress,
-        }),
-        backend,
-        stop,
-        progress,
-    )?;
+    // An interruption after the publication commit only needs to finish the
+    // task. Keep the normal transactional attempt/epoch fence on this path.
+    let (slices, last_hash) = if plan.rolling_published {
+        (Vec::new(), None)
+    } else {
+        build_rolling_slices_with_backend(
+            store,
+            &plan.study,
+            plan.set_id,
+            plan.segment_seq,
+            &plan.spec,
+            rolling,
+            None,
+            &[],
+            Some(rolling::BuildTask {
+                id: task_id,
+                epoch: plan.run_epoch,
+                commit_seq: plan.commit_seq,
+                saved: plan.rolling_progress,
+            }),
+            backend,
+            stop,
+            progress,
+        )?
+    };
     check_stop(stop)?;
     let publication = Instant::now();
     let mut publish = qsuite_worker_proto::observe::Scope {
@@ -1725,6 +1738,39 @@ fn execute_rolling_factor_set(
     )?))
 }
 
+pub(super) fn extend_combine_slices(
+    store: &FactorService,
+    study: &StudyRecord,
+    plan: &CombineRollingPlan,
+    segment: i32,
+    backend: &mut dyn KernelBackend,
+    stop: &AtomicBool,
+) -> Result<Vec<FactorSetSliceRecord>> {
+    if let Some(published) = store.published_combine_slices(study, plan, segment)? {
+        return Ok(published);
+    }
+    let rolling = plan
+        .spec
+        .rolling
+        .as_ref()
+        .ok_or_else(|| invalid("missing frozen rolling rule"))?;
+    let (new_slices, _) = build_rolling_slices_with_backend(
+        store,
+        study,
+        plan.slices[0].set_id,
+        segment,
+        &plan.spec,
+        rolling,
+        Some(plan),
+        &plan.slices,
+        None,
+        backend,
+        Some(stop),
+        &mut |_, _, _| Ok(()),
+    )?;
+    store.publish_combine_slices(study.id, plan, segment, &new_slices)
+}
+
 pub fn extend_rolling_factor_set_slices(
     store: &FactorService,
     study_id: i64,
@@ -1750,6 +1796,7 @@ pub fn extend_rolling_factor_set_slices(
         segment_seq,
         &detail.set.spec,
         &rolling,
+        None,
         &prev_slices,
         None,
         backend,
@@ -2272,6 +2319,7 @@ mod rolling_tests {
             1,
             &spec,
             &rolling,
+            None,
             &[],
             None,
             &mut backend,
@@ -2351,6 +2399,7 @@ mod rolling_tests {
             1,
             &spec,
             &rolling,
+            None,
             &[],
             None,
             &mut backend,

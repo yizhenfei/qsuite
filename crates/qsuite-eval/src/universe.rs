@@ -206,6 +206,7 @@ impl<'a> EvalContext<'a> {
             eval_dates,
             obs_dates,
             panel,
+            fingerprint_columns: None,
             mask: UniverseMask::new(dates.len(), n, mask).unwrap(),
             initial_price_history: vec![None; n],
             max_warmup_days: eval_start_idx,

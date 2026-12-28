@@ -333,8 +333,8 @@ fn references_atomicity_frozen_partitions_and_gc() {
     assert_eq!(before[0], after[0]);
     assert_ne!(before[1], after[1]);
     let report = gc_unreferenced_parquet(store.root(), 0, Duration::ZERO).unwrap();
-    assert_eq!(report.deleted_parquet_files, 2);
-    assert!(!store.root().join(&before[1].path).exists());
+    assert_eq!((report.deleted_parquet_files, report.freed_bytes), (0, 0));
+    assert!(store.root().join(&before[1].path).is_file());
     fs::write(store.root().join(&before[0].path), b"bad").unwrap();
     assert_eq!(store.read_daily_bar_year(1991).unwrap().len(), 1);
     assert!(

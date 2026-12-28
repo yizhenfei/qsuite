@@ -144,6 +144,8 @@ fn is_transient_proto_error(err: &ProtoError) -> bool {
 
 pub(crate) fn gru_proto_error(err: ProtoError) -> FactorServiceError {
     match err {
+        // A rolling holdout may bind on PrepareGru before any training request.
+        timeout @ ProtoError::MarketLockTimeout(_) => proto_error(timeout),
         ProtoError::Cancelled => FactorServiceError::Interrupted("paused".into()),
         other if is_transient_proto_error(&other) => FactorServiceError::Storage(other.to_string()),
         other => FactorServiceError::InvalidInput(other.to_string()),
@@ -247,7 +249,12 @@ fn execute_inner(
     if stop.load(Ordering::Acquire) || matches!(error, FactorServiceError::Interrupted(_)) {
         return update(Status::Cancelled, None);
     }
-    if !fail_on_transient && matches!(error, FactorServiceError::Storage(_)) {
+    if !fail_on_transient
+        && matches!(
+            error,
+            FactorServiceError::Storage(_) | FactorServiceError::MarketLockTimeout(_)
+        )
+    {
         return Err(error);
     }
     update(Status::Failed, Some(error.to_string()))?;
@@ -2042,6 +2049,8 @@ fn validate_models(trial: &Trial, out: &RunGruTrainResponse, bytes: &[u8]) -> Re
     Ok(())
 }
 
+#[cfg(test)]
+mod market_lock_tests;
 #[cfg(test)]
 mod observation_tests;
 #[cfg(test)]

@@ -7,7 +7,7 @@ use axum::{
     Router,
     http::{Method, StatusCode},
 };
-use common::{api, fixture, get};
+use common::{api, factor_set_builds::finish_local_task, fixture, get};
 use qsuite_factor_service::{FactorService, FactorSetSliceRecord};
 use qsuite_factor_types::combine::decode_fold_models_blob;
 use qsuite_jobs::{JobManager, JobsConfig};
@@ -116,7 +116,9 @@ async fn publish(router: &Router, manager: &JobManager, states: &[&str]) -> Publ
     )
     .await;
     let set = queued["id"].as_i64().unwrap();
+    let build_id = queued["build_task_id"].as_i64().unwrap();
     let ready = wait_for_terminal(router, &format!("{sets}/{set}")).await;
+    let ready = finish_local_task(manager, build_id, ready).await;
     assert_eq!(ready["status"], "ready", "{ready}");
     assert_eq!(ready["factor_count"], 8);
     let store = manager.factor_service();
@@ -154,18 +156,23 @@ fn equal_rank(set: i64) -> Value {
     }})
 }
 
-async fn wait_for_terminal(router: &Router, url: &str) -> Value {
+async fn wait_for_terminal(
+    router: &Router,
+    url: &str,
+) -> Result<Value, tokio::time::error::Elapsed> {
     timeout(WAIT, async {
         loop {
             let run = get(router, url).await;
-            if !matches!(run["status"].as_str().unwrap(), "queued" | "running") {
+            if matches!(
+                run["status"].as_str().unwrap(),
+                "ready" | "completed" | "failed" | "cancelled"
+            ) {
                 break run;
             }
             sleep(Duration::from_millis(30)).await;
         }
     })
     .await
-    .unwrap()
 }
 
 fn counts(manager: &JobManager) -> [i64; 5] {
@@ -284,7 +291,9 @@ async fn published_set_is_reusable_after_the_draft_is_evaluated_and_accepted() {
         StatusCode::ACCEPTED,
     )
     .await;
-    let task = wait_for_terminal(&router, &format!("/api/tasks/{}", eval["task_id"])).await;
+    let eval_id = eval["task_id"].as_i64().unwrap();
+    let task = wait_for_terminal(&router, &format!("/api/tasks/{eval_id}")).await;
+    let task = finish_local_task(&manager, eval_id, task).await;
     assert_eq!(task["status"], "completed", "{task}");
     set_status(&router, p.study, p.ids[0], "accepted").await;
     p.train_full(&router, &manager, equal_rank(p.set)).await;
@@ -366,7 +375,9 @@ async fn later_slice_requires_coverage_by_primary_or_extra_inputs() {
         StatusCode::ACCEPTED,
     )
     .await;
-    let done = wait_for_terminal(&router, &format!("{}/{}", p.url, created["id"])).await;
+    let run_id = created["id"].as_i64().unwrap();
+    let done = wait_for_terminal(&router, &format!("{}/{run_id}", p.url)).await;
+    let done = finish_local_task(&manager, run_id, done).await;
     assert_eq!(done["status"], "completed", "{done}");
     assert_eq!(done["input_factor_ids"], json!(p.ids[..7]));
     assert_eq!(
@@ -454,7 +465,7 @@ async fn restart(
     let run = wait_for_terminal(&router, &url).await;
     stop.send_replace(true);
     scheduler.await.unwrap().unwrap();
-    (manager, router, run)
+    (manager, router, run.unwrap())
 }
 
 async fn retry(router: &Router, id: i64, code: StatusCode) -> Value {
@@ -494,7 +505,7 @@ async fn incomplete_legacy_snapshot_fails_before_compute_and_cannot_be_retried()
         .db_pool()
         .write_tx(|tx| {
             tx.execute(
-                "UPDATE study_combine_runs SET factor_set_id=? WHERE task_id=?",
+                "UPDATE study_combine_runs SET factor_set_id=?,training_plan_json=NULL WHERE task_id=?",
                 [p.set, id],
             )
         })

@@ -423,6 +423,20 @@ fn gzip_size(file: File) -> io::Result<u64> {
 }
 
 pub(crate) fn read_logs(path: &Path, offset: u64, limit: u64) -> Result<LogChunk> {
+    read_logs_with_context(path, offset, limit, 0, |_, page, _| {
+        String::from_utf8_lossy(page).into_owned()
+    })
+}
+
+/// Read a bounded window across plain and compressed segments. Only the
+/// requested page advances the raw byte cursor, regardless of display length.
+pub(crate) fn read_logs_with_context(
+    path: &Path,
+    offset: u64,
+    limit: u64,
+    context: u64,
+    render: impl FnOnce(&[u8], &[u8], &[u8]) -> String,
+) -> Result<LogChunk> {
     let mut segments = Vec::new();
     let mut file_size = 0_u64;
     let lock = lock_log_dir(path, false)?;
@@ -451,10 +465,12 @@ pub(crate) fn read_logs(path: &Path, offset: u64, limit: u64) -> Result<LogChunk
     let offset = offset.min(file_size);
     let length = limit.min(256 * 1024).min(file_size - offset);
     let mut bytes = Vec::new();
+    let mut page = 0..0;
     if length > 0 {
-        let end = offset + (length + 3).min(file_size - offset);
-        for (path, gzip, start, stop) in segments {
-            let from = offset.max(start);
+        let start = offset.saturating_sub(context);
+        let end = offset + (length + 3 + context).min(file_size - offset);
+        for (path, gzip, base, stop) in segments {
+            let from = start.max(base);
             let to = end.min(stop);
             if from >= to {
                 continue;
@@ -465,27 +481,31 @@ pub(crate) fn read_logs(path: &Path, offset: u64, limit: u64) -> Result<LogChunk
             let target = &mut bytes[used..];
             if gzip {
                 let mut reader = MultiGzDecoder::new(file);
-                io::copy(&mut Read::take(&mut reader, from - start), &mut io::sink())?;
+                io::copy(&mut Read::take(&mut reader, from - base), &mut io::sink())?;
                 reader.read_exact(target)?;
             } else {
-                file.seek(SeekFrom::Start(from - start))?;
+                file.seek(SeekFrom::Start(from - base))?;
                 file.read_exact(target)?;
             }
         }
-        let mut end = length as usize;
-        if let Err(error) = std::str::from_utf8(&bytes[..end])
+        let skip = (offset - start) as usize;
+        page = skip..skip + length as usize;
+        if let Err(error) = std::str::from_utf8(&bytes[page.clone()])
             && error.error_len().is_none()
         {
-            while end < bytes.len() && bytes[end] & 0b1100_0000 == 0b1000_0000 {
-                end += 1;
+            while page.end < bytes.len() && bytes[page.end] & 0b1100_0000 == 0b1000_0000 {
+                page.end += 1;
             }
         }
-        bytes.truncate(end);
     }
     drop(lock);
-    let next_offset = offset + bytes.len() as u64;
+    let next_offset = offset + page.len() as u64;
     Ok(LogChunk {
-        content: String::from_utf8_lossy(&bytes).into_owned(),
+        content: render(
+            &bytes[..page.start],
+            &bytes[page.clone()],
+            &bytes[page.end..],
+        ),
         offset,
         next_offset,
         file_size,

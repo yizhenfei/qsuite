@@ -2,7 +2,8 @@ import type {
   MarketDomain,
   MiningArenaStatus, MiningArenaFactorStatus, MiningArenaRecord, CreateMiningArenaInput, UpdateMiningArenaInput,
   MiningArenaPage, MiningArenaDetail, MiningArenaFactorPage, MiningArenaFactorQuery, MiningArenaModelStatsItem,
-  CreateGlobalFactorInput, FactorCheckResult, SubmitFactorEvalInput, FactorEvalJobRecord, FactorRecord,
+  CreateGlobalFactorInput, FactorCheckResult, SubmitFactorEvalInput, FactorRecord,
+  ArenaFactorEvalSubmission, ArenaFactorEvalJob, ArenaFactorEvalCancellation,
   GruMiningRunRecord, GruMiningRunDetail, StartGruRunRequest,
   GpMiningRunRecord, GpMiningRunDetailResponse, StartGpRunRequest,
   StrategyTemplate, StrategyFilterStatus, StrategyDetail, StrategyPage, StrategyBuildRecord,
@@ -195,7 +196,7 @@ export const api = {
     request<MiningArenaFactorPage>(`/mining-arenas/${encodeURIComponent(String(target))}/factors${queryString({ ...params })}`, { signal }),
   listMiningArenaRejections: (
     target: number | string,
-    params: { origin?: 'llm' | 'gp'; reason?: string; limit?: number; offset?: number } = {},
+    params: { origin?: 'llm' | 'gp' | 'import'; reason?: string; limit?: number; offset?: number } = {},
     signal?: AbortSignal,
   ) => request<import('./types').ArenaRejectionPage>(`/mining-arenas/${encodeURIComponent(String(target))}/rejections${queryString(params)}`, { signal }),
   updateMiningArenaFactorStatus: (
@@ -206,11 +207,11 @@ export const api = {
   miningArenaModelStats: (target: number | string, signal?: AbortSignal) =>
     request<MiningArenaModelStatsItem[]>(`/mining-arenas/${encodeURIComponent(String(target))}/model-stats`, { signal }),
   submitArenaFactorEval: (target: number | string, input: SubmitFactorEvalInput) =>
-    write<FactorEvalJobRecord>(`/mining-arenas/${encodeURIComponent(String(target))}/factor-evals`, 'POST', input),
+    write<ArenaFactorEvalSubmission>(`/mining-arenas/${encodeURIComponent(String(target))}/factor-evals`, 'POST', input),
   rangeFactorEval: (target: number | string, evalId: number | string, signal?: AbortSignal) =>
-    request<FactorEvalJobRecord>(`/mining-arenas/${encodeURIComponent(String(target))}/factor-evals/${encodeURIComponent(String(evalId))}`, { signal }),
+    request<ArenaFactorEvalJob>(`/mining-arenas/${encodeURIComponent(String(target))}/factor-evals/${encodeURIComponent(String(evalId))}`, { signal }),
   cancelRangeFactorEval: (target: number | string, evalId: number | string) =>
-    write<FactorEvalJobRecord>(`/mining-arenas/${encodeURIComponent(String(target))}/factor-evals/${encodeURIComponent(String(evalId))}/cancel`, 'POST'),
+    write<ArenaFactorEvalCancellation>(`/mining-arenas/${encodeURIComponent(String(target))}/factor-evals/${encodeURIComponent(String(evalId))}/cancel`, 'POST'),
   allRangeGruRuns: (params: { mining_arena_id?: number; market?: MarketDomain } = {}, signal?: AbortSignal) =>
     request<GruMiningRunRecord[]>(`/gru-runs${queryString(params)}`, { signal }),
   rangeGruRuns: (target: number | string, signal?: AbortSignal) =>

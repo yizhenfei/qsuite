@@ -214,6 +214,14 @@ pub(super) fn store(
 }
 
 impl JobManager {
+    pub(in crate::manager) fn recover_backtest_archives(&self) -> Result<()> {
+        let root = self.layout().blobs_dir();
+        self.backtest_store().recover_archived_backtests(|hash| {
+            read_blob(&root, hash).is_ok_and(|block| decode(&block).is_ok())
+        })?;
+        Ok(())
+    }
+
     fn cached_pit_sector_lookup(&self, manifest_id: &str) -> Option<Arc<PitSectorLookup>> {
         let norm = manifest_id.to_ascii_lowercase();
         let cache = self

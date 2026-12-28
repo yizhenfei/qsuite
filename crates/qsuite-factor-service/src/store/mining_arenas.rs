@@ -314,6 +314,15 @@ pub(crate) fn is_arena_locked_in(db: &Connection, id: i64) -> Result<bool> {
     {
         return Ok(true);
     }
+    if has_table(db, "mining_arena_import_runs")?
+        && db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM mining_arena_import_runs WHERE mining_arena_id=?1)",
+            [id],
+            |r| r.get::<_, bool>(0),
+        )?
+    {
+        return Ok(true);
+    }
     Ok(false)
 }
 
@@ -372,6 +381,14 @@ fn arena_counts(db: &Connection, id: i64) -> Result<(usize, usize, usize, usize,
         active_tasks += db.query_row(
             "SELECT COUNT(*) FROM factor_eval_tasks fe JOIN tasks t USING(task_id)
              WHERE fe.mining_arena_id=?1 AND t.status IN ('queued','running','pausing','paused')",
+            [id],
+            |r| r.get::<_, usize>(0),
+        )?;
+    }
+    if has_table(db, "mining_arena_import_runs")? && has_table(db, "tasks")? {
+        active_tasks += db.query_row(
+            "SELECT COUNT(*) FROM mining_arena_import_runs mai JOIN tasks t USING(task_id)
+             WHERE mai.mining_arena_id=?1 AND t.status IN ('queued','running','pausing','paused')",
             [id],
             |r| r.get::<_, usize>(0),
         )?;
@@ -501,7 +518,14 @@ pub(crate) fn upsert_mining_arena_factor_in(
             eval_id = excluded.eval_id,
             status = excluded.status,
             status_note = COALESCE(excluded.status_note, mining_arena_factors.status_note),
-            job_id = COALESCE(mining_arena_factors.job_id, excluded.job_id),
+            origin = CASE
+                WHEN excluded.origin = 'import' THEN 'import'
+                ELSE mining_arena_factors.origin
+            END,
+            job_id = CASE
+                WHEN excluded.origin = 'import' THEN NULL
+                ELSE COALESCE(mining_arena_factors.job_id, excluded.job_id)
+            END,
             updated_at = excluded.updated_at
         WHERE (SELECT e.ic_horizon FROM factor_evals e WHERE e.id = excluded.eval_id)
                 = (SELECT ma.ic_horizon FROM mining_arenas ma WHERE ma.id = excluded.arena_id)
@@ -540,6 +564,7 @@ pub(crate) fn cancel_active_arena_tasks_in(
             "id"
         };
         if has_tasks && job_pk == "task_id" {
+            let tracks_runs = qsuite_storage::tasks::has_column_in(tx, "jobs", "current_run_id")?;
             let mut stmt = tx.prepare(
                 "SELECT t.task_id, t.status, t.state_version
                  FROM jobs j JOIN tasks t USING(task_id)
@@ -560,7 +585,10 @@ pub(crate) fn cancel_active_arena_tasks_in(
                 } else {
                     TaskStatus::Cancelling
                 };
-                TaskStore::transition_task_state_in(tx, tid, version, next, &stamp)?;
+                let task = TaskStore::transition_task_state_in(tx, tid, version, next, &stamp)?;
+                if tracks_runs {
+                    FactorService::stop_cancelled_mining_run_in(tx, tid, task.run_epoch)?;
+                }
                 tx.execute(
                     "UPDATE tasks SET stop_reason='arena_archived', error_message=?2, wait_reason=NULL, wait_started_at=NULL WHERE task_id=?1",
                     params![tid, reason],
@@ -674,6 +702,37 @@ pub(crate) fn cancel_active_arena_tasks_in(
             TaskStore::transition_task_state_in(tx, tid, version, next, &stamp)?;
             tx.execute(
                 "UPDATE tasks SET stop_reason='arena_archived', error_message=?2, wait_reason=NULL, wait_started_at=NULL WHERE task_id=?1",
+                params![tid, reason],
+            )?;
+            cancelled_ids.push(tid);
+        }
+    }
+    if has_table(tx, "mining_arena_import_runs")? && has_tasks {
+        let mut stmt = tx.prepare(
+            "SELECT t.task_id, t.status, t.state_version
+             FROM mining_arena_import_runs mai JOIN tasks t USING(task_id)
+             WHERE mai.mining_arena_id=?1 AND t.status IN ('queued','running','pausing','paused')",
+        )?;
+        let rows = stmt
+            .query_map([arena_id], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, TaskStatus>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (tid, status, version) in rows {
+            let next = if matches!(status, TaskStatus::Queued | TaskStatus::Paused) {
+                TaskStatus::Cancelled
+            } else {
+                TaskStatus::Cancelling
+            };
+            TaskStore::transition_task_state_in(tx, tid, version, next, &stamp)?;
+            tx.execute(
+                "UPDATE tasks SET stage=CASE WHEN status='cancelled' THEN 'cancelled' ELSE stage END,
+                    stop_reason='arena_archived', error_message=?2, wait_reason=NULL, wait_started_at=NULL
+                 WHERE task_id=?1",
                 params![tid, reason],
             )?;
             cancelled_ids.push(tid);
@@ -1480,12 +1539,16 @@ impl FactorService {
             .end_date
             .parse::<TradeDate>()
             .map_err(|e| InvalidInput(e.to_string()))?;
+        let candidate_source = match cmd.origin {
+            ArenaRejectionOrigin::Import => "manual",
+            other => other.as_str(),
+        };
         let candidate_id = register::save_expr_candidate_in(
             tx,
             SaveExprCandidateCmd {
                 market,
                 checked: cmd.checked,
-                source: cmd.origin.as_str(),
+                source: candidate_source,
                 source_model: cmd.source_model,
                 hypothesis: cmd.hypothesis,
                 generated_end_date: Some(generated_end),
@@ -1505,7 +1568,11 @@ impl FactorService {
                 summary_json = CASE
                     WHEN mining_arena_rejections.ic_horizon IS NOT excluded.ic_horizon
                     THEN excluded.summary_json ELSE mining_arena_rejections.summary_json END,
-                job_id = COALESCE(mining_arena_rejections.job_id, excluded.job_id),
+                job_id = CASE
+                    WHEN excluded.origin = 'import' AND mining_arena_rejections.ic_horizon IS NOT excluded.ic_horizon
+                    THEN NULL
+                    ELSE COALESCE(mining_arena_rejections.job_id, excluded.job_id)
+                END,
                 created_at = CASE
                     WHEN mining_arena_rejections.ic_horizon IS NOT excluded.ic_horizon
                     THEN excluded.created_at ELSE mining_arena_rejections.created_at END,
@@ -1894,5 +1961,139 @@ impl FactorService {
             status_note,
             None,
         )
+    }
+
+    /// Sole transactional admission write口 for batch arena imports (`origin='import'`, `job_id=NULL`).
+    /// Re-verifies arena active state, watermark firewall, and optional `accepted_expr_generation`
+    /// atomically inside the caller's `write_tx`. Any CAS blob for `cmd.fingerprint` MUST already be
+    /// persisted on disk before entering `write_tx`.
+    pub fn admit_imported_factor(
+        &self,
+        cmd: AdmitImportedFactorCmd<'_>,
+    ) -> Result<AdmitImportedFactorResult> {
+        self.write_tx(|tx| Self::admit_imported_factor_in(tx, cmd))
+    }
+
+    pub fn admit_imported_factor_in(
+        tx: &Transaction<'_>,
+        cmd: AdmitImportedFactorCmd<'_>,
+    ) -> Result<AdmitImportedFactorResult> {
+        let arena = load_mining_arena(tx, cmd.arena_id)?;
+        require_active_arena(&arena)?;
+        if let Some(expected_gen) = cmd.expected_generation {
+            let current_generation = Self::arena_accepted_generation_in(tx, cmd.arena_id)?;
+            if current_generation != expected_gen {
+                return Ok(AdmitImportedFactorResult::GenerationDrift { current_generation });
+            }
+        }
+        let row: Option<(String, Option<String>)> = tx
+            .query_row(
+                "SELECT market, discovery_end_date FROM factors WHERE id = ?1",
+                [cmd.factor_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((factor_market, discovery_end)) = row else {
+            let reason = format!("factor #{} no longer exists", cmd.factor_id);
+            arena_imports::update_item_and_counter_in(
+                tx,
+                cmd.run_id,
+                cmd.factor_id,
+                ArenaImportOutcome::FirewallBlocked,
+                Some(cmd.eval_id),
+                cmd.eval_cache_hit,
+                cmd.rank_ic_mean,
+                cmd.rank_ic_ann_ir,
+                None,
+                None,
+                Some(&serde_json::json!({"reason": reason}).to_string()),
+                "firewall_blocked_count",
+            )?;
+            return Ok(AdmitImportedFactorResult::FirewallBlocked(reason));
+        };
+        let blocked_reason = if factor_market != arena.market {
+            Some(format!(
+                "cross-market factor ({factor_market}) cannot enter {} arena",
+                arena.market
+            ))
+        } else {
+            match discovery_end.as_deref() {
+                None => Some("missing discovery_end_date watermark".to_owned()),
+                Some(d) if d > cmd.watermark_cutoff => Some(format!(
+                    "discovery_end_date ({d}) exceeds watermark cutoff ({})",
+                    cmd.watermark_cutoff
+                )),
+                Some(_) => None,
+            }
+        };
+        if let Some(reason) = blocked_reason {
+            arena_imports::update_item_and_counter_in(
+                tx,
+                cmd.run_id,
+                cmd.factor_id,
+                ArenaImportOutcome::FirewallBlocked,
+                Some(cmd.eval_id),
+                cmd.eval_cache_hit,
+                cmd.rank_ic_mean,
+                cmd.rank_ic_ann_ir,
+                None,
+                None,
+                Some(&serde_json::json!({"reason": reason}).to_string()),
+                "firewall_blocked_count",
+            )?;
+            return Ok(AdmitImportedFactorResult::FirewallBlocked(reason));
+        }
+        let updated = upsert_mining_arena_factor_in(
+            tx,
+            cmd.arena_id,
+            cmd.factor_id,
+            cmd.eval_id,
+            MiningArenaFactorStatus::Accepted,
+            None,
+            MiningArenaFactorOrigin::Import,
+            None,
+        )?;
+        if !updated {
+            return Err(Conflict(format!(
+                "factor #{} could not be admitted into arena #{} due to ic_horizon mismatch",
+                cmd.factor_id, cmd.arena_id
+            )));
+        }
+        if let Some(fp) = cmd.fingerprint {
+            let owned = fingerprint::PreparedRawFingerprint {
+                factor_id: cmd.factor_id,
+                fp_config_hash: fp.fp_config_hash,
+                data_latest_date: fp.data_latest_date,
+                start_date: fp.start_date,
+                end_date: fp.end_date,
+                universe: fp.universe,
+                neutralize: fp.neutralize,
+                sample_days: fp.sample_days,
+                security_count: fp.security_count,
+                coverage_ratio: fp.coverage_ratio,
+                blob_sha256: fp.blob_sha256,
+            };
+            Self::write_raw_fingerprints_in(tx, &[owned])?;
+        }
+        let arena_end = arena
+            .end_date
+            .parse::<TradeDate>()
+            .map_err(|e| InvalidInput(format!("invalid arena end_date: {e}")))?;
+        register::tighten_non_null_watermark_in(tx, cmd.factor_id, arena_end)?;
+        arena_imports::update_item_and_counter_in(
+            tx,
+            cmd.run_id,
+            cmd.factor_id,
+            ArenaImportOutcome::Accepted,
+            Some(cmd.eval_id),
+            cmd.eval_cache_hit,
+            cmd.rank_ic_mean,
+            cmd.rank_ic_ann_ir,
+            None,
+            None,
+            cmd.detail_json,
+            "accepted_count",
+        )?;
+        Ok(AdmitImportedFactorResult::Admitted)
     }
 }

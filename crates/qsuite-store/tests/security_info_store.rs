@@ -184,8 +184,8 @@ fn publish_read_verify_tamper_and_gc() {
     assert_ne!(active, old_path);
     assert!(old_path.is_file());
     let report = gc_unreferenced_parquet(store.root(), 0, Duration::ZERO).unwrap();
-    assert_eq!(report.deleted_parquet_files, 1);
-    assert!(!old_path.exists());
+    assert_eq!((report.deleted_parquet_files, report.freed_bytes), (0, 0));
+    assert!(old_path.is_file());
     assert_eq!(store.verify_security_info().unwrap(), rows);
     let calendar_path = dir.0.join(original.tables.trading_calendar.unwrap().path);
     let calendar_bytes = fs::read(&calendar_path).unwrap();

@@ -55,6 +55,7 @@ struct FactorDetailParts<E> {
     evals: Vec<E>,
     segment_history: Vec<FactorSegmentEval>,
     gru_spec: Option<FactorGruSpec>,
+    input_issue: Option<CombineInputIssue>,
     lgbm_spec: Option<LgbmFactorSpec>,
     arena_memberships: Vec<FactorArenaMembership>,
 }
@@ -837,6 +838,7 @@ impl FactorService {
             children: parts.children,
             evals: parts.evals,
             segment_history: parts.segment_history,
+            input_issue: parts.input_issue,
             lgbm_spec: parts.lgbm_spec,
             gru_spec: parts.gru_spec,
             arena_memberships: parts.arena_memberships,
@@ -867,6 +869,7 @@ impl FactorService {
             children: parts.children,
             evals: parts.evals,
             segment_history: parts.segment_history,
+            input_issue: parts.input_issue,
             lgbm_spec: parts.lgbm_spec,
             gru_spec: parts.gru_spec,
             arena_memberships: parts.arena_memberships,
@@ -914,6 +917,7 @@ impl FactorService {
             gru_spec,
             curation: curation::lookup(&tx, id)?,
             factor,
+            input_issue: lgbm_spec.as_ref().and_then(LgbmFactorSpec::input_issue),
             lgbm_spec,
             parents: related(&tx, &study, id, "child_id", "parent_id")?,
             children: related(&tx, &study, id, "parent_id", "child_id")?,
@@ -1458,6 +1462,7 @@ impl FactorService {
             children: parts.children,
             evals: parts.evals,
             segment_history: Vec::new(),
+            input_issue: parts.input_issue,
             lgbm_spec: parts.lgbm_spec,
             gru_spec: parts.gru_spec,
             arena_memberships: parts.arena_memberships,
@@ -1481,6 +1486,7 @@ impl FactorService {
             children: parts.children,
             evals: parts.evals,
             segment_history: Vec::new(),
+            input_issue: parts.input_issue,
             lgbm_spec: parts.lgbm_spec,
             gru_spec: parts.gru_spec,
             arena_memberships: parts.arena_memberships,
@@ -1543,6 +1549,7 @@ impl FactorService {
             children: related_global("parent_id", "child_id")?,
             evals,
             segment_history: Vec::new(),
+            input_issue: lgbm::archived_issue(&tx, id)?,
             lgbm_spec: None,
             gru_spec,
             arena_memberships: arena_memberships_for_factor(&tx, id)?,
@@ -1667,6 +1674,7 @@ fn load_factor_source_spec_depth(
             FactorKind::Lgbm | FactorKind::Linear => {
                 let study_id = study_segment.map_or(0, |(s, _)| s);
                 let spec = lgbm::load_spec(conn, study_id, factor_id)?;
+                spec.require_verified_inputs()?;
                 let (input_factors, extra_factors, model_sha_raw) = if let Some((sid, seq)) =
                     study_segment
                 {
@@ -1714,11 +1722,12 @@ fn load_factor_source_spec_depth(
                                     .into(),
                             )
                         })?;
-                        (
-                            serde_json::from_str::<Vec<LgbmInputFactorSnapshot>>(&in_json)?,
-                            serde_json::from_str::<Vec<LgbmInputFactorSnapshot>>(&ex_json)?,
-                            sha,
-                        )
+                        let inputs =
+                            serde_json::from_str::<Vec<LgbmInputFactorSnapshot>>(&in_json)?;
+                        let extras =
+                            serde_json::from_str::<Vec<LgbmInputFactorSnapshot>>(&ex_json)?;
+                        spec.check_segment_inputs(&inputs, &extras)?;
+                        (inputs, extras, sha)
                     } else {
                         (
                             spec.input_factors,

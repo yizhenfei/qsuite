@@ -29,7 +29,7 @@ pub use qsuite_gru::{
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 pub const QSUITE_BUILD_ID: &str = env!("QSUITE_RESOLVED_BUILD_ID");
-pub const PROTOCOL_VERSION: u32 = 51;
+pub const PROTOCOL_VERSION: u32 = 52;
 pub const EXIT_UPGRADE_REQUIRED: i32 = 75;
 pub fn verify_auth_token(expected: &str, provided: &str) -> bool {
     !expected.trim().is_empty()
@@ -61,6 +61,9 @@ pub enum ProtoError {
     Config(String),
     #[error("{0}")]
     Storage(String),
+    /// Local admission failure before a worker request exists. Never sent on the wire.
+    #[error("market snapshot binding timed out after {0}s (data store lock busy)")]
+    MarketLockTimeout(u64),
     #[error("InsufficientMemory: {0}")]
     InsufficientMemory(String),
     #[error("ResourceBusy: {0}")]

@@ -370,7 +370,10 @@ pub(super) async fn start_loopback_ecs() -> (String, Arc<Mutex<LoopbackEcs>>) {
         _method: Method,
         headers: HeaderMap,
         Query(p): Query<HashMap<String, String>>,
+        body: String,
     ) -> (StatusCode, Json<Value>) {
+        // Read even the empty POST's final chunk before replying so Hyper can reuse the connection.
+        assert!(body.is_empty());
         let mut ecs = mock.lock().unwrap();
         match headers["x-acs-action"].to_str().unwrap() {
             "DescribeInstances" => {
@@ -2552,6 +2555,7 @@ async fn autoscaler_reclaimable_cache_never_reclaims_early_with_active_unacked_o
             n.pending.insert(
                 999,
                 Pending {
+                    cancel_requested: false,
                     sampled: false,
                     load: None,
                     progress_tx: None,
@@ -6492,6 +6496,7 @@ fn autoscaler_retry_backoff_transition_and_prefetch_forecast_conservation_bounda
             n.pending.insert(
                 999_999,
                 Pending {
+                    cancel_requested: false,
                     sampled: false,
                     load: None,
                     progress_tx: None,

@@ -34,6 +34,18 @@ fn seed_jobs(db: &Connection) {
     ).unwrap();
 }
 
+fn start_run(tx: &Transaction<'_>, id: i64, run: i64) -> Result<()> {
+    let task = TaskStore::get_task_in(tx, id)?.expect("seeded mining task");
+    let job = find_job(tx, id)?;
+    tx.execute(
+        "INSERT INTO mining_runs(id,mining_arena_id,model,endpoint,config_hash,config_toml,status,
+             rounds_completed,started_at,updated_at)
+         VALUES(?1,?2,'mock','http://localhost','hash',?3,'running',0,'t','t')",
+        params![run, job.mining_arena_id, job.config_toml],
+    )?;
+    Store::set_run_in(tx, &task, &job, run, false)
+}
+
 fn settle(store: &Store, id: i64, run: i64, round: u64) -> Result<Option<String>> {
     store.scoped(id, 1).record_round(
         RoundMetrics {
@@ -78,19 +90,26 @@ fn upgrade_counts_only_new_rounds_with_either_legacy_foreign_key() {
                 .unwrap();
         }
         drop(legacy);
-        let db = Store::open_at_version(&path, 26).unwrap();
+        let mut db = Store::open_at_version(&path, 26).unwrap();
         assert_eq!(trigger(&db).is_some(), global_ids);
-        seed_jobs(&db);
-        db.execute_batch(
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        seed_jobs(&tx);
+        start_run(&tx, 1, 1).unwrap();
+        start_run(&tx, 2, 2).unwrap();
+        tx.execute_batch(
             "INSERT INTO mining_round_metrics(job_id, wave_no, run_id, round_no, recorded_at,
                  generated, accepted, quality_failed, too_correlated, hash_dup, rejected_syntax,
                  input_cache_hit_tokens, input_cache_miss_tokens, output_tokens, pricing_tier,
                  round_cost, currency, active_ms, timing_json)
-             SELECT task_id,1,task_id,1,'t',1,0,1,0,0,0,5,7,4,'provider_reported','1.25','CNY',10,'{}' FROM jobs;
+             SELECT task_id,1,current_run_id,1,'t',1,0,1,0,0,0,5,7,4,'provider_reported','1.25','CNY',10,'{}' FROM jobs;
+             UPDATE mining_runs SET rounds_completed=1, status=CASE id WHEN 1 THEN 'completed' ELSE 'running' END;
              UPDATE jobs SET total_cost='1.25', total_rounds=1, total_output_tokens=4;
              UPDATE task_stats SET llm_cost_usd='0.18712575';
              UPDATE tasks SET status='completed' WHERE task_id=1;"
         ).unwrap();
+        tx.commit().unwrap();
         let history = [stats(&db, 1), stats(&db, 2)];
         let prior = if global_ids { (12, 4) } else { (0, 0) };
         assert_eq!(
@@ -104,6 +123,7 @@ fn upgrade_counts_only_new_rounds_with_either_legacy_foreign_key() {
         let db = store.pool().read();
         definitions.push(trigger(&db).expect("missing usage trigger after upgrade"));
         assert_eq!([stats(&db, 1), stats(&db, 2)], history);
+        assert_eq!(find_job(&db, 2).unwrap().current_run_id, Some(2));
         drop(db);
         settle(&store, 2, 2, 1).unwrap(); // replay of an already billed round
         settle(&store, 2, 2, 2).unwrap();
@@ -148,6 +168,34 @@ fn round_rollback_concurrent_replay_and_cancellation_keep_usage_atomic() {
         })
         .unwrap();
     let initial = stats(&store.pool().read(), 1);
+    let assert_rejected = |run, current| {
+        assert!(matches!(
+            settle(&store, 1, run, 1),
+            Err(JobsError::Storage(StorageError::TaskConflict(1)))
+        ));
+        let job = store.get_job(1).unwrap();
+        assert_eq!(job.current_run_id, current);
+        assert_eq!(
+            (
+                job.total_rounds,
+                job.total_generated,
+                job.total_output_tokens,
+                job.total_cost
+            ),
+            (0, 0, 0, Decimal::ZERO)
+        );
+        assert_eq!(stats(&store.pool().read(), 1), initial);
+        assert!(store.metrics(1, None, None, 10, 0).unwrap().is_empty());
+    };
+    assert_rejected(41, None);
+    store
+        .pool()
+        .write_tx(|tx| {
+            start_run(tx, 1, 41)?;
+            start_run(tx, 2, 42)
+        })
+        .unwrap();
+    assert_rejected(42, Some(41));
     assert!(
         settle(&store, 1, 41, 1)
             .unwrap_err()
@@ -221,16 +269,19 @@ async fn restart_only_bills_the_completed_round_missing_from_the_ledger() {
     let dir = tempfile::tempdir().unwrap();
     let layout = StorageLayout::new(dir.path().into(), PathSource::Cli);
     let store = Store::open(&layout, &StorageSettings::default(), true).unwrap();
-    store.pool().write_tx(|tx| {
-        seed_jobs(tx);
-        tx.execute_batch(
-            "UPDATE jobs SET config_toml='[llm]';
-             UPDATE tasks SET status='cancelling' WHERE task_id=2;
-             INSERT INTO mining_runs(id,mining_arena_id,model,endpoint,config_hash,config_toml,status,
-                 rounds_completed,started_at,updated_at)
-             VALUES(41,1,'mock','http://localhost','hash','[llm]','running',2,'t','t');"
-        )
-    }).unwrap();
+    store
+        .pool()
+        .write_tx(|tx| -> Result<()> {
+            seed_jobs(tx);
+            tx.execute("UPDATE jobs SET config_toml='[llm]'", [])?;
+            start_run(tx, 1, 41)?;
+            tx.execute_batch(
+                "UPDATE tasks SET status='cancelling' WHERE task_id=2;
+                 UPDATE mining_runs SET rounds_completed=2 WHERE id=41;",
+            )?;
+            Ok(())
+        })
+        .unwrap();
     settle(&store, 1, 41, 1).unwrap();
     // Crash boundary: both summaries committed, only the first callback reached record_round.
     let response = serde_json::json!({"content":"{}", "usage":{

@@ -1153,7 +1153,7 @@ pub enum MiningArena {
     Rejections {
         target: String,
         #[arg(long)]
-        origin: Option<String>,
+        origin: Option<enums::ArenaRejectionOriginArg>,
         #[arg(long)]
         reason: Option<String>,
         /// Filter arena rejections attributed to a specific LLM mining proposal ID (respects RBAC visibility)
@@ -1166,6 +1166,62 @@ pub enum MiningArena {
         limit: Option<u32>,
         #[arg(long)]
         offset: Option<usize>,
+    },
+    /// Batch-evaluate and admit existing global factors into a mining arena.
+    Import {
+        target: String,
+        #[arg(long = "source-arena")]
+        source_arena: Vec<String>,
+        #[arg(long = "source-study")]
+        source_study: Option<String>,
+        #[arg(long = "factors", value_delimiter = ',')]
+        factors: Option<Vec<i64>>,
+        #[arg(long = "kinds", value_delimiter = ',')]
+        kinds: Option<Vec<enums::FactorKindArg>>,
+        #[arg(long = "exclude-sources", value_delimiter = ',')]
+        exclude_sources: Option<Vec<enums::FactorSourceArg>>,
+        #[arg(long = "exclude-groups", value_delimiter = ',')]
+        exclude_groups: Option<Vec<String>>,
+        #[arg(long = "max-discovery-end-date")]
+        max_discovery_end_date: Option<String>,
+        #[arg(long = "max-abs-rank-corr")]
+        max_abs_rank_corr: Option<serde_json::Number>,
+        #[arg(long = "recheck-rejected")]
+        recheck_rejected: bool,
+        #[arg(long = "record-rejections", conflicts_with = "no_record_rejections")]
+        record_rejections: bool,
+        #[arg(long = "no-record-rejections")]
+        no_record_rejections: bool,
+        #[arg(long = "dry-run")]
+        dry_run: bool,
+        #[arg(long, conflicts_with = "no_wait")]
+        wait: bool,
+        #[arg(long = "no-wait")]
+        no_wait: bool,
+    },
+    /// List batch import runs for a mining arena.
+    Imports {
+        target: String,
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=200))]
+        limit: Option<u32>,
+        #[arg(long)]
+        offset: Option<usize>,
+    },
+    /// Show a batch import run and paginated per-factor items.
+    ImportShow {
+        target: String,
+        run_id: i64,
+        #[arg(long)]
+        outcome: Option<enums::ArenaImportOutcomeArg>,
+        #[arg(long = "items-limit", value_parser = clap::value_parser!(u32).range(1..=200))]
+        items_limit: Option<u32>,
+        #[arg(long = "items-offset")]
+        items_offset: Option<usize>,
+    },
+    /// Cancel an active batch import run for a mining arena.
+    ImportCancel {
+        target: String,
+        run_id: i64,
     },
 }
 impl MiningArena {
@@ -1328,7 +1384,7 @@ impl MiningArena {
             } => c.get(&query(
                 &format!("mining-arenas/{}/rejections", encode(&target)),
                 json!({
-                    "origin": origin,
+                    "origin": origin.map(|o| o.as_str()),
                     "reason": reason,
                     "proposal_id": proposal,
                     "job_id": job,
@@ -1336,6 +1392,85 @@ impl MiningArena {
                     "offset": offset,
                 }),
             )),
+            Self::Import {
+                target,
+                source_arena,
+                source_study,
+                factors,
+                kinds,
+                exclude_sources,
+                exclude_groups,
+                max_discovery_end_date,
+                max_abs_rank_corr,
+                recheck_rejected,
+                record_rejections,
+                no_record_rejections,
+                dry_run,
+                wait: _,
+                no_wait,
+            } => {
+                let record = if no_record_rejections {
+                    Some(false)
+                } else if record_rejections {
+                    Some(true)
+                } else {
+                    None
+                };
+                let body = compact(json!({
+                    "source_arena_ids": (!source_arena.is_empty()).then_some(source_arena),
+                    "source_study_id": source_study,
+                    "factor_ids": factors,
+                    "kinds": kinds.map(|ks| ks.into_iter().map(|k| k.as_str()).collect::<Vec<_>>()),
+                    "exclude_sources": exclude_sources.map(|xs| xs.into_iter().map(|s| s.as_str()).collect::<Vec<_>>()),
+                    "exclude_field_groups": exclude_groups,
+                    "max_discovery_end_date": max_discovery_end_date,
+                    "max_abs_rank_corr": max_abs_rank_corr,
+                    "recheck_rejected": recheck_rejected.then_some(true),
+                    "record_rejections": record,
+                    "dry_run": dry_run,
+                }));
+                let path = format!("mining-arenas/{}/imports", encode(&target));
+                let created = c.post(&path, body)?;
+                if dry_run || no_wait {
+                    return Ok(created);
+                }
+                let run_id = created["run_id"]
+                    .as_i64()
+                    .or_else(|| created["task_id"].as_i64())
+                    .ok_or("missing run_id in import response")?;
+                let detail_path = format!("{path}/{run_id}");
+                if matches!(created["status"].as_str(), Some("queued" | "running")) {
+                    c.poll_task(run_id, |cli, _| cli.get(&detail_path))
+                } else {
+                    Ok(created)
+                }
+            }
+            Self::Imports {
+                target,
+                limit,
+                offset,
+            } => c.get(&query(
+                &format!("mining-arenas/{}/imports", encode(&target)),
+                json!({ "limit": limit, "offset": offset }),
+            )),
+            Self::ImportShow {
+                target,
+                run_id,
+                outcome,
+                items_limit,
+                items_offset,
+            } => c.get(&query(
+                &format!("mining-arenas/{}/imports/{run_id}", encode(&target)),
+                json!({
+                    "outcome": outcome.map(|o| o.as_str()),
+                    "items_limit": items_limit,
+                    "items_offset": items_offset,
+                }),
+            )),
+            Self::ImportCancel { target, run_id } => c.post(
+                &format!("mining-arenas/{}/imports/{run_id}/cancel", encode(&target)),
+                json!({}),
+            ),
         }
     }
 }

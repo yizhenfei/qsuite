@@ -78,7 +78,7 @@ fn archives_original_bytes_on_every_replacement_with_sortable_utc_names() {
 }
 
 #[test]
-fn archives_superseded_manifests_and_reclaims_only_expired_orphans() {
+fn prunes_only_the_expired_archive_and_preserves_all_parquet() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let store = DataStore::new(root);
@@ -114,10 +114,9 @@ fn archives_superseded_manifests_and_reclaims_only_expired_orphans() {
         .unwrap()
         .set_modified(SystemTime::now())
         .unwrap();
-    let expired_size = fs::metadata(&oldest_file).unwrap().len();
     let report = GcReport {
-        deleted_parquet_files: 4,
-        freed_bytes: expired_size + 12,
+        deleted_parquet_files: 0,
+        freed_bytes: 0,
         pruned_manifests: 1,
     };
     assert_eq!(
@@ -126,16 +125,12 @@ fn archives_superseded_manifests_and_reclaims_only_expired_orphans() {
     );
     assert!(oldest_file.is_file() && oldest_archive.is_file() && orphan.is_file());
     assert_eq!(gc_unreferenced_parquet(root, 1, MIN_AGE).unwrap(), report);
+    assert!(!oldest_archive.exists());
     for path in [
         &oldest_file,
-        &oldest_archive,
         &orphan,
         &partition_orphan,
         &patch,
-    ] {
-        assert!(!path.exists(), "{}", path.display());
-    }
-    for path in [
         &retained_file,
         &retained_archive,
         &recent,
@@ -220,7 +215,7 @@ fn invalid_current_manifest_leaves_orphans_and_history_untouched() {
 }
 
 #[test]
-fn invalid_histories_are_pruned_and_older_valid_histories_fill_the_retention_limit() {
+fn invalid_references_do_not_displace_valid_history_or_authorize_data_deletion() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let store = DataStore::new(root);
@@ -232,7 +227,7 @@ fn invalid_histories_are_pruned_and_older_valid_histories_fill_the_retention_lim
     let corrupt_bytes = fs::read(store.manifest_path()).unwrap();
     let current = publish(&store, "1990-12-25");
     let history = root.join(HISTORY);
-    let older_archive = history.join("legacy-digest.json");
+    let older_archive = history.join("19700101T000010.000000000Z.json");
     fs::rename(archive_path(&history, &older_bytes), &older_archive).unwrap();
     set_mtime(&older_archive, 10);
     let newer_archive = archive_path(&history, &newer_bytes);
@@ -257,9 +252,9 @@ fn invalid_histories_are_pruned_and_older_valid_histories_fill_the_retention_lim
     fs::write(&invalid_path, serde_json::to_vec(&escaping).unwrap()).unwrap();
 
     let report = GcReport {
-        deleted_parquet_files: 1,
-        freed_bytes: corrupt_data.len() as u64,
-        pruned_manifests: 4,
+        deleted_parquet_files: 0,
+        freed_bytes: 0,
+        pruned_manifests: 3,
     };
     assert_eq!(
         preview_unreferenced_parquet(root, 2, MIN_AGE).unwrap(),
@@ -267,13 +262,9 @@ fn invalid_histories_are_pruned_and_older_valid_histories_fill_the_retention_lim
     );
     assert!(malformed.is_file() && corrupt_archive.is_file() && corrupt_file.is_file());
     assert_eq!(gc_unreferenced_parquet(root, 2, MIN_AGE).unwrap(), report);
-    for path in [
-        &malformed,
-        &unsafe_reference,
-        &invalid_path,
-        &corrupt_archive,
-        &corrupt_file,
-    ] {
+    assert_eq!(fs::read(&malformed).unwrap(), b"{");
+    assert_eq!(fs::read(&corrupt_file).unwrap(), corrupt_data);
+    for path in [&unsafe_reference, &invalid_path, &corrupt_archive] {
         assert!(!path.exists(), "{}", path.display());
     }
     let migrated_older_archive =
@@ -291,7 +282,7 @@ fn invalid_histories_are_pruned_and_older_valid_histories_fill_the_retention_lim
 }
 
 #[test]
-fn unified_gc_preserves_archives_and_referenced_staged_parquet_and_sweeps_stale_staging() {
+fn unified_gc_preserves_archives_referenced_parquet_and_unmarked_staging() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let store = DataStore::new(root);
@@ -335,17 +326,17 @@ fn unified_gc_preserves_archives_and_referenced_staged_parquet_and_sweeps_stale_
     let plan = plan_market_gc_at(root, cfg, now, &pins).unwrap();
     let applied = execute_market_gc_at(root, cfg, now, &pins).unwrap();
     assert_eq!(plan, applied);
-    assert_eq!(applied.parquet_orphans.count, 2);
-    assert_eq!(applied.parquet_orphans.bytes, 11);
-    assert_eq!(applied.stale_staging.count, 1);
+    assert_eq!(applied.parquet_orphans.count, 0);
+    assert_eq!(applied.parquet_orphans.bytes, 0);
+    assert_eq!(applied.stale_staging.count, 0);
     assert_eq!(applied.expired_manifests.count, 0);
     assert_eq!(fs::read(&archive).unwrap(), previous_bytes);
     assert_eq!(fs::read(&staged_archive).unwrap(), staged_bytes);
     assert!(previous_file.is_file());
     assert!(staged_file.is_file());
-    assert!(!orphan.exists());
-    assert!(!patch.exists());
-    assert!(!stale_stage.exists());
+    assert_eq!(fs::read(orphan).unwrap(), b"orphan");
+    assert_eq!(fs::read(patch).unwrap(), b"patch");
+    assert!(stale_stage.is_dir());
     assert_eq!(validate_market_manifest(root).unwrap(), current);
     assert_eq!(
         store
@@ -372,7 +363,7 @@ fn preview_leaves_a_legacy_store_untouched() {
         preview_unreferenced_parquet(root, 5, MIN_AGE)
             .unwrap()
             .deleted_parquet_files,
-        1
+        0
     );
     assert!(!root.join(LOCK_FILE).exists());
     assert!(!root.join(HISTORY).exists());
@@ -381,7 +372,7 @@ fn preview_leaves_a_legacy_store_untouched() {
 
 #[cfg(unix)]
 #[test]
-fn sweeps_regular_entries_and_skips_symlinks() {
+fn prunes_regular_history_without_following_symlinks() {
     use std::os::unix::fs::symlink;
 
     let dir = tempfile::tempdir().unwrap();
@@ -409,11 +400,11 @@ fn sweeps_regular_entries_and_skips_symlinks() {
     set_mtime(&old_file, 10);
 
     let report = gc_unreferenced_parquet(root, 0, MIN_AGE).unwrap();
-    assert_eq!(report.deleted_parquet_files, 1);
+    assert_eq!(report.deleted_parquet_files, 0);
     assert_eq!(report.pruned_manifests, 1);
     assert!(parquet_link.is_symlink() && history_link.is_symlink());
     assert!(store.daily_bar_dir().is_symlink() && target.is_file());
-    assert!(!old_file.exists());
+    assert!(old_file.is_file());
 
     let active = file(&store, &current);
     fs::copy(&active, &target).unwrap();
@@ -485,16 +476,14 @@ fn gc_unreferenced_parquet_with_pins_preserves_pinned_history_and_blobs() {
 
     let mut pins = std::collections::HashSet::new();
     pins.insert(m1_id);
-    // keep_history = 0 would normally prune BOTH m1 and m2, plus their unreferenced parquet files.
-    // Because m1 is actively pinned, m1's history manifest and parquet file MUST survive,
-    // while unpinned m2 is reclaimed cleanly.
+    // A pin protects the manifest. Parquet files remain after their history expires.
     let report = gc_unreferenced_parquet_with_pins(root, 0, Duration::ZERO, &pins).unwrap();
     assert_eq!(report.pruned_manifests, 1);
-    assert_eq!(report.deleted_parquet_files, 1);
+    assert_eq!(report.deleted_parquet_files, 0);
     assert!(m1_archive.exists());
     assert!(m1_file.exists());
     assert!(!m2_archive.exists());
-    assert!(!m2_file.exists());
+    assert!(m2_file.is_file());
 }
 
 #[test]
@@ -560,27 +549,43 @@ fn fixed_clock_enforces_24h_boundary_extra_pins_future_mtime_and_idempotence() {
     assert_eq!(before.parquet_orphans.count, 0);
     assert_eq!(before.expired_manifests.count, 0);
     assert_eq!(before.stale_staging.count, 0);
-    assert!(before.retained_reasons.contains_key("within_min_age"));
+    assert_eq!(fs::read(&orphan).unwrap(), b"orphan");
     assert!(
         before
             .retained_reasons
             .contains_key("expired_manifest_within_min_age")
     );
-    assert!(before.retained_reasons.contains_key("future_mtime"));
+    // Force a future archive outside the retention budget to exercise the age guard.
+    set_mtime(&m3_hist, base_secs + 90_000);
+    let future = plan_market_gc_at(
+        root,
+        MarketGcConfig {
+            keep_history: 0,
+            ..cfg
+        },
+        at_minus_1s,
+        &pins,
+    )
+    .unwrap();
+    assert!(future.retained_reasons.contains_key("future_mtime"));
+    assert!(!future.warnings.is_empty());
+    set_mtime(&m3_hist, base_secs + 20);
     assert!(before.retained_reasons.contains_key("unknown_file"));
-    assert!(!before.warnings.is_empty());
+    assert!(unknown_hist.is_file());
 
     // At EXACTLY 24h: plan and execute match identically!
     let plan = plan_market_gc_at(root, cfg, at_exact_24h, &pins).unwrap();
     let executed = execute_market_gc_at(root, cfg, at_exact_24h, &pins).unwrap();
     assert_eq!(plan, executed);
     assert_eq!(executed.expired_manifests.count, 1);
-    assert_eq!(executed.parquet_orphans.count, 2); // orphan + m2_file reclaimed in one pass
-    assert_eq!(executed.stale_staging.count, 1);
+    assert_eq!(executed.parquet_orphans.count, 0);
+    assert_eq!(fs::read(orphan).unwrap(), b"orphan");
+    assert_eq!(executed.stale_staging.count, 0);
+    assert!(staging_dir.is_dir());
     assert!(m1_hist.is_file() && m1_file.is_file());
     assert!(m3_hist.is_file() && m3_file.is_file());
     assert!(!m2_hist.exists());
-    assert!(!m2_file.exists());
+    assert!(m2_file.is_file());
     assert!(future_orphan.is_file() && unknown_file.is_file() && unknown_hist.is_file());
 
     // Consecutive GC pass is a strict no-op.

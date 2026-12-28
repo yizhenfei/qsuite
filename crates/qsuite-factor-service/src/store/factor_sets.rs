@@ -14,6 +14,11 @@ use std::{
 const PREVIEW_ITEMS_LIMIT: usize = 500;
 const SQL_BATCH_SIZE: usize = 500;
 
+mod dispatch;
+mod publication;
+pub use dispatch::StudyDispatchGuard;
+pub(super) use publication::BuildClock;
+
 #[derive(Clone)]
 struct PoolEntry {
     item: FactorSetItemSummary,
@@ -126,6 +131,7 @@ fn resolve_rolling_watermark_cutoff(
     study: &StudyRecord,
     spec: &FactorSetFilterSpec,
     scope: &RollingSliceScope<'_>,
+    frozen: bool,
 ) -> Result<Option<TradeDate>> {
     let mode = spec.rolling.as_ref().and_then(|r| r.watermark_mode);
     let auto_cutoff = match mode {
@@ -144,7 +150,9 @@ fn resolve_rolling_watermark_cutoff(
                 Some(build_seg_end.unwrap_or(scope.resolved_segment_end))
             }
         }
-        None => (!study.ignore_discovery_watermark).then_some(scope.window_end),
+        // Frozen plans materialize SliceEnd explicitly. A remaining None
+        // means ignore the automatic cutoff, even if the study later changes.
+        None => (!frozen && !study.ignore_discovery_watermark).then_some(scope.window_end),
     };
     Ok(match (auto_cutoff, spec.max_discovery_end_date) {
         (Some(a), Some(b)) => Some(a.min(b)),
@@ -224,6 +232,40 @@ pub(super) const ELIGIBLE: &str = "f.kind='expr' AND (sf.status='accepted' OR
     (sf.status='evaluated' AND (c.factor_id IS NULL OR c.asset_scope IN ('universal', ?3))
      AND COALESCE(c.manual_override,'') != 'force_skip'
      AND (c.factor_id IS NULL OR c.manual_override='force_keep' OR c.verdict='keep')))";
+
+// A study may tighten its policy after sync. Apply its current segment to new
+// selections, independently of the PIT price window and the optional NULL-rejecting cap.
+fn study_discovery_end(study: &StudyRecord) -> Result<Option<TradeDate>> {
+    if study.ignore_discovery_watermark {
+        return Ok(None);
+    }
+    study
+        .current_segment()
+        .and_then(|seg| seg.end_date.as_deref())
+        .map(|raw| study::segment_end_trade_date(&study.market, raw))
+        .transpose()
+}
+
+fn static_eligible_sql(bound: &str) -> String {
+    format!(
+        "{ELIGIBLE} AND ({bound} IS NULL OR f.discovery_end_date IS NULL OR f.discovery_end_date <= {bound})"
+    )
+}
+
+fn validate_discovery_cap(
+    study: &StudyRecord,
+    spec: &FactorSetFilterSpec,
+) -> Result<Option<TradeDate>> {
+    let end = study_discovery_end(study)?;
+    if let (Some(max_wm), Some(seg_end)) = (spec.max_discovery_end_date, end)
+        && max_wm > seg_end
+    {
+        return Err(InvalidInput(format!(
+            "max_discovery_end_date {max_wm} exceeds current segment end {seg_end} in strict watermark study"
+        )));
+    }
+    Ok(end)
+}
 
 pub(super) fn scope(s: &StudyRecord) -> &'static str {
     if s.universe == "all-etf" {
@@ -548,19 +590,9 @@ fn validate(db: &Connection, study: &StudyRecord, s: &FactorSetFilterSpec) -> Re
             )));
         }
     }
-    if let Some(max_wm) = s.max_discovery_end_date
-        && !study.ignore_discovery_watermark
-        && let Some(raw_end) = study
-            .current_segment()
-            .and_then(|seg| seg.end_date.as_deref())
-    {
-        let seg_end = study::segment_end_trade_date(&study.market, raw_end)?;
-        if max_wm > seg_end {
-            return Err(InvalidInput(format!(
-                "max_discovery_end_date {max_wm} exceeds current segment end {seg_end} in strict watermark study"
-            )));
-        }
-    }
+    let study_end = validate_discovery_cap(study, s)?
+        .filter(|_| !s.is_rolling())
+        .map(|d| d.to_string());
     if s.is_rolling()
         && let Some(cap) = s.max_factors
     {
@@ -573,7 +605,8 @@ fn validate(db: &Connection, study: &StudyRecord, s: &FactorSetFilterSpec) -> Re
         }
     }
     if !s.include_ids.is_empty()
-        && (!s.sources.is_empty()
+        && (study_end.is_some()
+            || !s.sources.is_empty()
             || !s.exclude_sources.is_empty()
             || s.max_discovery_end_date.is_some()
             || !s.include_field_groups.is_empty()
@@ -617,6 +650,13 @@ fn validate(db: &Connection, study: &StudyRecord, s: &FactorSetFilterSpec) -> Re
                     return Err(InvalidInput(format!(
                         "include_ids factor #{id} violates max_discovery_end_date {}",
                         s.max_discovery_end_date.unwrap()
+                    )));
+                }
+                if let (Some(end), Some(date)) = (&study_end, &disc)
+                    && date > end
+                {
+                    return Err(InvalidInput(format!(
+                        "include_ids factor #{id} discovery_end_date {date} exceeds current segment end {end}"
                     )));
                 }
                 let groups = parse_field_groups_json(fg_raw)?;
@@ -701,6 +741,7 @@ fn load_best_evals(
     db: &Connection,
     s: &StudyRecord,
     eligible_pool: bool,
+    discovery_end: Option<&str>,
     set_id: Option<i64>,
     stop: Option<&AtomicBool>,
 ) -> Result<HashMap<i64, EvalScalar>> {
@@ -713,7 +754,8 @@ fn load_best_evals(
         format!(
             "AND a.factor_id IN (SELECT sf.factor_id FROM study_factors sf
             JOIN factors f ON f.id=sf.factor_id LEFT JOIN factor_curations c ON c.factor_id=f.id
-            WHERE sf.study_id=?1 AND {ELIGIBLE})"
+            WHERE sf.study_id=?1 AND {})",
+            static_eligible_sql("?6")
         )
     } else {
         "AND a.factor_id IN (SELECT i.factor_id FROM study_factor_set_items i
@@ -733,7 +775,8 @@ fn load_best_evals(
             end_bound,
             scope(s),
             s.current_segment_seq,
-            fee_bps
+            fee_bps,
+            discovery_end
         ])?
     } else {
         stmt.query(params![
@@ -791,12 +834,17 @@ fn pool(
     set_id: Option<i64>,
     stop: Option<&AtomicBool>,
 ) -> Result<Pool> {
-    let evals = load_best_evals(db, s, eligible_pool, set_id, stop)?;
+    let discovery_end = if eligible_pool {
+        study_discovery_end(s)?.map(|d| d.to_string())
+    } else {
+        None
+    };
+    let evals = load_best_evals(db, s, eligible_pool, discovery_end.as_deref(), set_id, stop)?;
     let filter = if eligible_pool {
-        ELIGIBLE
+        static_eligible_sql("?2")
     } else {
         "f.id IN (SELECT i.factor_id FROM study_factor_set_items i
-            JOIN study_factor_sets fs ON fs.id=i.set_id WHERE fs.study_id=?1 AND (?2 IS NULL OR i.set_id=?2))"
+            JOIN study_factor_sets fs ON fs.id=i.set_id WHERE fs.study_id=?1 AND (?2 IS NULL OR i.set_id=?2))".to_owned()
     };
     let mut stmt = db.prepare(&format!(
         "SELECT f.id,f.name,f.description,sf.status='accepted',c.rank_autocorr_1d,f.source,f.discovery_end_date,f.field_groups_json
@@ -804,11 +852,7 @@ fn pool(
         LEFT JOIN factor_curations c ON c.factor_id=f.id WHERE sf.study_id=?1 AND {filter}"
     ))?;
     let mut rows = if eligible_pool {
-        stmt.query(params![
-            s.id,
-            s.current_segment().and_then(|v| v.end_date.as_deref()),
-            scope(s)
-        ])?
+        stmt.query(params![s.id, discovery_end, scope(s)])?
     } else {
         stmt.query(params![s.id, set_id])?
     };
@@ -938,7 +982,6 @@ fn study_fingerprint_bounds(study: &StudyRecord) -> (&str, Option<&str>) {
 fn static_eligible_pool(
     db: &Connection,
     s: &StudyRecord,
-    end_bound: Option<&str>,
     spec: &FactorSetFilterSpec,
     stop: Option<&AtomicBool>,
 ) -> Result<BTreeMap<i64, bool>> {
@@ -946,9 +989,11 @@ fn static_eligible_pool(
     let mut stmt = db.prepare(&format!(
         "SELECT f.id, sf.status='accepted', f.source, f.discovery_end_date, f.field_groups_json
         FROM study_factors sf JOIN factors f ON f.id=sf.factor_id
-        LEFT JOIN factor_curations c ON c.factor_id=f.id WHERE sf.study_id=?1 AND {ELIGIBLE}"
+        LEFT JOIN factor_curations c ON c.factor_id=f.id WHERE sf.study_id=?1 AND {}",
+        static_eligible_sql("?2")
     ))?;
-    let mut rows = stmt.query(params![s.id, end_bound, scope(s)])?;
+    let discovery_end = study_discovery_end(s)?.map(|d| d.to_string());
+    let mut rows = stmt.query(params![s.id, discovery_end, scope(s)])?;
     let mut out = BTreeMap::new();
     let mut n = 0usize;
     while let Some(r) = rows.next()? {
@@ -2147,10 +2192,7 @@ impl FactorService {
             let (ids, frozen_candidates, metric_passed_count) = if is_rolling && build {
                 (BTreeSet::new(), Vec::new(), 0)
             } else if is_pit && build {
-                let end_bound = pit_window
-                    .and_then(|(_, end)| end)
-                    .map(|d| d.to_string());
-                let eligible = static_eligible_pool(db, &study, end_bound.as_deref(), spec, None)?;
+                let eligible = static_eligible_pool(db, &study, spec, None)?;
                 for &id in &spec.include_ids {
                     if !eligible.contains_key(&id) {
                         return Err(InvalidInput(format!(
@@ -2566,6 +2608,8 @@ pub struct FactorSetBuildPlan {
     pub progress: Option<FactorSetProgress>,
     pub retry_progress: Option<FactorSetProgress>,
     pub rolling_progress: Option<RollingBuildProgress>,
+    /// The rolling publication committed before the task reached its terminal state.
+    pub rolling_published: bool,
     pub study: StudyRecord,
     pub set_id: i64,
     pub segment_seq: i32,
@@ -2584,6 +2628,51 @@ fn build_study(db: &Connection, id: i64, segment: i32) -> Result<StudyRecord> {
         ));
     }
     Ok(study)
+}
+
+// Recheck the entire frozen input, even when a late factor lost the ranking or
+// was folded into another member. Some older tasks also have unfrozen add-backs.
+fn check_static_build_watermarks(
+    db: &Connection,
+    task_id: i64,
+    study: &StudyRecord,
+    spec: &FactorSetFilterSpec,
+    items: &[(i64, usize)],
+) -> Result<()> {
+    let end = validate_discovery_cap(study, spec)?;
+    let Some(cutoff) = spec.max_discovery_end_date.or(end) else {
+        return Ok(());
+    };
+    let extra: Vec<_> = spec
+        .include_ids
+        .iter()
+        .copied()
+        .chain(items.iter().map(|i| i.0))
+        .collect();
+    let violation = db
+        .query_row(
+            "WITH inputs(id) AS (
+             SELECT factor_id FROM study_factor_set_inputs WHERE task_id=?1
+             UNION ALL SELECT value FROM json_each(?2)
+         )
+         SELECT f.id FROM inputs i JOIN factors f ON f.id=i.id
+         WHERE f.discovery_end_date > ?3 OR (?4 AND f.discovery_end_date IS NULL)
+         LIMIT 1",
+            params![
+                task_id,
+                serde_json::to_string(&extra)?,
+                cutoff.to_string(),
+                spec.max_discovery_end_date.is_some()
+            ],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?;
+    if let Some(id) = violation {
+        return Err(StudyBoundaryViolation(format!(
+            "factor #{id} violates discovery_end_date cutoff {cutoff} for factor set task #{task_id}"
+        )));
+    }
+    Ok(())
 }
 
 fn build_progress(
@@ -2614,6 +2703,7 @@ fn retry_progress_in(
     tx: &Transaction<'_>,
     task_id: i64,
     inputs: &serde_json::Value,
+    include_cancelled: bool,
 ) -> Result<Option<SavedProgress>> {
     let mut previous = tx.prepare_cached(
         "SELECT p.task_id FROM tasks t
@@ -2621,12 +2711,12 @@ fn retry_progress_in(
          JOIN tasks p ON p.task_id=t.source_task_id AND p.study_id=t.study_id
          JOIN study_factor_set_tasks src ON src.task_id=p.task_id AND src.study_id=cur.study_id
              AND src.set_id=cur.set_id AND src.segment_seq=cur.segment_seq
-         WHERE t.task_id=? AND p.task_id<t.task_id AND t.kind='factor_set'
-             AND p.kind='factor_set' AND p.status='failed'",
+         WHERE t.task_id=?1 AND p.task_id<t.task_id AND t.kind='factor_set'
+             AND p.kind='factor_set' AND (p.status='failed' OR (?2 AND p.status='cancelled'))",
     )?;
     let mut id = task_id;
     while let Some(source) = previous
-        .query_row([id], |r| r.get::<_, i64>(0))
+        .query_row(params![id, include_cancelled], |r| r.get::<_, i64>(0))
         .optional()?
     {
         if let Some(cp) = TaskStore::get_checkpoint_in(tx, source)? {
@@ -2643,6 +2733,29 @@ fn retry_progress_in(
 }
 
 impl FactorService {
+    /// A loose study may have become strict while preparing a compute phase.
+    pub fn check_factor_set_dispatch(&self, plan: &FactorSetBuildPlan) -> Result<()> {
+        if !plan.study.ignore_discovery_watermark || plan.spec.is_rolling() {
+            return Ok(());
+        }
+        let mut db = self.initialized_reader()?;
+        let tx = db.transaction()?;
+        Self::check_factor_set_policy_in(&tx, plan)
+    }
+
+    fn check_factor_set_policy_in(tx: &Connection, plan: &FactorSetBuildPlan) -> Result<()> {
+        let still_loose: bool = tx.query_row(
+            "SELECT ignore_discovery_watermark FROM studies WHERE id=?",
+            [plan.study.id],
+            |row| row.get(0),
+        )?;
+        if still_loose {
+            return Ok(());
+        }
+        let study = build_study(tx, plan.study.id, plan.segment_seq)?;
+        check_static_build_watermarks(tx, plan.task_id, &study, &plan.spec, &[])
+    }
+
     pub fn prepare_factor_set_build(&self, task_id: i64) -> Result<FactorSetBuildPlan> {
         let mut db = self.initialized_reader()?;
         let tx = db.transaction()?;
@@ -2660,13 +2773,39 @@ impl FactorService {
             .transpose()?
             .flatten();
         let retry_progress = if progress.is_none() {
-            retry_progress_in(&tx, task_id, &inputs)?
+            retry_progress_in(&tx, task_id, &inputs, false)?
         } else {
             None
         };
         let study = build_study(&tx, sid, segment_seq)?;
         let spec: FactorSetFilterSpec = serde_json::from_str(&json)?;
+        if spec.is_rolling() && has_segment_slices_in(&tx, set_id, segment_seq)? {
+            // A committed build is no longer a candidate for a fresh spec or pool check.
+            return Ok(FactorSetBuildPlan {
+                task_id,
+                run_epoch,
+                commit_seq,
+                progress: None,
+                retry_progress: None,
+                rolling_progress: match progress.or(retry_progress) {
+                    Some(SavedProgress::Rolling(p)) => Some(p),
+                    _ => None,
+                },
+                rolling_published: true,
+                study,
+                set_id,
+                segment_seq,
+                pit_window: None,
+                spec,
+                candidates: Vec::new(),
+                valid_include_ids: Vec::new(),
+                final_rank: HashMap::new(),
+            });
+        }
         validate(&tx, &study, &spec)?;
+        if !spec.is_rolling() {
+            check_static_build_watermarks(&tx, task_id, &study, &spec, &[])?;
+        }
         let (progress, retry_progress, rolling_progress) = match (progress, retry_progress) {
             (None, None) => (None, None, None),
             (Some(SavedProgress::Orthogonal(p)), _) if !spec.is_rolling() => (Some(p), None, None),
@@ -2700,9 +2839,8 @@ impl FactorService {
                 field_groups: parse_field_groups_json(fg_raw)?,
             })
         };
-        if let Some((_, pit_end)) = pit_window {
-            let end_bound = pit_end.map(|d| d.to_string());
-            let eligible = static_eligible_pool(&tx, &study, end_bound.as_deref(), &spec, None)?;
+        if pit_window.is_some() {
+            let eligible = static_eligible_pool(&tx, &study, &spec, None)?;
             for (rank, factor_id) in frozen_ids.into_iter().enumerate() {
                 final_rank.insert(factor_id, rank);
                 if included.contains(&factor_id)
@@ -2790,6 +2928,7 @@ impl FactorService {
             progress,
             retry_progress,
             rolling_progress,
+            rolling_published: false,
             study,
             set_id,
             segment_seq,
@@ -2889,17 +3028,41 @@ impl FactorService {
             .map(|_| serde_json::to_value(progress))
             .transpose()?;
         self.write_tx(|tx| {
-            let Some((set_id, segment, spec)) = tx.query_row(
-                "SELECT fst.set_id, fst.segment_seq, s.spec_json
+            let Some((set_id, segment, spec, study_id, previous_done, retry)) = tx.query_row(
+                "SELECT fst.set_id, fst.segment_seq, s.spec_json, fst.study_id,
+                        t.progress_done, t.source_task_id IS NOT NULL
                  FROM study_factor_set_tasks fst JOIN tasks t USING(task_id)
                  JOIN study_factor_sets s ON s.id=fst.set_id AND s.study_id=fst.study_id
                  WHERE fst.task_id=? AND t.status='running' AND t.run_epoch=?
+                   AND NOT EXISTS (SELECT 1 FROM study_factor_set_slices WHERE set_id=fst.set_id)
                    AND fst.task_id=(SELECT max(task_id) FROM study_factor_set_tasks WHERE set_id=fst.set_id)",
                 params![task_id, run_epoch],
-                |r| Ok((r.get::<_,i64>(0)?,r.get::<_,i32>(1)?,r.get::<_,String>(2)?)),
+                |r| Ok((r.get::<_,i64>(0)?,r.get::<_,i32>(1)?,r.get::<_,String>(2)?,
+                         r.get::<_,i64>(3)?, r.get::<_,usize>(4)?, r.get::<_,bool>(5)?)),
             ).optional()? else {return Ok(false)};
             let stamp = now();
             if let (Some(seq), Some(state)) = (commit_seq, saved) {
+                // A changed candidate digest can discard a completed suffix.
+                // Check its frozen selections before replacing their only record.
+                if done < previous_done || (retry && previous_done == 0) {
+                    let inputs = serde_json::json!({"set_id":set_id,"segment":segment,"spec":spec});
+                    let mut previous = TaskStore::get_checkpoint_in(tx, task_id)?
+                        .as_ref()
+                        .map(|cp| build_progress(cp, &inputs))
+                        .transpose()?
+                        .flatten();
+                    if previous.is_none() {
+                        // The executor may have saved just the inputs. Include cancelled
+                        // attempts for validation only, never as a resume cursor.
+                        previous = retry_progress_in(tx, task_id, &inputs, true)?;
+                    }
+                    if let Some(SavedProgress::Rolling(p)) = previous {
+                        let study = build_study(tx, study_id, segment)?;
+                        validate_rolling_publication_in(
+                            tx, &study, set_id, RollingMembers::Checkpoint(&p.completed),
+                        )?;
+                    }
+                }
                 let cp = TaskCheckpoint {
                     task_id,
                     schema_version: 1,
@@ -2966,6 +3129,24 @@ impl FactorService {
         evals: &[(i64, &qsuite_factor_types::eval::FactorEvalReport)],
         fps: &[(i64, &qsuite_factor_types::eval::CompressedFingerprint)],
     ) -> Result<()> {
+        self.save_window_batch(None, evals, fps)
+    }
+
+    pub fn save_static_factor_set_batch(
+        &self,
+        plan: &FactorSetBuildPlan,
+        evals: &[(i64, &qsuite_factor_types::eval::FactorEvalReport)],
+        fps: &[(i64, &qsuite_factor_types::eval::CompressedFingerprint)],
+    ) -> Result<()> {
+        self.save_window_batch(Some(plan), evals, fps)
+    }
+
+    fn save_window_batch(
+        &self,
+        plan: Option<&FactorSetBuildPlan>,
+        evals: &[(i64, &qsuite_factor_types::eval::FactorEvalReport)],
+        fps: &[(i64, &qsuite_factor_types::eval::CompressedFingerprint)],
+    ) -> Result<()> {
         if evals.is_empty() && fps.is_empty() {
             return Ok(());
         }
@@ -2986,6 +3167,9 @@ impl FactorService {
                 .map(|(id, fp, sha)| (*id, *fp, sha.as_str()))
                 .collect();
         self.write_tx(|tx| {
+            if let Some(plan) = plan.filter(|p| p.study.ignore_discovery_watermark) {
+                Self::check_factor_set_policy_in(tx, plan)?;
+            }
             for &(factor_id, report) in evals {
                 let expr_hash: String = tx.query_row(
                     "SELECT expr_hash FROM factors WHERE id=?",
@@ -3018,23 +3202,31 @@ impl FactorService {
     ) -> Result<bool> {
         let shortfalls_json = serialize_shortfalls_json(quota_shortfalls)?;
         self.write_tx(|db| {
-            let current = db
-                .prepare(
-                    "SELECT 1 FROM study_factor_set_tasks fst JOIN tasks t USING(task_id)
+            let current: Option<(String, i64)> = db
+                .query_row(
+                    "SELECT s.spec_json,t.state_version FROM study_factor_set_tasks fst JOIN tasks t USING(task_id)
+                 JOIN study_factor_sets s ON s.id=fst.set_id AND s.study_id=fst.study_id
                  WHERE fst.task_id=?1 AND t.status='running' AND fst.study_id=?2
                  AND fst.segment_seq=?3 AND fst.set_id=?4 AND t.run_epoch=?5
                  AND fst.task_id=(SELECT max(task_id) FROM study_factor_set_tasks WHERE set_id=?4)",
-                )?
-                .exists(params![task_id, study_id, segment_seq, set_id, run_epoch])?;
-            if !current {
+                    params![task_id, study_id, segment_seq, set_id, run_epoch],
+                    |row| Ok((row.get(0)?,row.get(1)?)),
+                )
+                .optional()?;
+            let Some((spec_json, version)) = current else {
                 return Ok(false);
-            }
-            build_study(db, study_id, segment_seq)?;
+            };
+            let study = build_study(db, study_id, segment_seq)?;
             if items.is_empty() {
                 return Err(InvalidInput(
                     "factor set must contain at least one factor".into(),
                 ));
             }
+            let spec: FactorSetFilterSpec = serde_json::from_str(&spec_json)?;
+            if spec.is_rolling() {
+                return Err(InvalidInput("expected a non-rolling factor set".into()));
+            }
+            check_static_build_watermarks(db, task_id, &study, &spec, items)?;
             db.execute(
                 "DELETE FROM study_factor_set_items WHERE set_id=?",
                 [set_id],
@@ -3044,6 +3236,7 @@ impl FactorService {
                 "UPDATE study_factor_sets SET factor_count=?1, eval_config_hash=?2, quota_shortfalls_json=?3, updated_at=?4 WHERE id=?5",
                 params![items.len(), eval_config_hash, shortfalls_json, now(), set_id],
             )?;
+            self.finish_static_build_in(db, task_id, run_epoch, version)?;
             Ok(true)
         })
     }
@@ -3059,11 +3252,7 @@ impl FactorService {
         let Some(db) = self.open_ro_if_exists()? else {
             return Ok(false);
         };
-        Ok(db
-            .prepare_cached(
-                "SELECT 1 FROM study_factor_set_slices WHERE set_id = ?1 AND segment_seq = ?2 LIMIT 1",
-            )?
-            .exists(params![set_id, segment_seq])?)
+        has_segment_slices_in(&db, set_id, segment_seq)
     }
 
     pub fn rolling_slice_candidates(
@@ -3071,29 +3260,47 @@ impl FactorService {
         scope_ctx: &RollingSliceScope<'_>,
         spec: &FactorSetFilterSpec,
     ) -> Result<Vec<FactorSetBuildCandidate>> {
+        self.rolling_candidates_for_plan(scope_ctx, spec, None)
+    }
+
+    pub fn rolling_candidates_for_plan(
+        &self,
+        scope_ctx: &RollingSliceScope<'_>,
+        spec: &FactorSetFilterSpec,
+        frozen: Option<&CombineRollingPlan>,
+    ) -> Result<Vec<FactorSetBuildCandidate>> {
         let mut reader = self.initialized_reader()?;
         let db = reader.transaction()?;
         let study = load_study(&db, Some(scope_ctx.study_id))?;
+        let frozen_parent = frozen.and_then(|p| p.parent_ids.as_deref());
         let effective_cutoff =
-            resolve_rolling_watermark_cutoff(&study, spec, scope_ctx)?.map(|d| d.to_string());
+            resolve_rolling_watermark_cutoff(&study, spec, scope_ctx, frozen.is_some())?
+                .map(|d| d.to_string());
         let win_end_str = scope_ctx.window_end.to_string();
         let excluded = expand_excluded_ids(&db, spec)?;
         let auto_import = spec.rolling.as_ref().is_some_and(|r| r.auto_import_global);
         let scope_val = scope(&study);
-        let candidates = if let Some(parent_id) = spec.parent_set_id {
+        let candidates = if frozen_parent.is_some() || spec.parent_set_id.is_some() {
+            let parent_ids = match frozen_parent {
+                Some(ids) => serde_json::to_string(ids)?,
+                None => db.query_row(
+                    "SELECT json_group_array(factor_id) FROM study_factor_set_items WHERE set_id=?",
+                    [spec.parent_set_id],
+                    |r| r.get(0),
+                )?,
+            };
             if spec.accepted_only {
                 let mut stmt = db.prepare(
                     "SELECT f.id, f.expr_toml, f.source, f.discovery_end_date, f.created_at, f.field_groups_json
-                     FROM study_factor_set_items i
-                     JOIN study_factors sf ON sf.study_id = ?1 AND sf.factor_id = i.factor_id
-                     JOIN factors f ON f.id = i.factor_id
-                     WHERE i.set_id = ?2
-                       AND f.market = ?3
+                     FROM json_each(?2) i
+                     JOIN study_factors sf ON sf.study_id = ?1 AND sf.factor_id = i.value
+                     JOIN factors f ON f.id = i.value
+                     WHERE f.market = ?3
                        AND f.kind = 'expr'
                        AND sf.status = 'accepted'
                      ORDER BY f.id ASC",
                 )?;
-                let rows = stmt.query(params![study.id, parent_id, study.market])?;
+                let rows = stmt.query(params![study.id, parent_ids, study.market])?;
                 collect_rolling_candidates(
                     rows,
                     &excluded,
@@ -3104,18 +3311,17 @@ impl FactorService {
             } else {
                 let mut stmt = db.prepare(
                     "SELECT f.id, f.expr_toml, f.source, f.discovery_end_date, f.created_at, f.field_groups_json
-                     FROM study_factor_set_items i
-                     JOIN factors f ON f.id = i.factor_id
+                     FROM json_each(?1) i
+                     JOIN factors f ON f.id = i.value
                      LEFT JOIN factor_curations c ON c.factor_id = f.id
-                     WHERE i.set_id = ?1
-                       AND f.market = ?2
+                     WHERE f.market = ?2
                        AND f.kind = 'expr'
                        AND (c.factor_id IS NULL OR c.asset_scope IN ('universal', ?3))
                        AND COALESCE(c.manual_override, '') != 'force_skip'
                        AND (c.factor_id IS NULL OR c.manual_override = 'force_keep' OR c.verdict = 'keep')
                      ORDER BY f.id ASC",
                 )?;
-                let rows = stmt.query(params![parent_id, study.market, scope_val])?;
+                let rows = stmt.query(params![parent_ids, study.market, scope_val])?;
                 collect_rolling_candidates(
                     rows,
                     &excluded,
@@ -3233,18 +3439,35 @@ impl FactorService {
             if !current {
                 return Ok(false);
             }
-            build_study(db, study_id, segment_seq)?;
+            let study = build_study(db, study_id, segment_seq)?;
+            // Publication and task finalization are separate commits. A restart
+            // or retry must acknowledge the committed result without replacing it.
+            if has_segment_slices_in(db, set_id, segment_seq)? {
+                // Starting a retry clears the counters. Restore the completed
+                // attempt's total, which includes windows that produced no slice.
+                db.execute(
+                    "UPDATE tasks SET stage=?1, progress_done=prior.total, progress_total=prior.total
+                     FROM (
+                         SELECT t.progress_total AS total
+                         FROM study_factor_set_tasks fst JOIN tasks t USING(task_id)
+                         WHERE fst.set_id=?3 AND fst.study_id=?4 AND fst.segment_seq=?5
+                           AND fst.task_id < ?2 AND t.progress_total > 0
+                           AND t.progress_done=t.progress_total
+                         ORDER BY fst.task_id DESC LIMIT 1
+                     ) prior WHERE task_id=?2 AND source_task_id IS NOT NULL
+                         AND (progress_total IS NOT prior.total OR progress_done != prior.total)",
+                    params![ROLLING_STAGE, task_id, set_id, study_id, segment_seq],
+                )?;
+                return Ok(true);
+            }
             if slices.is_empty() {
                 return Err(InvalidInput(
                     "rolling factor set must produce at least one slice".into(),
                 ));
             }
-            db.execute(
-                "DELETE FROM study_factor_set_slices WHERE set_id = ?1",
-                [set_id],
-            )?;
             let stamp = now();
             insert_slices_in(db, set_id, slices, &stamp)?;
+            validate_rolling_publication_in(db, &study, set_id, RollingMembers::Slices(None))?;
             let union_count = recompute_rolling_items_in(db, study_id, set_id, &stamp)?;
             if union_count == 0 {
                 return Err(InvalidInput(
@@ -3271,54 +3494,68 @@ impl FactorService {
         segment_seq: i32,
         new_slices: &[FactorSetSliceRecord],
     ) -> Result<Vec<FactorSetSliceRecord>> {
-        self.write_tx(|db| {
-            let actual_study_id: i64 = db
-                .query_row(
-                    "SELECT study_id FROM study_factor_sets WHERE id = ?1",
-                    [set_id],
-                    |r| r.get(0),
-                )
-                .optional()?
-                .ok_or_else(|| NotFound(format!("set #{set_id}")))?;
-            if actual_study_id != study_id {
-                return Err(StudyBoundaryViolation(format!(
-                    "factor set #{set_id} belongs to study #{actual_study_id}, not study #{study_id}"
-                )));
-            }
-            let study = load_study(db, Some(actual_study_id))?;
-            study::require_writable_segment(&study, segment_seq)?;
-            let max_existing: Option<i64> = db.query_row(
-                "SELECT MAX(slice_seq) FROM study_factor_set_slices WHERE set_id = ?1",
+        self.write_tx(|db| Self::append_rolling_in(db, study_id, set_id, segment_seq, new_slices))
+    }
+
+    pub(super) fn append_rolling_in(
+        db: &Transaction<'_>,
+        study_id: i64,
+        set_id: i64,
+        segment_seq: i32,
+        new_slices: &[FactorSetSliceRecord],
+    ) -> Result<Vec<FactorSetSliceRecord>> {
+        let actual_study_id: i64 = db
+            .query_row(
+                "SELECT study_id FROM study_factor_sets WHERE id = ?1",
                 [set_id],
                 |r| r.get(0),
-            )?;
-            if let Some(last) = new_slices.iter().max_by_key(|s| s.slice_seq) {
-                let min_allowed = max_existing.map_or(0, |m| m + 1);
-                for slice in new_slices {
-                    if slice.segment_seq != segment_seq {
-                        return Err(InvalidInput(format!(
-                            "new slice #{} segment_seq {} does not match target segment {}",
-                            slice.slice_seq, slice.segment_seq, segment_seq
-                        )));
-                    }
-                    if (slice.slice_seq as i64) < min_allowed {
-                        return Err(InvalidInput(format!(
-                            "cannot overwrite prior slice #{} (max existing: {:?})",
-                            slice.slice_seq, max_existing
-                        )));
-                    }
+            )
+            .optional()?
+            .ok_or_else(|| NotFound(format!("set #{set_id}")))?;
+        if actual_study_id != study_id {
+            return Err(StudyBoundaryViolation(format!(
+                "factor set #{set_id} belongs to study #{actual_study_id}, not study #{study_id}"
+            )));
+        }
+        let study = load_study(db, Some(actual_study_id))?;
+        study::require_writable_segment(&study, segment_seq)?;
+        let max_existing: Option<i64> = db.query_row(
+            "SELECT MAX(slice_seq) FROM study_factor_set_slices WHERE set_id = ?1",
+            [set_id],
+            |r| r.get(0),
+        )?;
+        if let Some(last) = new_slices.iter().max_by_key(|s| s.slice_seq) {
+            let min_allowed = max_existing.map_or(0, |m| m + 1);
+            for slice in new_slices {
+                if slice.segment_seq != segment_seq {
+                    return Err(InvalidInput(format!(
+                        "new slice #{} segment_seq {} does not match target segment {}",
+                        slice.slice_seq, slice.segment_seq, segment_seq
+                    )));
                 }
-                let stamp = now();
-                insert_slices_in(db, set_id, new_slices, &stamp)?;
-                let union_count = recompute_rolling_items_in(db, study_id, set_id, &stamp)?;
-                let last_shortfalls_json = serialize_shortfalls_json(&last.quota_shortfalls)?;
-                db.execute(
+                if (slice.slice_seq as i64) < min_allowed {
+                    return Err(InvalidInput(format!(
+                        "cannot overwrite prior slice #{} (max existing: {:?})",
+                        slice.slice_seq, max_existing
+                    )));
+                }
+            }
+            let stamp = now();
+            insert_slices_in(db, set_id, new_slices, &stamp)?;
+            validate_rolling_publication_in(
+                db,
+                &study,
+                set_id,
+                RollingMembers::Slices(max_existing),
+            )?;
+            let union_count = recompute_rolling_items_in(db, study_id, set_id, &stamp)?;
+            let last_shortfalls_json = serialize_shortfalls_json(&last.quota_shortfalls)?;
+            db.execute(
                     "UPDATE study_factor_sets SET factor_count=?1, eval_config_hash=?2, quota_shortfalls_json=?3, updated_at=?4 WHERE id=?5",
                     params![union_count, last.eval_config_hash, last_shortfalls_json, stamp, set_id],
                 )?;
-            }
-            load_factor_set_slices_in(db, set_id)
-        })
+        }
+        load_factor_set_slices_in(db, set_id)
     }
 }
 
@@ -3431,7 +3668,10 @@ fn load_slice_factor_summaries_in(
     Ok(out)
 }
 
-fn load_factor_set_slices_in(db: &Connection, set_id: i64) -> Result<Vec<FactorSetSliceRecord>> {
+pub(super) fn load_factor_set_slices_in(
+    db: &Connection,
+    set_id: i64,
+) -> Result<Vec<FactorSetSliceRecord>> {
     let mut stmt = db.prepare_cached(
         "SELECT set_id, segment_seq, slice_seq, window_start, window_end, effective_date,
                 eval_config_hash, factor_ids_json, quota_shortfalls_json,
@@ -3508,6 +3748,139 @@ fn insert_slices_in(
             s.jaccard_prev,
             created_at,
         ])?;
+    }
+    Ok(())
+}
+
+fn has_segment_slices_in(db: &Connection, set_id: i64, segment: i32) -> Result<bool> {
+    Ok(db
+        .prepare_cached(
+            "SELECT 1 FROM study_factor_set_slices WHERE set_id = ?1 AND segment_seq = ?2 LIMIT 1",
+        )?
+        .exists(params![set_id, segment])?)
+}
+
+enum RollingMembers<'a> {
+    Slices(Option<i64>),
+    Checkpoint(&'a [RollingWindow]),
+    Detached(&'a [FactorSetSliceRecord]),
+}
+
+fn validate_rolling_publication_in(
+    tx: &Transaction<'_>,
+    study: &StudyRecord,
+    set_id: i64,
+    source: RollingMembers<'_>,
+) -> Result<()> {
+    let max_watermark: Option<String> = tx.query_row(
+        "SELECT json_extract(spec_json, '$.max_discovery_end_date')
+         FROM study_factor_sets WHERE id=?1 AND study_id=?2",
+        params![set_id, study.id],
+        |row| row.get(0),
+    )?;
+    check_rolling_members(tx, study, set_id, source, max_watermark)
+}
+
+fn check_rolling_members(
+    tx: &Transaction<'_>,
+    study: &StudyRecord,
+    set_id: i64,
+    source: RollingMembers<'_>,
+    max_watermark: Option<String>,
+) -> Result<()> {
+    let segment_end = study
+        .current_segment()
+        .filter(|_| !study.ignore_discovery_watermark)
+        .and_then(|segment| segment.end_date.as_deref())
+        .map(|raw| study::segment_end_trade_date(&study.market, raw))
+        .transpose()?
+        .map(|date| date.to_string());
+    if segment_end.is_none() && max_watermark.is_none() {
+        return Ok(());
+    }
+
+    let mut members;
+    let mut rows = match source {
+        RollingMembers::Slices(previous_max) => {
+            // Check newly selected members even if already attached, plus
+            // missing study links the union rebuild would add for old slices.
+            members = tx.prepare_cached(
+                "SELECT s.slice_seq, f.id, f.discovery_end_date
+                 FROM study_factor_set_slices s
+                 JOIN json_each(s.factor_ids_json) member
+                 JOIN factors f ON f.id = member.value
+                 WHERE s.set_id = ?1
+                   AND (?2 IS NULL OR s.slice_seq > ?2 OR NOT EXISTS (
+                       SELECT 1 FROM study_factors WHERE study_id = ?3 AND factor_id = f.id
+                   ))",
+            )?;
+            members.query(params![set_id, previous_max, study.id])?
+        }
+        other => {
+            let selected: Vec<_> = match other {
+                RollingMembers::Checkpoint(windows) => {
+                    windows.iter().map(|w| &w.selected).collect()
+                }
+                RollingMembers::Detached(slices) => slices.iter().map(|s| &s.factor_ids).collect(),
+                RollingMembers::Slices(_) => unreachable!(),
+            };
+            members = tx.prepare_cached(
+                "SELECT s.key, f.id, f.discovery_end_date FROM json_each(?1) s
+                 JOIN json_each(s.value) member JOIN factors f ON f.id = member.value",
+            )?;
+            members.query([serde_json::to_string(&selected)?])?
+        }
+    };
+    while let Some(row) = rows.next()? {
+        let date: Option<String> = row.get(2)?;
+        let violation = if let (Some(day), Some(end)) = (&date, &segment_end)
+            && day > end
+        {
+            format!(
+                "exceeds study #{} segment {} end {end}",
+                study.id, study.current_segment_seq
+            )
+        } else if let Some(max) = max_watermark.as_deref()
+            && !passes_max_watermark(date.as_deref(), Some(max))
+        {
+            format!("violates max_discovery_end_date {max}")
+        } else {
+            continue;
+        };
+        let slice: i64 = row.get(0)?;
+        let id: i64 = row.get(1)?;
+        return Err(StudyBoundaryViolation(format!(
+            "rolling factor set #{set_id} slice #{slice} factor #{id} discovery_end_date {} {violation}",
+            date.as_deref().unwrap_or("NULL")
+        )));
+    }
+    Ok(())
+}
+
+pub(super) fn attach_detached_in(
+    tx: &Transaction<'_>,
+    study: &StudyRecord,
+    plan: &CombineRollingPlan,
+    slices: &[FactorSetSliceRecord],
+) -> Result<()> {
+    check_rolling_members(
+        tx,
+        study,
+        plan.slices[0].set_id,
+        RollingMembers::Detached(slices),
+        plan.spec.max_discovery_end_date.map(|d| d.to_string()),
+    )?;
+    let stamp = now();
+    let mut stmt = tx.prepare_cached(
+        "INSERT OR IGNORE INTO study_factors(study_id,factor_id,status,origin,added_at,updated_at)
+         VALUES (?1,?2,'evaluated','seeded',?3,?3)",
+    )?;
+    for id in slices
+        .iter()
+        .flat_map(|s| &s.factor_ids)
+        .collect::<BTreeSet<_>>()
+    {
+        stmt.execute(params![study.id, id, stamp])?;
     }
     Ok(())
 }

@@ -2326,6 +2326,7 @@ name = "qsuite-backtest-store"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "flate2",
  "qsuite-backtest-types",
  "qsuite-core",
  "qsuite-factor",
@@ -2508,6 +2509,7 @@ dependencies = [
  "parquet",
  "qsuite-core",
  "qsuite-store",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",
@@ -2548,8 +2550,10 @@ dependencies = [
  "qsuite-worker-proto",
  "rusqlite",
  "rust_decimal",
+ "rustix",
  "serde",
  "serde_json",
+ "serde_path_to_error",
  "sha2",
  "tempfile",
  "thiserror 2.0.21",

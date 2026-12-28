@@ -11,6 +11,7 @@ export const taskKinds: Record<TaskKind, string> = {
   backtest: '回测',
   factor_eval: '单因子评测',
   segment_eval: '样本段补评',
+  arena_import: '靶场导入',
 };
 
 export const statuses: Record<TaskStatus, string> = {

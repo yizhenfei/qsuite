@@ -375,7 +375,7 @@ qfactor study sync [<STUDY>] [--no-curate] [--json]
 
 ### 7.2 `qsuited` 维护类后台任务编排与 HTTP API
 
-长耗时维护计算统一纳入统一任务表 `tasks` 与 `background_tasks` 进行生命周期、实时批次进度、核时统计（`task_stats.total_core_secs`）与中断恢复管理，底层治理波次审计由 `factor_curation_runs` 记录，并由 `JobManager` 经 `WorkerCluster` 调度至在线 `qworker` 算力集群执行：
+`tasks` 管理治理任务的生命周期与进度，`curation_tasks` 保存参数和汇总，`factor_curation_runs` 记录各次运行。`JobManager` 经 `WorkerCluster` 派发到在线 `qworker`，实际核秒记入 `task_stats.total_core_secs`。
 
 - **控制面零指纹常驻与双缓冲/分片流水线（Design Rationale）**：
   - 为防止数万级历史代表指纹（单条解压后约 `330 KiB`）撑爆轻量主节点内存或在单线程 Zlib 解压上造成数十秒冷启动空转，`qsuited` 控制面仅加载代表因子的轻量哈希与优先级元数据；
@@ -383,17 +383,14 @@ qfactor study sync [<STUDY>] [--no-curate] [--json]
   - `CurateScreen` 按 `factor_id mod total_shards` 定向分片至多台 `qworker` 并行驻留与筛选（利用有序代表 ID 集 `SHA-256` 确定性修订号实现跨波次增量治理 `0` 字节历史指纹重传；当单分片预估体积超过节点 `memory_limit_mb` 的 `45%` 时自动切换多子分片流式轮转，彻底消除单机内存天花板），同时全程向调度器实时申报剩余因子 `SupplyForecast` 以驱动 `CloudAutoscaler` 按积压横向扩容；
 - **按批次原子检查点（Batch Checkpoint）**：治理引擎每完成一个批次即以单事务原子落库 `factor_curations`、`factor_fingerprints` 与进度计数，释放本批未落库指纹缓冲并发出实时进度更新；
 - **区分发版重启与人工暂停的恢复机制**：服务发版/重启（`drain` 或进程中断）后，未完成的运行中任务自动转回 `queued` 并从已提交批次断点无缝续跑；人工点击「暂停」的任务保持 `paused` 状态与已完成进度，待人工点击「继续」后从断点恢复。
+- 正常执行中，**治理准备或计算失败**时，执行器保存波次信息并返回错误，统一任务事务按当前执行代次提交 `failed`。人工取消、暂停与服务排空仍按各自控制信号处理。以治理为前置的种子任务只在仍排队并绑定同一失败或已取消的前置任务时失败，不占执行槽，不重复建单。前置成功后才复查待治理范围。
 
 | 方法与路径 | 功能说明 |
 | --- | --- |
-| `GET /api/background-tasks` | 分页查询维护类后台任务列表与各状态计数（支持按 `status` / `kind` 筛选） |
-| `POST /api/background-tasks` | 提交维护类后台任务（如 `{"kind": "factor_curation", "params": {"mode": "incremental" \| "full_rebuild"}}`），返回 `202 Accepted` |
-| `GET /api/background-tasks/{id}` | 查询单个后台任务的实时批次进度、阶段与治理产出汇总 |
-| `POST /api/background-tasks/{id}/pause` | 协作式暂停正在运行的后台任务，保留已提交批次检查点 |
-| `POST /api/background-tasks/{id}/resume` | 从已提交批次检查点继续执行已暂停（`paused`）或异常中断（`failed`）的后台任务 |
-| `POST /api/background-tasks/{id}/cancel` | 取消排队中、运行中或已暂停的后台任务 |
+| `GET /api/tasks`、`GET /api/tasks/{id}` | 查询统一任务列表和单个任务的状态、阶段、进度及计量 |
+| `POST /api/tasks/{id}/{action}` | 通过 `pause`、`resume`、`cancel` 控制任务，通过 `retry` 创建重试任务 |
 | `GET /api/curation/stats` | 返回全局 `factors` 总量、已治理水位线、各 `verdict` / `asset_scope` 计数及活跃/最近完成运行摘要 |
-| `POST /api/curation/run` | 提交治理任务（`mode: "incremental" \| "full_rebuild"`）。返回 `task_id`、任务状态、汇总进度及可空的 `curation_run_id`，支持 `wait: true` |
+| `POST /api/curation/run` | 通过 `mode` 提交增量（`incremental`）或全量（`full_rebuild`）治理任务。默认返回 202 和 `task_id`，可按任务查询进度。`wait: true` 等待成功时返回 200，治理执行失败时返回 502 和 `external_error` |
 | `GET /api/curation/tasks/{task_id}` | 按受管任务查询，状态与后台任务一致。首个批次启动前 `curation_run_id` 为空，启动后指向最近一次运行。CLI 等待期间只轮询此接口，暂停和取消均以非零状态退出 |
 | `GET /api/curation/runs/{curation_run_id}` | 仅按历史运行编号返回该次治理记录。缺失时返回 404 |
 | `GET /api/factors/{target}/curation` | 查询单个公式因子的全局治理画像、代表因子源码及折叠在其名下的重复变体列表 |

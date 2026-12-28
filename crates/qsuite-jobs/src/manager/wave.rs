@@ -157,6 +157,7 @@ impl JobManager {
         let progress = |value: Value| {
             let result = write(value.to_string()).and_then(|()| {
                 self.on_progress(
+                    &ctx.task,
                     job,
                     &wave.api_model,
                     value,
@@ -229,6 +230,16 @@ impl JobManager {
                 control: &control,
             };
             let store = self.factor_service();
+            let create_run = |input: qsuite_factor_service::CreateMiningRunInput<'_>| {
+                self.store()
+                    .create_mining_run_for_job(&ctx.task, job, input)
+                    .map_err(|err| {
+                        // Preserve the original writer error, as for a rejected
+                        // run_started. A stale cursor must never retry a wave.
+                        *failure.borrow_mut() = Some(err);
+                        FactorServiceError::Conflict("mining run registration failed".into())
+                    })
+            };
             let backend = crate::cluster::ClusterComputeBackend::new(
                 self.inner.cluster.clone(),
                 crate::cluster::WorkloadId::MiningJob(job.id),
@@ -238,7 +249,7 @@ impl JobManager {
             let mut miner =
                 MineOrchestrator::new(&store, config, raw, control.stop.clone(), backend)
                     .with_mining_arena_id(job.mining_arena_id)
-                    .with_job_id(job.id)
+                    .with_job(job.id, &create_run)
                     .with_preserve_legacy_ic_horizon(true)
                     .with_drain_flag(control.drain.clone())
                     .with_reset_parse_errors(control.reset_parse_errors)
@@ -315,6 +326,36 @@ impl JobManager {
                         interrupted,
                         stop_reason: (!interrupted && !reason.is_empty()).then_some(reason),
                     }
+                }
+                // Cancellation has already closed this run in the parent's
+                // transaction. A late save through the ordinary task fence
+                // cannot write again, and is not a failed wave.
+                Err(LlmError::Store(_))
+                    if ctx.manager.task(job.id).is_ok_and(|t| {
+                        t.run_epoch == control.epoch
+                            && t.status == qsuite_storage::tasks::TaskStatus::Cancelling
+                    }) =>
+                {
+                    WaveExit {
+                        code: 0,
+                        interrupted: true,
+                        stop_reason: None,
+                    }
+                }
+                Err(LlmError::Compute(error)) => {
+                    use qsuite_worker_proto::ProtoError;
+                    tracing::warn!(job_id = job.id, %error, "mining wave compute error");
+                    // Pre-dispatch failures must not retry a whole wave. Do
+                    // not expose a store path or a raw worker payload.
+                    let message = match *error {
+                        ProtoError::MarketLockTimeout(_) => error.to_string(),
+                        ProtoError::Storage(_) => "mining storage error".into(),
+                        ProtoError::ManifestMismatch(_) => "mining market manifest mismatch".into(),
+                        ProtoError::Cancelled => "mining compute cancelled".into(),
+                        _ => "mining compute error".into(),
+                    };
+                    write(message.clone())?;
+                    return Err(JobsError::External(message));
                 }
                 Err(err) => {
                     write(err.to_string())?;
@@ -561,6 +602,7 @@ impl JobManager {
 
     fn on_progress(
         &self,
+        task: &qsuite_storage::tasks::TaskRecord,
         job: &Job,
         api_model: &str,
         value: serde_json::Value,
@@ -575,8 +617,8 @@ impl JobManager {
                         "mining reported an unexpected model".into(),
                     ));
                 }
-                let id = job.id;
-                self.store().set_run(id, run_id)?;
+                self.store()
+                    .set_run(task, job, run_id, self.inner.cfg.wave_hook.is_some())?;
             }
             Progress::RoundCompleted(round) => {
                 let metrics = RoundMetrics {

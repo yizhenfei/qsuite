@@ -5,7 +5,8 @@ use qsuite_factor_service::{
 };
 use qsuite_factor_types::gp::{GpLiveProgress, GpMineConfig};
 use qsuite_research::gp::{self, GpRunOutcome};
-use qsuite_storage::tasks::TaskStore;
+use qsuite_storage::tasks::{TaskCheckpoint, TaskStore};
+use serde_json::value::RawValue;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 struct GpLiveProgressClear<'a> {
@@ -37,6 +38,16 @@ impl<'de> Deserialize<'de> for StartGpRun {
     where
         D: serde::Deserializer<'de>,
     {
+        let raw = Box::<RawValue>::deserialize(deserializer)?;
+        Self::from_json(raw.get().as_bytes()).map_err(serde::de::Error::custom)
+    }
+}
+
+impl StartGpRun {
+    /// Keep the field path available to HTTP callers, including nested GP options.
+    pub fn from_json(
+        bytes: &[u8],
+    ) -> std::result::Result<Self, serde_path_to_error::Error<serde_json::Error>> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Wire {
@@ -44,15 +55,22 @@ impl<'de> Deserialize<'de> for StartGpRun {
             name: Option<String>,
             config: GpMineConfig,
         }
-        let raw = serde_json::Value::deserialize(deserializer)?;
-        let cfg_obj = raw.get("config").and_then(|v| v.as_object());
+        // Decode the original tokens first. Value can fold duplicate fields and
+        // reinterpret a literal object as a number under arbitrary_precision.
+        let wire: Wire =
+            serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_slice(bytes))?;
+        // Only inspect presence after validation. Even explicit defaults must
+        // survive the arena's horizon adjustment.
+        let fields: serde_json::Value = serde_json::from_slice(bytes).map_err(|error| {
+            serde_path_to_error::Error::new(serde_path_to_error::Track::new().path(), error)
+        })?;
+        let cfg_obj = fields.get("config").and_then(|v| v.as_object());
         let explicit_quality_gate =
             quality_gate_explicit_from_json(cfg_obj.and_then(|c| c.get("quality_gate")));
         let explicit_fitness_min_ic_periods = cfg_obj
             .and_then(|c| c.get("fitness"))
             .and_then(|v| v.as_object())
             .is_some_and(|f| f.get("min_ic_periods").is_some_and(|v| !v.is_null()));
-        let wire: Wire = serde_json::from_value(raw).map_err(serde::de::Error::custom)?;
         Ok(Self {
             name: wire.name,
             config: wire.config,
@@ -68,6 +86,76 @@ pub struct GpMiningRunDetailResponse {
     pub detail: GpMiningRunDetail,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub live_progress: Option<GpLiveProgress>,
+}
+
+pub(super) fn validate_gp_checkpoint(
+    db: &rusqlite::Connection,
+    task_id: i64,
+    cp: &TaskCheckpoint,
+) -> Result<()> {
+    let run = FactorService::get_gp_mining_run_in(db, task_id)?;
+    let invalid = || JobsError::Invalid("incompatible or corrupt GP checkpoint".into());
+    if cp.task_id != task_id || usize::try_from(run.progress_done) != Ok(run.generations_completed)
+    {
+        return Err(invalid());
+    }
+    if run.generations_completed == 0
+        && (run.total_evaluated != 0
+            || run.hall_of_fame_size != 0
+            || run.total_accepted != 0
+            || db
+                .prepare(
+                    "SELECT 1 FROM gp_generation_stats WHERE run_id=?1
+                 UNION ALL SELECT 1 FROM gp_mining_elites WHERE run_id=?1",
+                )?
+                .exists([task_id])?)
+    {
+        return Err(invalid());
+    }
+    // Binding the first market snapshot can precede the first generation.
+    // This input cursor is the only valid alternative to a full engine state.
+    let Ok(state) = serde_json::from_str::<gp::GpCheckpointState>(&cp.cursor_json) else {
+        if cp.commit_seq == 1
+            && cp.snapshot_ref.is_some()
+            && run.generations_completed == 0
+            && serde_json::from_str::<serde_json::Value>(&cp.cursor_json)?
+                == serde_json::json!({
+                    "config_hash": run.config_hash,
+                    "generations_total": run.generations_total,
+                    "population_size": run.population_size,
+                })
+        {
+            return Ok(());
+        }
+        return Err(invalid());
+    };
+    if state.generation != run.generations_completed
+        || state.generation > run.generations_total
+        || state.rng_seed != run.rng_seed
+        || state.total_evaluated != run.total_evaluated
+        || state.finished != (state.generation == run.generations_total)
+    {
+        return Err(invalid());
+    }
+    // Older writers used the generation as the commit sequence. Only a
+    // pre-evaluation population with no committed results can have sequence 0.
+    if state.generation == 0 {
+        if state.total_dedup_skipped != state.pending_dedup_skipped
+            || !state.hall_of_fame.entries.is_empty()
+            || state.pending_population.is_empty()
+            || state.pending_population.len() > run.population_size
+            || state
+                .pending_population
+                .iter()
+                .any(|ind| ind.generation_found != 0)
+            || !state.initial_hashes_match_population()
+        {
+            return Err(invalid());
+        }
+    } else if cp.commit_seq == 0 {
+        return Err(invalid());
+    }
+    Ok(())
 }
 
 impl TaskManager {
@@ -297,7 +385,7 @@ impl TaskManager {
         &self,
         id: i64,
         ctx: &tasks::TaskContext,
-        checkpoint: Option<qsuite_storage::tasks::TaskCheckpoint>,
+        checkpoint: Option<TaskCheckpoint>,
         shutdown: &mut watch::Receiver<bool>,
     ) -> Result<GpRunOutcome> {
         let cancel_source = qsuite_worker_proto::CancelSource::new();
@@ -345,16 +433,20 @@ impl TaskManager {
                     let cursor = serde_json::to_string(state)
                         .map_err(|e| FactorServiceError::InvalidInput(e.to_string()))?;
                     let now_str = timestamp(Utc::now());
+                    // A seeded population is a real checkpoint before generation one.
+                    // A snapshot pin may already occupy the first sequence number.
                     db_pool
                         .write_tx(|tx| {
                             tx.execute(
                                 "INSERT INTO task_checkpoints(task_id, schema_version, commit_seq, cursor_json, updated_at)
-                                 VALUES(?1, 1, ?2, ?3, ?4)
+                                 VALUES(?1, 1, 1, ?2, ?3)
                                  ON CONFLICT(task_id) DO UPDATE SET
-                                     commit_seq = excluded.commit_seq,
+                                     commit_seq = task_checkpoints.commit_seq + 1,
                                      cursor_json = excluded.cursor_json,
-                                     updated_at = excluded.updated_at",
-                                rusqlite::params![id, state.generation as i64, cursor, now_str],
+                                     updated_at = excluded.updated_at
+                                 WHERE task_checkpoints.commit_seq = 0
+                                    OR task_checkpoints.cursor_json <> excluded.cursor_json",
+                                rusqlite::params![id, cursor, now_str],
                             )?;
                             Ok::<_, rusqlite::Error>(())
                         })
@@ -376,30 +468,37 @@ impl TaskManager {
             }
         });
         tokio::pin!(work);
-        tokio::select! {
-            result = &mut work => result,
-            _ = crate::manager::control_requested(&mut control) => {
-                match *control.borrow() {
-                    tasks::ControlSignal::Pause => pause.store(true, Ordering::Release),
-                    tasks::ControlSignal::Cancel => cancel_source.cancel(),
-                    tasks::ControlSignal::Run => {}
-                }
-                let res = work.await;
-                if pause.load(Ordering::Acquire) {
-                    Ok(GpRunOutcome::Paused)
-                } else {
-                    let _ = res;
-                    Ok(GpRunOutcome::Cancelled)
-                }
+        loop {
+            // Pause takes effect between generations. An admitted batch may still
+            // be waiting for a worker, so keep listening for cancel and shutdown.
+            match *control.borrow_and_update() {
+                tasks::ControlSignal::Run => {}
+                tasks::ControlSignal::Pause => pause.store(true, Ordering::Release),
+                tasks::ControlSignal::Cancel => break,
             }
-            _ = crate::manager::shutdown_requested(shutdown) => {
-                pause.store(true, Ordering::Release);
-                drain.store(true, Ordering::Release);
-                self.inner.cluster.changed();
-                let _ = work.await;
-                Ok(GpRunOutcome::Paused)
+            tokio::select! {
+                result = &mut work => {
+                    return if pause.load(Ordering::Acquire) {
+                        Ok(GpRunOutcome::Paused)
+                    } else {
+                        result
+                    };
+                }
+                changed = control.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                }
+                _ = shutdown_requested(shutdown), if !drain.load(Ordering::Acquire) => {
+                    pause.store(true, Ordering::Release);
+                    drain.store(true, Ordering::Release);
+                    self.inner.cluster.changed();
+                }
             }
         }
+        cancel_source.cancel();
+        let _ = work.await;
+        Ok(GpRunOutcome::Cancelled)
     }
 }
 

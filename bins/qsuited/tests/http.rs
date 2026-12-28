@@ -27,7 +27,7 @@ mod common;
 #[path = "../../../crates/qsuite-jobs/tests/common/mod.rs"]
 mod mining;
 
-use common::{api, fixture, get, request, worker};
+use common::{api, factor_set_builds, fixture, get, request, worker};
 
 #[tokio::test]
 async fn failed_task_detail_and_events_explain_the_failure() {
@@ -308,9 +308,9 @@ Ok(tx.last_insert_rowid())
         archived_run_id
     );
 
-    let (named_bt_task_id, named_combo_task_id) = m
+    m
         .db_pool()
-        .write_tx(|tx| -> Result<(i64, i64), qsuite_jobs::JobsError> {
+        .write_tx(|tx| -> Result<(), qsuite_jobs::JobsError> {
             tx.execute(
                 "INSERT INTO study_phases(study_id,phase_kind,segment_seq) VALUES(?1,'factor_combine',1);",
                 [study_id],
@@ -327,25 +327,48 @@ Ok(tx.last_insert_rowid())
                 "UPDATE backtest_tasks SET name='named_bt' WHERE task_id=?1",
                 [done_bt_task_id],
             )?;
+            for expr in ["close", "open"] {
+                tx.execute(
+                    "INSERT INTO factors(expr_toml,expr_hash,canonical_hash,oriented_canonical_hash,kind,source,created_at,updated_at)
+                     VALUES(?1,?2,?2,?2,'expr','manual','2026-01-01','2026-01-01')",
+                    params![format!("[steps]\noutput='{expr}'"), expr],
+                )?;
+                tx.execute(
+                    "INSERT INTO study_factors(study_id,factor_id,status,origin,added_at,updated_at)
+                     VALUES(?1,?2,'accepted','manual','2026-01-01','2026-01-01')",
+                    params![study_id,tx.last_insert_rowid()],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let named_bt_task_id = done_bt_task_id;
+    // Use normal admission so the named retry has evidence for its fixed columns.
+    let named_combo_task_id = m
+        .factor_service()
+        .create_study_combine_run(
+            Some(&study_id.to_string()),
+            &qsuite_factor_service::CreateStudyCombineRunInput {
+                target_name: Some("web_combo".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .id;
+    m.db_pool()
+        .write_tx(|tx| -> Result<(), qsuite_jobs::JobsError> {
             tx.execute(
                 "INSERT INTO factors(name,description,expr_toml,expr_hash,kind,source,created_at,updated_at)
                  VALUES('web_combo','',NULL,'combo_hash_1','lgbm','combine','2026-01-01','2026-01-01')",
                 [],
             )?;
             let combo_factor_id = tx.last_insert_rowid();
+            tx.execute("UPDATE tasks SET status='completed' WHERE task_id=?1",[named_combo_task_id])?;
             tx.execute(
-                "INSERT INTO tasks(kind,title,study_id,priority,status,created_at,enqueued_at,updated_at)
-                 VALUES('combine','web_combo',?1,2,'completed','2026-01-01','2026-01-01','2026-01-01')",
-                [study_id],
+                "UPDATE study_combine_runs SET result_factor_id=?1 WHERE task_id=?2",
+                params![combo_factor_id, named_combo_task_id],
             )?;
-            let combo_task_id = tx.last_insert_rowid();
-            let cfg_json = r#"{"window_mode":"rolling","train_window":242,"valid_window":60,"retrain_every":20,"embargo_days":null,"label_horizon":5,"label_mode":"cs_rank","preprocess":"cs_rank","lgbm":{"objective":"regression","num_boost_round":150,"early_stopping_rounds":20,"learning_rate":0.05,"num_leaves":15,"max_depth":4,"min_data_in_leaf":100,"feature_fraction":0.7,"bagging_fraction":0.8,"bagging_freq":1,"lambda_l1":1.0,"lambda_l2":5.0,"seed":42,"num_threads":4}}"#;
-            tx.execute(
-                "INSERT INTO study_combine_runs(task_id,study_id,segment_seq,target_name,input_factor_ids_json,combine_config_json,result_factor_id)
-                 VALUES(?1,?2,1,'web_combo','[1,2]',?4,?3)",
-                params![combo_task_id, study_id, combo_factor_id, cfg_json],
-            )?;
-            Ok((done_bt_task_id, combo_task_id))
+            Ok(())
         })
         .unwrap();
 
@@ -1315,18 +1338,22 @@ async fn combine_http_wait_benchmark_and_automatic_holdout_evaluation() {
     .await;
     let retried_id = retried["task_id"].as_i64().unwrap();
     assert_ne!(retried_id, se2_id);
-    timeout(Duration::from_secs(20), async {
+    let retried_task = timeout(Duration::from_secs(20), async {
         loop {
             let v = get(&router, &format!("/api/tasks/{retried_id}")).await;
-            assert_ne!(v["status"], "failed", "{v}");
-            if v["status"] == "completed" {
-                break;
+            if matches!(
+                v["status"].as_str(),
+                Some("completed" | "failed" | "cancelled")
+            ) {
+                break v;
             }
             sleep(Duration::from_millis(10)).await;
         }
     })
-    .await
-    .unwrap();
+    .await;
+    let v = factor_set_builds::finish_local_task(&manager, retried_id, retried_task).await;
+    assert_ne!(v["status"], "failed", "{v}");
+    assert_eq!(v["status"], "completed", "{v}");
     let count2: i64 = db
         .query_row(
             "SELECT count(*) FROM study_segment_evals WHERE study_id=? AND factor_id=? AND segment_seq=2",
@@ -1423,6 +1450,8 @@ fn curation_market(manager: &JobManager, days: u8) {
 async fn background_tasks_lifecycle_http() {
     let (_dir, manager, router) = fixture(None);
     curation_market(&manager, 12);
+    // Read the queued version before the scheduler can claim this task.
+    manager.disable_auto_dispatch();
     // Retired /api/background-tasks routes must return 404.
     api(
         &router,
@@ -1481,6 +1510,10 @@ async fn background_tasks_lifecycle_http() {
     assert_eq!(created["status"], "queued");
     let path = format!("/api/tasks/{task_id}");
     let task = get(&router, &path).await;
+    assert_eq!(task["task_id"], task_id);
+    assert_eq!(task["status"], "queued");
+    assert_eq!(task["state_version"], 1);
+    assert_eq!(task["run_epoch"], 0);
     assert_eq!(task["kind"], "curation");
     assert_eq!(
         task["detail_route"],
@@ -1519,7 +1552,46 @@ async fn background_tasks_lifecycle_http() {
     assert_eq!(page["total"], 1);
     assert_eq!(page["items"], json!([]));
 
-    let ver = get(&router, &path).await["state_version"].as_i64().unwrap();
+    // Let the scheduler claim the task, but keep it from finishing between
+    // the version read and either pause request.
+    factor_set_builds::hold_for_worker(&manager);
+    let (stop, shutdown) = watch::channel(false);
+    let scheduler = tokio::spawn(async move { manager.run_scheduler(shutdown).await });
+    let running = timeout(Duration::from_secs(5), async {
+        loop {
+            let current = get(&router, &path).await;
+            if current["wait_reason"] == "worker" {
+                break current;
+            }
+            assert!(
+                matches!(current["status"].as_str(), Some("queued" | "running")),
+                "{current}"
+            );
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(running["task_id"], task_id);
+    assert_eq!(running["status"], "running");
+    assert_eq!(running["state_version"], 2);
+    assert_eq!(running["run_epoch"], 1);
+
+    let events_path = format!("{path}/events");
+    let events = get(&router, &events_path).await;
+    let stale = api(
+        &router,
+        Method::POST,
+        &format!("{path}/pause"),
+        Some(json!({"expected_state_version": task["state_version"]})),
+        StatusCode::CONFLICT,
+    )
+    .await;
+    assert_eq!(stale["error"]["code"], "conflict");
+    assert_eq!(stale["task"], running);
+    assert_eq!(get(&router, &path).await, running);
+    assert_eq!(get(&router, &events_path).await, events);
+
+    let ver = running["state_version"].as_i64().unwrap();
     let paused = api(
         &router,
         Method::POST,
@@ -1531,6 +1603,12 @@ async fn background_tasks_lifecycle_http() {
     assert!(
         matches!(paused["status"].as_str(), Some("pausing" | "paused")),
         "unexpected pause status: {paused}"
+    );
+    assert_eq!(paused["task_id"], task_id);
+    assert_eq!(paused["run_epoch"], 1);
+    assert_eq!(
+        paused["state_version"],
+        if paused["status"] == "pausing" { 3 } else { 4 }
     );
     let paused = timeout(Duration::from_secs(5), async {
         loop {
@@ -1544,6 +1622,9 @@ async fn background_tasks_lifecycle_http() {
     .await
     .unwrap();
     assert_eq!(paused["status"], "paused");
+    assert_eq!(paused["task_id"], task_id);
+    assert_eq!(paused["state_version"], 4);
+    assert_eq!(paused["run_epoch"], 1);
     assert_eq!(
         get(&router, &format!("/api/curation/tasks/{task_id}")).await["status"],
         "paused"
@@ -1554,6 +1635,14 @@ async fn background_tasks_lifecycle_http() {
         "/api/curation/run",
         Some(body),
         StatusCode::CONFLICT,
+    )
+    .await;
+    api(
+        &router,
+        Method::PUT,
+        "/api/settings/site",
+        Some(json!({"local_enabled":true})),
+        StatusCode::OK,
     )
     .await;
     let resumed = api(
@@ -1645,6 +1734,8 @@ async fn background_tasks_lifecycle_http() {
     assert_eq!(page["items"][0]["task_id"], task_id);
     assert_eq!(page["status_counts"]["cancelled"], 1);
     assert_eq!(page["status_counts"]["completed"], 1);
+    stop.send(true).unwrap();
+    scheduler.await.unwrap().unwrap();
 }
 
 #[tokio::test]
@@ -2844,7 +2935,12 @@ async fn status_reports_manual_backups_and_pending_storage_alerts() {
             .last_backup_at
             .is_none()
     );
-    backup_now(manager.layout(), &StorageSettings::default(), now, None).unwrap();
+    let settings = StorageSettings {
+        disk_warn_free_bytes: 1024 * 1024,
+        disk_warn_free_percent: 1,
+        ..StorageSettings::default()
+    };
+    backup_now(manager.layout(), &settings, now, None).unwrap();
     manager
         .store()
         .upsert_storage_alert(
@@ -3810,7 +3906,7 @@ async fn cn_a_factor_eval_inherits_study_fee_bps_and_rejects_fee_override() {
         .unwrap();
     let parsed: serde_json::Value = serde_json::from_str(&req_json).unwrap();
     assert_eq!(parsed["eval_config"]["fee_bps"], 15.0);
-    assert_eq!(qsuite_worker_proto::PROTOCOL_VERSION, 51);
+    assert_eq!(qsuite_worker_proto::PROTOCOL_VERSION, 52);
 }
 
 #[tokio::test]
@@ -4074,14 +4170,14 @@ async fn factor_set_build_lifecycle_http() {
         loop {
             let set = get(&router, &detail).await;
             match set["status"].as_str().unwrap() {
-                "ready" => break set,
                 "queued" | "running" => sleep(Duration::from_millis(20)).await,
-                _ => panic!("{set}"),
+                _ => break set,
             }
         }
     })
-    .await
-    .unwrap();
+    .await;
+    let ready = factor_set_builds::finish_local_task(&manager, id, ready).await;
+    assert_eq!(ready["status"], "ready", "{ready}");
     assert_eq!(ready["factor_ids"], json!([factor]));
     assert_eq!(ready["progress_done"], 1);
     assert_eq!(ready["progress_total"], 1);
@@ -6160,6 +6256,8 @@ async fn cli_ux_dry_run_backtest_groups_and_task_logs_http() {
         StatusCode::OK,
     )
     .await;
+    // Advancing cancels the log fixture's combine run if it is still active.
+    factor_set_builds::wait_for_local_worker_exit(&manager, combine_task_id).await;
     let bt_store =
         qsuite_backtest_store::BacktestStore::open_cli(manager.layout().db_path()).unwrap();
     let strat = bt_store
@@ -7344,6 +7442,7 @@ async fn factor_set_watermark_mode_and_source_filter_http_contract() {
     assert_eq!(preview["items"][0]["factor_id"], f_llm.id);
 
     // Creating a rolling factor set with watermark_mode="segment_end" and exclude_sources=["manual"] succeeds.
+    factor_set_builds::hold_for_worker(&manager);
     let roll = api(
         &r,
         Method::POST,
@@ -7368,6 +7467,7 @@ async fn factor_set_watermark_mode_and_source_filter_http_contract() {
     assert_eq!(roll["spec"]["exclude_sources"], json!(["manual"]));
     assert_eq!(roll["spec"]["max_discovery_end_date"], "2024-12-31");
     assert_eq!(roll["spec"]["rolling"]["watermark_mode"], "segment_end");
+    assert_eq!(roll["status"], "queued");
 
     // watermark_mode="ignore" is rejected with 422.
     api(
@@ -7405,6 +7505,7 @@ async fn factor_set_watermark_mode_and_source_filter_http_contract() {
         StatusCode::BAD_REQUEST,
     )
     .await;
+    factor_set_builds::cancel_and_drain(&manager, &[roll["build_task_id"].as_i64().unwrap()]).await;
 }
 
 #[tokio::test]
@@ -7555,6 +7656,7 @@ async fn factor_set_neutralize_enum_validation_and_override_semantics() {
     );
 
     // PIT create overriding neutralize is accepted asynchronously (202).
+    factor_set_builds::hold_for_worker(&manager);
     let pit_override = api(
         &r,
         Method::POST,
@@ -7568,6 +7670,7 @@ async fn factor_set_neutralize_enum_validation_and_override_semantics() {
     )
     .await;
     assert_eq!(pit_override["spec"]["neutralize"], "market");
+    assert_eq!(pit_override["status"], "queued");
     assert!(pit_override["build_task_id"].is_i64());
 
     // Crypto study must reject non-'none' neutralize on both preview and create.
@@ -7635,6 +7738,11 @@ async fn factor_set_neutralize_enum_validation_and_override_semantics() {
         &format!("/api/studies/{crypto_id}/factor-sets/preview"),
         Some(json!({"neutralize": "none"})),
         StatusCode::OK,
+    )
+    .await;
+    factor_set_builds::cancel_and_drain(
+        &manager,
+        &[pit_override["build_task_id"].as_i64().unwrap()],
     )
     .await;
 }

@@ -1,9 +1,11 @@
 use super::*;
 use qsuite_factor_service::{
-    CreateMiningArenaInput, FactorKind, FactorSortField, FactorSortOrder, GpMiningRunRecord,
-    GruMiningAttemptRecord, GruMiningRunRecord, ListMiningArenaFactorsQuery, ListMiningArenasQuery,
-    MiningArenaDetail, MiningArenaFactorOrigin, MiningArenaFactorPage, MiningArenaFactorStatus,
-    MiningArenaPage, MiningArenaRecord, MiningArenaStatus, UpdateMiningArenaInput,
+    ArenaImportDetail, ArenaImportOptions, ArenaImportOutcome, ArenaImportRunPage,
+    ArenaImportRunRecord, CreateMiningArenaInput, FactorKind, FactorSortField, FactorSortOrder,
+    GpMiningRunRecord, GruMiningAttemptRecord, GruMiningRunRecord, ListMiningArenaFactorsQuery,
+    ListMiningArenasQuery, MiningArenaDetail, MiningArenaFactorOrigin, MiningArenaFactorPage,
+    MiningArenaFactorStatus, MiningArenaPage, MiningArenaRecord, MiningArenaStatus,
+    UpdateMiningArenaInput,
 };
 use qsuite_jobs::{
     FactorEvalJobRecord, GpMiningRunDetailResponse, StartGpRun, StartGruRun, SubmitFactorEval,
@@ -62,6 +64,15 @@ pub(super) fn routes() -> Router<JobManager> {
         .route(
             "/mining-arenas/{target}/gp-runs/{run_id}/cancel",
             post(cancel_gp_run),
+        )
+        .route(
+            "/mining-arenas/{target}/imports",
+            get(list_imports).post(submit_import),
+        )
+        .route("/mining-arenas/{target}/imports/{run_id}", get(get_import))
+        .route(
+            "/mining-arenas/{target}/imports/{run_id}/cancel",
+            post(cancel_import),
         )
 }
 
@@ -392,18 +403,22 @@ async fn submit_eval(
 
 async fn get_eval(
     State(manager): State<JobManager>,
+    Extension(principal): Extension<AuthPrincipal>,
     ApiPath((target, eval_id)): ApiPath<(String, String)>,
 ) -> Result<Json<FactorEvalJobRecord>, ApiError> {
-    blocking(move || manager.get_range_factor_eval(&target, &eval_id).map(Json)).await
+    let mut job = blocking(move || manager.get_range_factor_eval(&target, &eval_id)).await?;
+    sanitize_error_opt(&principal, &mut job.error);
+    Ok(Json(job))
 }
 
 async fn cancel_eval(
     State(manager): State<JobManager>,
+    Extension(principal): Extension<AuthPrincipal>,
     ApiPath((target, eval_id)): ApiPath<(String, String)>,
 ) -> Result<Json<FactorEvalJobRecord>, ApiError> {
-    Ok(Json(
-        manager.cancel_range_factor_eval(target, eval_id).await?,
-    ))
+    let mut job = manager.cancel_range_factor_eval(target, eval_id).await?;
+    sanitize_error_opt(&principal, &mut job.error);
+    Ok(Json(job))
 }
 
 #[derive(Deserialize, Default)]
@@ -601,8 +616,10 @@ async fn start_gp_run(
     State(manager): State<JobManager>,
     Extension(principal): Extension<AuthPrincipal>,
     ApiPath(target): ApiPath<String>,
-    ApiJson(body): ApiJson<StartGpRun>,
+    body: Result<axum::body::Bytes, axum::extract::rejection::BytesRejection>,
 ) -> Result<(StatusCode, Json<GpMiningRunRecord>), ApiError> {
+    let bytes = body.map_err(|e| ApiError::new(e.status(), "invalid_json", e.body_text()))?;
+    let body = StartGpRun::from_json(&bytes).map_err(decode_api_json_error)?;
     Ok((
         StatusCode::ACCEPTED,
         Json(
@@ -654,6 +671,149 @@ async fn cancel_gp_run(
 ) -> Result<Json<GpMiningRunRecord>, ApiError> {
     let mut run = manager
         .cancel_range_gp_run_for_actor(&principal.task_actor(), target, run_id)
+        .await?;
+    sanitize_error_opt(&principal, &mut run.error_message);
+    Ok(Json(run))
+}
+
+fn default_import_kinds() -> Vec<FactorKind> {
+    vec![FactorKind::Expr]
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct SubmitImportBody {
+    dry_run: bool,
+    source_arena_ids: Option<Vec<String>>,
+    source_study_id: Option<String>,
+    factor_ids: Option<Vec<i64>>,
+    #[serde(default = "default_import_kinds")]
+    kinds: Vec<FactorKind>,
+    exclude_sources: Vec<qsuite_factor_service::FactorSource>,
+    exclude_field_groups: Vec<String>,
+    max_discovery_end_date: Option<String>,
+    recheck_rejected: bool,
+    #[serde(default = "default_true")]
+    record_rejections: bool,
+    max_abs_rank_corr: Option<f64>,
+}
+
+impl Default for SubmitImportBody {
+    fn default() -> Self {
+        Self {
+            dry_run: false,
+            source_arena_ids: None,
+            source_study_id: None,
+            factor_ids: None,
+            kinds: default_import_kinds(),
+            exclude_sources: Vec::new(),
+            exclude_field_groups: Vec::new(),
+            max_discovery_end_date: None,
+            recheck_rejected: false,
+            record_rejections: true,
+            max_abs_rank_corr: None,
+        }
+    }
+}
+
+impl SubmitImportBody {
+    fn into_options(self) -> ArenaImportOptions {
+        ArenaImportOptions {
+            source_arena_ids: self.source_arena_ids,
+            source_study_id: self.source_study_id,
+            factor_ids: self.factor_ids,
+            kinds: self.kinds,
+            exclude_sources: self.exclude_sources,
+            exclude_field_groups: self.exclude_field_groups,
+            max_discovery_end_date: self.max_discovery_end_date,
+            recheck_rejected: self.recheck_rejected,
+            record_rejections: self.record_rejections,
+            max_abs_rank_corr: self.max_abs_rank_corr,
+        }
+    }
+}
+
+async fn submit_import(
+    State(manager): State<JobManager>,
+    Extension(principal): Extension<AuthPrincipal>,
+    ApiPath(target): ApiPath<String>,
+    ApiJson(body): ApiJson<SubmitImportBody>,
+) -> Result<axum::response::Response, ApiError> {
+    use axum::response::IntoResponse;
+    let dry_run = body.dry_run;
+    let options = body.into_options();
+    if dry_run {
+        let preview = manager.preview_mining_arena_import(target, options).await?;
+        Ok((StatusCode::OK, Json(preview)).into_response())
+    } else {
+        let mut run = manager
+            .start_mining_arena_import_for_actor(&principal.task_actor(), target, options)
+            .await?;
+        sanitize_error_opt(&principal, &mut run.error_message);
+        Ok((StatusCode::ACCEPTED, Json(run)).into_response())
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct ListImportsParams {
+    limit: Option<usize>,
+    offset: Option<usize>,
+}
+
+async fn list_imports(
+    State(manager): State<JobManager>,
+    Extension(principal): Extension<AuthPrincipal>,
+    ApiPath(target): ApiPath<String>,
+    ApiQuery(params): ApiQuery<ListImportsParams>,
+) -> Result<Json<ArenaImportRunPage>, ApiError> {
+    let limit = page_limit(params.limit)?;
+    let mut page = manager
+        .list_mining_arena_imports(target, limit, params.offset.unwrap_or(0))
+        .await?;
+    for run in &mut page.items {
+        sanitize_error_opt(&principal, &mut run.error_message);
+    }
+    Ok(Json(page))
+}
+
+#[derive(Deserialize, Default)]
+struct GetImportParams {
+    outcome: Option<ArenaImportOutcome>,
+    items_limit: Option<usize>,
+    items_offset: Option<usize>,
+}
+
+async fn get_import(
+    State(manager): State<JobManager>,
+    Extension(principal): Extension<AuthPrincipal>,
+    ApiPath((target, run_id)): ApiPath<(String, i64)>,
+    ApiQuery(params): ApiQuery<GetImportParams>,
+) -> Result<Json<ArenaImportDetail>, ApiError> {
+    let items_limit = page_limit(params.items_limit)?;
+    let mut detail = manager
+        .get_mining_arena_import(
+            target,
+            run_id,
+            params.outcome,
+            items_limit,
+            params.items_offset.unwrap_or(0),
+        )
+        .await?;
+    sanitize_error_opt(&principal, &mut detail.run.error_message);
+    Ok(Json(detail))
+}
+
+async fn cancel_import(
+    State(manager): State<JobManager>,
+    Extension(principal): Extension<AuthPrincipal>,
+    ApiPath((target, run_id)): ApiPath<(String, i64)>,
+) -> Result<Json<ArenaImportRunRecord>, ApiError> {
+    let mut run = manager
+        .cancel_mining_arena_import_for_actor(&principal.task_actor(), target, run_id)
         .await?;
     sanitize_error_opt(&principal, &mut run.error_message);
     Ok(Json(run))

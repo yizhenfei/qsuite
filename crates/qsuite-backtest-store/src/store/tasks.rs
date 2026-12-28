@@ -8,6 +8,8 @@ use qsuite_storage::tasks::{TaskKind, TaskPriority, TaskStatus, TaskStore};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::Deserialize;
 
+mod recovery;
+
 const SELECT: &str = "SELECT
     t.task_id, t.study_id, t.segment_seq, t.source_run_id, t.name, t.strategy_id, t.strategy_build_id,
     t.request_json, t.run_id,
@@ -73,14 +75,6 @@ fn is_secret_delim(b: u8) -> bool {
     b.is_ascii_whitespace() || matches!(b, b'\'' | b'"' | b'&' | b';' | b',' | b')' | b']' | b'>')
 }
 
-fn is_path_start_delim(b: u8) -> bool {
-    b.is_ascii_whitespace() || matches!(b, b'\'' | b'"' | b'(' | b'[' | b'=' | b':' | b',' | b';')
-}
-
-fn is_path_end_delim(b: u8) -> bool {
-    b.is_ascii_whitespace() || matches!(b, b'\'' | b'"' | b')' | b']' | b',' | b';' | b'>' | b':')
-}
-
 fn starts_with_ci(bytes: &[u8], pos: usize, needle: &[u8]) -> bool {
     bytes
         .get(pos..pos + needle.len())
@@ -138,42 +132,10 @@ fn sanitize_summary_error(raw: Option<String>) -> Option<String> {
                 continue;
             }
         }
-        // Windows drive path, e.g. C:\foo\bar
-        let at_path_start = i == 0 || is_path_start_delim(bytes[i - 1]);
-        if at_path_start
-            && bytes[i].is_ascii_alphabetic()
-            && bytes.get(i + 1) == Some(&b':')
-            && bytes.get(i + 2) == Some(&b'\\')
-        {
-            let mut j = i + 3;
-            while j < bytes.len() && !is_path_end_delim(bytes[j]) {
-                j += 1;
-            }
+        if let Some(end) = qsuite_storage::redaction::host_path_end(&raw, i) {
             out.push_str("[REDACTED_PATH]");
-            i = j;
+            i = end;
             continue;
-        }
-        // Absolute Unix host path, e.g. /Users/name/file or /tmp/run.log
-        if at_path_start
-            && bytes[i] == b'/'
-            && bytes
-                .get(i + 1)
-                .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'.')
-            && !(i >= 2 && bytes[i - 1] == b':' && bytes[i - 2].is_ascii_alphabetic())
-        {
-            let mut j = i + 1;
-            let mut has_slash = false;
-            while j < bytes.len() && !is_path_end_delim(bytes[j]) {
-                if bytes[j] == b'/' {
-                    has_slash = true;
-                }
-                j += 1;
-            }
-            if has_slash && j > i + 3 {
-                out.push_str("[REDACTED_PATH]");
-                i = j;
-                continue;
-            }
         }
         let ch = raw[i..].chars().next().unwrap();
         out.push(ch);
@@ -607,10 +569,13 @@ impl BacktestStore {
         self.pool.write_tx(|tx| {
             let tk = TaskStore::get_task_in(tx, id)?
                 .ok_or_else(|| Error::NotFound(format!("task {id}")))?;
-            if tk.status != TaskStatus::Running {
+            if tk.kind != TaskKind::Backtest || tk.status != TaskStatus::Running {
                 return Err(Error::Conflict(format!("task {id} is not running")));
             }
             let t = task(tx, id)?;
+            if tk.study_id != Some(t.study_id) || t.run_id.is_some() {
+                return Err(Error::Conflict(format!("task {id} cannot publish another result")));
+            }
             if tx
                 .prepare_cached("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='studies'")?
                 .exists([])?
@@ -632,28 +597,7 @@ impl BacktestStore {
             }
             let trading_days = run.metrics.trading_days as i64;
             let timing_for_stats = run.timing.clone();
-            let saved = Self::save_run_with_lineage_and_meta_in(
-                tx,
-                Some(t.study_id),
-                Some(t.segment_seq),
-                t.source_run_id,
-                t.name.as_deref(),
-                plugin_sha256,
-                Some(t.strategy_id),
-                Some(t.strategy_build_id),
-                &t.request.factor_bindings,
-                t.request.phase.as_ref(),
-                &t.request.tags,
-                t.request.note.as_deref(),
-                run,
-            )?;
-            if let Some(archive) = archive {
-                archive.save_in(tx, saved.id)?;
-            }
-            tx.execute(
-                "UPDATE backtest_tasks SET run_id=?1 WHERE task_id=?2",
-                params![saved.id, id],
-            )?;
+            Self::persist_result_in(tx, &t, plugin_sha256, run, archive)?;
             let ts = now();
             tx.execute(
                 "UPDATE tasks
@@ -692,7 +636,60 @@ impl BacktestStore {
                     params![id, stage_durations, biz_counters, ts],
                 )?;
             }
+            TaskStore::transition_task_state_in(tx, id, tk.state_version, TaskStatus::Completed, &ts)?;
+            clear_resource_waits(tx, id)?;
             task(tx, id)
         })
     }
+
+    pub(crate) fn persist_result_in(
+        tx: &rusqlite::Transaction<'_>,
+        t: &BacktestTaskRecord,
+        plugin_sha256: &str,
+        run: qsuite_backtest_types::BacktestRunInput,
+        archive: Option<&BacktestArchive>,
+    ) -> Result<()> {
+        let saved = Self::save_run_with_lineage_and_meta_in(
+            tx,
+            Some(t.study_id),
+            Some(t.segment_seq),
+            t.source_run_id,
+            t.name.as_deref(),
+            plugin_sha256,
+            Some(t.strategy_id),
+            Some(t.strategy_build_id),
+            &t.request.factor_bindings,
+            t.request.phase.as_ref(),
+            &t.request.tags,
+            t.request.note.as_deref(),
+            run,
+        )?;
+        if let Some(archive) = archive {
+            archive.save_in(tx, saved.id)?;
+        }
+        if tx.execute(
+            "UPDATE backtest_tasks SET run_id=?1 WHERE task_id=?2 AND run_id IS NULL",
+            params![saved.id, t.id],
+        )? != 1
+        {
+            return Err(Error::Conflict(format!(
+                "task {} already has a result",
+                t.id
+            )));
+        }
+        Ok(())
+    }
+}
+
+fn clear_resource_waits(tx: &rusqlite::Transaction<'_>, id: i64) -> Result<()> {
+    // Standalone backtest databases do not install the jobs migrations.
+    if tx
+        .prepare_cached(
+            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='task_resource_waits'",
+        )?
+        .exists([])?
+    {
+        tx.execute("DELETE FROM task_resource_waits WHERE task_id=?", [id])?;
+    }
+    Ok(())
 }

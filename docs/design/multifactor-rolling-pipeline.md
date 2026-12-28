@@ -133,12 +133,13 @@ CREATE INDEX idx_factor_combine_seg_models_blob
 
 ### 3.1 模块一：课题水印开关、中性化域覆盖与滚动时间片 `FactorSet`
 - `StudyRecord` 新增 `ignore_discovery_watermark: bool`（默认 `false`）与 `holdout_policy: HoldoutCombinePolicy`（默认 `frozen_last_fold`）。进入 `holdout_audit` 或关闭后只读锁定；存在 `factor_combine_segment_models` 记录后 `holdout_policy` 不可修改。
-- `ignore_discovery_watermark == true` 时，`Study Factor Sync` 与 `Rolling FactorSet` 均跳过 `f.discovery_end_date` 过滤且 `firewall_blocked_count == 0`，但数值评测与相关性去重仍严守 `<= t_win_end(s)`。
+- `ignore_discovery_watermark == true` 时，课题同步与滚动建集跳过课题默认的发现日限制，`firewall_blocked_count == 0`。集合显式设置的水印约束仍生效，数值评测与相关性去重仍严守 `<= t_win_end(s)`。
 - `FactorSetFilterSpec` 新增 `neutralize: Option<NeutralizeMode>`、`max_discovery_end_date: Option<TradeDate>`、`sources: Vec<FactorSource>`、`exclude_sources: Vec<FactorSource>` 与 `rolling: Option<FactorSetRollingSpec>`（`step_bars`, `window_bars`, `eval_horizon`, `head_quantile`, `max_replacements`, `auto_import_global`, `watermark_mode: Option<RollingWatermarkMode>`）。
 - **水印截断模式与上限（`watermark_mode` + `max_discovery_end_date`）**：
   - `RollingWatermarkMode` 仅提供 `slice_end` 与 `segment_end` 两个枚举值，刻意不暴露 `"ignore"`，确保严格课题（`ignore_discovery_watermark = false`）无法在因子集层绕过课题级防穿越契约；
   - `watermark_mode = segment_end` 在初建段取建集段 `end_date`（开放末段取 `resolved_segment_end`），在 Holdout 续滚段（`segment_seq > build_segment_seq`）自动取 `max(build_segment.end_date, window_end)`，既解除历史切片“归零”问题又阻断后置段内未来水印泄露；
-  - `max_discovery_end_date` 与 `watermark_mode` 正交取 `min(auto_cutoff, max_discovery_end_date)`，且全路径（静态 / 预览 / PIT / 滚动）生效；严格课题下禁止 `max_discovery_end_date > current_segment.end_date`；任何启用水印截断的路径对 `discovery_end_date IS NULL` 一律 fail-closed 拦截。
+  - `max_discovery_end_date` 与 `watermark_mode` 取 `min(auto_cutoff, max_discovery_end_date)`，且全路径（静态 / 预览 / PIT / 滚动）生效。严格课题下禁止 `max_discovery_end_date > current_segment.end_date`。滚动候选扫描启用截断时排除空水印。
+  - 初建和续滚在发布写事务中重读课题和因子发现日，检查本批所有切片成员及并集重算时新增的课题关联。严格课题下，非空发现日不得晚于当前已解锁段的截止日，开放段没有固定段末限制。显式 `max_discovery_end_date` 在两种课题模式下均包含等值、排除空水印。未设置显式上限时，课题段界检查允许空水印。`eval_end` 不参与发现日比较。
 - **表达式来源过滤（`sources` / `exclude_sources`）**：仅接受 `expr` 合法来源（`manual | llm | gp`），禁止白名单与黑名单重叠、禁止黑名单清空全部来源，且 `include_ids` 不得与来源或水印截断冲突；全路径（静态 / 预览 / PIT / 滚动）生效。
 - **准入状态过滤（`accepted_only` × `auto_import_global`）**：
   - 滚动建集每片候选扫描、相邻切片预取（`prefetch`）与样本外续滚共用唯一入口 `rolling_slice_candidates`；
@@ -151,11 +152,23 @@ CREATE INDEX idx_factor_combine_seg_models_blob
 
 ### 3.2 模块二：样本外锁定契约两步因果续滚（含 `GRU` & Migration `v34` / `PROTOCOL_VERSION = 46`）
 - 课题 `holdout_policy == RollingContinuation` 推进至后置样本段时，在 `SegmentEval` 中对全部已采纳 `Lgbm` / `Linear` / `Gru` 模型（含绑定因子集的 combo GRU 与 `factor_set_id IS NULL` 的独立 PV GRU）执行：
-  1. 若绑定滚动 `FactorSet`，幂等续算该段新切片（同一滚动集仅执行一次，前序段切片只读）；
+  1. Linear 与 LightGBM 按模型冻结的规则和历史切片续算。仍有关联且规则和前缀相符时共享该集合已发布的新片，并更新末窗详情。GRU 沿用原集合续算。前序段切片只读。
   2. 基于锁定契约续训该段折模型（`fold_index_offset = prev_folds.len()`）：
      - `Lgbm` / `Linear`：保持前序段 `input_factors` 在 `0..M_prev`、新并集因子追加在 `M_prev..M_new`，串联 `[prev_folds..., new_folds...]` 写 CAS Blob 并登记至 `factor_combine_segment_models`；
      - `Gru`：`GruModelEntry` / `GruModelHeaderEntry` 新增向后兼容可选字段 `active_extra_indices: Option<Vec<u16>>`，`GruFoldSummary` 新增 `slice_seq: Option<usize>`，`RunGruTrain` / `RunGruShard` / `FinalizeGru` 新增 `factor_set_slices` 与 `fold_index_offset`；前序段 `extra_factors` 固定于 `0..M_prev`（当并集扩展时将旧折显式钉死至 `0..M_prev`），串联 `[prev_models..., new_models...]` 写 CAS Blob 并登记至 `factor_gru_segment_models`（`factor` Migration `v34`，同步纳入 `active_model_blob_hashes_in` GC 保护、`FACTOR_SERVICE_OWNED_TABLES` 与 `holdout_policy` 修改锁）；
   3. 用该扩展模型包执行 `EvalCombine` / `EvalGru`；下游回测装配（`mounted_factors`）、`factor export-scores`、`factor eval` 与 `factor corr` 统一通过 `get_factor_source_spec_for_study_segment` 按 `(factor_id, study_id, segment_seq)` 加载（缺失时返回 `409 Conflict`，严禁静默回退至旧段权重）。
+
+#### Linear 与 LightGBM 训练计划
+
+提交事务同时保留名称、检查重复并冻结来源。固定列含直接指定和静态集合。滚动列保存发布片、生效日、筛选规格、父集合与排除集合解析出的成员。主列、额外列和配置沿用任务快照。预检和提交以当前可见的交易日历预排折，入队不写行情绑定。调度器按[行情快照生命周期](market-snapshot-lifecycle.md#首次绑定遇到排他锁)取得快照后，使用绑定日历和冻结来源重排训练、验证和预测日期及有序活跃列，在派发前完成判重和持久化。等待期间若行情切换使两个待绑定计划相同，较早的任务保留名额。集合关联只用于展示和同步发布，删除集合保留任务和模型的计划。后续段随分段模型保存延长后的切片序列。
+
+同一课题按有效折、列角色、生效配置和续滚规则判重。名称、集合编号、片内展示排名、未参与排折的历史切片和无效配置不参与判重。必选列 `include_ids` 取各 ID 首次出现的位置，忽略后续重复项。来源按允许的集合、分组配额按生效的席位数判定。无法产生留任名额的替换上限和未参与筛选、排序或留任的成本参数不改变身份。预检与创建共用校验，预检不保留名额。活动任务或已有本费率评测的同一模型返回 409。首训一致但后续选列规则不同的模型可分别注册，模型内容相同可复用同一 CAS 对象。课题内的计划摘要用 `combine_plan_v1` 标识。新任务注册时将摘要与行情快照编码为 `combine_model_v1` 全局身份，评测关联这个身份。工作节点的 `combo_hash` 用于核算执行请求。费率独立于模型身份，匹配旧费率模型时仅评测已存权重。无法证明旧名对应同一计划时，在派发前提示换名新建。
+
+factor v40 保留旧行和旧哈希。旧任务只有在原集合与必要发布证据完整时才能恢复，空关联无法区分直接固定列与已删除的滚动集合。重试遇缺证返回 409，接管只令该任务失败。旧模型可从已存折判断实际固定列或滚动列，读取、采纳与原段评分不要求续滚规则。需续训的已采纳滚动模型若缺少规则，在解锁下一段前中止。研究员可据原意重建集合或显式指定固定列并另建模型，替换采纳后推进。
+
+额外列按统一特征矩阵定位。与主列重合时标记原列，新列追加在末尾。归档按这个列序保存元数据，以 ID 和表达式哈希关联本次派发时的公式。特征重要性可以单独排序，不转作权重列序。续滚追加主列时，按 ID 调整旧折的活跃列下标。
+
+组合模型的新计算会核验归档 ID、特征元数据和当时的公式。已证实公式或列错配的模型保留只读档案、已有评测、采纳和计量，禁止新采纳。存在错配风险但证据不足时单独标为未核实。两类都在派发或推进样本段前拒绝新计算，不用当前公式修补历史。处理方式见[组合模型核对](../guides/factor-combine.md#核对结果)。
 
 ### 3.3 模块三：`Combine` 按片查表、`monotone_by_factor` 与逐列因果 `TsZscore`
 - **滚动集初训输入**：第 3.1 节的 `accepted_only` 只决定建集候选范围。Linear 和 LightGBM 初训时，主输入与额外输入的并集须覆盖每个已发布切片引用的全部 ID，且每项均须为当前课题中 `evaluated` 或 `accepted` 的公式。预检和提交按切片顺序核对，缺项在创建任务和冻结输入前返回 `400`，与 `wait` 无关。每个缺项报告首次出现的切片，课题不可见的因子不披露编号。

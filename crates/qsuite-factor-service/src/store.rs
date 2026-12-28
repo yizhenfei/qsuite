@@ -8,7 +8,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod recovery;
 mod study;
+use recovery::resumed_snapshot_in;
 mod top5_screen;
 use study::{load_study, require_phase};
 pub(crate) mod convergence;
@@ -27,6 +29,7 @@ mod lgbm;
 #[cfg(test)]
 pub(crate) use lgbm::enqueue_segment_eval_in;
 pub use lgbm::{SegmentEvalTaskRecord, active_model_blob_hashes_in, resolve_ts_zscore_col_indices};
+pub(crate) mod arena_imports;
 pub(crate) mod migrate_v23;
 pub(crate) mod migrate_v31;
 pub(crate) mod migrate_v37;
@@ -46,6 +49,7 @@ pub struct FactorService {
     pool: SqlitePool,
     blobs_dir: Option<PathBuf>,
     combine_calendar: Option<std::sync::Arc<dyn CombineCalendarSource>>,
+    factor_set_clock: Option<factor_sets::BuildClock>,
 }
 
 type Result<T> = std::result::Result<T, FactorServiceError>;
@@ -325,6 +329,20 @@ pub const FACTOR_MIGRATIONS: &[Migration] = &[
         name: "mining_arena_ic_horizon_and_rank_ic_gates",
         sql: include_str!("schema_v39.sql"),
     },
+    Migration {
+        disable_foreign_keys: false,
+        namespace: NAMESPACE,
+        version: 40,
+        name: "frozen_combine_plans",
+        sql: include_str!("schema_v40.sql"),
+    },
+    Migration {
+        disable_foreign_keys: true,
+        namespace: NAMESPACE,
+        version: 41,
+        name: "mining_arena_batch_eval_import",
+        sql: include_str!("schema_v41.sql"),
+    },
 ];
 
 fn needs_backfill(conn: &Connection) -> Result<bool> {
@@ -429,6 +447,10 @@ fn apply_factor_post_convergence_hook(tx: &Transaction<'_>, migration: &Migratio
     }
     if migration.version == 38 {
         migrate_v38::apply(tx)?;
+    }
+    if migration.version == 41 {
+        restore_jobs_v19_views_if_present_in(tx)?;
+        qsuite_storage::tasks::verify_foreign_keys_in(tx)?;
     }
     Ok(())
 }
@@ -1081,6 +1103,7 @@ impl FactorService {
         Self {
             blobs_dir: None,
             combine_calendar: None,
+            factor_set_clock: None,
             pool,
         }
     }
@@ -1491,6 +1514,7 @@ impl FactorService {
                 check_name(tx, &market, Some(n), id)?;
             }
             if name.is_some() || description.is_some() {
+                lgbm::require_editable(tx, id)?;
                 tx.execute(
                     "UPDATE factors SET name=?, description=?, updated_at=? WHERE id=?",
                     params![
@@ -1588,6 +1612,15 @@ impl FactorService {
         let existing = record(tx, study_id, id)?;
         if input.status.is_some() || input.status_note.is_some() {
             require_phase(&study, production_phase_for_factor(tx, existing.kind, id)?)?;
+        }
+        if matches!(existing.kind, FactorKind::Lgbm | FactorKind::Linear)
+            && (input.name.is_some()
+                || input.description.is_some()
+                || input.status_note.is_some()
+                || (input.status == Some(FactorStatus::Accepted)
+                    && existing.status != FactorStatus::Accepted))
+        {
+            lgbm::require_editable(tx, id)?;
         }
         let status = input.status.unwrap_or(existing.status).to_string();
         if matches!(

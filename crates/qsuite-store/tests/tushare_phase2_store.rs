@@ -429,14 +429,15 @@ fn gc_retains_current_and_archived_phase2_files() {
         .filter(|path| !current_paths.contains(path))
         .collect();
     assert_eq!(historical.len(), TABLES.len());
-    for partition_dir in [DATA_DIR, PLEDGE_STAT_DIR, FUND_SHARE_DIR] {
+    let orphan_dirs = [DATA_DIR, PLEDGE_STAT_DIR, FUND_SHARE_DIR];
+    for partition_dir in orphan_dirs {
         fs::write(store.root().join(partition_dir).join("orphan.parquet"), []).unwrap();
     }
     assert_eq!(
         gc_unreferenced_parquet(store.root(), usize::MAX, Duration::ZERO)
             .unwrap()
             .deleted_parquet_files,
-        3
+        0
     );
     assert_eq!(
         gc_unreferenced_parquet(store.root(), 1, Duration::ZERO)
@@ -453,12 +454,17 @@ fn gc_retains_current_and_archived_phase2_files() {
         gc_unreferenced_parquet(store.root(), 0, Duration::ZERO)
             .unwrap()
             .deleted_parquet_files,
-        historical.len()
+        0
     );
     assert!(
         historical
             .iter()
-            .all(|path| !store.root().join(path).exists())
+            .all(|path| store.root().join(path).is_file())
+    );
+    assert!(
+        orphan_dirs
+            .iter()
+            .all(|dir| store.root().join(dir).join("orphan.parquet").is_file())
     );
     assert_eq!(store.verify_manifest_files().unwrap(), current);
 }

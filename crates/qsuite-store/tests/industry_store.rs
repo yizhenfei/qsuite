@@ -147,15 +147,27 @@ fn physical_schema_publish_verify_tamper_gc() {
         assert!(matches!(chunk.compression(), Compression::ZSTD(_)));
         assert!(chunk.dictionary_page_offset().is_some());
     }
+    let original = fs::read(&path).unwrap();
+    let pointer = fs::read(store.manifest_path()).unwrap();
     fs::write(&path, b"tamper").unwrap();
     assert!(store.verify_security_industry().is_err());
     assert!(gc_unreferenced_parquet(store.root(), 5, Duration::ZERO).is_err());
-    store.publish_security_industry(&[]).unwrap();
-    assert!(store.verify_security_industry().unwrap().is_empty());
+    assert!(matches!(
+        store.publish_security_industry(&[]),
+        Err(StoreError::IntegrityMismatch { .. })
+    ));
+    fs::write(&path, original).unwrap();
+    assert!(store.publish_security_industry(&[]).is_err());
+    assert_eq!(fs::read(store.manifest_path()).unwrap(), pointer);
+    assert_eq!(store.verify_security_industry().unwrap(), rows);
+    let merged = [row("2000-01-01", None)];
+    store.publish_security_industry(&merged).unwrap();
+    assert_eq!(store.verify_security_industry().unwrap(), merged);
+    fs::write(&path, b"tamper").unwrap();
     let report = gc_unreferenced_parquet(store.root(), usize::MAX, Duration::ZERO).unwrap();
-    assert_eq!(report.deleted_parquet_files, 1);
+    assert_eq!((report.deleted_parquet_files, report.freed_bytes), (0, 0));
     assert_eq!(report.pruned_manifests, 1);
-    assert!(!path.exists());
+    assert_eq!(fs::read(path).unwrap(), b"tamper");
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -186,5 +198,39 @@ fn reads_legacy_parquet_with_industry_as_subindustry() {
     let mut writer = ArrowWriter::try_new(File::create(&path).unwrap(), schema, None).unwrap();
     writer.write(&batch).unwrap();
     writer.close().unwrap();
-    assert_eq!(read_security_industry_parquet(&path).unwrap(), [expected]);
+    let expected = [expected];
+    assert_eq!(read_security_industry_parquet(&path).unwrap(), expected);
+    let store = DataStore::new(dir.path().join("market"));
+    store
+        .publish_trading_calendar(
+            &TradingCalendar::new(vec![CALENDAR_START_DATE, date("2024-01-02")]).unwrap(),
+        )
+        .unwrap();
+    let mut manifest = store.publish_security_info(&refs()).unwrap();
+    let mut session = store.begin_publish().unwrap();
+    manifest.tables.security_industry = Some(
+        session
+            .stage_file("data", "security_industry", 1, |stage| {
+                fs::copy(&path, stage)?;
+                Ok(())
+            })
+            .unwrap(),
+    );
+    session.commit(manifest).unwrap();
+    let (id, pinned) = store.open_snapshot(None).unwrap();
+    let missing = store.publish_security_industry(&[]).unwrap_err();
+    assert!(
+        missing
+            .to_string()
+            .contains("600000.SH [2000-01-01, 2024-01-03)")
+    );
+    assert_eq!(store.current_manifest_id().unwrap(), Some(id));
+    store
+        .publish_security_industry(&[row("2000-01-01", None)])
+        .unwrap();
+    assert_eq!(pinned.verify_security_industry().unwrap(), expected);
+    assert_eq!(
+        store.verify_security_industry().unwrap(),
+        [row("2000-01-01", None)]
+    );
 }

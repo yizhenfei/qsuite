@@ -1,5 +1,6 @@
 mod common;
 
+use common::factor_set_builds;
 use qsuite_factor_service::{
     CreateStudyFactorSetInput, FactorService, FactorServiceError, FactorSetFilterSpec,
     FactorSetSourceKind, ResearchFilter,
@@ -47,17 +48,14 @@ output="close + '||id||'"','h'||id,'h'||id,'h'||id,src,wm,'["ohlcv"]','d','d' FR
 }
 
 struct Fixture {
-    _tmp: tempfile::TempDir,
+    manager: JobManager,
     store: FactorService,
     url: String,
     http: ureq::Agent,
+    stop: tokio::sync::oneshot::Sender<()>,
     server: tokio::task::JoinHandle<()>,
-}
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        self.server.abort();
-    }
+    build_tasks: Vec<i64>,
+    tmp: tempfile::TempDir,
 }
 
 impl Fixture {
@@ -83,22 +81,37 @@ impl Fixture {
         )
         .unwrap();
         let store = manager.factor_service();
-        let router = build_router_with_auth(manager, tmp.path().join("web"), auth);
+        let router = build_router_with_auth(manager.clone(), tmp.path().join("web"), auth);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let (stop, shutdown) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router)
+                .with_graceful_shutdown(async move {
+                    let _ = shutdown.await;
+                })
+                .await
+                .unwrap()
+        });
         Self {
-            _tmp: tmp,
+            tmp,
+            manager,
             store,
+            stop,
             server,
+            build_tasks: Vec::new(),
             url: format!("http://{addr}/api/studies/26/factor-sets"),
-            http: ureq::Agent::config_builder()
-                .proxy(None)
-                .http_status_as_error(false)
-                .timeout_global(Some(std::time::Duration::from_secs(10)))
-                .build()
-                .into(),
+            http: common::loopback_agent(std::time::Duration::from_secs(10)),
         }
+    }
+
+    async fn close(self) {
+        drop(self.http);
+        self.stop.send(()).unwrap();
+        self.server.await.unwrap();
+        factor_set_builds::cancel_and_drain(&self.manager, &self.build_tasks).await;
+        drop((self.store, self.manager));
+        self.tmp.close().unwrap();
     }
 
     fn post(&self, path: &str, role: &str, body: &Value, expected: u16) -> Value {
@@ -307,6 +320,7 @@ async fn explicit_filters_with_and_without_quotas_are_atomic() {
         &[70825],
         json!([]),
     );
+    f.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -386,6 +400,7 @@ async fn explicit_count_limit_is_independent_of_quotas() {
         json!({"name":"group","factor_ids":[70825],"spec":spec}),
         "exclude_field_groups",
     );
+    f.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -431,11 +446,12 @@ async fn explicit_members_must_meet_scalar_filters_including_year_ratio() {
     spec["min_coverage"] = json!(0.8);
     spec["max_top5_one_sided_turnover_5d"] = json!(0.5);
     f.assert_ready(list(&spec), &[70835, 70825], json!([]));
+    f.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explicit_lists_reject_derived_inputs_before_build_or_lookup() {
-    let f = Fixture::new().await;
+    let mut f = Fixture::new().await;
     let parent = f.assert_ready(
         json!({"name":"parent","factor_ids":[70825,70828]}),
         &[70825, 70828],
@@ -486,6 +502,7 @@ async fn explicit_lists_reject_derived_inputs_before_build_or_lookup() {
     assert_eq!(preview["selected_count"], 2);
     f.post("/preview", "research", &json!({"factor_ids":[70825]}), 422);
     f.post(&format!("/{parent}/retry"), "research", &json!({}), 409);
+    factor_set_builds::hold_for_worker(&f.manager);
     for (name, spec) in [
         ("rolling", json!({"rolling":rolling})),
         ("pit", json!({"eval_end":"2024-10-01"})),
@@ -497,7 +514,9 @@ async fn explicit_lists_reject_derived_inputs_before_build_or_lookup() {
         let r = f.post("", "research", &json!({"name":name,"spec":spec}), 202);
         assert_eq!(r["status"], "queued");
         assert!(r["build_task_id"].is_i64());
+        f.build_tasks.push(r["build_task_id"].as_i64().unwrap());
     }
+    f.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -569,4 +588,5 @@ async fn explicit_defaults_permissions_and_service_construction() {
         "parent_set_id":null,"include_ids":[],"exclude_ids":null,"exclude_set_ids":[],
         "max_factors":null,"field_group_quotas":{},"min_coverage":null
     }}), &[70828],json!([]));
+    f.close().await;
 }

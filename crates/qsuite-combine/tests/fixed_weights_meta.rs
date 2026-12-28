@@ -688,18 +688,31 @@ fn linear_row_and_precomputed_engine_error_branches() {
         ..Default::default()
     };
     // Missing id on input.
-    assert!(run_combine(&mut engine, &[f1.clone(), f2.clone()], &eval, &fw_cfg).is_err());
+    let err = run_combine(&mut engine, &[f1.clone(), f2.clone()], &eval, &fw_cfg).unwrap_err();
+    assert!(
+        err.to_string().contains("factor id"),
+        "unexpected error: {err}"
+    );
     // Duplicate id on inputs.
-    assert!(run_combine(&mut engine, &[f2.clone(), f2.clone()], &eval, &fw_cfg).is_err());
+    let err = run_combine(&mut engine, &[f2.clone(), f2.clone()], &eval, &fw_cfg).unwrap_err();
+    assert!(
+        err.to_string().contains("duplicate"),
+        "unexpected error: {err}"
+    );
     // Input id not in weights map.
     let f3 = CombineInputFactor {
         id: Some(99),
         ..f2.clone()
     };
-    assert!(run_combine(&mut engine, &[f2.clone(), f3.clone()], &eval, &fw_cfg).is_err());
+    let err = run_combine(&mut engine, &[f2.clone(), f3.clone()], &eval, &fw_cfg).unwrap_err();
+    assert!(
+        err.to_string().contains("not found") || err.to_string().contains("missing"),
+        "unexpected error: {err}"
+    );
     // Mismatched input count vs weights map count.
     let f1_ok = CombineInputFactor { id: Some(10), ..f1 };
-    assert!(run_combine(&mut engine, &[f1_ok, f2, f3], &eval, &fw_cfg).is_err());
+    let err = run_combine(&mut engine, &[f1_ok, f2, f3], &eval, &fw_cfg).unwrap_err();
+    assert!(err.to_string().contains("count"), "unexpected error: {err}");
 
     // Direct run_precomputed_fixed_weights & predict_precomputed_legs_on_view validation errors.
     let ctx = qsuite_eval::EvalContext::prepare(
@@ -724,30 +737,34 @@ fn linear_row_and_precomputed_engine_error_branches() {
     };
     // Non-fixed_weights config rejected.
     let non_fw = CombineConfig::default();
+    let err = run_precomputed_fixed_weights(
+        &ctx,
+        &eval,
+        &non_fw,
+        vec![meta1.clone(), meta2.clone()],
+        &[&empty_sig, &empty_sig],
+        0,
+        || false,
+    )
+    .unwrap_err();
     assert!(
-        run_precomputed_fixed_weights(
-            &ctx,
-            &eval,
-            &non_fw,
-            vec![meta1.clone(), meta2.clone()],
-            &[&empty_sig, &empty_sig],
-            0,
-            || false
-        )
-        .is_err()
+        err.to_string().contains("fixed_weights"),
+        "unexpected error: {err}"
     );
     // Mismatched leg_signals count rejected.
+    let err = run_precomputed_fixed_weights(
+        &ctx,
+        &eval,
+        &fw_cfg,
+        vec![meta1, meta2],
+        &[&empty_sig],
+        0,
+        || false,
+    )
+    .unwrap_err();
     assert!(
-        run_precomputed_fixed_weights(
-            &ctx,
-            &eval,
-            &fw_cfg,
-            vec![meta1, meta2],
-            &[&empty_sig],
-            0,
-            || false
-        )
-        .is_err()
+        err.to_string().contains("at least 2") || err.to_string().contains("matching"),
+        "unexpected error: {err}"
     );
     // predict_precomputed_legs_on_view errors: <2 legs, non-linear fold, wrong weight len.
     let proj = Projection {
@@ -777,30 +794,34 @@ fn linear_row_and_precomputed_engine_error_branches() {
         }),
         active_input_indices: None,
     };
+    let err = predict_precomputed_legs_on_view(
+        ctx.0,
+        proj.clone(),
+        &[&empty_sig],
+        std::slice::from_ref(&valid_fold),
+        || false,
+    )
+    .unwrap_err();
     assert!(
-        predict_precomputed_legs_on_view(
-            ctx.0,
-            proj.clone(),
-            &[&empty_sig],
-            std::slice::from_ref(&valid_fold),
-            || false
-        )
-        .is_err()
+        err.to_string().contains("at least 2"),
+        "unexpected error: {err}"
     );
     let tree_fold = FoldModelSnapshot {
         linear: None,
         model_str: "tree".into(),
         ..valid_fold.clone()
     };
+    let err = predict_precomputed_legs_on_view(
+        ctx.0,
+        proj.clone(),
+        &[&empty_sig, &empty_sig],
+        &[tree_fold],
+        || false,
+    )
+    .unwrap_err();
     assert!(
-        predict_precomputed_legs_on_view(
-            ctx.0,
-            proj.clone(),
-            &[&empty_sig, &empty_sig],
-            &[tree_fold],
-            || false
-        )
-        .is_err()
+        err.to_string().contains("linear"),
+        "unexpected error: {err}"
     );
     let wrong_dim_fold = FoldModelSnapshot {
         linear: Some(LinearFoldModel {
@@ -814,15 +835,17 @@ fn linear_row_and_precomputed_engine_error_branches() {
         }),
         ..valid_fold
     };
+    let err = predict_precomputed_legs_on_view(
+        ctx.0,
+        proj,
+        &[&empty_sig, &empty_sig],
+        &[wrong_dim_fold],
+        || false,
+    )
+    .unwrap_err();
     assert!(
-        predict_precomputed_legs_on_view(
-            ctx.0,
-            proj,
-            &[&empty_sig, &empty_sig],
-            &[wrong_dim_fold],
-            || false
-        )
-        .is_err()
+        err.to_string().contains("weight") || err.to_string().contains("dimension"),
+        "unexpected error: {err}"
     );
 }
 

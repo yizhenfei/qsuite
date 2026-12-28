@@ -1513,17 +1513,70 @@ impl CombineConfig {
 
     /// Canonical serialized identity key for enqueue-time duplicate checks and stale-fee model reuse.
     pub fn canonical_dedup_key(&self) -> Result<String, serde_json::Error> {
-        let has_extra_or_col = self
-            .extra_factor_ids
-            .as_ref()
-            .is_some_and(|v| !v.is_empty())
-            || self.ts_zscore_factor_ids.is_some()
-            || self.monotone_by_factor.is_some();
-        if self.is_linear() && !has_extra_or_col {
-            serde_json::to_string(&("linear", self.linear_config_hash_view()))
+        let mut config = self.clone();
+        if config.sample_filter.is_some() {
+            config.predict_scope = Some(config.predict_scope.unwrap_or_default());
+            config.rank_within_filtered = Some(config.rank_within_filtered.unwrap_or(true));
         } else {
-            serde_json::to_string(&("full", self))
+            config.predict_scope = None;
+            config.rank_within_filtered = None;
         }
+        config.ts_norm_window = (config.has_ts_zscore_factors()
+            || config.effective_preprocess() == FeaturePreprocess::TsZscore)
+            .then(|| config.resolved_ts_norm_window());
+        if config.label_mode != LabelMode::VolScaledReturn {
+            config.vol_halflife_bars = None;
+        }
+        config.embargo_days = Some(config.resolved_embargo());
+        if let Some(linear) = &mut config.linear {
+            match linear.method {
+                LinearMethod::EqualRank | LinearMethod::WinsorZscore => {
+                    *linear = LinearTrainParams {
+                        method: linear.method,
+                        clip_sigma: (linear.method == LinearMethod::WinsorZscore)
+                            .then(|| linear.resolved_clip_sigma()),
+                        min_valid_feature_ratio: linear.min_valid_feature_ratio,
+                        ..Default::default()
+                    };
+                }
+                LinearMethod::IcIrLinear => {
+                    *linear = LinearTrainParams {
+                        method: linear.method,
+                        shrinkage: Some(linear.resolved_shrinkage()),
+                        non_negative: Some(linear.resolved_non_negative()),
+                        min_valid_feature_ratio: linear.min_valid_feature_ratio,
+                        time_decay_halflife: linear.time_decay_halflife,
+                        ..Default::default()
+                    };
+                }
+                LinearMethod::Regularized => {
+                    linear.non_negative = Some(linear.resolved_non_negative());
+                    if linear.loss == LinearLoss::Huber {
+                        linear.huber_delta = Some(linear.resolved_huber_delta());
+                    }
+                    let grid = linear.resolved_alpha_grid();
+                    linear.alpha = grid.first().copied().unwrap_or(linear.alpha);
+                    linear.alpha_grid = Some(grid);
+                }
+            }
+            return serde_json::to_string(&(
+                "linear",
+                config.linear_config_hash_view(),
+                &config.extra_factor_ids,
+                &config.ts_zscore_factor_ids,
+                config.ts_norm_window,
+            ));
+        }
+        if config.ensemble_seeds.is_some() {
+            config.lgbm.seed = 0;
+        }
+        if config.lgbm.objective == Objective::LambdaRank {
+            config.lgbm.lambdarank_truncation_level.get_or_insert(30);
+        }
+        if config.valid_window == 0 {
+            config.lgbm.early_stopping_rounds = 0;
+        }
+        serde_json::to_string(&("lgbm", config))
     }
 
     pub fn resolved_seeds(&self) -> Result<Vec<i32>, CombineTypeError> {

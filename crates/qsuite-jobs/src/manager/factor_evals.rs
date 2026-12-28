@@ -636,6 +636,9 @@ impl JobManager {
         let arena_id = range.id;
         let tx_start = observe::now();
         let task_id = self.db_pool().write_tx(|tx| {
+            if matches!(factor.kind, FactorKind::Lgbm | FactorKind::Linear) {
+                FactorService::require_combine_inputs_in(tx, factor_id)?;
+            }
             let task_id = TaskStore::create_task_in(
                 tx,
                 TaskKind::FactorEval,
@@ -1534,6 +1537,9 @@ fn insert_factor_eval_task_in(
     prep: &PreparedFactorEval,
     stamp: &str,
 ) -> Result<i64> {
+    if matches!(prep.target_kind.as_str(), "lgbm" | "linear") {
+        FactorService::require_combine_inputs_in(tx, prep.factor_id)?;
+    }
     let task_id = TaskStore::create_task_with_submitter_in(
         tx,
         TaskKind::FactorEval,
@@ -1704,7 +1710,9 @@ mod tests {
                 )?;
                 tx.execute(
                     "INSERT INTO factor_combine_specs(factor_id, train_universe, train_benchmark, train_min_list_days, train_start_date, train_end_date, combine_config_json, input_factors_json, extra_factors_json, model_blob_sha256, folds_json, feature_importance_json, oos_predicted_cells)
-                     VALUES(?1, 'all-stock', '000300.SH', 0, '2024-01-02', '2024-12-31', ?2, '[]', '[]', ?3, '[]', '[]', 2)",
+                     VALUES(?1, 'all-stock', '000300.SH', 0, '2024-01-02', '2024-12-31', ?2, '[]', '[]', ?3, json_array(json_object('fold_index',0,'train_start','2024-12-31','train_end','2024-12-31',
+                            'pred_start','2024-12-31','pred_end','2024-12-31','train_samples',0,'valid_samples',0,
+                            'pred_samples',1,'iterations_run',0,'best_iteration',0)),'[]', 2)",
                     rusqlite::params![lgbm_id, l_cfg, l_base],
                 )?;
                 for fid in [gru_id, lgbm_id] {

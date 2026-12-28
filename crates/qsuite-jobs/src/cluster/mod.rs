@@ -7,6 +7,7 @@ pub(crate) struct Observations {
 }
 mod batch;
 mod correlation;
+pub(crate) mod market_lock;
 mod observation;
 mod scheduler;
 mod server;
@@ -71,6 +72,7 @@ pub(crate) enum WorkloadId {
     BackgroundTask(i64),
     BacktestTask(i64),
     SeedRun(i64),
+    ArenaImport(i64),
     FactorSetBuild(i64),
     CombineRun(i64),
     GruRun(i64),
@@ -85,21 +87,58 @@ type Outbound = (FrameTag, WsMessage);
 struct FrameTag {
     id: u64,
     sampled: bool,
+    // Study sends bypass the node lock at queue admission. Only sampled
+    // requests need a local receipt for their send-return observation.
+    receipt: Option<oneshot::Receiver<()>>,
 }
 
 impl FrameTag {
     fn control(id: u64) -> Self {
-        Self { id, sampled: false }
+        Self {
+            id,
+            sampled: false,
+            receipt: None,
+        }
+    }
+
+    fn study_receipt(&mut self) -> Option<oneshot::Sender<()>> {
+        self.sampled.then(|| {
+            let (issue, receipt) = oneshot::channel();
+            self.receipt = Some(receipt);
+            issue
+        })
     }
 }
 
 struct Pending {
     sampled: bool,
+    cancel_requested: bool,
     load: Option<Load>,
     progress_tx: Option<mpsc::UnboundedSender<KernelProgress>>,
     workload: WorkloadId,
     reply: oneshot::Sender<Reply>,
 }
+
+impl Pending {
+    fn cancelled(&self) -> bool {
+        self.cancel_requested || self.reply.is_closed()
+    }
+}
+
+// The nodes lock pins each worker's session, but the receiver can close without
+// that lock. Sample once so work, host releases and worker status agree.
+fn cancelled_requests(nodes: &BTreeMap<u64, Node>) -> HashSet<(u64, u64)> {
+    let mut cancelled = HashSet::new();
+    for (&worker, n) in nodes {
+        for (&req, p) in &n.pending {
+            if p.load.is_some() && p.cancelled() {
+                cancelled.insert((worker, req));
+            }
+        }
+    }
+    cancelled
+}
+
 pub(super) const CONTROL_DRAIN_TAG: u64 = 1;
 
 struct Node {
@@ -119,6 +158,23 @@ struct Node {
     tx: mpsc::UnboundedSender<Outbound>,
 }
 impl Node {
+    fn cancel_pending(&mut self, session: &str, req_id: u64) -> bool {
+        if self.hello.session_id != session {
+            return false;
+        }
+        let Some(p) = self.pending.get_mut(&req_id).filter(|p| p.load.is_some()) else {
+            return false;
+        };
+        // Cancel may reach the writer before the queued request. Keep the load
+        // until complete(), even while the receiver task is still being aborted.
+        if !p.cancel_requested {
+            p.cancel_requested = true;
+            p.progress_tx = None;
+            self.send(MasterToWorker::Cancel { req_id });
+        }
+        true
+    }
+
     fn send(&self, msg: MasterToWorker) {
         self.send_tagged(0, msg);
     }
@@ -952,9 +1008,7 @@ impl WorkerCluster {
             .values()
             .filter(|node| {
                 node.pending.values().any(|p| {
-                    p.load.is_some()
-                        && !p.reply.is_closed()
-                        && p.workload == WorkloadId::MiningJob(job)
+                    p.load.is_some() && !p.cancelled() && p.workload == WorkloadId::MiningJob(job)
                 })
             })
             .map(|node| node.hello.name.clone())
@@ -979,9 +1033,29 @@ impl WorkerCluster {
         self.snapshot_locked(&nodes)
     }
     fn snapshot_locked(&self, nodes: &BTreeMap<u64, Node>) -> ClusterStatusSnapshot {
+        self.worker_status(nodes, &cancelled_requests(nodes))
+    }
+    fn worker_status(
+        &self,
+        nodes: &BTreeMap<u64, Node>,
+        cancelled: &HashSet<(u64, u64)>,
+    ) -> ClusterStatusSnapshot {
         let mut workers: BTreeMap<_, _> = nodes
             .iter()
             .map(|(&id, n)| {
+                let mut active_batches = 0;
+                let mut active_jobs = HashSet::new();
+                let mut active_task_ids = HashSet::new();
+                for (&req, p) in &n.pending {
+                    if p.load.is_none() || cancelled.contains(&(id, req)) {
+                        continue;
+                    }
+                    active_batches += 1;
+                    if let WorkloadId::MiningJob(job) = p.workload {
+                        active_jobs.insert(job);
+                    }
+                    active_task_ids.extend(p.workload.task_id());
+                }
                 (
                     id,
                     WorkerNodeSnapshot {
@@ -991,27 +1065,10 @@ impl WorkerCluster {
                         peer_addr: n.peer,
                         connected_at: n.connected_at,
                         state: n.state,
-                        active_batches: n
-                            .pending
-                            .values()
-                            .filter(|p| p.load.is_some() && !p.reply.is_closed())
-                            .count(),
+                        active_batches,
                         telemetry: n.telemetry.clone(),
-                        active_jobs: n
-                            .pending
-                            .values()
-                            .filter(|p| p.load.is_some() && !p.reply.is_closed())
-                            .filter_map(|p| match p.workload {
-                                WorkloadId::MiningJob(id) => Some(id),
-                                _ => None,
-                            })
-                            .collect(),
-                        active_task_ids: n
-                            .pending
-                            .values()
-                            .filter(|p| p.load.is_some() && !p.reply.is_closed())
-                            .filter_map(|p| p.workload.task_id())
-                            .collect(),
+                        active_jobs,
+                        active_task_ids,
                     },
                 )
             })

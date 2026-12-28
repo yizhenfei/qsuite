@@ -2,6 +2,9 @@ use super::*;
 use qsuite_storage::tasks::TaskStatus;
 use serde_json::Value;
 
+#[path = "long_tail/study.rs"]
+mod study;
+
 // Receive and join are distinct handoffs. Check the real transport by key,
 // without ordering the receiver against the sender's return from send().
 fn verify_handoffs(attempt: &Value, wire: &[&Value]) {
