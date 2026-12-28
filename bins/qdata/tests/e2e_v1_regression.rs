@@ -14,6 +14,8 @@ mod index;
 mod index_daily;
 #[path = "../../../crates/qsuite-ingest/tests/support/industry.rs"]
 mod industry;
+#[path = "support/industry_publication.rs"]
+mod industry_publication;
 #[path = "../../../crates/qsuite-ingest/tests/support/market.rs"]
 mod market;
 #[path = "support/v1_sources.rs"]
@@ -43,10 +45,8 @@ fn cli(home: &Path, args: &[&str]) -> Cli {
     .unwrap()
 }
 
-#[test]
-fn offline_v1_lifecycle() {
-    let tmp = tempfile::tempdir().unwrap();
-    let patch_dir = tmp.path().join("patches");
+fn fixture_patches(home: &Path) -> std::path::PathBuf {
+    let patch_dir = home.join("patches");
     std::fs::create_dir(&patch_dir).unwrap();
     std::fs::write(
         patch_dir.join("regime.toml"),
@@ -58,6 +58,13 @@ fn offline_v1_lifecycle() {
         include_bytes!("../../../data/patches/daily_bar.toml"),
     )
     .unwrap();
+    patch_dir
+}
+
+#[test]
+fn offline_v1_lifecycle() {
+    let tmp = tempfile::tempdir().unwrap();
+    let patch_dir = fixture_patches(tmp.path());
     let patch_dir = patch_dir.to_str().unwrap();
     let store = DataStore::new(tmp.path().join("market"));
     let http = HttpClient::with_transport(
@@ -333,10 +340,44 @@ fn offline_v1_lifecycle() {
     let hist: Vec<_> = industry
         .iter()
         .filter(|s| s.security_id.code() == "600000")
+        .map(|s| {
+            (
+                s.in_date,
+                s.out_date,
+                s.sector.as_str(),
+                s.industry.as_str(),
+                s.subindustry.as_str(),
+            )
+        })
         .collect();
-    assert_eq!(hist.len(), 2);
-    assert_eq!(hist[0].out_date, Some(hist[1].in_date));
-    assert_eq!(hist[1].in_date, date("2026-07-01"));
+    // Sina covers the period before SW. The dated L3 name must not
+    // propagate back across its first observation on 2021-12-13.
+    assert_eq!(
+        hist,
+        [
+            (
+                date("2005-04-08"),
+                Some(date("2021-12-13")),
+                "银行",
+                "股份制银行",
+                "股份制银行"
+            ),
+            (
+                date("2021-12-13"),
+                Some(date("2026-07-01")),
+                "银行",
+                "股份制银行",
+                "全国性股份制银行"
+            ),
+            (
+                date("2026-07-01"),
+                None,
+                "银行",
+                "城商行",
+                "全国性股份制银行"
+            ),
+        ]
+    );
     assert!(
         industry
             .iter()
