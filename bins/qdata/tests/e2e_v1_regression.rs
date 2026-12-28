@@ -402,7 +402,10 @@ fn offline_v1_lifecycle() {
         .unwrap();
     run(&["gc"]);
     assert!(prior_calendar.is_file());
-    assert!(!orphan.exists());
+    assert_eq!(
+        std::fs::read(orphan).unwrap(),
+        std::fs::read(prior_calendar).unwrap()
+    );
     run(&["verify"]);
     let mut events = vec![];
     for file in std::fs::read_dir(store.logs_dir()).unwrap() {

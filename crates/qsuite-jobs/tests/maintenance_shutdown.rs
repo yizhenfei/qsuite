@@ -89,6 +89,8 @@ async fn stopped_gc_preserves_alert_and_pending_day_then_retries_after_reopen() 
     let layout = StorageLayout::new(dir.path().join("home"), PathSource::Cli);
     let settings = StorageSettings {
         maintenance_hour_utc: 0,
+        // The default seven-day interval only runs a fresh store on Sunday.
+        quick_check_interval_days: 1,
         ..StorageSettings::default()
     };
     let open = || {
@@ -156,7 +158,8 @@ async fn stopped_gc_preserves_alert_and_pending_day_then_retries_after_reopen() 
         Some(checked.date_naive().to_string())
     );
     assert!(alert(&reopened).is_none());
-    assert!(!orphan.exists() && !old_path.exists());
+    assert_eq!(fs::read(orphan).unwrap(), b"orphan");
+    assert!(!old_path.exists());
     assert_eq!(
         validate_market_manifest(&layout.market_dir).unwrap(),
         current

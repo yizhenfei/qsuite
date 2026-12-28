@@ -54,7 +54,7 @@
 | `qdata build` | 否 | 读取 `<data_root>/raw/`，执行多源表决、数据清洗（含停牌补齐、复权递推与涨跌停等交易规则字段计算）及不变量校验，通过不可变文件与单指针原子发布更新数据集。默认按旧快照边界增量更新，仅 `--only <dataset>` 允许在**不改变既有 `latest_trade_date`**（或尚无其他表时）局部重算单表；`--force` 强制全量重算所有年份分区。 |
 | `qdata verify` | 否 | 离线加载 `<data_root>` 下已发布的 `manifest.json` 与对应 Parquet 文件，执行文件哈希、引用、价格边界及除权勾稽不变量检查。 |
 | `qdata status` | 否 | 读取并打印 `manifest.json` 摘要（协议版本、最新交易日、各表行数与分区清单）及 `raw/` 缓存概况。 |
-| `qdata gc` | 否 | 持有写锁清理 `data/` 下不再被当前 `manifest.json` 引用的过期不可变 Parquet 文件与残留 `.staging/` 目录。 |
+| `qdata gc` | 否 | 校验行情引用并按保留规则裁剪本仓历史清单。保留 Parquet 和遗留 staging。 |
 | `qdata sync` | 是 | 按依赖顺序一键串联 `fetch -> build -> verify`，支持透传 `--only <dataset>`、`--include-today`、`--until <DATE>`、`--force`。 |
 
 其中 `--only <dataset>` 用于限定本次操作的数据集分组（省略时按序执行全部 6 组）：
@@ -111,6 +111,7 @@
 
 - **历史分段冻结**：按历史年份或月份切分的接口（如腾讯分年日线、深交所往年月度日历），只要所属自然年/月已早于当前日期且校验完整，日常增量 `fetch` 自动跳过，仅拉取当年或滚动全量文件，最大限度降低对外部公开源的请求频次。
 - **断点续抓与温和限流**：全市场数千只证券拉取时按单源独立令牌桶限速，单只证券写盘采用临时文件原子落盘；中途中断后再次执行 `qdata fetch` 自动跳过已完成项。
+- **封存代回收**　离线 `qdata gc --dry-run` 只计入本轮开始前已有归档、已封存满 30 天且不再活跃的响应代。原件和归档均须通过流式核验，执行时仅删除归属明确的载荷及其配对元数据。新归档留到后续维护复核。`raw_uneligible_bytes` 按压缩前扫描到的封存目录直属常规文件大小扣除本轮可回收配对的大小，预览和执行使用相同口径。在线维护和 `qsuited storage gc` 保留原件，若不再运行离线维护，原件会持续占用磁盘。详见[原始响应与日志](research-contracts-and-market-gc.md#原始响应与日志)。
 
 ### 4.2 `<data_root>/logs/` 审计日志
 
@@ -165,7 +166,7 @@
   1. **单写者排他锁**：`build` 与 `gc` 启动前须对 `<data_root>/.lock` 获取非阻塞排他文件锁，防止多写者并发踩踏。
   2. **不可变文件与单次原子切换**：`build` 将待发布 Parquet 写入同盘 `<data_root>/.staging/<run_id>/`，`sync_all()` 并计算 `byte_size` 与 `sha256`；结合既有冻结文件通过全部不变量校验后，移入 `data/<stem>.<sha256_16>.parquet`（或 `data/daily_bar/<year>.<sha256_16>.parquet`）并刷盘父目录——**永不覆盖既有文件**。随后将新清单写入 `manifest.json.tmp` 并 `sync_all()`，执行**单次原子 `rename` 替换 `<data_root>/manifest.json`** 完成提交，再清理 `.staging/<run_id>/`。
   3. **无锁只读与跨年冻结**：读端（`verify`、`status` 与回测引擎）先读 `manifest.json` 再打开其中引用的不可变文件，全程无锁且绝不读到新旧混杂快照。默认增量 `build` 根据旧 `manifest.json` 的 `latest_trade_date.year()` 判断冻结边界：`year < prev_year` 且哈希一致的历史分区直接复用原路径，`prev_year..=target_year` 分区重新生成（确保跨年首日同步自动补齐上年尾部交易日）。
-  4. **过期文件回收（GC）**：不再被当前 `manifest.json` 引用的旧不可变 Parquet 与意外残留 `.staging/` 目录由 `qdata gc`（支持按修改时间保护窗，避免误删仍在运行中的长耗时读任务已打开文件）在写锁保护下安全清理。
+  4. **历史清单回收**　`qdata gc` 持本仓写锁校验当前清单及受保护的历史，只裁剪可确认归属的归档。其他仓可复用已有分片，过龄 Parquet 和遗留 `.staging/` 仍占用磁盘。详见[跨仓归属与空间](research-contracts-and-market-gc.md#跨仓归属与空间)。
 
 ## 5. 多源表决规则与各表数据源设计
 

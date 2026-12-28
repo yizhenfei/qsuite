@@ -52,7 +52,7 @@ fn a_single_stop_at_any_probe_discards_the_entire_plan_and_releases_both_locks()
     let canonical = history.join(format!("{pin}.json"));
     let legacy = history.join("20000101T000000.000000000Z.json");
     fs::rename(&canonical, &legacy).unwrap();
-    let duplicate = history.join("duplicate.json");
+    let duplicate = history.join("20010101T000000.000000000Z.json");
     fs::copy(history.join(format!("{retained_id}.json")), &duplicate).unwrap();
     let staging = store.staging_dir().join("abandoned");
     fs::create_dir(&staging).unwrap();
@@ -78,8 +78,8 @@ fn a_single_stop_at_any_probe_discards_the_entire_plan_and_releases_both_locks()
     let pins = HashSet::from([pin]);
     let expected = plan_market_gc_at(root, cfg, now, &pins).unwrap();
     assert_eq!(expected.expired_manifests.count, 2);
-    assert_eq!(expected.parquet_orphans.count, 2);
-    assert_eq!(expected.stale_staging.count, 1);
+    assert_eq!(expected.parquet_orphans.count, 0);
+    assert_eq!(expected.stale_staging.count, 0);
     let original = contents(root);
     let coord = Mutex::new(());
     // A one-shot request catches cancellation swallowed as a bad, unpinned history.
@@ -115,8 +115,11 @@ fn a_single_stop_at_any_probe_discards_the_entire_plan_and_releases_both_locks()
                 assert!(
                     canonical.exists() && pinned.exists() && retained.exists() && current.exists()
                 );
-                assert!(!legacy.exists() && !duplicate.exists() && !expired.exists());
-                assert!(!orphan.exists() && !staging.exists());
+                assert!(!legacy.exists() && !duplicate.exists());
+                assert_eq!(fs::read(&orphan).unwrap(), b"orphan");
+                assert_eq!(fs::read(staging.join("payload")).unwrap(), b"staged");
+                assert!(expired.is_file());
+                assert!(!history.join(format!("{expired_id}.json")).exists());
                 assert_eq!(
                     plan_market_gc_at(root, cfg, now, &pins)
                         .unwrap()
@@ -196,23 +199,28 @@ fn shutdown_after_the_last_sample_cannot_split_an_apply_across_batches() {
     let run = |signal_after: Option<usize>| {
         let dir = tempfile::tempdir().unwrap();
         let store = DataStore::new(dir.path());
-        let (_, current) = publish(&store, 2);
-        let orphans: Vec<_> = (0..65)
-            .map(|i| dir.path().join(format!("orphan-{i}.parquet")))
+        let archives: Vec<_> = (2..67)
+            .map(|days| {
+                let (id, _) = publish(&store, days);
+                store.root().join(format!("manifest.history/{id}.json"))
+            })
             .collect();
-        for path in &orphans {
-            fs::write(path, b"old").unwrap();
-        }
+        let (_, current) = publish(&store, 67);
+        let orphan = store.root().join("orphan.parquet");
+        fs::write(&orphan, b"untouched").unwrap();
         let pending = Cell::new(false);
         let calls = Cell::new(0);
         let result: Result<MarketGcSummary, StoreError> = execute_market_gc_coordinated_cancellable(
             dir.path(),
-            MarketGcConfig::default(),
+            MarketGcConfig {
+                keep_history: 0,
+                ..Default::default()
+            },
             SystemTime::now() + Duration::from_secs(172_800),
             || Ok((HashSet::new(), ())),
             || {
                 assert!(
-                    orphans.iter().all(|path| path.exists()),
+                    archives.iter().all(|path| path.exists()),
                     "probe during apply"
                 );
                 let sampled = pending.get();
@@ -224,8 +232,9 @@ fn shutdown_after_the_last_sample_cannot_split_an_apply_across_batches() {
             },
         );
         assert_eq!(pending.get(), signal_after.is_some());
-        assert_eq!(result.unwrap().parquet_orphans.count, orphans.len());
-        assert!(orphans.iter().all(|path| !path.exists()));
+        assert_eq!(result.unwrap().expired_manifests.count, archives.len());
+        assert_eq!(fs::read(orphan).unwrap(), b"untouched");
+        assert!(archives.iter().all(|path| !path.exists()));
         assert!(current.exists());
         calls.get()
     };
@@ -264,7 +273,8 @@ fn cancellation_does_not_mask_same_length_corruption_on_retry() {
         bytes[0] ^= 1;
         fs::write(path, bytes).unwrap();
     }
-    assert_eq!(run(false).unwrap().parquet_orphans.count, 1);
+    assert_eq!(run(false).unwrap().parquet_orphans.count, 0);
+    assert_eq!(fs::read(orphan).unwrap(), b"untouched");
     assert_eq!(
         validate_market_manifest(root).unwrap(),
         store.read_manifest().unwrap()

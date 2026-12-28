@@ -27,6 +27,7 @@ pub use market_gc::{
     validate_market_manifest,
 };
 pub use qsuite_storage::archive::{ArchiveEntry, ArchiveKind, ArchiveManifest, ArchiveStore};
+pub use qsuite_storage::blobs::blob_path;
 pub use qsuite_storage::fs::{sync_dir_for_path, sync_file_for_path};
 pub use store::{
     DAILY_BAR_DIR, DATA_DIR, DataStore, LOCK_FILE, LOGS_DIR, MANIFEST_FILE, MarketFileResolver,

@@ -15,6 +15,11 @@ use sha2::{Digest, Sha256};
 
 use crate::error::IngestError;
 
+mod reclamation;
+#[cfg(test)]
+mod reclamation_tests;
+use reclamation::{RawReclaimPlan, belongs_to_market, raw_payload_matches_meta};
+
 const META_EXTENSION: &str = "meta.json";
 const GENERATIONS_DIR: &str = ".generations";
 const BEIJING_OFFSET_SECS: i32 = 8 * 3600;
@@ -54,6 +59,7 @@ pub struct RawMaintenanceReport {
     pub deleted_generations: usize,
     pub saved_bytes: u64,
     pub freed_bytes: u64,
+    /// Direct generation file bytes at entry, excluding reclaimable pairs.
     pub uneligible_bytes: u64,
     pub warnings: Vec<String>,
 }
@@ -393,30 +399,16 @@ impl RawCache {
 
 fn find_plain_sibling_for_meta(meta_path: &Path) -> Option<PathBuf> {
     let dir = meta_path.parent()?;
-    let meta_name = meta_path.file_name()?.to_str()?;
-    let stem = meta_name.strip_suffix(".meta.json")?;
     for entry in fs::read_dir(dir).ok()?.flatten() {
         let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
         let name = match path.file_name().and_then(|n| n.to_str()) {
             Some(n) => n,
             None => continue,
         };
-        if name.ends_with(".meta.json")
-            || name.ends_with(".gz")
-            || name.ends_with(".lock")
-            || name.contains(".tmp.")
-        {
+        if name.ends_with(".gz") || name.contains(".tmp.") {
             continue;
         }
-        if path.with_extension(META_EXTENSION) == meta_path
-            || path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .is_some_and(|s| s == stem)
-        {
+        if raw_payload_matches_meta(meta_path, &path) {
             return Some(path);
         }
     }
@@ -496,7 +488,7 @@ fn compress_and_verify_raw_entry(
 /// Offline maintenance for `<data_root>/raw/`: compresses sealed/active plaintext entries with
 /// read-back verification, handles crash-recovery duplicate plaintext cleanup, archives sealed
 /// generations when `archive` is configured, and deletes superseded generations ONLY when sealed
-/// for >= 30 days AND verified in the archive manifest AND not active.
+/// for >= 30 days AND already archived at entry AND inactive. Re-read both copies before removal.
 pub fn maintain_raw_cache(
     raw_root: &Path,
     now: DateTime<Utc>,
@@ -523,6 +515,9 @@ pub fn maintain_raw_cache(
         }
         Ok(_) => {}
     }
+    // Freeze the deletion set before any compression or archive publication.
+    // A newly verified archive can authorize reclamation only on a later pass.
+    let plan = RawReclaimPlan::collect(raw_root, now, archive, &mut report)?;
     maintain_raw_dir(
         raw_root,
         raw_root,
@@ -532,6 +527,7 @@ pub fn maintain_raw_cache(
         dry_run,
         &mut report,
     )?;
+    plan.apply(raw_root, now, archive, dry_run, &mut report)?;
     Ok(report)
 }
 
@@ -544,7 +540,9 @@ fn maintain_raw_dir(
     dry_run: bool,
     report: &mut RawMaintenanceReport,
 ) -> Result<(), IngestError> {
-    let mut active_shas = HashSet::new();
+    if belongs_to_market(dir) {
+        return Ok(());
+    }
     let mut meta_files = Vec::new();
     let mut payload_files = Vec::new();
     let mut subdirs = Vec::new();
@@ -602,7 +600,6 @@ fn maintain_raw_dir(
                 .push(format!("corrupt raw metadata: {rel_label}"));
             continue;
         };
-        active_shas.insert(parsed.sha256.to_ascii_lowercase());
 
         let plain_candidate = find_plain_sibling_for_meta(&meta_path);
         if let Some(ref plain) = plain_candidate {
@@ -626,6 +623,12 @@ fn maintain_raw_dir(
                 }
             },
         };
+        if !raw_payload_matches_meta(&meta_path, &payload_path) {
+            report
+                .warnings
+                .push(format!("unpaired raw payload: {rel_label}"));
+            continue;
+        }
         known_payloads.insert(payload_path.clone());
 
         if parsed.compression.as_deref() == Some("gzip") {
@@ -633,7 +636,7 @@ fn maintain_raw_dir(
                 Ok(_) => {
                     // Crash recovery: remove duplicate verified plaintext if still present.
                     if let Some(plain) = plain_candidate
-                        && plain != payload_path
+                        && gzip_sibling_path(&plain) == payload_path
                         && plain.is_file()
                         && let Ok((psize, psha)) = hash_and_size_file(&plain)
                         && psize == parsed.byte_size
@@ -682,11 +685,12 @@ fn maintain_raw_dir(
         }
     }
 
-    if let Some(gen_dir) = gen_dir {
+    if let Some(gen_dir) = gen_dir
+        && !belongs_to_market(&gen_dir)
+    {
         maintain_raw_generations(
             raw_root,
             &gen_dir,
-            &active_shas,
             now,
             archive,
             compress_and_seal,
@@ -710,18 +714,15 @@ fn maintain_raw_dir(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn maintain_raw_generations(
     raw_root: &Path,
     gen_dir: &Path,
-    active_shas: &HashSet<String>,
     now: DateTime<Utc>,
     archive: Option<&ArchiveStore>,
     compress_and_seal: bool,
     dry_run: bool,
     report: &mut RawMaintenanceReport,
 ) -> Result<(), IngestError> {
-    let min_age = chrono::TimeDelta::seconds(RAW_GENERATION_MIN_RETENTION.as_secs() as i64);
     for entry in fs::read_dir(gen_dir)? {
         let entry = entry?;
         let gpath = entry.path();
@@ -733,7 +734,7 @@ fn maintain_raw_generations(
             ));
             continue;
         }
-        if !gmeta.is_dir() {
+        if !gmeta.is_dir() || belongs_to_market(&gpath) {
             continue;
         }
         let mut meta_file = None;
@@ -765,12 +766,13 @@ fn maintain_raw_generations(
         if has_symlink {
             continue;
         }
+        // Use pre-compression sizes so preview and execution describe the same input.
+        report.uneligible_bytes = report.uneligible_bytes.saturating_add(dir_bytes);
         let Some(meta_file) = meta_file else {
             report.warnings.push(format!(
                 "preserved raw generation without metadata: {}",
                 gpath.display()
             ));
-            report.uneligible_bytes = report.uneligible_bytes.saturating_add(dir_bytes);
             continue;
         };
         let rel_label = meta_file
@@ -782,14 +784,12 @@ fn maintain_raw_generations(
             report
                 .warnings
                 .push(format!("unreadable raw generation metadata: {rel_label}"));
-            report.uneligible_bytes = report.uneligible_bytes.saturating_add(dir_bytes);
             continue;
         };
         let Ok(mut meta) = serde_json::from_slice::<RawMeta>(&raw_bytes) else {
             report
                 .warnings
                 .push(format!("corrupt raw generation metadata: {rel_label}"));
-            report.uneligible_bytes = report.uneligible_bytes.saturating_add(dir_bytes);
             continue;
         };
 
@@ -797,15 +797,16 @@ fn maintain_raw_generations(
             report
                 .warnings
                 .push(format!("raw generation missing payload_file: {rel_label}"));
-            report.uneligible_bytes = report.uneligible_bytes.saturating_add(dir_bytes);
             continue;
         };
         let mut payload_path = gpath.join(&payload_name);
-        if verify_payload_and_read(&rel_label, &payload_path, &meta, false).is_err() {
+        if !raw_payload_matches_meta(&meta_file, &payload_path)
+            || gpath.file_name() != Some(std::ffi::OsStr::new(&meta.sha256))
+            || verify_payload_and_read(&rel_label, &payload_path, &meta, false).is_err()
+        {
             report
                 .warnings
                 .push(format!("preserved corrupt raw generation: {rel_label}"));
-            report.uneligible_bytes = report.uneligible_bytes.saturating_add(dir_bytes);
             continue;
         }
 
@@ -834,7 +835,7 @@ fn maintain_raw_generations(
             && let Some(plain_name) = payload_name.strip_suffix(".gz")
         {
             let plain = gpath.join(plain_name);
-            if plain.is_file()
+            if raw_payload_matches_meta(&meta_file, &plain)
                 && let Ok((psize, psha)) = hash_and_size_file(&plain)
                 && psize == meta.byte_size
                 && psha == meta.sha256
@@ -873,31 +874,6 @@ fn maintain_raw_generations(
                 report.archived_generations += 1;
             }
         }
-
-        let sha = meta.sha256.to_ascii_lowercase();
-        let sealed_ok = meta
-            .sealed_at
-            .as_deref()
-            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-            .is_some_and(|dt| now.signed_duration_since(dt.with_timezone(&Utc)) >= min_age);
-        let archived_ok = match archive {
-            Some(store) => store
-                .has_verified_entry(&sha)
-                .map_err(|e| IngestError::Io(std::io::Error::other(e.to_string())))?,
-            None => false,
-        };
-        if active_shas.contains(&sha) || !sealed_ok || !archived_ok {
-            let size = meta.compressed_size.unwrap_or(meta.byte_size);
-            report.uneligible_bytes = report.uneligible_bytes.saturating_add(size);
-            continue;
-        }
-        let freed = fs::metadata(&payload_path).map(|m| m.len()).unwrap_or(0)
-            + fs::metadata(&meta_file).map(|m| m.len()).unwrap_or(0);
-        if !dry_run {
-            fs::remove_dir_all(&gpath)?;
-        }
-        report.deleted_generations += 1;
-        report.freed_bytes = report.freed_bytes.saturating_add(freed);
     }
     Ok(())
 }

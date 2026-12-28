@@ -85,7 +85,7 @@ fn crypto_snapshot(store: &CryptoDataStore, price: i64) -> String {
 }
 
 #[test]
-fn each_store_collects_only_its_own_orphans_after_cancellation_and_reopen() {
+fn both_stores_preserve_unclaimed_data_after_cancellation_and_reopen() {
     for child in ["crypto", "configured/independent", "data/nested"] {
         let dir = tempfile::tempdir().unwrap();
         let layout = StorageLayout::new(dir.path().join("home"), PathSource::Cli);
@@ -136,21 +136,21 @@ fn each_store_collects_only_its_own_orphans_after_cancellation_and_reopen() {
         let inner_orphan = inner.data_dir().join("old.parquet");
         old_file(&outer_orphan, b"outer");
         old_file(&inner_orphan, b"inner file");
-        let mut expected = files(root);
+        let expected = files(root);
         let cfg = MarketGcConfig::default();
         let pins = HashSet::from([old_cn.clone()]);
         let now = SystemTime::now();
         let preview = plan_market_gc_at(root, cfg, now, &pins).unwrap();
         assert_eq!(
             (preview.parquet_orphans.count, preview.parquet_orphans.bytes),
-            (1, 5)
+            (0, 0)
         );
         let inner_plan =
             preview_unreferenced_crypto_parquet(inner.root(), cfg.keep_history, cfg.min_age)
                 .unwrap();
         assert_eq!(
             (inner_plan.deleted_parquet_files, inner_plan.freed_bytes),
-            (1, 10)
+            (0, 0)
         );
         let writer = inner.acquire_write_lock().unwrap();
         assert!(matches!(
@@ -177,7 +177,6 @@ fn each_store_collects_only_its_own_orphans_after_cancellation_and_reopen() {
         })
         .unwrap();
         assert_eq!(applied, preview);
-        expected.remove(&outer_orphan).unwrap();
         assert_eq!(files(root), expected);
         drop(writer);
         reopen();
@@ -185,7 +184,6 @@ fn each_store_collects_only_its_own_orphans_after_cancellation_and_reopen() {
             gc_unreferenced_crypto_parquet(inner.root(), cfg.keep_history, cfg.min_age).unwrap(),
             inner_plan
         );
-        expected.remove(&inner_orphan).unwrap();
         assert_eq!(files(root), expected);
         reopen();
     }
@@ -204,16 +202,12 @@ fn reserved_and_incomplete_substores_survive_all_legacy_gc_wrappers() {
     fs::write(root.join("writer").join(LOCK_FILE), b"").unwrap();
     fs::create_dir(root.join("historical/manifest.history")).unwrap();
     fs::create_dir(root.join("not_regular").join(MANIFEST_FILE)).unwrap();
-    let expected = files(root);
     let cfg = MarketGcConfig::default();
     let (keep, age) = (cfg.keep_history, cfg.min_age);
-    let plan = GcReport {
-        deleted_parquet_files: 1,
-        freed_bytes: 6,
-        pruned_manifests: 0,
-    };
+    let plan = GcReport::default();
     let orphan = root.join("crypto-backfill/data/unowned.parquet");
     old_file(&orphan, b"orphan");
+    let expected = files(root);
     let no_pins = || Ok::<_, StoreError>(HashSet::new());
     assert_eq!(preview_unreferenced_parquet(root, keep, age).unwrap(), plan);
     assert_eq!(
@@ -226,13 +220,11 @@ fn reserved_and_incomplete_substores_survive_all_legacy_gc_wrappers() {
     );
     assert_eq!(gc_unreferenced_parquet(root, keep, age).unwrap(), plan);
     assert_eq!(files(root), expected);
-    old_file(&orphan, b"orphan");
     assert_eq!(
         gc_unreferenced_parquet_with_pins(root, keep, age, &HashSet::new()).unwrap(),
         plan
     );
     assert_eq!(files(root), expected);
-    old_file(&orphan, b"orphan");
     assert_eq!(
         gc_unreferenced_parquet_locked(root, keep, age, no_pins).unwrap(),
         plan
@@ -271,23 +263,23 @@ fn stale_staging_cannot_recursively_remove_an_independent_store() {
     let nested = CryptoDataStore::new(run.join("nested/child"));
     crypto_snapshot(&nested, 100_000);
     age(&run);
-    let expected = files(root);
     let stale = staging.join("stale");
     old_file(&stale.join("data/old.parquet"), b"staged");
     age(&stale);
+    let expected = files(root);
     let cfg = MarketGcConfig::default();
     let now = SystemTime::now();
     let preview = plan_market_gc_at(root, cfg, now, &HashSet::new()).unwrap();
-    assert_eq!(preview.stale_staging.count, 1);
+    assert_eq!(preview.stale_staging.count, 0);
     let applied = qsuite_store::execute_market_gc_at(root, cfg, now, &HashSet::new()).unwrap();
     assert_eq!(applied, preview);
-    assert!(!stale.exists());
+    assert!(stale.is_dir());
     assert_eq!(files(root), expected);
     assert_eq!(verify_crypto(&nested).unwrap().verified_files, 2);
 }
 
 #[test]
-fn apply_rechecks_ancestors_and_staging_descendants_after_planning() {
+fn no_data_or_staging_enters_the_plan_even_if_ownership_changes_at_the_last_sample() {
     // Calibrate against an identical single-store run. No sleeps, file-order
     // assumptions or waits for another publisher inside the stop probe.
     let run = |lock_at: Option<usize>, staging_owner: &str| {
@@ -326,7 +318,12 @@ fn apply_rechecks_ancestors_and_staging_descendants_after_planning() {
             },
         );
         let applied = result.unwrap();
-        assert!(!orphan.exists());
+        assert_eq!(fs::read(orphan).unwrap(), b"orphan");
+        assert_eq!(applied.to_gc_report(), GcReport::default());
+        assert_eq!(applied.stale_staging.count, 0);
+        for p in &keep {
+            assert_eq!(fs::read(p).unwrap(), b"old");
+        }
         if let Some(last) = lock_at {
             assert_eq!(calls.get(), last);
             let _guards = writers.take().unwrap();
@@ -337,16 +334,6 @@ fn apply_rechecks_ancestors_and_staging_descendants_after_planning() {
                     Err(StoreError::LockBusy(_))
                 ));
             }
-            assert_eq!(applied.parquet_orphans.count, 1);
-            assert_eq!(applied.stale_staging.count, 0);
-            assert_eq!(applied.retained_reasons["nested_store"].count, 3);
-            for p in &keep {
-                assert_eq!(fs::read(p).unwrap(), b"old");
-            }
-        } else {
-            assert_eq!(applied.parquet_orphans.count, 3);
-            assert_eq!(applied.stale_staging.count, 1);
-            assert!(keep.iter().all(|p| !p.exists()));
         }
         calls.get()
     };
@@ -388,4 +375,83 @@ fn a_store_at_the_history_root_blocks_the_entire_plan() {
             end
         );
     }
+}
+
+#[test]
+fn crypto_prunes_only_its_own_archive_and_leaves_staging_and_unknown_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = CryptoDataStore::new(dir.path().join("crypto"));
+    let root = store.root();
+    let first = crypto_snapshot(&store, 100_000);
+    let current = crypto_snapshot(&store, 100_001);
+    let history = root.join("manifest.history");
+    let archive = history.join(format!("{first}.json"));
+    age(&archive);
+    let saved = fs::read(&archive).unwrap();
+    old_file(&history.join("private.json"), &saved);
+    old_file(&history.join("20000101T000000.000000000Z.json"), b"unknown");
+    old_file(&root.join("data/other/blob.parquet"), b"another owner");
+    let run = root.join(".staging/abandoned");
+    let nested = DataStore::new(run.join("nested"));
+    calendar(&nested, "1990-12-20");
+    age(&run);
+    let mut expected = files(root);
+    let age = MarketGcConfig::default().min_age;
+    let plan = preview_unreferenced_crypto_parquet(root, 0, age).unwrap();
+    assert_eq!(
+        plan,
+        GcReport {
+            pruned_manifests: 1,
+            ..Default::default()
+        }
+    );
+    assert_eq!(files(root), expected);
+    assert_eq!(gc_unreferenced_crypto_parquet(root, 0, age).unwrap(), plan);
+    expected.remove(&archive).unwrap();
+    assert_eq!(files(root), expected);
+    assert_eq!(
+        gc_unreferenced_crypto_parquet(root, 0, age).unwrap(),
+        GcReport::default()
+    );
+    let (actual, view) = CryptoDataStore::new(root).open_snapshot(None).unwrap();
+    assert_eq!(actual, current);
+    assert_eq!(verify_crypto(&view).unwrap().verified_files, 2);
+    assert_eq!(
+        nested.verify_trading_calendar().unwrap().last().to_string(),
+        "1990-12-20"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn crypto_gc_rejects_a_redirected_store_or_conflicting_history_before_pruning() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = CryptoDataStore::new(dir.path().join("crypto"));
+    let first = crypto_snapshot(&store, 100_000);
+    crypto_snapshot(&store, 100_001);
+    let history = store.root().join("manifest.history");
+    age(&history.join(format!("{first}.json")));
+    let alias = dir.path().join("alias");
+    std::os::unix::fs::symlink(store.root(), &alias).unwrap();
+    let check = |root: &Path| {
+        let before = files(store.root());
+        let age = MarketGcConfig::default().min_age;
+        for result in [
+            preview_unreferenced_crypto_parquet(root, 0, age),
+            gc_unreferenced_crypto_parquet(root, 0, age),
+        ] {
+            assert!(matches!(result, Err(StoreError::InvariantViolation(_))));
+        }
+        assert_eq!(files(store.root()), before);
+    };
+    check(&alias);
+    let nested = DataStore::new(&history);
+    calendar(&nested, "1990-12-20");
+    check(store.root());
+    assert_eq!(
+        verify_crypto(&store.open_snapshot(Some(&first)).unwrap().1)
+            .unwrap()
+            .verified_files,
+        2
+    );
 }
