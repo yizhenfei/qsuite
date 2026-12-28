@@ -208,6 +208,9 @@ vswitch_ids = ['vsw-a']
             if out.status.success() {
                 let value: Value = serde_json::from_slice(&out.stdout).unwrap();
                 assert_eq!(value["state"], expected);
+                let id = value["instance_id"].as_str().unwrap();
+                assert_eq!(id.len(), 32);
+                assert!(!id.starts_with('-'));
                 assert_eq!(value["build_id"], QSUITE_BUILD_ID);
                 assert_eq!(value["protocol_version"], PROTOCOL_VERSION);
                 assert_eq!(value["schemas"]["jobs"], qsuite_jobs::JOBS_MIGRATIONS.len());

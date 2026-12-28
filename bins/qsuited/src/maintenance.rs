@@ -217,12 +217,18 @@ impl Control {
         let listener = UnixListener::bind(&path)?;
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
         let owner = fs::metadata(&path)?.uid();
+        // This public identifier travels as a separate CLI value. Both clap
+        // and argparse can interpret a leading '-' as another option.
+        let mut instance_id = nonce()?;
+        while instance_id.starts_with('-') {
+            instance_id = nonce()?;
+        }
         Ok(Some(Self {
             listener,
             owner,
             jobs: config.jobs.clone(),
             web_dir: config.web_dir.clone(),
-            instance_id: nonce()?,
+            instance_id,
             started_at,
             guard,
             loaded_sha256: config.loaded_sha256.clone(),
