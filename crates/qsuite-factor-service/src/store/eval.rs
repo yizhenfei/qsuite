@@ -1623,47 +1623,70 @@ impl FactorService {
     }
 }
 
-fn load_factor_source_spec_in(
+pub(super) fn load_factor_source_spec_in(
     conn: &Connection,
     factor_id: i64,
     study_segment: Option<(i64, i32)>,
 ) -> Result<qsuite_factor_types::FactorSourceSpec> {
+    let mut visiting = BTreeSet::new();
+    load_factor_source_spec_depth(conn, factor_id, study_segment, 0, &mut visiting)
+}
+
+fn load_factor_source_spec_depth(
+    conn: &Connection,
+    factor_id: i64,
+    study_segment: Option<(i64, i32)>,
+    depth: usize,
+    visiting: &mut BTreeSet<i64>,
+) -> Result<qsuite_factor_types::FactorSourceSpec> {
+    use qsuite_factor_types::combine::MAX_COMBINE_DEPTH;
     use qsuite_factor_types::{BlobSha256, FactorSourceExtraInput, FactorSourceSpec};
 
-    let (kind_raw, expr_toml, expr_hash): (String, Option<String>, String) = conn
-        .query_row(
-            "SELECT kind, expr_toml, expr_hash FROM factors WHERE id = ?1",
-            [factor_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .optional()?
-        .ok_or_else(|| FactorServiceError::NotFound(format!("factor #{factor_id}")))?;
-    let kind: FactorKind = parse_stored(kind_raw)?;
-    match kind {
-        FactorKind::Expr => Ok(FactorSourceSpec::Expr {
-            factor_id,
-            expr_toml: expr_toml.ok_or_else(|| {
-                FactorServiceError::Storage(format!(
-                    "expression factor #{factor_id} missing expr_toml"
-                ))
-            })?,
-        }),
-        FactorKind::Lgbm | FactorKind::Linear => {
-            let study_id = study_segment.map_or(0, |(s, _)| s);
-            let spec = lgbm::load_spec(conn, study_id, factor_id)?;
-            spec.require_verified_inputs()?;
-            let (input_factors, extra_factors, model_sha_raw) = if let Some((sid, seq)) =
-                study_segment
-            {
-                let policy_raw: Option<String> = conn
-                    .query_row(
-                        "SELECT holdout_policy FROM studies WHERE id = ?1",
-                        [sid],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                let is_rolling = policy_raw.as_deref() == Some("rolling_continuation");
-                let train_seg: Option<i32> = conn
+    if depth > MAX_COMBINE_DEPTH {
+        return Err(FactorServiceError::InvalidInput(format!(
+            "meta-combine nesting depth exceeds maximum supported depth ({MAX_COMBINE_DEPTH}) at factor #{factor_id}"
+        )));
+    }
+    if !visiting.insert(factor_id) {
+        return Err(FactorServiceError::InvalidInput(format!(
+            "circular meta-combine dependency detected involving factor #{factor_id}"
+        )));
+    }
+    let result = (|| -> Result<FactorSourceSpec> {
+        let (kind_raw, expr_toml, expr_hash): (String, Option<String>, String) = conn
+            .query_row(
+                "SELECT kind, expr_toml, expr_hash FROM factors WHERE id = ?1",
+                [factor_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?
+            .ok_or_else(|| FactorServiceError::NotFound(format!("factor #{factor_id}")))?;
+        let kind: FactorKind = parse_stored(kind_raw)?;
+        match kind {
+            FactorKind::Expr => Ok(FactorSourceSpec::Expr {
+                factor_id,
+                expr_toml: expr_toml.ok_or_else(|| {
+                    FactorServiceError::Storage(format!(
+                        "expression factor #{factor_id} missing expr_toml"
+                    ))
+                })?,
+            }),
+            FactorKind::Lgbm | FactorKind::Linear => {
+                let study_id = study_segment.map_or(0, |(s, _)| s);
+                let spec = lgbm::load_spec(conn, study_id, factor_id)?;
+                spec.require_verified_inputs()?;
+                let (input_factors, extra_factors, model_sha_raw) = if let Some((sid, seq)) =
+                    study_segment
+                {
+                    let policy_raw: Option<String> = conn
+                        .query_row(
+                            "SELECT holdout_policy FROM studies WHERE id = ?1",
+                            [sid],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    let is_rolling = policy_raw.as_deref() == Some("rolling_continuation");
+                    let train_seg: Option<i32> = conn
                         .query_row(
                             "SELECT r.segment_seq FROM study_combine_runs r
                              JOIN tasks t ON t.task_id = r.task_id
@@ -1683,139 +1706,179 @@ fn load_factor_source_spec_in(
                             .ok()
                             .flatten()
                         });
-                if is_rolling && seq > train_seg.unwrap_or(1) {
-                    let seg_row: Option<(String, String, String)> = conn
-                        .query_row(
-                            "SELECT input_factors_json, extra_factors_json, model_blob_sha256
+                    if is_rolling && seq > train_seg.unwrap_or(1) {
+                        let seg_row: Option<(String, String, String)> = conn
+                            .query_row(
+                                "SELECT input_factors_json, extra_factors_json, model_blob_sha256
                                  FROM factor_combine_segment_models
                                  WHERE factor_id = ?1 AND study_id = ?2 AND segment_seq = ?3",
-                            params![factor_id, sid, seq],
-                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                                params![factor_id, sid, seq],
+                                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                            )
+                            .optional()?;
+                        let (in_json, ex_json, sha) = seg_row.ok_or_else(|| {
+                            FactorServiceError::Conflict(
+                                "模型尚未完成该样本段的因果续滚评估，请先等待 SegmentEval 完成"
+                                    .into(),
+                            )
+                        })?;
+                        let inputs =
+                            serde_json::from_str::<Vec<LgbmInputFactorSnapshot>>(&in_json)?;
+                        let extras =
+                            serde_json::from_str::<Vec<LgbmInputFactorSnapshot>>(&ex_json)?;
+                        spec.check_segment_inputs(&inputs, &extras)?;
+                        (inputs, extras, sha)
+                    } else {
+                        (
+                            spec.input_factors,
+                            spec.extra_factors,
+                            spec.model_blob_sha256,
                         )
-                        .optional()?;
-                    let (in_json, ex_json, sha) = seg_row.ok_or_else(|| {
-                        FactorServiceError::Conflict(
-                            "模型尚未完成该样本段的因果续滚评估，请先等待 SegmentEval 完成".into(),
-                        )
-                    })?;
-                    let inputs = serde_json::from_str::<Vec<LgbmInputFactorSnapshot>>(&in_json)?;
-                    let extras = serde_json::from_str::<Vec<LgbmInputFactorSnapshot>>(&ex_json)?;
-                    spec.check_segment_inputs(&inputs, &extras)?;
-                    (inputs, extras, sha)
+                    }
                 } else {
                     (
                         spec.input_factors,
                         spec.extra_factors,
                         spec.model_blob_sha256,
                     )
-                }
-            } else {
-                (
-                    spec.input_factors,
-                    spec.extra_factors,
-                    spec.model_blob_sha256,
-                )
-            };
-            let ts_zscore_col_indices = lgbm::resolve_ts_zscore_col_indices(
-                &input_factors,
-                &extra_factors,
-                &spec.combine_config,
-            );
-            let ts_norm_window = (!ts_zscore_col_indices.is_empty())
-                .then(|| spec.combine_config.resolved_ts_norm_window());
-            let seen_input_ids: std::collections::BTreeSet<i64> =
-                input_factors.iter().filter_map(|i| i.id).collect();
-            let input_exprs = input_factors.into_iter().map(|i| i.expr_toml).collect();
-            let extra_exprs = extra_factors
-                .into_iter()
-                .filter(|i| i.id.is_none_or(|fid| !seen_input_ids.contains(&fid)))
-                .map(|i| i.expr_toml)
-                .collect();
-            let model_blob_sha256 = BlobSha256::new(model_sha_raw.to_ascii_lowercase())
-                .map_err(FactorServiceError::InvalidInput)?;
-            Ok(FactorSourceSpec::Combine {
-                factor_id,
-                model_kind: spec.combine_config.model_kind(),
-                preprocess: spec.combine_config.effective_preprocess(),
-                sampling: spec.combine_config.sampling(),
-                signal_ema_halflife: spec.combine_config.signal_ema_halflife,
-                post_neutralize: spec.combine_config.post_neutralize.clone(),
-                winsor_clip_sigma: spec.combine_config.effective_winsor_clip_sigma(),
-                train_universe: spec.train_universe.parse().map_err(|e| {
-                    FactorServiceError::Storage(format!(
-                        "factor_combine_specs.train_universe (factor_id={factor_id}): {e}"
-                    ))
-                })?,
-                train_benchmark: spec.train_benchmark.parse().map_err(|e| {
-                    FactorServiceError::Storage(format!(
-                        "factor_combine_specs.train_benchmark (factor_id={factor_id}): {e}"
-                    ))
-                })?,
-                train_min_list_days: spec.train_min_list_days,
-                input_exprs,
-                extra_exprs,
-                ts_norm_window,
-                ts_zscore_col_indices,
-                model_blob_sha256,
-            })
-        }
-        FactorKind::Gru => {
-            let spec = gru::load_spec(conn, factor_id)?;
-            let (raw_extra, model_sha_raw) = if let Some((sid, seq)) = study_segment {
-                let policy_raw: Option<String> = conn
-                    .query_row(
-                        "SELECT holdout_policy FROM studies WHERE id = ?1",
-                        [sid],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                let is_rolling = policy_raw.as_deref() == Some("rolling_continuation");
-                let train_seg = gru::factor_gru_train_segment_seq_in(conn, sid, factor_id)?;
-                if is_rolling && seq > train_seg.unwrap_or(1) {
-                    let seg_model = gru::load_segment_gru_model_in(conn, factor_id, sid, seq)?
-                        .ok_or_else(|| {
-                            FactorServiceError::Conflict(
-                                "模型尚未完成该样本段的因果续滚评估，请先等待 SegmentEval 完成"
-                                    .into(),
-                            )
-                        })?;
-                    (seg_model.extra_factors, seg_model.model_blob_sha256)
+                };
+                let has_non_expr = input_factors.iter().any(|i| i.expr_toml.trim().is_empty());
+                let (input_exprs, extra_exprs, ts_norm_window, ts_zscore_col_indices, leg_sources) =
+                    if has_non_expr {
+                        if depth + 1 > MAX_COMBINE_DEPTH {
+                            return Err(FactorServiceError::InvalidInput(format!(
+                                "meta-combine nesting depth exceeds maximum supported depth ({MAX_COMBINE_DEPTH}) at factor #{factor_id}"
+                            )));
+                        }
+                        let mut legs = Vec::with_capacity(input_factors.len());
+                        for leg in &input_factors {
+                            let leg_id = leg.id.ok_or_else(|| {
+                                FactorServiceError::Storage(format!(
+                                    "meta-combine factor #{factor_id} has leg missing factor id"
+                                ))
+                            })?;
+                            legs.push(load_factor_source_spec_depth(
+                                conn,
+                                leg_id,
+                                study_segment,
+                                depth + 1,
+                                visiting,
+                            )?);
+                        }
+                        (Vec::new(), Vec::new(), None, Vec::new(), legs)
+                    } else {
+                        let ts_zscore_col_indices = lgbm::resolve_ts_zscore_col_indices(
+                            &input_factors,
+                            &extra_factors,
+                            &spec.combine_config,
+                        );
+                        let ts_norm_window = (!ts_zscore_col_indices.is_empty())
+                            .then(|| spec.combine_config.resolved_ts_norm_window());
+                        let seen_input_ids: std::collections::BTreeSet<i64> =
+                            input_factors.iter().filter_map(|i| i.id).collect();
+                        let input_exprs = input_factors.into_iter().map(|i| i.expr_toml).collect();
+                        let extra_exprs = extra_factors
+                            .into_iter()
+                            .filter(|i| i.id.is_none_or(|fid| !seen_input_ids.contains(&fid)))
+                            .map(|i| i.expr_toml)
+                            .collect();
+                        (
+                            input_exprs,
+                            extra_exprs,
+                            ts_norm_window,
+                            ts_zscore_col_indices,
+                            Vec::new(),
+                        )
+                    };
+                let model_blob_sha256 = BlobSha256::new(model_sha_raw.to_ascii_lowercase())
+                    .map_err(FactorServiceError::InvalidInput)?;
+                Ok(FactorSourceSpec::Combine {
+                    factor_id,
+                    model_kind: spec.combine_config.model_kind(),
+                    preprocess: spec.combine_config.effective_preprocess(),
+                    sampling: spec.combine_config.sampling(),
+                    signal_ema_halflife: spec.combine_config.signal_ema_halflife,
+                    post_neutralize: spec.combine_config.post_neutralize.clone(),
+                    winsor_clip_sigma: spec.combine_config.effective_winsor_clip_sigma(),
+                    train_universe: spec.train_universe.parse().map_err(|e| {
+                        FactorServiceError::Storage(format!(
+                            "factor_combine_specs.train_universe (factor_id={factor_id}): {e}"
+                        ))
+                    })?,
+                    train_benchmark: spec.train_benchmark.parse().map_err(|e| {
+                        FactorServiceError::Storage(format!(
+                            "factor_combine_specs.train_benchmark (factor_id={factor_id}): {e}"
+                        ))
+                    })?,
+                    train_min_list_days: spec.train_min_list_days,
+                    input_exprs,
+                    extra_exprs,
+                    ts_norm_window,
+                    ts_zscore_col_indices,
+                    leg_sources,
+                    model_blob_sha256,
+                })
+            }
+            FactorKind::Gru => {
+                let spec = gru::load_spec(conn, factor_id)?;
+                let (raw_extra, model_sha_raw) = if let Some((sid, seq)) = study_segment {
+                    let policy_raw: Option<String> = conn
+                        .query_row(
+                            "SELECT holdout_policy FROM studies WHERE id = ?1",
+                            [sid],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    let is_rolling = policy_raw.as_deref() == Some("rolling_continuation");
+                    let train_seg = gru::factor_gru_train_segment_seq_in(conn, sid, factor_id)?;
+                    if is_rolling && seq > train_seg.unwrap_or(1) {
+                        let seg_model = gru::load_segment_gru_model_in(conn, factor_id, sid, seq)?
+                            .ok_or_else(|| {
+                                FactorServiceError::Conflict(
+                                    "模型尚未完成该样本段的因果续滚评估，请先等待 SegmentEval 完成"
+                                        .into(),
+                                )
+                            })?;
+                        (seg_model.extra_factors, seg_model.model_blob_sha256)
+                    } else {
+                        (spec.extra_factors, spec.model_blob_sha256)
+                    }
                 } else {
                     (spec.extra_factors, spec.model_blob_sha256)
-                }
-            } else {
-                (spec.extra_factors, spec.model_blob_sha256)
-            };
-            let model_blob_sha256 = BlobSha256::new(model_sha_raw.to_ascii_lowercase())
-                .map_err(FactorServiceError::InvalidInput)?;
-            let extra_factors = raw_extra
-                .into_iter()
-                .map(|f| FactorSourceExtraInput {
-                    id: f.id,
-                    name: f.name,
-                    expr_toml: f.expr_toml,
+                };
+                let model_blob_sha256 = BlobSha256::new(model_sha_raw.to_ascii_lowercase())
+                    .map_err(FactorServiceError::InvalidInput)?;
+                let extra_factors = raw_extra
+                    .into_iter()
+                    .map(|f| FactorSourceExtraInput {
+                        id: f.id,
+                        name: f.name,
+                        expr_toml: f.expr_toml,
+                    })
+                    .collect();
+                Ok(FactorSourceSpec::Gru {
+                    factor_id,
+                    spec_hash: expr_hash,
+                    train_universe: spec.train_universe.parse().map_err(|e| {
+                        FactorServiceError::Storage(format!(
+                            "factor_gru_specs.train_universe (factor_id={factor_id}): {e}"
+                        ))
+                    })?,
+                    train_benchmark: spec.train_benchmark.parse().map_err(|e| {
+                        FactorServiceError::Storage(format!(
+                            "factor_gru_specs.train_benchmark (factor_id={factor_id}): {e}"
+                        ))
+                    })?,
+                    train_min_list_days: spec.train_min_list_days,
+                    gru_config: spec.gru_config,
+                    extra_factors,
+                    model_blob_sha256,
                 })
-                .collect();
-            Ok(FactorSourceSpec::Gru {
-                factor_id,
-                spec_hash: expr_hash,
-                train_universe: spec.train_universe.parse().map_err(|e| {
-                    FactorServiceError::Storage(format!(
-                        "factor_gru_specs.train_universe (factor_id={factor_id}): {e}"
-                    ))
-                })?,
-                train_benchmark: spec.train_benchmark.parse().map_err(|e| {
-                    FactorServiceError::Storage(format!(
-                        "factor_gru_specs.train_benchmark (factor_id={factor_id}): {e}"
-                    ))
-                })?,
-                train_min_list_days: spec.train_min_list_days,
-                gru_config: spec.gru_config,
-                extra_factors,
-                model_blob_sha256,
-            })
+            }
         }
-    }
+    })();
+    visiting.remove(&factor_id);
+    result
 }
 
 pub(super) fn check_seq(study: &StudyRecord, seq: i32) -> Result<()> {

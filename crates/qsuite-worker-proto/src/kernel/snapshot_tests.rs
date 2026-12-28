@@ -166,6 +166,8 @@ fn estimated_bytes_follow_the_pin_across_cold_and_resident_generations() {
         extra_inputs: vec![],
         factor_set_slices: vec![],
         fold_index_offset: 0,
+        leg_sources: vec![],
+        blobs: vec![],
     };
     let rows = 11
         + combine.combine_config.required_history_days() as u64

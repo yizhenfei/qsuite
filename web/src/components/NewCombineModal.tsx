@@ -12,6 +12,13 @@ import type { LinearMethod, LinearTrainParams } from '../api/types';
 
 export type { CombineModalDraft } from './combine';
 
+const factorSetLinearMethods: Record<Exclude<LinearMethod, 'fixed_weights'>, string> = {
+  regularized: linearMethods.regularized,
+  equal_rank: linearMethods.equal_rank,
+  winsor_zscore: linearMethods.winsor_zscore,
+  ic_ir_linear: linearMethods.ic_ir_linear,
+};
+
 const standardLinear: LinearTrainParams = {
   method: 'regularized', loss: 'squared', alpha: 10, alpha_grid: null, valid_metric: 'rank_ic',
   l1_ratio: 0, huber_delta: null, standardize_features: true, fit_intercept: true,
@@ -75,7 +82,7 @@ function Training({ config: c, change, study }: {
   const t = c.lgbm;
   const lin = c.linear;
   const linMethod: LinearMethod = lin?.method ?? 'regularized';
-  const isZeroParam = lin != null && (linMethod === 'equal_rank' || linMethod === 'winsor_zscore');
+  const isZeroParam = lin != null && (linMethod === 'equal_rank' || linMethod === 'winsor_zscore' || linMethod === 'fixed_weights');
   const horizon = c.label_horizon || 1;
   const embargo = c.embargo_days ?? horizon + 1;
   const lookbackDays = c.train_window + (c.valid_window > 0 ? c.valid_window + embargo * 2 : embargo);
@@ -156,7 +163,7 @@ function Training({ config: c, change, study }: {
           });
         }}>{name}</button>)}</div>
       <div className="field-grid four">
-        <Choice label="合成方法" options={linearMethods} value={linMethod} change={switchLinearMethod} />
+        <Choice label="合成方法" options={factorSetLinearMethods} value={linMethod === 'fixed_weights' ? 'regularized' : linMethod} change={switchLinearMethod} />
         {linMethod === 'winsor_zscore' && <Numeric label="去极值倍数（σ）" decimal min={Number.MIN_VALUE}
           value={lin.clip_sigma ?? 3} change={(clip_sigma) => linearPatch({ clip_sigma })} />}
         {linMethod === 'ic_ir_linear' && <>
@@ -235,7 +242,11 @@ export default function NewCombineModal({ study, draft, onClose, onSubmitted }: 
   const labels = useStudyLabels();
   const segment = study.segments.find((s) => s.seq === study.current_segment_seq)!;
   const pool = useQuery(useCallback((signal: AbortSignal) => loadFactors(study.id, 'expr', signal), [study.id]));
-  const [config, setConfig] = useState(draft.initialConfig ?? defaults);
+  const [config, setConfig] = useState(
+    draft.initialConfig?.linear?.method === 'fixed_weights'
+      ? defaults
+      : (draft.initialConfig ?? defaults),
+  );
   const setsQuery = useQuery(useCallback((signal: AbortSignal) => api.studyFactorSets(study.id, signal), [study.id]));
   const sets = (setsQuery.data ?? []).filter(s => s.status === 'ready');
   const [manualMode, setMode] = useState<'set' | 'all' | 'subset'>();

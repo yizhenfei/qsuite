@@ -280,6 +280,15 @@ pub struct CombineCapabilities {
     pub linear_methods: Vec<&'static str>,
     pub config_fields: &'static [&'static str],
     pub post_neutralize: PostNeutralizeCapabilities,
+    pub fixed_weights: FixedWeightsCapabilities,
+}
+
+#[derive(Serialize)]
+pub struct FixedWeightsCapabilities {
+    pub preprocesses: Vec<&'static str>,
+    pub missing_policies: Vec<&'static str>,
+    pub allowed_input_kinds: Vec<&'static str>,
+    pub max_combine_depth: usize,
 }
 
 #[derive(Serialize)]
@@ -296,9 +305,13 @@ pub struct PostNeutralizeCapabilities {
 pub fn build_combine_capabilities_for_market(market: Option<MarketDomain>) -> CombineCapabilities {
     let linear_methods = match market {
         Some(MarketDomain::Crypto) => vec!["regularized"],
-        Some(MarketDomain::CnA) | None => {
-            vec!["regularized", "equal_rank", "winsor_zscore", "ic_ir_linear"]
-        }
+        Some(MarketDomain::CnA) | None => vec![
+            "regularized",
+            "equal_rank",
+            "winsor_zscore",
+            "ic_ir_linear",
+            "fixed_weights",
+        ],
     };
     CombineCapabilities {
         model_kinds: vec!["lgbm", "linear"],
@@ -315,6 +328,12 @@ pub fn build_combine_capabilities_for_market(market: Option<MarketDomain>) -> Co
                 MAX_POST_NEUTRALIZE_LOOKBACK_DAYS,
             ],
             strength_range: "(0.0, 1.0]",
+        },
+        fixed_weights: FixedWeightsCapabilities {
+            preprocesses: vec!["cs_zscore", "cs_rank"],
+            missing_policies: vec!["zero_fill", "renormalize"],
+            allowed_input_kinds: vec!["expr", "lgbm", "linear", "gru"],
+            max_combine_depth: qsuite_combine::MAX_COMBINE_DEPTH,
         },
     }
 }

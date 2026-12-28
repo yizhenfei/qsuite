@@ -44,6 +44,7 @@ fn linear_export_request(
             extra_exprs: Vec::new(),
             ts_norm_window: None,
             ts_zscore_col_indices: Vec::new(),
+            leg_sources: Vec::new(),
             model_sha256,
             model_blob,
         },

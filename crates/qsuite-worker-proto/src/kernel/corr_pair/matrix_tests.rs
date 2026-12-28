@@ -30,6 +30,7 @@ fn make_linear_combine(
             feature_scales: vec![1.0, 1.0],
             selected_alpha: 0.0,
             min_valid_feature_ratio: 0.5,
+            missing_policy: Default::default(),
         }),
         active_input_indices: None,
     }];
@@ -55,6 +56,7 @@ fn make_linear_combine(
         extra_exprs: vec![],
         ts_norm_window: None,
         ts_zscore_col_indices: vec![],
+        leg_sources: vec![],
         model_sha256,
         model_blob: BlobRef { offset, len },
     }
@@ -672,6 +674,7 @@ fn rolling_combine_linear_lgbm_and_gru_2x2_complete_on_1_and_2_core_pools() {
                     feature_scales: vec![1.0, 1.0],
                     selected_alpha: 0.0,
                     min_valid_feature_ratio: 0.5,
+                    missing_policy: Default::default(),
                 }),
                 active_input_indices: None,
             },
@@ -689,6 +692,7 @@ fn rolling_combine_linear_lgbm_and_gru_2x2_complete_on_1_and_2_core_pools() {
                     feature_scales: vec![1.0, 1.0],
                     selected_alpha: 0.0,
                     min_valid_feature_ratio: 0.5,
+                    missing_policy: Default::default(),
                 }),
                 active_input_indices: None,
             },
@@ -715,6 +719,7 @@ fn rolling_combine_linear_lgbm_and_gru_2x2_complete_on_1_and_2_core_pools() {
             extra_exprs: vec![],
             ts_norm_window: None,
             ts_zscore_col_indices: vec![],
+            leg_sources: vec![],
             model_sha256,
             model_blob: BlobRef { offset, len },
         }
@@ -968,6 +973,8 @@ fn rolling_combine_linear_lgbm_and_gru_2x2_complete_on_1_and_2_core_pools() {
             extra_inputs: vec![],
             factor_set_slices: vec![],
             fold_index_offset: 0,
+            leg_sources: vec![],
+            blobs: vec![],
         });
         let ComputeResponse::CombineCompleted(ran) = lgbm_kernel
             .execute_with_progress(run_req, &AtomicBool::new(false), None)
@@ -994,6 +1001,7 @@ fn rolling_combine_linear_lgbm_and_gru_2x2_complete_on_1_and_2_core_pools() {
             extra_exprs: vec![],
             ts_norm_window: None,
             ts_zscore_col_indices: vec![],
+            leg_sources: vec![],
             model_sha256: ran.model_sha256,
             model_blob: BlobRef {
                 offset: lgbm_offset,

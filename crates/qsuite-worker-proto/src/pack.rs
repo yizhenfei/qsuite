@@ -26,6 +26,20 @@ pub fn pack_wire_factor_source(
     blobs_dir: &Path,
     attachments: &mut BlobAttachmentBuilder,
 ) -> Result<WireFactorSource, ProtoError> {
+    pack_wire_factor_source_depth(spec, blobs_dir, attachments, 0)
+}
+
+fn pack_wire_factor_source_depth(
+    spec: FactorSourceSpec,
+    blobs_dir: &Path,
+    attachments: &mut BlobAttachmentBuilder,
+    depth: usize,
+) -> Result<WireFactorSource, ProtoError> {
+    if depth > qsuite_factor_types::combine::MAX_COMBINE_DEPTH {
+        return Err(ProtoError::Invalid(
+            "meta-combine nesting depth exceeds MAX_COMBINE_DEPTH",
+        ));
+    }
     match spec {
         FactorSourceSpec::Expr { expr_toml, .. } => Ok(WireFactorSource::Expr { expr_toml }),
         FactorSourceSpec::Combine {
@@ -42,6 +56,7 @@ pub fn pack_wire_factor_source(
             extra_exprs,
             ts_norm_window,
             ts_zscore_col_indices,
+            leg_sources,
             model_blob_sha256,
             ..
         } => {
@@ -55,6 +70,21 @@ pub fn pack_wire_factor_source(
             {
                 return Err(ProtoError::Invalid("invalid combine projection"));
             }
+            let packed_legs = if leg_sources.is_empty() {
+                Vec::new()
+            } else {
+                if depth + 1 > qsuite_factor_types::combine::MAX_COMBINE_DEPTH {
+                    return Err(ProtoError::Invalid(
+                        "meta-combine nesting depth exceeds MAX_COMBINE_DEPTH",
+                    ));
+                }
+                leg_sources
+                    .into_iter()
+                    .map(|leg| {
+                        pack_wire_factor_source_depth(leg, blobs_dir, attachments, depth + 1)
+                    })
+                    .collect::<Result<Vec<_>, _>>()?
+            };
             let model_sha256 = model_blob_sha256.into_inner();
             let model_blob = attachments.attach_from_blobs_dir(blobs_dir, &model_sha256)?;
             Ok(WireFactorSource::Combine {
@@ -71,6 +101,7 @@ pub fn pack_wire_factor_source(
                 extra_exprs,
                 ts_norm_window,
                 ts_zscore_col_indices,
+                leg_sources: packed_legs,
                 model_sha256,
                 model_blob,
             })
@@ -276,6 +307,7 @@ mod tests {
                 extra_exprs: Vec::new(),
                 ts_norm_window: None,
                 ts_zscore_col_indices: Vec::new(),
+                leg_sources: Vec::new(),
                 model_blob_sha256: missing_sha,
             },
             dir.path(),
@@ -302,6 +334,7 @@ mod tests {
                 extra_exprs: Vec::new(),
                 ts_norm_window: None,
                 ts_zscore_col_indices: Vec::new(),
+                leg_sources: Vec::new(),
                 model_blob_sha256: dummy_sha.clone(),
             },
             dir.path(),
@@ -371,6 +404,7 @@ mod tests {
                     extra_exprs: Vec::new(),
                     ts_norm_window: None,
                     ts_zscore_col_indices: Vec::new(),
+                    leg_sources: Vec::new(),
                     model_blob_sha256: dummy_sha.clone(),
                 },
                 dir.path(),

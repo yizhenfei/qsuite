@@ -145,7 +145,7 @@ impl Tile {
     /// During admission only count selected attachments. Validate and copy raw
     /// bytes once when sending, outside the scheduler lock.
     fn project(&self, m: &Matrix<'_>, send: bool) -> Result<(EvalGruRequest, u64), ProtoError> {
-        let mut builder = BlobAttachmentBuilder::new();
+        let mut dst_blobs = Vec::new();
         let mut bytes = 0u64;
         let task = if self.spill {
             let (left, right) = self
@@ -163,29 +163,24 @@ impl Tile {
             }
         } else {
             let mut seen = HashSet::new();
+            let mut dst_index = std::collections::HashMap::new();
             let mut sources = |items: &[Source]| -> Result<Vec<Source>, ProtoError> {
-                let mut sources = items.to_vec();
-                for (_, s) in &mut sources {
-                    if let WireFactorSource::Gru {
-                        model_blob,
-                        model_sha256,
-                        ..
-                    }
-                    | WireFactorSource::Combine {
-                        model_blob,
-                        model_sha256,
-                        ..
-                    } = s
-                    {
-                        if send {
-                            *model_blob = builder
-                                .attach_bytes(model_sha256, model_blob.bytes(&m.req.blobs)?)?;
-                        } else if seen.insert(model_sha256.clone()) {
-                            bytes = bytes.saturating_add(u64::from(model_blob.len));
-                        }
+                let mut out = Vec::with_capacity(items.len());
+                for (id, s) in items {
+                    if send {
+                        let rebased =
+                            s.rebase_blobs(&m.req.blobs, &mut dst_blobs, &mut dst_index)?;
+                        out.push((*id, rebased));
+                    } else {
+                        s.collect_model_blobs(&mut |sha, blob_ref| {
+                            if seen.insert(sha.to_owned()) {
+                                bytes = bytes.saturating_add(u64::from(blob_ref.len));
+                            }
+                        });
+                        out.push((*id, s.clone()));
                     }
                 }
-                Ok(sources)
+                Ok(out)
             };
             GruEvalTask::CorrMatrix {
                 queries: sources(&m.queries[self.rows.clone()])?,
@@ -197,7 +192,7 @@ impl Tile {
                 eval: m.req.eval.clone(),
                 fp: m.req.fp.clone(),
                 task,
-                blobs: builder.into_bytes(),
+                blobs: dst_blobs,
             },
             bytes,
         ))

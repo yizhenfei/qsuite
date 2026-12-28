@@ -40,6 +40,9 @@ pub fn attach_dedup_blob(
 ) -> Result<BlobRef, ProtoError> {
     let key = sha256.to_ascii_lowercase();
     if let Some(&existing) = index.get(&key) {
+        if existing.bytes(blobs)? != bytes {
+            return Err(ProtoError::Invalid("inconsistent duplicate attachment"));
+        }
         return Ok(existing);
     }
     let next_len = blobs

@@ -1862,6 +1862,7 @@ struct FoldOutput {
 struct FoldExecShared<'a> {
     library: Option<&'a LgbmLibrary>,
     linear_params: Option<&'a qsuite_factor_types::combine::LinearTrainParams>,
+    fixed_weights: Option<&'a [f64]>,
     params: &'a qsuite_lgbm::TrainParams,
     seeds: &'a [i32],
     is_ensemble: bool,
@@ -1870,6 +1871,49 @@ struct FoldExecShared<'a> {
     securities: usize,
     seed_concurrency: usize,
     booster_threads: usize,
+}
+
+fn resolve_fixed_weights_for_ids(
+    ids: &[Option<i64>],
+    combine_config: &CombineConfig,
+) -> Result<Option<Vec<f64>>, CombineError> {
+    let Some(linear) = &combine_config.linear else {
+        return Ok(None);
+    };
+    if linear.method != LinearMethod::FixedWeights {
+        return Ok(None);
+    }
+    let normalized = linear.normalized_weights().ok_or_else(|| {
+        CombineError::InvalidConfig("fixed_weights requires valid positive weights".into())
+    })?;
+    if ids.len() != normalized.len() {
+        return Err(CombineError::InvalidConfig(format!(
+            "fixed_weights input count ({}) must match weights map count ({})",
+            ids.len(),
+            normalized.len()
+        )));
+    }
+    let mut out = Vec::with_capacity(ids.len());
+    let mut seen = std::collections::BTreeSet::new();
+    for (idx, id_opt) in ids.iter().enumerate() {
+        let Some(id) = id_opt else {
+            return Err(CombineError::InvalidConfig(format!(
+                "fixed_weights input at index {idx} is missing factor id"
+            )));
+        };
+        if !seen.insert(*id) {
+            return Err(CombineError::InvalidConfig(format!(
+                "duplicate factor id #{id} in fixed_weights inputs"
+            )));
+        }
+        let Some(&w) = normalized.get(id) else {
+            return Err(CombineError::InvalidConfig(format!(
+                "fixed_weights missing weight for factor #{id}"
+            )));
+        };
+        out.push(w);
+    }
+    Ok(Some(out))
 }
 
 fn execute_fold_job(
@@ -1908,11 +1952,12 @@ fn execute_fold_job(
                 base_weights: vd.w.as_deref(),
                 day_counts: vd.day_counts.as_deref(),
             });
-        let fit = crate::linear::fit_linear_fold(
+        let fit = crate::linear::fit_linear_fold_with_weights(
             &train_ds,
             valid_ds.as_ref(),
             local_features,
             linear_params,
+            shared.fixed_weights,
             stopped,
         )?;
         let n = shared.securities;
@@ -2565,6 +2610,7 @@ fn run_folds_inner(
             Some(LinearMethod::EqualRank) => "等权截面秩",
             Some(LinearMethod::WinsorZscore) => "去极值 Z-score 等权",
             Some(LinearMethod::IcIrLinear) => "滚动 IC-IR 线性",
+            Some(LinearMethod::FixedWeights) => "固定权重线性",
             Some(LinearMethod::Regularized) => "正则化线性",
             None => "LightGBM",
         };
@@ -2609,9 +2655,13 @@ fn run_folds_inner(
         None
     };
 
+    let input_ids_opt: Vec<Option<i64>> = all_inputs.iter().map(|i| i.id).collect();
+    let fixed_weights_vec = resolve_fixed_weights_for_ids(&input_ids_opt, combine_config)?;
+
     let shared = FoldExecShared {
         library: library.as_ref(),
         linear_params: combine_config.linear.as_ref(),
+        fixed_weights: fixed_weights_vec.as_deref(),
         params: &params,
         seeds: &seeds,
         is_ensemble,
@@ -3532,6 +3582,320 @@ pub fn predict_on_view_with_progress(
     Ok(signals)
 }
 
+/// Strictly causal cross-sectional fusion of precomputed leg signals (`expr` / `lgbm` / `linear` / `gru`)
+/// using a linear `FoldModelSnapshot` (used for multi-leg `fixed_weights` meta-combine).
+pub fn predict_precomputed_legs_on_view(
+    view: &DataView,
+    preprocess: impl Into<crate::Projection>,
+    leg_signals: &[&Signals],
+    fold_models: &[FoldModelSnapshot],
+    stopped: impl Fn() -> bool + Sync,
+) -> Result<Signals, CombineError> {
+    check_stop(&stopped)?;
+    let projection = preprocess.into();
+    if let Some(pn) = &projection.post_neutralize {
+        pn.validate()?;
+    }
+    let leg_count = leg_signals.len();
+    if leg_count < 2 || fold_models.is_empty() {
+        return Err(CombineError::InvalidConfig(
+            "multi-leg prediction requires at least two leg signals and a fold model".into(),
+        ));
+    }
+    validate_fold_models(fold_models)?;
+    let mut models: Vec<_> = fold_models.iter().collect();
+    models.sort_by_key(|m| m.pred_start);
+    for m in &models {
+        let Some(linear) = &m.linear else {
+            return Err(CombineError::InvalidConfig(
+                "multi-leg prediction requires linear fold models".into(),
+            ));
+        };
+        if linear.weights.len() != leg_count {
+            return Err(CombineError::InvalidConfig(format!(
+                "linear fold weight length ({}) does not match leg count ({leg_count})",
+                linear.weights.len()
+            )));
+        }
+    }
+    let panel = view.panel_view();
+    let mask = view.mask();
+    let first = panel.eval_start_idx;
+    let dates = if view.sim_context.is_some() {
+        view.obs_dates()
+    } else {
+        &view.dates()[first..]
+    };
+    let n = panel.securities.len();
+    if n == 0 {
+        return Ok(dates.iter().map(|&date| (date, Vec::new())).collect());
+    }
+    let sec_to_col: HashMap<SecurityId, usize> = panel
+        .securities
+        .iter()
+        .enumerate()
+        .map(|(col, sec)| (sec.security_id, col))
+        .collect();
+    let pool = view.sample_pool(projection.sampling, false)?;
+    let folds: Vec<_> = models.iter().map(|m| (m.pred_start, m.pred_end)).collect();
+    let use_unit_rank = projection.signal_ema_halflife.is_some();
+    let mut post_neut = projection
+        .post_neutralize
+        .is_some()
+        .then(PostNeutralizer::default);
+    let mut ema = projection.signal_ema_halflife.map(|h| SignalEma::new(n, h));
+    let ema_start = if ema.is_some() && dates.iter().any(|&d| d >= models[0].pred_start) {
+        Some(models[0].pred_start)
+    } else {
+        None
+    };
+    let mut rank_sorter = RankSorter::default();
+    let mut rank_order = Vec::new();
+    let mut member_rows = vec![vec![f64::NAN; n]];
+    let mut active_cols = Vec::with_capacity(n);
+    let mut day_cols = Vec::with_capacity(n);
+    let mut fused_row = vec![f64::NAN; n];
+    let mut leg_buf = vec![f64::NAN; leg_count * n];
+    let mut section = Vec::with_capacity(n);
+    let mut feat_row = vec![f64::NAN; leg_count];
+    let mut signals = BTreeMap::new();
+
+    for (r, &date) in dates.iter().enumerate() {
+        check_stop(&stopped)?;
+        let abs_row = first + r;
+        day_cols.clear();
+        for col in 0..n {
+            if mask.get(abs_row, col) {
+                day_cols.push(col);
+            }
+        }
+        if day_cols.is_empty() {
+            if let Some(ema_state) = ema.as_mut()
+                && ema_start.is_none_or(|s| date >= s)
+            {
+                fused_row.fill(f64::NAN);
+                ema_state.step_day(&mut fused_row);
+            }
+            signals.insert(date, Vec::new());
+            continue;
+        }
+        leg_buf.fill(f64::NAN);
+        let ref_row = pool
+            .as_ref()
+            .filter(|p| p.policy.rank_within_filtered)
+            .map(|p| &p.members[abs_row * n..(abs_row + 1) * n]);
+        for (j, leg_map) in leg_signals.iter().enumerate() {
+            let Some(daily) = leg_map.get(&date) else {
+                continue;
+            };
+            section.clear();
+            for &(sec, val) in daily {
+                if !val.is_finite() {
+                    continue;
+                }
+                if let Some(&col) = sec_to_col.get(&sec)
+                    && mask.get(abs_row, col)
+                {
+                    section.push((col, val));
+                }
+            }
+            if section.is_empty() {
+                continue;
+            }
+            if let Some(ref_mask) = ref_row {
+                preprocess::preprocess_section_with_sigma(
+                    &mut section,
+                    projection.preprocess,
+                    projection.winsor_clip_sigma,
+                    Some(&|col| ref_mask[col]),
+                );
+            } else {
+                preprocess::preprocess_section_with_sigma(
+                    &mut section,
+                    projection.preprocess,
+                    projection.winsor_clip_sigma,
+                    None,
+                );
+            }
+            let leg_offset = j * n;
+            for &(col, val) in &section {
+                leg_buf[leg_offset + col] = val;
+            }
+        }
+        let fold_idx = select_fold_index(&folds, date);
+        let linear = models[fold_idx]
+            .linear
+            .as_ref()
+            .expect("validated linear fold model");
+        member_rows[0].fill(f64::NAN);
+        active_cols.clear();
+        for &col in &day_cols {
+            if pool.as_ref().is_none_or(|p| p.predicts(abs_row * n + col)) {
+                for j in 0..leg_count {
+                    feat_row[j] = leg_buf[j * n + col];
+                }
+                let pred = crate::linear::predict_linear_row_f64(linear, &feat_row);
+                member_rows[0][col] = pred;
+                active_cols.push(col);
+            }
+        }
+        fuse_day_members(
+            &member_rows,
+            &active_cols,
+            n,
+            use_unit_rank,
+            &mut rank_sorter,
+            &mut rank_order,
+            &mut fused_row,
+        );
+        if let (Some(pn), Some(cfg)) = (post_neut.as_mut(), projection.post_neutralize.as_ref()) {
+            pn.apply_day(panel, abs_row, cfg, &mut fused_row);
+        }
+        if let Some(ema_state) = ema.as_mut()
+            && ema_start.is_none_or(|s| date >= s)
+        {
+            ema_state.step_day(&mut fused_row);
+        }
+        let mut row_out = Vec::with_capacity(active_cols.len());
+        for (col, &val) in fused_row.iter().enumerate() {
+            if val.is_finite() {
+                row_out.push((panel.securities[col].security_id, val));
+            }
+        }
+        signals.insert(date, row_out);
+    }
+    Ok(signals)
+}
+
+/// Runs zero-training fixed-weights cross-sectional meta-combine over precomputed leg signals
+/// and evaluates the fused OOS signal matrix on `ctx`.
+pub fn run_precomputed_fixed_weights(
+    ctx: &EvalContext,
+    eval_config: &EvalConfig,
+    combine_config: &CombineConfig,
+    factors: Vec<CombineFactorMeta>,
+    leg_signals: &[&Signals],
+    fold_index_offset: usize,
+    stopped: impl Fn() -> bool + Sync,
+) -> Result<(String, CombineReport), CombineError> {
+    check_stop(&stopped)?;
+    combine_config.validate()?;
+    if !combine_config.is_fixed_weights() {
+        return Err(CombineError::InvalidConfig(
+            "run_precomputed_fixed_weights requires linear.method=fixed_weights".into(),
+        ));
+    }
+    if factors.len() < 2 || factors.len() != leg_signals.len() {
+        return Err(CombineError::InvalidConfig(
+            "fixed_weights requires at least 2 matching factors and leg signals".into(),
+        ));
+    }
+    let obs_dates = ctx.obs_dates();
+    if obs_dates.is_empty() {
+        return Err(CombineError::Data("no observation dates available".into()));
+    }
+    let linear_params = combine_config
+        .linear
+        .as_ref()
+        .expect("fixed_weights has linear");
+    let ids: Vec<Option<i64>> = factors.iter().map(|f| f.id).collect();
+    let weights = resolve_fixed_weights_for_ids(&ids, combine_config)?
+        .ok_or_else(|| CombineError::InvalidConfig("missing resolved fixed_weights".into()))?;
+    let fit = crate::linear::make_fixed_weight_model(
+        weights,
+        linear_params.min_valid_feature_ratio,
+        linear_params.missing_policy,
+    )?;
+    let pred_start = obs_dates[0];
+    let pred_end = *obs_dates.last().expect("non-empty obs_dates");
+    let snapshot = FoldModelSnapshot {
+        fold_index: fold_index_offset,
+        pred_start,
+        pred_end,
+        best_iteration: 1,
+        model_str: String::new(),
+        members: Vec::new(),
+        linear: Some(fit.model),
+        active_input_indices: None,
+    };
+    let fold_models = vec![snapshot];
+    let signals = predict_precomputed_legs_on_view(
+        ctx.0,
+        combine_config.projection(),
+        leg_signals,
+        &fold_models,
+        &stopped,
+    )?;
+    let oos_predicted_cells: usize = signals.values().map(Vec::len).sum();
+    let oos_values = signal_matrix(ctx, signals);
+    let combo_hash = combo_hash(&factors, &[], &[], combine_config, eval_config, ctx)?;
+    let warmup = factors
+        .iter()
+        .map(|f| f.warmup_days)
+        .max()
+        .unwrap_or(0)
+        .max(
+            combine_config
+                .post_neutralize
+                .as_ref()
+                .map_or(0, |p| p.lookback_days),
+        );
+    let eval = ctx.evaluate_signal_matrix(&oos_values, &combo_hash, warmup, eval_config)?;
+    let mut feature_importance: Vec<FeatureImportanceRow> = factors
+        .iter()
+        .map(|f| FeatureImportanceRow {
+            factor_id: f.id,
+            name: f.name.clone(),
+            expr_hash: f.expr_hash.clone(),
+            gain: 0.0,
+            gain_share: 0.0,
+            split: 0.0,
+            split_share: 0.0,
+            active_folds: 0,
+            total_folds: 0,
+            mean_coef: None,
+            coef_std: None,
+            is_extra: false,
+        })
+        .collect();
+    finalize_linear_importance(&mut feature_importance, &fold_models);
+    let folds = vec![FoldSummary {
+        fold_index: fold_index_offset,
+        train_start: pred_start,
+        train_end: pred_start,
+        valid_start: None,
+        valid_end: None,
+        pred_start,
+        pred_end,
+        train_samples: 0,
+        valid_samples: 0,
+        pred_samples: oos_predicted_cells,
+        pool: None,
+        iterations_run: 1,
+        best_iteration: 1,
+        best_valid_loss: None,
+        neutralize_fallbacks: 0,
+        member_best_iterations: Vec::new(),
+        selected_alpha: None,
+        active_features: Some(fit.active_features),
+        slice_seq: None,
+    }];
+    Ok((
+        ctx.panel_cache_scope(eval_config),
+        CombineReport {
+            combo_hash,
+            factors,
+            extra_factors: Vec::new(),
+            combine_config: combine_config.clone(),
+            eval,
+            folds,
+            fold_models,
+            feature_importance,
+            oos_predicted_cells,
+        },
+    ))
+}
+
 pub fn signal_matrix(context: &EvalContext, signals: Signals) -> Vec<f64> {
     let dates = context.obs_dates();
     let securities = &context.panel().securities;
@@ -3665,7 +4029,12 @@ fn run_time_series_combine_with_threads(
     }
     if matches!(
         combine_config.linear_method(),
-        Some(LinearMethod::EqualRank | LinearMethod::WinsorZscore | LinearMethod::IcIrLinear)
+        Some(
+            LinearMethod::EqualRank
+                | LinearMethod::WinsorZscore
+                | LinearMethod::IcIrLinear
+                | LinearMethod::FixedWeights
+        )
     ) {
         return Err(CombineError::InvalidConfig(
             "cross-sectional statistical linear method is not supported for crypto time-series combine".into(),

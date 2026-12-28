@@ -882,12 +882,16 @@ impl ComputeKernel {
             }
             ComputeRequest::EvalCombine(r) => {
                 let days = trading_days(r.segment_start, r.segment_end);
-                let features = r.inputs.len().max(1) as u64;
-                days.saturating_mul(sec)
-                    .saturating_mul(features)
-                    .saturating_mul(4)
-                    .min(SPILL_CAP_BYTES)
-                    .saturating_add(sample_bytes(r.sampling.is_some(), days, sec))
+                if !r.leg_sources.is_empty() {
+                    estimate_meta_combine_bytes(&r.leg_sources, days, sec, r.sampling.is_some())
+                } else {
+                    let features = r.inputs.len().max(1) as u64;
+                    days.saturating_mul(sec)
+                        .saturating_mul(features)
+                        .saturating_mul(4)
+                        .min(SPILL_CAP_BYTES)
+                        .saturating_add(sample_bytes(r.sampling.is_some(), days, sec))
+                }
             }
             ComputeRequest::EvalGpBatch(r) => {
                 let days =
@@ -2657,6 +2661,22 @@ impl RunCombineRequest {
         securities: usize,
         safe_limit_bytes: u64,
     ) -> CombineResourceEstimate {
+        if !self.leg_sources.is_empty() {
+            let days =
+                segment_days.saturating_add(self.combine_config.required_history_days() as u64);
+            let legs: Vec<&WireFactorSource> = self.leg_sources.iter().map(|l| &l.source).collect();
+            let private_bytes = estimate_meta_combine_ref_bytes(
+                &legs,
+                days,
+                securities as u64,
+                self.combine_config.sample_filter.is_some(),
+            );
+            return CombineResourceEstimate {
+                private_bytes,
+                scratch_bytes: 0,
+                combine_slots: 1,
+            };
+        }
         estimate_combine_resources(
             &self.combine_config,
             self.inputs.len(),
@@ -2726,6 +2746,39 @@ fn sample_bytes(enabled: bool, days: u64, sec: u64) -> u64 {
     }
 }
 
+fn estimate_meta_combine_bytes(
+    legs: &[WireFactorSource],
+    days: u64,
+    sec: u64,
+    has_sampling: bool,
+) -> u64 {
+    let refs: Vec<&WireFactorSource> = legs.iter().collect();
+    estimate_meta_combine_ref_bytes(&refs, days, sec, has_sampling)
+}
+
+fn estimate_meta_combine_ref_bytes(
+    legs: &[&WireFactorSource],
+    days: u64,
+    sec: u64,
+    has_sampling: bool,
+) -> u64 {
+    // Every leg's DailySignals (Vec<(SecurityId, f64)> ~ 16 B/cell) is held concurrently in RAM
+    // alongside the fused output matrix (8 B/cell) plus the peak scratch of the heaviest leg.
+    let cells = days.saturating_mul(sec);
+    let per_leg_signals = cells.saturating_mul(16);
+    let retained_legs = per_leg_signals.saturating_mul(legs.len().max(1) as u64);
+    let fused_output = cells.saturating_mul(8);
+    let leg_peak = legs
+        .iter()
+        .map(|leg| estimate_source_recompute_bytes(leg, days, sec).unwrap_or(u64::MAX))
+        .max()
+        .unwrap_or(0);
+    retained_legs
+        .saturating_add(fused_output)
+        .saturating_add(leg_peak)
+        .saturating_add(sample_bytes(has_sampling, days, sec))
+}
+
 fn checked_mul(a: u64, b: u64, label: &'static str) -> Result<u64, ProtoError> {
     a.checked_mul(b)
         .ok_or_else(|| ProtoError::Config(format!("EvalGru memory estimate overflow: {label}")))
@@ -2749,8 +2802,18 @@ fn estimate_source_recompute_bytes(
         WireFactorSource::Combine {
             input_exprs,
             extra_exprs,
+            leg_sources,
             ..
         } => {
+            if !leg_sources.is_empty() {
+                let mut leg_peak = 0u64;
+                for leg in leg_sources {
+                    leg_peak =
+                        leg_peak.max(estimate_source_recompute_bytes(leg, days, securities)?);
+                }
+                let leg_signals = checked_mul(signal_f64, leg_sources.len() as u64, "meta_legs")?;
+                return checked_add(leg_peak, leg_signals, "meta_combine_total");
+            }
             let features = ((input_exprs.len() + extra_exprs.len()).max(1)) as u64;
             let raw_grid =
                 checked_mul(checked_mul(cells, features, "lgbm_cells")?, 4, "lgbm_grid")?;
@@ -2967,12 +3030,28 @@ fn factor_signal_memory_parts(source: &WireFactorSource, eval_days: u64, sec: u6
         WireFactorSource::Combine {
             input_exprs,
             extra_exprs,
+            leg_sources,
             ..
-        } => eval_days
-            .saturating_mul(sec)
-            .saturating_mul((input_exprs.len() + extra_exprs.len()).max(1) as u64)
-            .saturating_mul(4)
-            .min(SPILL_CAP_BYTES),
+        } => {
+            if !leg_sources.is_empty() {
+                let mut leg_peak = 0u64;
+                for leg in leg_sources {
+                    let (a, b) = factor_signal_memory_parts(leg, eval_days, sec);
+                    leg_peak = leg_peak.max(a.saturating_add(b));
+                }
+                let retained_legs = eval_days
+                    .saturating_mul(sec)
+                    .saturating_mul(16)
+                    .saturating_mul(leg_sources.len() as u64);
+                retained_legs.saturating_add(leg_peak)
+            } else {
+                eval_days
+                    .saturating_mul(sec)
+                    .saturating_mul((input_exprs.len() + extra_exprs.len()).max(1) as u64)
+                    .saturating_mul(4)
+                    .min(SPILL_CAP_BYTES)
+            }
+        }
         WireFactorSource::Gru {
             gru_config,
             extra_factors,
@@ -3410,6 +3489,8 @@ mod broker_tests {
             extra_inputs: vec![],
             factor_set_slices: vec![],
             fold_index_offset: 0,
+            leg_sources: vec![],
+            blobs: vec![],
         });
         assert!(kernel.estimate_private_bytes(&combine_req).unwrap() > 0);
 
@@ -3591,6 +3672,7 @@ mod broker_tests {
             extra_exprs: vec![],
             ts_norm_window: None,
             ts_zscore_col_indices: vec![],
+            leg_sources: vec![],
             model_sha256: "0".repeat(64),
             model_blob: BlobRef { offset: 0, len: 0 },
         };

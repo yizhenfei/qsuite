@@ -18,15 +18,15 @@ use qsuite_strategy_sdk::{
     TradingContext,
 };
 
-struct Fixture {
-    _dir: tempfile::TempDir,
-    store: DataStore,
-    dates: Vec<TradeDate>,
-    manifest: String,
+pub(super) struct Fixture {
+    pub(super) _dir: tempfile::TempDir,
+    pub(super) store: DataStore,
+    pub(super) dates: Vec<TradeDate>,
+    pub(super) manifest: String,
 }
 
 impl Fixture {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let store = DataStore::new(dir.path());
         let dates: Vec<_> = (0..60)
@@ -96,7 +96,7 @@ impl Fixture {
         }
     }
 
-    fn linear(&self, ema: Option<f64>) -> (WireFactorSource, Vec<u8>) {
+    pub(super) fn linear(&self, ema: Option<f64>) -> (WireFactorSource, Vec<u8>) {
         let folds: Vec<_> = [(16, 31), (32, 59)]
             .into_iter()
             .enumerate()
@@ -114,6 +114,7 @@ impl Fixture {
                     feature_scales: vec![1.0; 2],
                     selected_alpha: 0.0,
                     min_valid_feature_ratio: 0.5,
+                    missing_policy: qsuite_factor_types::combine::MissingLegPolicy::ZeroFill,
                 }),
                 active_input_indices: Some(vec![i as u16, 2]),
             })
@@ -140,6 +141,7 @@ impl Fixture {
             extra_exprs: vec!["[steps]\noutput = 'close'".into()],
             ts_norm_window: Some(10),
             ts_zscore_col_indices: vec![2],
+            leg_sources: Vec::new(),
             model_sha256: sha256_hex(&bytes),
             model_blob: BlobRef {
                 offset: 0,
@@ -164,7 +166,7 @@ impl Fixture {
         (source, bytes)
     }
 
-    fn resolve(
+    pub(super) fn resolve(
         &self,
         cache: &Arc<BacktestSignalCache>,
         source: &WireFactorSource,
@@ -209,7 +211,7 @@ impl Fixture {
         })
     }
 
-    fn check_hot(
+    pub(super) fn check_hot(
         &self,
         cache: &Arc<BacktestSignalCache>,
         source: &WireFactorSource,

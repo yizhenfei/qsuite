@@ -248,6 +248,7 @@ fn gru_train_archive_replay_and_cancel() {
             ts_zscore_col_indices: vec![],
             inputs: vec![],
             extra_inputs: vec![],
+            leg_sources: vec![],
             fold_count: Some(3),
             model_sha256: "0".repeat(64),
             model_blob: BlobRef { offset: 0, len: 0 },

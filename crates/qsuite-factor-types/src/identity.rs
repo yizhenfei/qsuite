@@ -355,6 +355,8 @@ pub enum FactorSourceSpec {
         ts_norm_window: Option<usize>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         ts_zscore_col_indices: Vec<usize>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        leg_sources: Vec<FactorSourceSpec>,
         model_blob_sha256: BlobSha256,
     },
     Gru {

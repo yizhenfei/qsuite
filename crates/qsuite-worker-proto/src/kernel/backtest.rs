@@ -770,6 +770,7 @@ mod tests {
             extra_exprs: Vec::new(),
             ts_norm_window: None,
             ts_zscore_col_indices: Vec::new(),
+            leg_sources: Vec::new(),
             model_sha256: combine_sha256.clone(),
             model_blob,
         };
@@ -892,5 +893,7 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod fixed_weights_tests;
 #[cfg(test)]
 mod model_tests;
