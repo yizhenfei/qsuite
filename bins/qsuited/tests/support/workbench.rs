@@ -1,3 +1,5 @@
+#[path = "../../../../crates/qsuite-strategy-compiler/tests/support/qworker.rs"]
+mod qworker;
 use qsuite_core::{
     Board, CALENDAR_START_DATE, DailyBar, Decimal, IndexConstituent, IndexDailyBar, RiskStatus,
     SecurityInfo, TradeDate, TradeStatus, TradingCalendar,
@@ -143,6 +145,9 @@ pub fn market_fixture_from(
 }
 
 pub fn build_bin(name: &str) -> PathBuf {
+    if name == "qworker" {
+        return qworker::build_qworker();
+    }
     let mut cmd = Command::new(env!("CARGO"));
     cmd.args(["build", "--offline", "-p", name, "--message-format=json"]);
     if !cfg!(debug_assertions) {
