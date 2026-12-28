@@ -1886,11 +1886,10 @@ impl<'a> PublishSession<'a> {
         read_security_info_parquet(&path)
     }
 
-    /// Reads calendar and security references from the candidate manifest (preferring staged files).
-    pub fn table_references(
+    pub(crate) fn checked_calendar(
         &self,
         manifest: &Manifest,
-    ) -> Result<(TradingCalendar, Vec<SecurityInfo>), StoreError> {
+    ) -> Result<TradingCalendar, StoreError> {
         let calendar = self.read_calendar(manifest)?;
         let latest = manifest.latest_trade_date()?;
         if calendar.last() != latest {
@@ -1899,7 +1898,18 @@ impl<'a> PublishSession<'a> {
                 calendar.last()
             )));
         }
-        Ok((calendar, self.read_securities(manifest)?))
+        Ok(calendar)
+    }
+
+    /// Reads calendar and security references from the candidate manifest (preferring staged files).
+    pub fn table_references(
+        &self,
+        manifest: &Manifest,
+    ) -> Result<(TradingCalendar, Vec<SecurityInfo>), StoreError> {
+        Ok((
+            self.checked_calendar(manifest)?,
+            self.read_securities(manifest)?,
+        ))
     }
 
     /// Writes a candidate Parquet artifact into `.staging/`, hashes it, and prepares its immutable target.
@@ -2033,6 +2043,11 @@ impl<'a> PublishSession<'a> {
         validate: impl FnOnce(&Manifest) -> Result<(), StoreError>,
     ) -> Result<Manifest, StoreError> {
         manifest.validate_header()?;
+        // Compare against the live revision under the publish lock, including
+        // manifest-only restores. Reject before moving any candidate files.
+        if optional_metadata(&self.store.manifest_path())?.is_some() {
+            self.check_industry_coverage(&self.store.read_manifest()?, &manifest)?;
+        }
         self.sync_indexes(&mut manifest)?;
         for (staged_path, target_path, sha256) in &self.staged {
             if let Some(parent) = target_path.parent() {
