@@ -59,6 +59,14 @@ pub struct ArchiveStore {
     backup_dir: PathBuf,
 }
 
+/// A verified CAS copy. The source owner can recheck its generation under
+/// its own commit lock before adding the archive reference.
+pub struct StagedArchive<'a> {
+    store: &'a ArchiveStore,
+    stored_sha: String,
+    stored_size: u64,
+}
+
 impl ArchiveStore {
     pub fn new(backup_dir: impl Into<PathBuf>) -> Self {
         Self {
@@ -138,6 +146,18 @@ impl ArchiveStore {
         let orig_sha = original_sha256.to_ascii_lowercase();
         validate_sha256(&orig_sha)?;
 
+        self.stage_file(src_path)?.publish(
+            kind,
+            original_rel_path,
+            &orig_sha,
+            original_size,
+            compressed,
+            now,
+        )
+    }
+
+    /// Copy and verify the large payload without holding a source-directory lock.
+    pub fn stage_file(&self, src_path: &Path) -> Result<StagedArchive<'_>> {
         let bytes = fs::read(src_path)
             .map_err(|e| StorageError::io("read archive source file", src_path, e))?;
         let expected_stored_sha = format!("{:x}", Sha256::digest(&bytes));
@@ -170,7 +190,41 @@ impl ArchiveStore {
             ));
         }
 
-        let mut manifest = self.load_manifest()?.unwrap_or_default();
+        Ok(StagedArchive {
+            store: self,
+            stored_sha,
+            stored_size,
+        })
+    }
+}
+
+impl StagedArchive<'_> {
+    pub fn stored_sha256(&self) -> &str {
+        &self.stored_sha
+    }
+
+    pub fn stored_size(&self) -> u64 {
+        self.stored_size
+    }
+
+    /// Publish only after the caller has revalidated the source generation.
+    pub fn publish(
+        self,
+        kind: ArchiveKind,
+        original_rel_path: &str,
+        original_sha256: &str,
+        original_size: u64,
+        compressed: bool,
+        now: DateTime<Utc>,
+    ) -> Result<ArchiveEntry> {
+        let Self {
+            store,
+            stored_sha,
+            stored_size,
+        } = self;
+        let orig_sha = original_sha256.to_ascii_lowercase();
+        validate_sha256(&orig_sha)?;
+        let mut manifest = store.load_manifest()?.unwrap_or_default();
         if let Some(existing) = manifest.entries.get(&orig_sha)
             && !existing.verified_at.is_empty()
             && existing.stored_sha256 == stored_sha
@@ -190,19 +244,21 @@ impl ArchiveStore {
             verified_at: now.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
         };
         manifest.entries.insert(orig_sha, entry.clone());
-        ensure_dir(&self.archive_dir(), 0o700)?;
+        ensure_dir(&store.archive_dir(), 0o700)?;
         let mut raw = serde_json::to_vec_pretty(&manifest).map_err(|e| {
             StorageError::io(
                 "serialize archive manifest",
-                &self.manifest_path(),
+                &store.manifest_path(),
                 std::io::Error::new(ErrorKind::InvalidData, e),
             )
         })?;
         raw.push(b'\n');
-        atomic_write_bytes(&self.manifest_path(), &raw)?;
+        atomic_write_bytes(&store.manifest_path(), &raw)?;
         Ok(entry)
     }
+}
 
+impl ArchiveStore {
     /// Fast metadata-only check suitable for the control plane (zero full-file reads).
     pub fn has_verified_entry(&self, original_sha256: &str) -> Result<bool> {
         let orig_sha = original_sha256.to_ascii_lowercase();

@@ -8,7 +8,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod recovery;
 mod study;
+use recovery::resumed_snapshot_in;
 mod top5_screen;
 use study::{load_study, require_phase};
 pub(crate) mod convergence;
@@ -45,6 +47,8 @@ pub(crate) mod upgrade_v21;
 pub struct FactorService {
     pool: SqlitePool,
     blobs_dir: Option<PathBuf>,
+    combine_calendar: Option<std::sync::Arc<dyn CombineCalendarSource>>,
+    factor_set_clock: Option<factor_sets::BuildClock>,
 }
 
 type Result<T> = std::result::Result<T, FactorServiceError>;
@@ -1038,10 +1042,7 @@ impl FactorService {
             reject_partial_shared_upgrade(conn)?;
             migrate_factor_namespace(conn)
         })?;
-        Ok(Self {
-            pool,
-            blobs_dir: None,
-        })
+        Ok(Self::from_pool(pool))
     }
 
     /// Opens a read-only `FactorService` pool if and only if the database file already exists and is migrated.
@@ -1076,17 +1077,24 @@ impl FactorService {
                 }
             }
         };
-        Ok(valid.then_some(Self {
-            pool,
-            blobs_dir: None,
-        }))
+        Ok(valid.then(|| Self::from_pool(pool)))
     }
 
     pub fn from_pool(pool: SqlitePool) -> Self {
         Self {
             blobs_dir: None,
+            combine_calendar: None,
+            factor_set_clock: None,
             pool,
         }
+    }
+
+    pub fn with_combine_calendar(
+        mut self,
+        source: std::sync::Arc<dyn CombineCalendarSource>,
+    ) -> Self {
+        self.combine_calendar = Some(source);
+        self
     }
 
     pub fn with_blobs_dir(mut self, dir: impl Into<PathBuf>) -> Self {

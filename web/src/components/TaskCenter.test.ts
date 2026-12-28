@@ -4,6 +4,7 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { createServer } from 'vite';
 import type { TaskViewDto } from '../api/types.ts';
+import './FactorSetTaskProgress.test.ts';
 
 // Load the same TSX and shared dictionary as the console without opening a port.
 test('task center renders live waits and wall time from submission', async (context) => {

@@ -110,14 +110,13 @@ interface PortfolioMetrics {
 export type MarketDomain = 'cn_a' | 'crypto';
 
 export interface TimeSeriesSubperiodMetric {
-  label: string;
+  index: number;
   start_time_ms: number;
   end_time_ms: number;
   bars: number;
-  total_net_return: number;
+  net_return: number;
   net_sharpe: number | null;
   max_drawdown: number;
-  daily_turnover: number;
 }
 
 export interface TimeSeriesEvalMetrics {
@@ -170,7 +169,8 @@ export interface TimeSeriesEvalReport {
   eval_config_hash: string;
   interval: string;
   instruments: string[];
-  position_mode: string;
+  position_mode: 'long_short' | 'long_only';
+  exec_price?: 'open' | 'vwap';
   fee_bps: number;
   start_time_ms: number;
   end_time_ms: number;
@@ -1101,6 +1101,8 @@ export interface DemandSlice {
   parallelism: number;
   source?: 'actual' | 'forecast';
   stage?: string;
+  queue_wait_secs?: number;
+  in_flight?: boolean;
 }
 
 export interface SpecLaunchPlan {
@@ -2928,24 +2930,135 @@ export interface GpMiningRunDetailResponse {
   live_progress?: GpLiveProgress;
 }
 
+// 因子抽屉按靶场配置评测，起止日期由靶场提供。
 export interface SubmitFactorEvalInput {
   factor: string;
-  start_date?: string;
-  end_date?: string;
 }
 
-export interface FactorEvalJobRecord {
-  task_id: number;
-  mining_arena_id: number | null;
-  study_id: number | null;
-  segment_seq: number | null;
-  factor_id: number | null;
-  target_kind: string;
-  status: JobStatus;
-  error_message: string | null;
-  created_at: string;
-  updated_at: string;
-  finished_at: string | null;
-  report?: FactorEvalWithDetail | null;
-  ts_report?: TimeSeriesEvalReport | null;
+// 单评把任务的 completed 映射为 succeeded，执行器不支持暂停。
+export type FactorEvalStatus = 'queued' | 'running' | 'cancelling' | 'succeeded' | 'failed' | 'cancelled';
+
+type FactorEvalResearchMetrics = Record<
+  | `rank_ic${'' | '_ir' | '_ir_ann'}_${1 | 5 | 10 | 20}d`
+  | `top${5 | 10}_${'ann_excess' | 'ir' | 'one_sided_turnover'}${'' | '_5d' | '_10d' | '_20d'}`
+  | 'ic_decay_5d' | 'q1_spread_share' | 'corr_size' | 'corr_liq' | 'corr_vol'
+  | 'coverage' | 'tie_ratio' | 'rank_autocorr_1d',
+  number | null
+> & {
+  custom_head_ann_excess?: number;
+  custom_head_ir?: number;
+  custom_head_one_sided_turnover?: number;
+};
+
+interface FactorEvalIcSummary {
+  periods: number;
+  mean: number | null;
+  std: number | null;
+  ir: number | null;
+  annualized_ir: number | null;
+  t_stat: number | null;
+  win_rate: number | null;
 }
+
+// 单评返回原始报告。因子库的 FactorEvalWithDetail 另有 detail 层。
+interface FactorEvalReport {
+  research?: FactorEvalResearchMetrics;
+  expr_hash: string;
+  eval_config_hash: string;
+  param_overrides_json: string;
+  config: {
+    start_date: string;
+    end_date: string;
+    data_latest_date: string;
+    trading_days: number;
+    warmup_days: number;
+    universe: string;
+    benchmark: string;
+    min_list_days: number;
+    neutralize: 'sector' | 'industry' | 'market' | 'none' | 'market_size' | 'sector_size' | 'industry_size';
+    exec_price: 'open' | 'vwap';
+    fee_bps: number;
+    truncation: number;
+    decay: number;
+    booksize: number;
+    ic_horizon: number;
+    quantiles: boolean;
+  };
+  ic: FactorEvalIcSummary;
+  rank_ic: FactorEvalIcSummary;
+  portfolio: PortfolioMetrics;
+  constraints: {
+    limit_up_blocked_count: number;
+    limit_down_blocked_count: number;
+    suspended_blocked_count: number;
+    blocked_buy_amt: number;
+    intended_buy_amt: number;
+    limit_up_blocked_ratio: number;
+  };
+  yearly_breakdown: FactorYearlyMetrics[];
+  quantiles: QuantileSummary | null;
+  daily: {
+    date: string;
+    excess_pnl: number;
+    cum_excess_pnl: number;
+    raw_pnl: number;
+    one_sided_turnover: number;
+    two_sided_turnover: number;
+    long_count: number;
+    pool_count: number;
+  }[];
+  ic_series: { obs_date: string; sample_count: number; ic: number; rank_ic: number }[];
+}
+
+interface FactorEvalTimeSeriesReport extends Omit<TimeSeriesEvalReport, 'subperiods'> {
+  position_mode: 'long_short' | 'long_only';
+  exec_price?: 'open' | 'vwap';
+  subperiods: {
+    index: number;
+    start_time_ms: number;
+    end_time_ms: number;
+    bars: number;
+    net_return: number;
+    net_sharpe: number | null;
+    max_drawdown: number;
+  }[];
+}
+
+type FactorEvalScope =
+  | { mining_arena_id: number; study_id?: never; segment_seq?: never }
+  | { mining_arena_id?: never; study_id: number; segment_seq: number };
+
+// report 始终序列化。A 股摘要由报告生成，加密评测只有 ts_report，未出结果时两者均省略。
+type FactorEvalResult =
+  | {
+      report: FactorEvalReport;
+      eval: FactorEvalSummary & FactorEvalResearchMetrics & {
+        market: 'cn_a';
+        bar_interval: '1d';
+        fee_bps: number;
+        ts_metrics_json: null;
+      };
+      ts_report?: never;
+    }
+  | { report: null; eval?: never; ts_report?: FactorEvalTimeSeriesReport };
+
+export type FactorEvalJobRecord = FactorEvalScope & FactorEvalResult & {
+  eval_id: `fe_${number}`;
+  task_id: number;
+  factor_id: number;
+  factor_name: string;
+  status: FactorEvalStatus;
+  error: string | null;
+  created_at: string;
+  finished_at: string | null;
+};
+
+export type ArenaFactorEvalJob = Extract<FactorEvalJobRecord, { mining_arena_id: number }>;
+export type ArenaFactorEvalSubmission = ArenaFactorEvalJob & {
+  status: 'queued';
+  error: null;
+  finished_at: null;
+  report: null;
+  ts_report?: never;
+};
+export type ArenaFactorEvalCancellation = ArenaFactorEvalJob & { status: 'cancelling' | 'cancelled' };

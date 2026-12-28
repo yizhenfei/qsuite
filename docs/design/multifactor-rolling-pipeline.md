@@ -133,12 +133,13 @@ CREATE INDEX idx_factor_combine_seg_models_blob
 
 ### 3.1 模块一：课题水印开关、中性化域覆盖与滚动时间片 `FactorSet`
 - `StudyRecord` 新增 `ignore_discovery_watermark: bool`（默认 `false`）与 `holdout_policy: HoldoutCombinePolicy`（默认 `frozen_last_fold`）。进入 `holdout_audit` 或关闭后只读锁定；存在 `factor_combine_segment_models` 记录后 `holdout_policy` 不可修改。
-- `ignore_discovery_watermark == true` 时，`Study Factor Sync` 与 `Rolling FactorSet` 均跳过 `f.discovery_end_date` 过滤且 `firewall_blocked_count == 0`，但数值评测与相关性去重仍严守 `<= t_win_end(s)`。
+- `ignore_discovery_watermark == true` 时，课题同步与滚动建集跳过课题默认的发现日限制，`firewall_blocked_count == 0`。集合显式设置的水印约束仍生效，数值评测与相关性去重仍严守 `<= t_win_end(s)`。
 - `FactorSetFilterSpec` 新增 `neutralize: Option<NeutralizeMode>`、`max_discovery_end_date: Option<TradeDate>`、`sources: Vec<FactorSource>`、`exclude_sources: Vec<FactorSource>` 与 `rolling: Option<FactorSetRollingSpec>`（`step_bars`, `window_bars`, `eval_horizon`, `head_quantile`, `max_replacements`, `auto_import_global`, `watermark_mode: Option<RollingWatermarkMode>`）。
 - **水印截断模式与上限（`watermark_mode` + `max_discovery_end_date`）**：
   - `RollingWatermarkMode` 仅提供 `slice_end` 与 `segment_end` 两个枚举值，刻意不暴露 `"ignore"`，确保严格课题（`ignore_discovery_watermark = false`）无法在因子集层绕过课题级防穿越契约；
   - `watermark_mode = segment_end` 在初建段取建集段 `end_date`（开放末段取 `resolved_segment_end`），在 Holdout 续滚段（`segment_seq > build_segment_seq`）自动取 `max(build_segment.end_date, window_end)`，既解除历史切片“归零”问题又阻断后置段内未来水印泄露；
-  - `max_discovery_end_date` 与 `watermark_mode` 正交取 `min(auto_cutoff, max_discovery_end_date)`，且全路径（静态 / 预览 / PIT / 滚动）生效；严格课题下禁止 `max_discovery_end_date > current_segment.end_date`；任何启用水印截断的路径对 `discovery_end_date IS NULL` 一律 fail-closed 拦截。
+  - `max_discovery_end_date` 与 `watermark_mode` 取 `min(auto_cutoff, max_discovery_end_date)`，且全路径（静态 / 预览 / PIT / 滚动）生效。严格课题下禁止 `max_discovery_end_date > current_segment.end_date`。滚动候选扫描启用截断时排除空水印。
+  - 初建和续滚在发布写事务中重读课题和因子发现日，检查本批所有切片成员及并集重算时新增的课题关联。严格课题下，非空发现日不得晚于当前已解锁段的截止日，开放段没有固定段末限制。显式 `max_discovery_end_date` 在两种课题模式下均包含等值、排除空水印。未设置显式上限时，课题段界检查允许空水印。`eval_end` 不参与发现日比较。
 - **表达式来源过滤（`sources` / `exclude_sources`）**：仅接受 `expr` 合法来源（`manual | llm | gp`），禁止白名单与黑名单重叠、禁止黑名单清空全部来源，且 `include_ids` 不得与来源或水印截断冲突；全路径（静态 / 预览 / PIT / 滚动）生效。
 - **准入状态过滤（`accepted_only` × `auto_import_global`）**：
   - 滚动建集每片候选扫描、相邻切片预取（`prefetch`）与样本外续滚共用唯一入口 `rolling_slice_candidates`；
@@ -158,10 +159,13 @@ CREATE INDEX idx_factor_combine_seg_models_blob
   3. 用该扩展模型包执行 `EvalCombine` / `EvalGru`；下游回测装配（`mounted_factors`）、`factor export-scores`、`factor eval` 与 `factor corr` 统一通过 `get_factor_source_spec_for_study_segment` 按 `(factor_id, study_id, segment_seq)` 加载（缺失时返回 `409 Conflict`，严禁静默回退至旧段权重）。
 
 ### 3.3 模块三：`Combine` 按片查表、`monotone_by_factor` 与逐列因果 `TsZscore`
+- **滚动集初训输入**：第 3.1 节的 `accepted_only` 只决定建集候选范围。Linear 和 LightGBM 初训时，主输入与额外输入的并集须覆盖每个已发布切片引用的全部 ID，且每项均须为当前课题中 `evaluated` 或 `accepted` 的公式。预检和提交按切片顺序核对，缺项在创建任务和冻结输入前返回 `400`，与 `wait` 无关。每个缺项报告首次出现的切片，课题不可见的因子不披露编号。
+- **冻结输入**：重试和重启恢复按原任务保存的输入与配置检查切片覆盖和可见性，保留原列序。提交后因子状态变化不追溯改变初训资格。冻结列缺失时重试返回 `409`，恢复执行在发往算力节点前失败。样本外续滚按第 3.2 节扩展模型。
 - `CombineConfig` 移除 `context_factor_ids`，新增 `extra_factor_ids`、`ts_zscore_factor_ids`、`monotone_by_factor`（仅 `Lgbm`，与 `lgbm.monotone_constraints` 互斥且滚动集强制用前者）。
 - `FoldModelSnapshot` 新增 `active_input_indices: Option<Vec<u16>>`，`FoldSummary` 新增 `slice_seq: Option<usize>`。
 - `ResearchFilter`（`research_filters!`）对称支持 `corr_size`、`corr_liq`、`corr_vol` 三组风格暴露过滤（`min_*` / `max_*` / `max_abs_*`），全链路覆盖 `factor list --filter`、静态/PIT `FactorSet` 以及滚动 `FactorSet` 的挑战者筛选与在位留存阶段。
-- 折查表截止日 `t_lookup(f) = valid.start`（`valid_window > 0`）或 `pred.start`（`valid_window == 0`），取满足 `effective_date <= t_lookup(f)` 的最新切片。
+- **逐折选片**。A 股截面合成按行情快照的交易日历和数据水印确定样本段。观测从评测首日向前回看 `max(decay, 1)` 个交易日，末尾两天留给成交与收益计算。`equal_rank` 和 `winsor_zscore` 按切片生效区间与观测区间的交集分折。其他方法按 `retrain_every` 排折，取截至验证起点（无验证窗时取预测起点）已生效的最新切片。首片生效前未命中切片的折跳过。
+- **活跃列下限**。Linear 和 LightGBM 初训的预检、提交和执行共用折计划。每个实际使用的切片与 `extra_factor_ids` 按输入列号合并去重后至少需要两列，未命中的切片不参与列数检查。能确定不足时，预检及提交在写入任务前返回 `400`，指出首个失败折与切片（均从 0 编号）。手动重试以原任务冻结列及配置在当前日历上重新排折，不足返回 `409`。重启恢复优先使用检查点绑定的行情快照。无法取得日历时保留执行端校验。
 - `window::Features` 逐列因果 `ts_zscore_column`：当整段每一日所有证券位模式恒同时自动折叠为单序列广播后结果逐位一致。
 
 ### 3.4 模块四：动态年化扣费指标与 `qsuite-strategy-sdk` 有符号组合调仓底座

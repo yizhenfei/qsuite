@@ -28,7 +28,8 @@ pub use probe::{
     select_best_gp_probe_window, should_trigger_gp_window_probe,
 };
 pub use selection::{
-    HallOfFame, ScoredIndividual, check_evo_val_gate, compute_evo_fitness, double_tournament_select,
+    HallOfFame, ScoredIndividual, check_evo_val_gate, check_evo_val_gate_with_sign,
+    compute_evo_fitness, compute_evo_fitness_with_sign, double_tournament_select,
 };
 pub use simplify::simplify;
 pub use tree::{GpExpr, NodePosition, is_rolling_op, rolling_param_start};

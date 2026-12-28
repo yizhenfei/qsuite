@@ -94,6 +94,24 @@ impl FactorService {
             .collect::<rusqlite::Result<_>>()?)
     }
 
+    pub fn accepted_factor_ids_in_arena_in(
+        tx: &Transaction<'_>,
+        arena_id: i64,
+    ) -> Result<Vec<i64>> {
+        Self::accepted_factor_ids_in_arena_for_horizon_in(tx, arena_id, None)
+    }
+
+    pub fn accepted_factor_ids_in_arena_for_horizon_in(
+        tx: &Transaction<'_>,
+        arena_id: i64,
+        ic_horizon: Option<u32>,
+    ) -> Result<Vec<i64>> {
+        let mut stmt = tx.prepare(ACCEPTED_IDS_RANGE_FOR_HORIZON)?;
+        Ok(stmt
+            .query_map(params![arena_id, ic_horizon], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn accepted_factor_ids_match_in_arena(
         tx: &Transaction<'_>,
         arena_id: i64,
@@ -1236,7 +1254,7 @@ impl FactorService {
         study: &StudyRecord,
         set: i64,
     ) -> Result<Vec<GruExtraFactorSnapshot>> {
-        let detail = factor_sets::detail(tx, study, set)?;
+        let detail = factor_sets::gru_input_detail(tx, study, set)?;
         if detail.set.status != FactorSetStatus::Ready {
             return Err(FactorServiceError::Conflict(format!(
                 "factor set #{set} is not ready (status={})",

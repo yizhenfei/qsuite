@@ -13,6 +13,12 @@ qsuite factor-set show "$SET_ID" --json
 
 将 `SET_ID` 设为列表中的因子集编号。在 Web「研究课题 → 因子合成 → 因子集」也能查看构建状态与成员。至少要有两个不同的公式因子，均属当前课题且状态为 `evaluated` 或 `accepted`。检查样本段、评测口径与成员相关性。组合模型和 GRU 模型不能代作公式输入。
 
+滚动因子集的 `ready` 表示切片已发布。`accepted_only=false` 时，建集候选可以包含当前课题的 `draft` 或 `rejected` 因子，自动导入会保留这些已有状态。Linear 和 LightGBM 初训要求每片引用的公式均在当前课题可用且处于 `evaluated` 或 `accepted` 状态。显式指定 `input_factor_ids` 时，主输入与 `combine_config.extra_factor_ids` 合起来须覆盖全部切片。
+
+每折选中的切片与 `combine_config.extra_factor_ids` 合计至少要有两个不同的公式。若该片只有公式 1，再指定 `[1]` 仍只有一列，指定另一项合格的公式 `[2]` 可以补足。额外列在所有折中生效。未选中的单列片仍须通过引用检查，但不受每折列数限制。
+
+用 `qsuite combine run --factor-set "$SET_ID" --dry-run --json` 预检。缺项时，预检和提交都会指出首次引用的切片及原因，并在课题可见范围内列出因子编号。能确定某折活跃列不足时，错误会指出失败折（`fold`）和切片（`slice`），均从 0 编号。输入校验不通过时不会创建任务。请核对课题中的因子状态与输入范围，再重新提交。重试沿用原任务的冻结输入，无法补齐旧任务中缺失的列。
+
 没有合适的集合时，可用 `qsuite factor list --json` 查出公式因子编号，再按需建集。`FACTOR_IDS` 为逗号分隔的编号列表，`SET_NAME` 为新名称。建集完成后重新核对成员和编号。
 
 ```bash
@@ -27,9 +33,9 @@ qsuite combine list --json
 qsuite combine show "$RUN_ID" --json
 ```
 
-第一条命令提交计算任务。用返回的 `id` 设置 `RUN_ID`。希望同步等待时给提交命令加 `--wait`，客户端超时后先查询原任务。可通过 `--name <TARGET_NAME>` 直接指定结果因子名（留空则按真实模型方法自动命名：`lgbm_` / `ridge_` / `enet_` / `huber_` / `icir_` / `eqrank_` / `wzscore_`）。`--overrides` 接受 JSON 对象，例如 `'{"target_name":"weekly_model","combine_config":{}}'`。留空的配置对象采用服务端默认值。保存本次输入编号、样本段、训练配置与运行编号，以便复查。
+第一条命令提交计算任务，默认等待终态，加 `--no-wait` 可在入队后返回。用返回的 `id` 设置 `RUN_ID`。客户端超时后先查询原任务。可通过 `--name <TARGET_NAME>` 直接指定结果因子名（留空则按真实模型方法自动命名：`lgbm_` / `ridge_` / `enet_` / `huber_` / `icir_` / `eqrank_` / `wzscore_`）。`--overrides` 接受 JSON 对象，例如 `'{"target_name":"weekly_model","combine_config":{}}'`。留空的配置对象采用服务端默认值。保存本次输入编号、样本段、训练配置与运行编号，以便复查。
 
-在「合成任务」查看 `done_folds`、`total_folds` 与失败信息。等待算力时核对「全局任务中心」和节点能力。相同输入与配置的任务已排队时复用原任务。发现输入错误且确定允许取消时，用 `qsuite combine cancel "$RUN_ID"` 并查询终态。
+在「合成任务」查看 `done_folds`、`total_folds` 与失败信息。等待算力时核对「全局任务中心」和节点能力。相同输入与配置的任务已排队时，重复提交会返回冲突，请按提示查询原任务。发现输入错误且确定允许取消时，用 `qsuite combine cancel "$RUN_ID"` 并查询终态。
 
 ## 核对结果
 

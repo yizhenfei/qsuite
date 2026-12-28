@@ -410,6 +410,7 @@ impl FromStr for FactorSortField {
 }
 
 pub(crate) struct ResearchBound {
+    pub key: &'static str,
     pub field: &'static str,
     pub limit: f64,
     pub upper: bool,
@@ -442,7 +443,7 @@ macro_rules! research_filters {
                     ("min_margin_bps", "margin_bps", margin_bps, self.min_margin_bps),
                     $((stringify!($key), stringify!($field), metrics.$field, self.$key),)+
                 ].into_iter().filter_map(|(key,field,value,limit)| Some(ResearchBound {
-                    field, value, limit:limit?, upper:key.starts_with("max_"), absolute:key.contains("_abs_"),
+                    key, field, value, limit:limit?, upper:key.starts_with("max_"), absolute:key.contains("_abs_"),
                 }))
             }
         }
@@ -1361,6 +1362,12 @@ pub struct CombineDiff {
     pub param_changes: Vec<CombineParamChange>,
 }
 controlled_enum!(StudyCombineRunStatus,"snake_case",Queued=>"queued",Running=>"running",Completed=>"completed",Cancelled=>"cancelled",Failed=>"failed");
+
+/// Trading dates through the market watermark. A missing snapshot cannot
+/// establish which rolling slices a training run would use.
+pub trait CombineCalendarSource: fmt::Debug + Send + Sync {
+    fn trading_dates(&self, snapshot: Option<&str>) -> Option<Vec<TradeDate>>;
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]

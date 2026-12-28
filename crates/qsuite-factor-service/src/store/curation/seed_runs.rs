@@ -337,6 +337,10 @@ impl FactorService {
                     "UPDATE study_seed_runs SET consecutive_failures=consecutive_failures+1 WHERE task_id=?1",
                     [run_id],
                 )?;
+                // A frozen selection outside the current boundary cannot be
+                // repaired by retrying preparation with the same inputs.
+                let terminal = terminal || (!load_study(db, task.study_id)?.ignore_discovery_watermark
+                    && matches!(check_seed_watermarks(db,run_id,None), Err(FactorServiceError::StudyBoundaryViolation(_))));
                 if terminal {
                     if task.status == TaskStatus::Queued {
                         db.execute(

@@ -2032,6 +2032,7 @@ impl JobManager {
                     } else {
                         task
                     };
+                    FactorService::stop_cancelled_mining_run_in(tx, job_id, updated_task.run_epoch)?;
                     tx.execute(
                         "UPDATE llm_mining_proposals SET status = 'cancelled', updated_at = ?2 WHERE id = ?1",
                         params![proposal_id, &stamp],

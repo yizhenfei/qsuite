@@ -1,9 +1,13 @@
 #![cfg(unix)]
 mod common;
+#[path = "distributed_cluster/curation.rs"]
+mod curation;
 #[path = "common/expressions.rs"]
 mod expressions;
 #[path = "common/long_tail.rs"]
 mod long_tail;
+#[path = "distributed_cluster/remote_worker.rs"]
+mod remote_worker;
 use common::*;
 use expressions::add_expressions;
 use qsuite_factor_service::FactorService;
@@ -14,6 +18,7 @@ use qsuite_jobs::{
 use qsuite_research::{FactorResearchExt, test_support::FactorResearchTestExt};
 use qsuite_storage::config::WorkerServerConfig;
 use qsuite_worker_proto::{ws::*, *};
+use remote_worker::RemoteWorker;
 use rust_decimal::Decimal;
 use std::{
     sync::{Arc, atomic::AtomicBool},
@@ -21,10 +26,11 @@ use std::{
 };
 use tokio::{
     net::TcpStream,
-    process::{Child, Command},
     sync::watch,
     time::{sleep, timeout},
 };
+#[path = "distributed_cluster/mining_wave_cursor.rs"]
+mod mining_wave_cursor;
 #[path = "common/worker.rs"]
 mod worker;
 use worker::binary;
@@ -94,6 +100,13 @@ async fn wait(mut condition: impl FnMut() -> bool) {
 }
 impl Cluster {
     async fn start(server: &Server, local: usize) -> Self {
+        Self::start_with(server, local, |_| {}).await
+    }
+    async fn start_with(
+        server: &Server,
+        local: usize,
+        configure: impl FnOnce(&mut JobsConfig),
+    ) -> Self {
         let layout = qsuite_storage::config::resolve(Some(server.path.clone())).unwrap();
         let store = FactorService::open_pool_default(layout.db_path()).unwrap();
         if matches!(
@@ -117,6 +130,7 @@ impl Cluster {
         cfg.worker.local_enabled = local > 0;
         cfg.worker.compute_threads = Some(2);
         cfg.worker.idle_timeout_secs = 1;
+        configure(&mut cfg);
         let manager = JobManager::new(cfg).unwrap();
         let mut provider = manager.store().get_provider("deepseek").unwrap().input;
         provider.endpoint = server.endpoint.clone();
@@ -143,14 +157,18 @@ impl Cluster {
         }
     }
     async fn finish(self) {
-        self.stop.send_replace(true);
-        timeout(Duration::from_secs(8), self.task)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap()
+        self.finish_with(std::future::ready(())).await
     }
-    async fn remote(&self, name: &str, threads: usize) -> Child {
+    async fn finish_with(self, drained: impl Future<Output = ()>) {
+        self.stop.send_replace(true);
+        timeout(Duration::from_secs(8), async {
+            self.task.await.unwrap().unwrap();
+            drained.await;
+        })
+        .await
+        .unwrap()
+    }
+    async fn remote(&self, name: &str, threads: usize) -> RemoteWorker {
         self.remote_with_limits(name, threads, None, None).await
     }
     async fn remote_with_limits(
@@ -159,7 +177,7 @@ impl Cluster {
         threads: usize,
         memory_limit_mb: Option<u64>,
         max_combine_slots: Option<usize>,
-    ) -> Child {
+    ) -> RemoteWorker {
         let root = self.manager.layout().home_dir.join(name);
         let path = root.with_extension("toml");
         let mut worker_cfg = format!("[worker]\ncompute_threads={threads}\n");
@@ -178,12 +196,7 @@ impl Cluster {
             ),
         )
         .unwrap();
-        let child = Command::new(binary())
-            .arg("--config")
-            .arg(path)
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
+        let child = RemoteWorker::spawn(&path);
         wait(|| {
             self.manager
                 .cluster_status()
@@ -278,8 +291,8 @@ async fn remote_fanout_cas_and_capacity() {
         cluster.connect(QSUITE_BUILD_ID, "bad").await,
         Err(ProtoError::Unauthorized)
     ));
-    let _a = cluster.remote("a", 8).await;
-    let _b = cluster.remote("b", 2).await;
+    let a = cluster.remote("a", 8).await;
+    let b = cluster.remote("b", 2).await;
     let m = &cluster.manager;
     assert_eq!(m.cluster_status().workers.len(), 2);
     let id = cluster.submit();
@@ -357,6 +370,7 @@ async fn remote_fanout_cas_and_capacity() {
             .collect::<Vec<_>>()
     );
     cluster.finish().await;
+    tokio::join!(a.stop(), b.stop());
 }
 
 #[tokio::test]
@@ -402,7 +416,7 @@ async fn running_control_plane_wakes_on_remote_hello() {
         cluster.manager.store().get_job(id).unwrap().status,
         JobStatus::Running
     );
-    let _a = cluster.remote("spot", 2).await;
+    let spot = cluster.remote("spot", 2).await;
     respond(server.request().await.0, &["to_raw_number(volume)"]).await;
     let job = cluster.terminal(id).await;
     assert_eq!(job.total_accepted, 1);
@@ -424,6 +438,7 @@ async fn running_control_plane_wakes_on_remote_hello() {
     assert_eq!(job.status, JobStatus::Completed);
     assert!(!cluster.manager.layout().local_worker_config_path().exists());
     cluster.finish().await;
+    spot.stop().await;
 }
 async fn mock_worker(cluster: &Cluster) -> WebSocket<TcpStream> {
     named_mock_worker(cluster, "spot").await
@@ -792,24 +807,33 @@ use qsuite_factor_service::{
     CurateOptions, CurationRunMode, CurationRunStatus, StudySeedOptions, StudySeedRunStatus,
 };
 use qsuite_jobs::BackgroundTaskStatus as BgStatus;
+async fn poll_background<T>(
+    mut check: impl FnMut() -> Option<T>,
+) -> Result<T, tokio::time::error::Elapsed> {
+    timeout(Duration::from_secs(30), async {
+        loop {
+            if let Some(result) = check() {
+                break result;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+}
+
 async fn wait_background(
     m: &JobManager,
     id: i64,
     condition: impl Fn(&qsuite_jobs::TaskViewDto) -> bool,
 ) -> qsuite_jobs::TaskViewDto {
-    timeout(Duration::from_secs(30), async {
-        loop {
-            let task = m.task_view(id).unwrap();
-            assert_ne!(
-                task.status,
-                qsuite_storage::tasks::TaskStatus::Failed,
-                "{task:?}"
-            );
-            if condition(&task) {
-                break task;
-            }
-            sleep(Duration::from_millis(5)).await;
-        }
+    poll_background(|| {
+        let task = m.task_view(id).unwrap();
+        assert_ne!(
+            task.status,
+            qsuite_storage::tasks::TaskStatus::Failed,
+            "{task:?}"
+        );
+        condition(&task).then_some(task)
     })
     .await
     .unwrap()
@@ -900,7 +924,7 @@ async fn two_workers_run_curation_with_forecast_and_core_accounting() {
             Ok(())
         })
         .unwrap();
-    let (_a, _b) = tokio::join!(cluster.remote("curate-a", 2), cluster.remote("curate-b", 2));
+    let (a, b) = tokio::join!(cluster.remote("curate-a", 2), cluster.remote("curate-b", 2));
     let id = manager
         .trigger_curation_with_batch_size(CurationRunMode::FullRebuild, Some(1), false)
         .await
@@ -950,10 +974,14 @@ async fn two_workers_run_curation_with_forecast_and_core_accounting() {
         .unwrap();
     assert!(seconds > 0.0);
     cluster.finish().await;
+    tokio::join!(a.stop(), b.stop());
 }
 
 #[tokio::test]
 async fn distributed_background_curation_wait_pause_drain_and_resume() {
+    use curation::wait_for;
+    use qsuite_storage::tasks::TaskStatus;
+
     const TOTAL: usize = 64;
     let server = Server::new(0).await;
     let cluster = Cluster::start(&server, 0).await;
@@ -965,17 +993,21 @@ async fn distributed_background_curation_wait_pause_drain_and_resume() {
         .await
         .unwrap()
         .task_id;
-    wait_background(&m, id, waiting).await;
+    let initial = wait_for(&m, id, "initial running worker wait", waiting).await;
     let ver = m.task(id).unwrap().state_version;
     let paused = m.pause(id, ver).unwrap();
     assert!(matches!(
         paused.status,
-        qsuite_storage::tasks::TaskStatus::Pausing | qsuite_storage::tasks::TaskStatus::Paused
+        TaskStatus::Pausing | TaskStatus::Paused
     ));
-    wait_background(&m, id, |t| {
-        t.status == qsuite_storage::tasks::TaskStatus::Paused
+    wait_for(&m, id, "paused before resume", |t| {
+        t.status == TaskStatus::Paused
     })
     .await;
+    let paused_run = &store.list_curation_runs(1).unwrap()[0];
+    assert_eq!(paused_run.status, CurationRunStatus::Failed);
+    assert_eq!(paused_run.error_message.as_deref(), Some("paused"));
+    assert_eq!(paused_run.scanned_count, 0);
     let checkpoint = |id| {
         m.db_pool()
             .read()
@@ -987,28 +1019,16 @@ async fn distributed_background_curation_wait_pause_drain_and_resume() {
             .unwrap()
     };
     let before = checkpoint(id);
-    assert_eq!(
-        m.task(id).unwrap().status,
-        qsuite_storage::tasks::TaskStatus::Paused
-    );
+    assert_eq!(m.task(id).unwrap().status, TaskStatus::Paused);
     let ver = m.task(id).unwrap().state_version;
     assert_eq!(m.resume(id, ver).unwrap().task_id, id);
-    wait_background(&m, id, waiting).await;
+    let resumed = wait_for(&m, id, "running worker wait after resume", waiting).await;
+    assert!(resumed.run_epoch > initial.run_epoch);
     assert!(checkpoint(id) > before);
-    let (mut a, mut b) = tokio::join!(cluster.remote("bg-a", 2), cluster.remote("bg-b", 2));
-    wait_background(&m, id, |t| {
-        t.progress.done > 0 && t.stage.as_deref() == Some("评估股票域因子")
-    })
-    .await;
-    assert!(
-        m.cluster_status()
-            .workers
-            .iter()
-            .all(|w| w.active_jobs.is_empty())
-    );
-    cluster.finish().await;
+    let (a, b) = curation::drain(cluster, id, TOTAL).await;
     let drained = m.task_view(id).unwrap();
-    assert_eq!(drained.status, qsuite_storage::tasks::TaskStatus::Queued);
+    assert_eq!(drained.status, TaskStatus::Queued);
+    assert_eq!(drained.run_epoch, resumed.run_epoch);
     assert_eq!(drained.stage.as_deref(), Some("服务重启待自动续跑"));
     let drained_done = drained.progress.done as usize;
     assert!((1..TOTAL).contains(&drained_done));
@@ -1016,18 +1036,16 @@ async fn distributed_background_curation_wait_pause_drain_and_resume() {
     assert_eq!(partial.status, CurationRunStatus::Failed);
     assert_eq!(partial.error_message.as_deref(), Some("drain_requested"));
     assert_eq!(partial.scanned_count, drained_done);
-    a.kill().await.unwrap();
-    b.kill().await.unwrap();
+    tokio::join!(a.stop(), b.stop());
     drop(m);
     let cluster = Cluster::start(&server, 0).await;
     let m = &cluster.manager;
-    assert_eq!(
-        wait_background(m, id, waiting).await.progress.done as usize,
-        drained_done
-    );
-    let (_a, _b) = tokio::join!(cluster.remote("resume-a", 2), cluster.remote("resume-b", 2));
-    let completed = wait_background(m, id, |t| {
-        t.status == qsuite_storage::tasks::TaskStatus::Completed
+    let restarted = wait_for(m, id, "running worker wait after restart", waiting).await;
+    assert!(restarted.run_epoch > drained.run_epoch);
+    assert_eq!(restarted.progress.done as usize, drained_done);
+    let (a, b) = tokio::join!(cluster.remote("resume-a", 2), cluster.remote("resume-b", 2));
+    let completed = wait_for(m, id, "completed after restart", |t| {
+        t.status == TaskStatus::Completed
     })
     .await;
     assert_eq!(
@@ -1038,10 +1056,10 @@ async fn distributed_background_curation_wait_pause_drain_and_resume() {
         (TOTAL, TOTAL)
     );
     assert_eq!(store.curation_stats().unwrap().pending_factors, 0);
-    assert_eq!(
-        store.list_curation_runs(1).unwrap()[0].scanned_count,
-        TOTAL - drained_done
-    );
+    assert_eq!(completed.run_epoch, restarted.run_epoch);
+    let final_run = &store.list_curation_runs(1).unwrap()[0];
+    assert_eq!(final_run.status, CurationRunStatus::Completed);
+    assert_eq!(final_run.scanned_count, TOTAL - drained_done);
     check_cache(m, ["resume-a", "resume-b"]);
     let reference = FactorService::open_pool_default(server.dir.path().join("single.db")).unwrap();
     seed_study(&reference, "default");
@@ -1073,6 +1091,7 @@ async fn distributed_background_curation_wait_pause_drain_and_resume() {
         assert_eq!(actual.fp_config_hash, expected.fp_config_hash);
     }
     cluster.finish().await;
+    tokio::join!(a.stop(), b.stop());
 }
 
 #[tokio::test]
@@ -1136,7 +1155,7 @@ async fn failed_factor_set_retry_inherits_only_matching_committed_waves() {
     }
     let cluster = Cluster::start(&server, 0).await;
     let m = &cluster.manager;
-    let _worker = cluster.remote("retry-worker", 2).await;
+    let worker = cluster.remote("retry-worker", 2).await;
     let mut outputs = Vec::new();
     for (name, source, set_id, cursor) in cases {
         let retry = m.retry(source, "resume").unwrap();
@@ -1174,6 +1193,7 @@ async fn failed_factor_set_retry_inherits_only_matching_committed_waves() {
     }
     assert_eq!(outputs[0], outputs[1]);
     cluster.finish().await;
+    worker.stop().await;
 }
 
 #[tokio::test]
@@ -1185,7 +1205,7 @@ async fn factor_set_distributed_exact_matches_single_worker_history_and_fold_cou
     let store = FactorService::open_pool_default(m.layout().db_path()).unwrap();
     add_expressions(&store, 24);
     seed_study(&store, "orthogonal");
-    let (_a, _b) = tokio::join!(
+    let (a, b) = tokio::join!(
         cluster.remote("orthogonal-a", 2),
         cluster.remote("orthogonal-b", 2)
     );
@@ -1239,6 +1259,7 @@ async fn factor_set_distributed_exact_matches_single_worker_history_and_fold_cou
     assert!(saved.exact_pairs > 0);
     assert_eq!(m.scheduler_demand().forecast_core_secs, 0.);
     cluster.finish().await;
+    tokio::join!(a.stop(), b.stop());
     let reference = store
         .create_study_factor_set(Some("orthogonal"), &input("reference"))
         .unwrap();
@@ -1373,7 +1394,7 @@ async fn rolling_factor_set_restart_preserves_six_windows_while_waiting_for_a_wo
     let state = wait_background(m, id, waiting).await;
     assert_eq!((state.progress_done, state.progress_total), (6, Some(8)));
     assert_eq!(state.progress_unit.as_deref(), Some("切片"));
-    let _worker = cluster.remote("rolling-restart", 2).await;
+    let worker = cluster.remote("rolling-restart", 2).await;
     let state = wait_background(m, id, |t| {
         assert!(t.progress_done >= 6);
         t.status == TaskStatus::Completed
@@ -1394,6 +1415,7 @@ async fn rolling_factor_set_restart_preserves_six_windows_while_waiting_for_a_wo
         8
     );
     cluster.finish().await;
+    worker.stop().await;
 }
 
 fn assert_rolling_evals_match(actual: &FactorService, expected: &FactorService) {
@@ -1444,7 +1466,7 @@ async fn rolling_factor_set_distributed_matches_single_worker_and_tracks_slice_p
     let cluster = Cluster::start(&server, 0).await;
     let m = &cluster.manager;
     let store = m.factor_service();
-    let (_a, _b) = tokio::join!(
+    let (a, b) = tokio::join!(
         cluster.remote("rolling-a", 2),
         cluster.remote("rolling-b", 2)
     );
@@ -1483,6 +1505,7 @@ async fn rolling_factor_set_distributed_matches_single_worker_and_tracks_slice_p
     let prepared = prepare["attempts"].as_u64().unwrap() - retries;
     assert!((10..=16).contains(&prepared), "{prepare}");
     cluster.finish().await;
+    tokio::join!(a.stop(), b.stop());
 
     // Keep the reference cold so it cannot reuse the distributed screens or reports.
     let reference =
@@ -1545,7 +1568,7 @@ async fn distributed_seed_fanout_and_spot_disconnect() {
     const TOTAL: usize = 48;
     add_expressions(&store, TOTAL);
     seed_study(&store, "destination");
-    let (mut a, _b) = tokio::join!(cluster.remote("seed-a", 2), cluster.remote("seed-b", 2));
+    let (a, b) = tokio::join!(cluster.remote("seed-a", 2), cluster.remote("seed-b", 2));
     let run = m
         .start_study_seed(
             "destination".into(),
@@ -1568,7 +1591,7 @@ async fn distributed_seed_fanout_and_spot_disconnect() {
             .iter()
             .all(|w| w.active_jobs.is_empty())
     );
-    a.kill().await.unwrap();
+    a.stop().await;
     wait(|| {
         matches!(
             store.get_study_seed_run(run.id).unwrap().status,
@@ -1591,6 +1614,7 @@ async fn distributed_seed_fanout_and_spot_disconnect() {
         .unwrap();
     assert_eq!(rows, TOTAL);
     cluster.finish().await;
+    b.stop().await;
 }
 
 #[tokio::test]
@@ -1616,7 +1640,7 @@ async fn seed_task_records_worker_wait_reason_until_remote_worker_connects() {
             && task.wait_started_at.is_some()
     })
     .await;
-    let _spot = cluster.remote("seed-spot", 2).await;
+    let spot = cluster.remote("seed-spot", 2).await;
     wait(|| {
         matches!(
             store.get_study_seed_run(run.id).unwrap().status,
@@ -1643,6 +1667,7 @@ async fn seed_task_records_worker_wait_reason_until_remote_worker_connects() {
         .unwrap();
     assert_eq!(wait_events, vec![Some("worker".to_string()), None]);
     cluster.finish().await;
+    spot.stop().await;
 }
 
 fn seed_kernel(server: &Server) -> ComputeKernel {
@@ -1969,7 +1994,7 @@ async fn remote_combine_progress_and_holdout_use_cas_without_local_capacity() {
     assert_eq!(detail().run.total_folds, 99);
     drop(spot);
     wait(|| m.cluster_status().workers.is_empty()).await;
-    let mut worker = cluster.remote("training", 4).await;
+    let worker = cluster.remote("training", 4).await;
     wait(|| {
         !matches!(
             detail().run.status,
@@ -2103,16 +2128,17 @@ async fn remote_combine_progress_and_holdout_use_cas_without_local_capacity() {
             },
         )
         .unwrap();
-    worker.kill().await.unwrap();
+    worker.stop().await;
     wait(|| m.cluster_status().workers.is_empty()).await;
     assert_eq!(m.advance_study(&study.name).unwrap().current_segment_seq, 2);
     wait(|| m.scheduler_demand().scalable_core_secs() > 0.).await;
     assert_eq!(factor().segment_history.len(), 1);
-    let _eval = cluster.remote("holdout", 2).await;
+    let eval = cluster.remote("holdout", 2).await;
     wait(|| factor().segment_history.len() == 2 && m.scheduler_demand().scalable_core_secs() <= 0.)
         .await;
     check_cache(m, ["training", "holdout"]);
     cluster.finish().await;
+    eval.stop().await;
 }
 
 #[tokio::test]
@@ -2183,7 +2209,7 @@ async fn post_advance_lgbm_eval_recovers_after_daemon_restart_without_workers() 
         )
         .unwrap();
 
-    let mut worker = cluster.remote("training", 2).await;
+    let worker = cluster.remote("training", 2).await;
     wait(|| m.cluster_status().workers.len() == 1).await;
 
     let mut model_ids = Vec::new();
@@ -2219,7 +2245,7 @@ async fn post_advance_lgbm_eval_recovers_after_daemon_restart_without_workers() 
         model_ids.push(fid);
     }
 
-    worker.kill().await.unwrap();
+    worker.stop().await;
     wait(|| m.cluster_status().workers.is_empty()).await;
     assert_eq!(m.advance_study(&study.name).unwrap().current_segment_seq, 2);
     wait(|| m.scheduler_demand().scalable_core_secs() > 0.).await;
@@ -2241,7 +2267,7 @@ async fn post_advance_lgbm_eval_recovers_after_daemon_restart_without_workers() 
     let rstore = rm.factor_service();
     wait(|| rm.scheduler_demand().scalable_core_secs() > 0.).await;
 
-    let mut holdout_worker = restarted.remote("holdout_recovered", 2).await;
+    let holdout_worker = restarted.remote("holdout_recovered", 2).await;
     wait(|| {
         model_ids.iter().all(|fid| {
             rstore
@@ -2253,7 +2279,7 @@ async fn post_advance_lgbm_eval_recovers_after_daemon_restart_without_workers() 
         }) && rm.scheduler_demand().scalable_core_secs() <= 0.
     })
     .await;
-    holdout_worker.kill().await.unwrap();
+    holdout_worker.stop().await;
     restarted.finish().await;
 }
 
@@ -2266,7 +2292,7 @@ async fn worker_ids_and_metrics_persist_per_node_across_daemon_restarts() {
     let cluster = Cluster::start(&server, 0).await;
     let m = &cluster.manager;
 
-    let mut node_a = cluster.remote("node-a", 2).await;
+    let node_a = cluster.remote("node-a", 2).await;
     wait(|| m.cluster_status().workers.len() == 1).await;
     let id_a = m.cluster_status().workers[0].worker_id;
     assert_eq!(id_a, 1);
@@ -2284,13 +2310,13 @@ async fn worker_ids_and_metrics_persist_per_node_across_daemon_restarts() {
     let series_a = m.metric_series(&id_a.to_string(), &q_1m).unwrap();
     assert_eq!(series_a.items.len(), 1);
 
-    node_a.kill().await.unwrap();
+    node_a.stop().await;
     wait(|| m.cluster_status().workers.is_empty()).await;
     cluster.finish().await;
 
     let restarted = Cluster::start(&server, 0).await;
     let rm = &restarted.manager;
-    let mut node_b = restarted.remote("node-b", 1).await;
+    let node_b = restarted.remote("node-b", 1).await;
     wait(|| rm.cluster_status().workers.len() == 1).await;
     let id_b = rm.cluster_status().workers[0].worker_id;
     assert_ne!(id_b, id_a);
@@ -2311,13 +2337,13 @@ async fn worker_ids_and_metrics_persist_per_node_across_daemon_restarts() {
     let series_a_1h = rm.metric_series(&id_a.to_string(), &q_1h).unwrap();
     assert_eq!(series_a_1h.items.len(), 1);
 
-    node_b.kill().await.unwrap();
+    node_b.stop().await;
     wait(|| rm.cluster_status().workers.is_empty()).await;
 
-    let mut node_a_rejoined = restarted.remote("node-a", 2).await;
+    let node_a_rejoined = restarted.remote("node-a", 2).await;
     wait(|| rm.cluster_status().workers.len() == 1).await;
     assert_eq!(rm.cluster_status().workers[0].worker_id, id_a);
-    node_a_rejoined.kill().await.unwrap();
+    node_a_rejoined.stop().await;
     restarted.finish().await;
 }
 
@@ -2426,7 +2452,7 @@ async fn seed_stream_commits_prefix_while_second_worker_is_busy() {
         .await
         .unwrap();
     drop(workers);
-    let _finisher = cluster.remote("finisher", 2).await;
+    let finisher = cluster.remote("finisher", 2).await;
     wait(|| store.get_study_seed_run(run.id).unwrap().status == StudySeedRunStatus::Completed)
         .await;
     assert_eq!(
@@ -2434,6 +2460,7 @@ async fn seed_stream_commits_prefix_while_second_worker_is_busy() {
         325
     );
     cluster.finish().await;
+    finisher.stop().await;
 }
 
 #[tokio::test]
@@ -2643,7 +2670,7 @@ async fn tight_memory_worker_queues_concurrent_backtests_bit_exact() {
             && workers[0].telemetry.combine_slots_used == 0
     })
     .await;
-    drop(worker);
+    worker.stop().await;
     cluster.finish().await;
 }
 
@@ -2813,8 +2840,7 @@ async fn sharded_combine_across_two_workers_matches_single_worker_bit_for_bit() 
                 .all(|w| w.telemetry.memory_reserved_mb == 0 && w.telemetry.combine_slots_used == 0)
     })
     .await;
-    drop(w1);
-    drop(w2);
+    tokio::join!(w1.stop(), w2.stop());
     cluster.finish().await;
 }
 
@@ -3016,8 +3042,7 @@ async fn sharded_gru_across_two_workers_matches_single_worker_bit_for_bit() {
         workers.len() == 2 && workers.iter().all(|w| w.telemetry.memory_reserved_mb == 0)
     })
     .await;
-    drop(w1);
-    drop(w2);
+    tokio::join!(w1.stop(), w2.stop());
     cluster.finish().await;
 }
 
@@ -3229,7 +3254,7 @@ async fn sharded_gru_and_combine_validate_checkpoints_across_restart() {
             .is_empty()
     );
 
-    drop(w1);
+    w1.stop().await;
     cluster.finish().await;
 }
 

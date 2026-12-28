@@ -248,9 +248,17 @@ pub struct MineRunSummary {
     pub stop_reason: String,
 }
 
+type CreateJobRun<'a> =
+    dyn Fn(CreateMiningRunInput<'_>) -> Result<MiningRunRecord, FactorServiceError> + 'a;
+
+struct MiningJob<'a> {
+    id: i64,
+    create_run: &'a CreateJobRun<'a>,
+}
+
 pub struct MineOrchestrator<'a> {
     mining_arena_id: Option<i64>,
-    job_id: Option<i64>,
+    job: Option<MiningJob<'a>>,
     backend: RefCell<Option<Box<dyn ComputeBackend + 'a>>>,
     factor_store: &'a FactorService,
     config: MineConfig,
@@ -358,6 +366,14 @@ struct MiningSession<'a> {
     stop: &'a AtomicBool,
     seen_generation: i64,
     accepted_meta: BTreeMap<i64, (String, usize)>,
+    /// Accepted arena factors whose AST warmup exceeds `context.warmup_days` (or whose stored
+    /// fingerprint dimensions cannot be aligned into the current `CurateScreen` context). They
+    /// bypass `ComputeFingerprints` backfill at the lower warmup and go directly to `ExactDedup`.
+    direct_exact_accepted: BTreeSet<i64>,
+    /// External factor IDs concurrently accepted into this arena AFTER `prepare_dedup_gate`
+    /// finished for the current round. Tracked at session level so every remaining candidate in
+    /// the round independently checks any external delta it has not yet verified.
+    round_external_delta: BTreeSet<i64>,
     screen_lib: MiningScreenLibrary,
     portfolios: BTreeMap<i64, PortfolioPair>,
     corrs: HashMap<(usize, usize), f64>,
@@ -705,7 +721,7 @@ impl<'a> MineOrchestrator<'a> {
     ) -> Self {
         Self {
             mining_arena_id: None,
-            job_id: None,
+            job: None,
             backend: RefCell::new(Some(Box::new(backend))),
             factor_store,
             config,
@@ -734,7 +750,7 @@ impl<'a> MineOrchestrator<'a> {
     ) -> Self {
         Self {
             mining_arena_id: None,
-            job_id: None,
+            job: None,
             backend: RefCell::new(None),
             factor_store,
             config,
@@ -766,7 +782,7 @@ impl<'a> MineOrchestrator<'a> {
     ) -> Self {
         Self {
             mining_arena_id: None,
-            job_id: None,
+            job: None,
             backend: RefCell::new(None),
             factor_store,
             config,
@@ -797,8 +813,8 @@ impl<'a> MineOrchestrator<'a> {
         self
     }
 
-    pub fn with_job_id(mut self, job_id: i64) -> Self {
-        self.job_id = Some(job_id);
+    pub fn with_job(mut self, id: i64, create_run: &'a CreateJobRun<'a>) -> Self {
+        self.job = Some(MiningJob { id, create_run });
         self
     }
 
@@ -1033,15 +1049,18 @@ impl<'a> MineOrchestrator<'a> {
         let config_hash = self.config.config_hash();
         let mut run = match existing {
             Some(run) => run,
-            None => store.create_mining_run_in_arena(
-                range.id,
-                CreateMiningRunInput {
+            None => {
+                let input = CreateMiningRunInput {
                     model: &self.config.llm.model,
                     endpoint: &self.config.llm.endpoint,
                     config_hash: &config_hash,
                     config_toml: &self.audit_config_toml(),
-                },
-            )?,
+                };
+                match &self.job {
+                    Some(job) => (job.create_run)(input)?,
+                    None => store.create_mining_run_in_arena(range.id, input)?,
+                }
+            }
         };
         if run.config_hash != config_hash {
             return Err(LlmError::Config("resume config hash mismatch".into()));
@@ -1129,6 +1148,8 @@ impl<'a> MineOrchestrator<'a> {
                 stop: &self.stop_flag,
                 seen_generation: store.arena_accepted_generation(range.id)?,
                 accepted_meta: BTreeMap::new(),
+                direct_exact_accepted: BTreeSet::new(),
+                round_external_delta: BTreeSet::new(),
                 screen_lib: MiningScreenLibrary::default(),
                 portfolios: Default::default(),
                 corrs: Default::default(),
@@ -1487,7 +1508,6 @@ impl<'a> MineOrchestrator<'a> {
                             }
                         };
                         (round.generated, round.usage) = (candidates.len(), response.usage);
-                        run.total_generated += round.generated;
                         let offset = recorded
                             .feedback
                             .last()
@@ -1634,7 +1654,7 @@ impl<'a> MineOrchestrator<'a> {
                         session.finalize()?;
                         return Ok("stop_requested");
                     }
-                    if let Some(err @ LlmError::Parse(_)) = context_error {
+                    if let Some(err @ (LlmError::Parse(_) | LlmError::Compute(_))) = context_error {
                         session.round_fields = FieldSet::new();
                         let _ = session.finalize();
                         return Err(err);
@@ -1778,6 +1798,12 @@ impl<'a> MineOrchestrator<'a> {
         })();
         let result = match result {
             Err(_) if self.stop_flag.load(Ordering::Relaxed) => Ok("stop_requested"),
+            Err(LlmError::Compute(error))
+                if matches!(*error, qsuite_worker_proto::ProtoError::Cancelled)
+                    && self.drain_flag.load(Ordering::Acquire) =>
+            {
+                Ok("drain_requested")
+            }
             other => other,
         };
         run.status = match &result {
@@ -1785,6 +1811,13 @@ impl<'a> MineOrchestrator<'a> {
             Ok(_) => MiningRunStatus::Completed,
             Err(_) => MiningRunStatus::Failed,
         };
+        // A confirmed response may be followed by an interrupted first bind.
+        // Only committed attempts and assistant messages count against the run.
+        if run.status != MiningRunStatus::Completed {
+            (run.total_generated, run.total_accepted) = store.count_mining_attempts(run.id)?;
+            (usage.prompt_tokens, usage.completion_tokens) =
+                store.sum_mining_message_tokens(run.id)?;
+        }
         let saved = save_run(store, &run, usage);
         let stop_reason = result?.into();
         saved?;
@@ -2026,7 +2059,7 @@ impl<'a> MineOrchestrator<'a> {
                         tx,
                         qsuite_factor_service::SaveMinedFactorCmd {
                             arena_id: session.mining_arena_id,
-                            job_id: self.job_id,
+                            job_id: self.job.as_ref().map(|job| job.id),
                             factor: CreateFactorCmd {
                                 market: qsuite_core::MarketDomain::Crypto,
                                 name: None,
@@ -2120,7 +2153,7 @@ impl<'a> MineOrchestrator<'a> {
                         tx,
                         qsuite_factor_service::SaveArenaRejectionCmd {
                             arena_id: session.mining_arena_id,
-                            job_id: self.job_id,
+                            job_id: self.job.as_ref().map(|job| job.id),
                             checked: &compiled,
                             origin: qsuite_factor_service::ArenaRejectionOrigin::Llm,
                             source_model: Some(&self.config.llm.model),
@@ -2270,19 +2303,56 @@ impl<'a> MineOrchestrator<'a> {
             },
         }
         let mut attempt_no = 0usize;
+        let mut checked_external_delta = BTreeSet::<i64>::new();
         let tx_outcome = loop {
             let dedup_start = Instant::now();
             if let Some(raw_fp) = &fingerprint {
                 let live_gen = store.arena_accepted_generation(session.mining_arena_id)?;
+                let mut synced_this_iter = false;
                 if live_gen != session.seen_generation {
+                    synced_this_iter = true;
                     let prev_ids: BTreeMap<i64, String> = session
                         .accepted_meta
                         .iter()
                         .map(|(&id, (sha, _))| (id, sha.clone()))
                         .collect();
+                    let prev_direct = session.direct_exact_accepted.clone();
                     session.sync_history_meta_and_backfill(store)?;
-                    conflicts.retain(|(id, _)| session.accepted_meta.contains_key(id));
-                    // Re-check canonical hash dup if another writer inserted the exact factor.
+                    conflicts.retain(|(id, _)| session.has_accepted(*id));
+                    session.round_external_delta.retain(|id| {
+                        session.accepted_meta.contains_key(id)
+                            || session.direct_exact_accepted.contains(id)
+                    });
+                    for (id, (sha, _)) in &session.accepted_meta {
+                        if prev_ids.get(id).map(String::as_str) != Some(sha.as_str())
+                            && !session.round_accepted.values().any(|(_, rid)| rid == id)
+                        {
+                            session.round_external_delta.insert(*id);
+                        }
+                    }
+                    for &id in &session.direct_exact_accepted {
+                        if !prev_direct.contains(&id)
+                            && !prev_ids.contains_key(&id)
+                            && !session.round_accepted.values().any(|(_, rid)| *rid == id)
+                        {
+                            session.round_external_delta.insert(id);
+                        }
+                    }
+                }
+                let unchecked_delta: Vec<i64> = session
+                    .round_external_delta
+                    .iter()
+                    .copied()
+                    .filter(|id| {
+                        session.has_accepted(*id)
+                            && !checked_external_delta.contains(id)
+                            && !session.round_accepted.values().any(|(_, rid)| rid == id)
+                    })
+                    .collect();
+                if synced_this_iter || !unchecked_delta.is_empty() {
+                    // Re-check canonical hash dup if another writer inserted the exact factor
+                    // (including when an earlier candidate in this round already advanced
+                    // `session.seen_generation`).
                     let rechecked_hashes = lookup_history(
                         store,
                         session.mining_arena_id,
@@ -2331,34 +2401,26 @@ impl<'a> MineOrchestrator<'a> {
                         })?;
                         break AtomicProcessOutcome::Duplicate(rejected.outcome, feedback);
                     }
-                    let delta_added: Vec<i64> = session
-                        .accepted_meta
-                        .iter()
-                        .filter(|(id, (sha, _))| {
-                            prev_ids.get(id).map(String::as_str) != Some(sha.as_str())
-                                && !session.round_accepted.values().any(|(_, rid)| rid == *id)
-                        })
-                        .map(|(&id, _)| id)
-                        .collect();
-                    if !delta_added.is_empty() {
-                        let spec = DedupCandidateSpec {
-                            candidate_pos: position.2,
-                            expr_toml: expr_toml.clone(),
-                            expr_hash: checked.expr_hash.clone(),
-                            historical_suspect_ids: vec![],
-                        };
-                        let new_hits =
-                            session.recheck_delta(store, dedup_gate, spec, raw_fp, &delta_added)?;
-                        conflicts.extend(new_hits);
-                    }
+                }
+                if !unchecked_delta.is_empty() {
+                    let spec = DedupCandidateSpec {
+                        candidate_pos: position.2,
+                        expr_toml: expr_toml.clone(),
+                        expr_hash: checked.expr_hash.clone(),
+                        historical_suspect_ids: vec![],
+                    };
+                    let new_hits =
+                        session.recheck_delta(store, dedup_gate, spec, raw_fp, &unchecked_delta)?;
+                    conflicts.extend(new_hits);
+                    checked_external_delta.extend(unchecked_delta);
                 }
             }
-            conflicts.retain(|(id, _)| session.accepted_meta.contains_key(id));
+            conflicts.retain(|(id, _)| session.has_accepted(*id));
             let mut active_conflicts = conflicts.clone();
             if dedup_gate.allow_replace || active_conflicts.is_empty() {
                 for &pos in &earlier {
                     if let Some((_, id)) = session.round_accepted.get(&pos)
-                        && session.accepted_meta.contains_key(id)
+                        && session.has_accepted(*id)
                     {
                         session.perf.dedup.coarse_hits += 1;
                         let corr = *session.corrs.get(&(pos, position.2)).ok_or_else(|| {
@@ -2525,7 +2587,7 @@ impl<'a> MineOrchestrator<'a> {
                             tx,
                             qsuite_factor_service::SaveMinedFactorCmd {
                                 arena_id: session.mining_arena_id,
-                                job_id: self.job_id,
+                                job_id: self.job.as_ref().map(|job| job.id),
                                 factor: CreateFactorCmd {
                                     market,
                                     name: None,
@@ -2710,7 +2772,7 @@ impl<'a> MineOrchestrator<'a> {
                             tx,
                             qsuite_factor_service::SaveArenaRejectionCmd {
                                 arena_id: session.mining_arena_id,
-                                job_id: self.job_id,
+                                job_id: self.job.as_ref().map(|job| job.id),
                                 checked: &compiled,
                                 origin: qsuite_factor_service::ArenaRejectionOrigin::Llm,
                                 source_model: Some(&self.config.llm.model),
@@ -2786,6 +2848,8 @@ impl<'a> MineOrchestrator<'a> {
                     if replaced_expr && let Some((old, _)) = conflict {
                         session.invalidated.push(old);
                         session.accepted_meta.remove(&old);
+                        session.direct_exact_accepted.remove(&old);
+                        session.round_external_delta.remove(&old);
                         for (other, status) in session.hashes.values_mut() {
                             if *other == Some(old) {
                                 *status = FactorStatus::Rejected;
@@ -3097,6 +3161,10 @@ impl MiningSession<'_> {
             )),
         }
     }
+    fn has_accepted(&self, factor_id: i64) -> bool {
+        self.accepted_meta.contains_key(&factor_id)
+            || self.direct_exact_accepted.contains(&factor_id)
+    }
     fn context(&self) -> &ContextMeta {
         self.context.as_ref().expect("loaded context")
     }
@@ -3152,13 +3220,22 @@ impl MiningSession<'_> {
             }
         };
         // Track removed IDs for worker panel cache invalidation.
-        for &old_id in self.accepted_meta.keys() {
-            if !accepted_meta.contains_key(&old_id) && !missing_ids.contains(&old_id) {
+        for &old_id in self
+            .accepted_meta
+            .keys()
+            .chain(self.direct_exact_accepted.iter())
+        {
+            if !accepted_meta.contains_key(&old_id)
+                && !missing_ids.contains(&old_id)
+                && !self.invalidated.contains(&old_id)
+            {
                 self.invalidated.push(old_id);
             }
         }
         self.perf.dedup.fingerprint_read_ms += elapsed_ms(start);
         let mut accepted_meta = accepted_meta;
+        let mut direct_exact_accepted = BTreeSet::new();
+        let mut backfill_items = Vec::new();
         if !missing_ids.is_empty() {
             let exprs =
                 store.load_factor_exprs_by_ids_in_arena(self.mining_arena_id, &missing_ids)?;
@@ -3171,11 +3248,25 @@ impl MiningSession<'_> {
                     "missing expression TOML for accepted factor backfill".into(),
                 ));
             }
-            let expected: HashSet<i64> = missing_items.iter().map(|(id, _)| *id).collect();
+            let eval_cfg = self.eval_config()?;
+            for (id, raw_toml) in missing_items {
+                let fits_current_warmup = FactorSpec::parse_toml(&raw_toml)
+                    .and_then(|spec| spec.with_param_overrides(&eval_cfg.param_overrides))
+                    .and_then(|eff| qsuite_factor::check_factor(&eff))
+                    .is_ok_and(|checked| checked.warmup_days <= meta.warmup_days);
+                if fits_current_warmup {
+                    backfill_items.push((id, raw_toml));
+                } else {
+                    direct_exact_accepted.insert(id);
+                }
+            }
+        }
+        if !backfill_items.is_empty() {
+            let expected: HashSet<i64> = backfill_items.iter().map(|(id, _)| *id).collect();
             let mut seen = HashSet::new();
             let invalid = || LlmError::Parse("invalid fingerprint response".into());
-            let total = missing_items.len();
-            let req = self.fingerprint_request(meta.warmup_days, missing_items)?;
+            let total = backfill_items.len();
+            let req = self.fingerprint_request(meta.warmup_days, backfill_items)?;
             let mut supply =
                 SupplyGuard::new(self.backend, ComputeKind::ComputeFingerprints, total, total);
             let mut stream_err: Option<LlmError> = None;
@@ -3252,6 +3343,7 @@ impl MiningSession<'_> {
         }
         self.seen_generation = target_gen;
         self.accepted_meta = accepted_meta;
+        self.direct_exact_accepted = direct_exact_accepted;
         Ok(())
     }
     fn evaluate(
@@ -3461,6 +3553,7 @@ impl MiningSession<'_> {
         self.context = Some(meta);
         self.screen_lib.reset();
         self.sync_history_meta_and_backfill(store)?;
+        self.round_external_delta.clear();
         let meta = self.context().clone();
         let mut mismatched = vec![];
         for (i, (_, p)) in pending.iter().enumerate() {
@@ -3538,6 +3631,23 @@ impl MiningSession<'_> {
         let par = candidates.len().max(1);
         let meta = self.context().clone();
         let eval = self.eval_config()?.clone();
+        let mut warmup_days = meta.warmup_days;
+        for c in &candidates {
+            if let Ok(spec) = FactorSpec::parse_toml(&c.expr_toml)
+                && let Ok(eff) = spec.with_param_overrides(&eval.param_overrides)
+                && let Ok(checked) = qsuite_factor::check_factor(&eff)
+            {
+                warmup_days = warmup_days.max(checked.warmup_days);
+            }
+        }
+        for (_, raw_toml) in &historical_factors {
+            if let Ok(spec) = FactorSpec::parse_toml(raw_toml)
+                && let Ok(eff) = spec.with_param_overrides(&eval.param_overrides)
+                && let Ok(checked) = qsuite_factor::check_factor(&eff)
+            {
+                warmup_days = warmup_days.max(checked.warmup_days);
+            }
+        }
         let mut supply = SupplyGuard::new(self.backend, ComputeKind::ExactDedup, units, par);
         let mut out = supply.backend().exact_dedup(
             ExactDedupBatch {
@@ -3545,7 +3655,7 @@ impl MiningSession<'_> {
                 fp: self.fp.clone(),
                 dedup_gate: gate.clone(),
                 panel_scope: meta.panel_scope,
-                warmup_days: meta.warmup_days,
+                warmup_days,
                 candidates,
                 historical_factors,
                 intra_round_pairs,
@@ -3572,6 +3682,7 @@ impl MiningSession<'_> {
             return Ok(());
         }
         self.sync_history_meta_and_backfill(store)?;
+        self.round_external_delta.clear();
         let meta = self.context().clone();
         self.perf.dedup.quality_passed += passing.len();
         self.perf.dedup.historical_fingerprints = self.accepted_meta.len();
@@ -3666,7 +3777,13 @@ impl MiningSession<'_> {
             intra_hits.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
             intra_hits.dedup_by_key(|h| h.0);
 
-            self.perf.dedup.coarse_hits += hist_hits.len();
+            let mut suspect_ids: Vec<i64> = hist_hits.iter().map(|&(id, _)| id).collect();
+            for &id in &self.direct_exact_accepted {
+                if !suspect_ids.contains(&id) {
+                    suspect_ids.push(id);
+                }
+            }
+            self.perf.dedup.coarse_hits += suspect_ids.len();
             p.earlier = intra_hits
                 .iter()
                 .map(|&(other_idx, _)| pos_by_temp_id[other_idx])
@@ -3676,7 +3793,7 @@ impl MiningSession<'_> {
                 candidate_pos: *pos,
                 expr_hash: p.checked.expr_hash.clone(),
                 expr_toml: p.expr_toml.clone(),
-                historical_suspect_ids: hist_hits.iter().map(|&(id, _)| id).collect(),
+                historical_suspect_ids: suspect_ids,
             });
         }
         let mut out = self.exact(store, gate, candidates, pairs)?;
@@ -3706,15 +3823,32 @@ impl MiningSession<'_> {
         delta_ids: &[i64],
     ) -> Result<Vec<(i64, f64)>, LlmError> {
         let meta = self.context().clone();
-        let mut candidate_blobs = Vec::new();
-        let wire = raw_fp.push_into(&mut candidate_blobs)?;
-        let candidate_wires = vec![WireCurationRep {
-            factor_id: -1,
-            fingerprint: wire,
-        }];
+        // Partition delta factors by fingerprint availability and exact `(security_count, sample_days)`
+        // compatibility so cross-warmup index constituent width differences route directly to
+        // `ExactDedup` without aborting `CurateScreen`.
+        let fp_rows = store.list_fingerprints(&meta.fp_config_hash, delta_ids)?;
+        let fp_by_id: HashMap<i64, (usize, usize)> = fp_rows
+            .into_iter()
+            .map(|r| (r.factor_id, (r.security_count, r.sample_days)))
+            .collect();
+        let mut screenable_ids = Vec::with_capacity(delta_ids.len());
+        let mut direct_exact_ids = Vec::new();
+        for &id in delta_ids {
+            if fp_by_id.get(&id).copied() == Some(meta.expected_dims) {
+                screenable_ids.push(id);
+            } else {
+                direct_exact_ids.push(id);
+            }
+        }
         let mut hits = Vec::<(i64, f64)>::new();
-        {
-            let provider = RecheckShardProvider::new(store, &meta, delta_ids);
+        if !screenable_ids.is_empty() {
+            let mut candidate_blobs = Vec::new();
+            let wire = raw_fp.push_into(&mut candidate_blobs)?;
+            let candidate_wires = vec![WireCurationRep {
+                factor_id: -1,
+                fingerprint: wire,
+            }];
+            let provider = RecheckShardProvider::new(store, &meta, &screenable_ids);
             let req = LogicalScreenRequest {
                 domain: format!("mining-recheck:{}", self.mining_arena_id),
                 snapshot_ref: None,
@@ -3729,14 +3863,18 @@ impl MiningSession<'_> {
                     total_shards: 1,
                     probe_base_revision: None,
                     target_revision: 0,
-                    representative_count: delta_ids.len(),
+                    representative_count: screenable_ids.len(),
                     estimated_bytes: 0,
                 }],
                 candidates: candidate_wires,
                 candidate_blobs,
             };
-            let mut supply =
-                SupplyGuard::new(self.backend, ComputeKind::CurateScreen, delta_ids.len(), 1);
+            let mut supply = SupplyGuard::new(
+                self.backend,
+                ComputeKind::CurateScreen,
+                screenable_ids.len(),
+                1,
+            );
             supply
                 .backend()
                 .execute_screen_stream(req, &provider, self.stop, &mut |chunk| {
@@ -3753,11 +3891,17 @@ impl MiningSession<'_> {
         }
         hits.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
         hits.dedup_by_key(|h| h.0);
-        if hits.is_empty() {
+        let mut suspect_ids: Vec<i64> = hits.into_iter().map(|(id, _)| id).collect();
+        for id in direct_exact_ids {
+            if !suspect_ids.contains(&id) {
+                suspect_ids.push(id);
+            }
+        }
+        if suspect_ids.is_empty() {
             return Ok(vec![]);
         }
-        self.perf.dedup.coarse_hits += hits.len();
-        candidate.historical_suspect_ids = hits.into_iter().map(|(id, _)| id).collect();
+        self.perf.dedup.coarse_hits += suspect_ids.len();
+        candidate.historical_suspect_ids = suspect_ids;
         let pos = candidate.candidate_pos;
         self.exact(store, gate, vec![candidate], vec![])?
             .historical_conflicts_by_pos

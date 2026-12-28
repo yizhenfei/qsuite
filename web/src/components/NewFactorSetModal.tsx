@@ -122,7 +122,8 @@ export default function NewFactorSetModal({ study, sets, existingNames, evaluate
     : max_abs_rank_corr != null
       ? `正交基底${corrSuffix}`
       : '筛选派生';
-  const defaultName = uniqueSetName(!isAsyncBuild && preview ? `${hint}_${count}项` : hint, takenNames);
+  const defaultName = uniqueSetName(!isAsyncBuild && preview ? `${hint}_候选${count}项` : hint, takenNames);
+  const canStartCombine = canCombine && count >= 2 && (spec.max_factors == null || spec.max_factors >= 2);
   const patch = (changes: Spec) => setSpec({ ...spec, ...changes });
 
   async function save(e: FormEvent<HTMLFormElement>) {
@@ -196,24 +197,20 @@ export default function NewFactorSetModal({ study, sets, existingNames, evaluate
           <dl className="combine-contract" aria-live="polite">
             <div><dt className="muted">基底因子</dt><dd>{preview.source_count} 项</dd></div>
             <div><dt className="muted">指标达标</dt><dd>{preview.metric_passed_count} 项</dd></div>
-            {isAsyncBuild ? <>
-              <div><dt className="muted">待正交候选</dt><dd><strong className="mono">{count} 项</strong></dd></div>
+            <div><dt className="muted">{isAsyncBuild ? '待正交候选' : '候选因子'}</dt>
+              <dd><strong className="mono">{count} 项</strong></dd></div>
+            {isAsyncBuild && (
               <div><dt className="muted">正交去重方式</dt><dd className="mono">|r| ≤ {max_abs_rank_corr}（提交后后台执行）</dd></div>
-              <div><dt className="muted">候选均值 IR / 换手</dt>
-                <dd>{metric(previewMeanIr)} / {percent(previewMeanTurnover)}</dd></div>
-              <div><dt className="muted">候选周期分布</dt>
-                <dd className="mono">{previewCycleMix}</dd></div>
-            </> : <>
-              <div><dt className="muted">最终入选</dt><dd><strong className="green mono">{count} 项</strong></dd></div>
-              <div><dt className="muted">入选均值 IR / 换手</dt>
-                <dd>{metric(previewMeanIr)} / {percent(previewMeanTurnover)}</dd></div>
-              <div><dt className="muted">周期分布（快/中/慢）</dt>
-                <dd className="mono">{previewCycleMix}</dd></div>
-            </>}
+            )}
+            {spec.max_factors != null && <div><dt className="muted">建集上限</dt><dd>{spec.max_factors} 项</dd></div>}
+            <div><dt className="muted">候选均值 IR / 换手</dt>
+              <dd>{metric(previewMeanIr)} / {percent(previewMeanTurnover)}</dd></div>
+            <div><dt className="muted">候选周期分布</dt>
+              <dd className="mono">{previewCycleMix}</dd></div>
           </dl>
           {preview.items_truncated && (
             <span className="muted">
-              {isAsyncBuild ? '共筛选出待正交候选' : '共入选'} <span className="mono">{count}</span> 项，预览表格仅展示排序前 <span className="mono">{preview.items.length}</span> 项
+              候选共 <span className="mono">{count}</span> 项，预览表格仅展示排序前 <span className="mono">{preview.items.length}</span> 项
             </span>
           )}
           <MemberTable items={preview.items} excluded={excluded} onToggle={id => setExcluded(toggleId(excluded, id))} />
@@ -227,10 +224,10 @@ export default function NewFactorSetModal({ study, sets, existingNames, evaluate
             提交正交建集（候选 {count} 项）
           </button>
         ) : <>
-          <button className={canCombine && count >= 2 ? 'button' : 'button primary'} disabled={busy || !count}>
-            保存因子集 ({count} 项)
+          <button className={canStartCombine ? 'button' : 'button primary'} disabled={busy || !count}>
+            保存因子集（候选 {count} 项）
           </button>
-          {canCombine && count >= 2 && (
+          {canStartCombine && (
             <button type="submit" value="combine" className="button primary" disabled={busy}>保存并发起合成 →</button>
           )}
         </>}

@@ -243,25 +243,35 @@ pub struct AuthPrincipal {
 
 ### 4.5 单因子异步评测（走 `qworker` 算力）
 
-- **`POST /api/studies/{target}/factor-evals`**：提交单因子评测任务至 `qworker`：
-  ```json
-  {
-    "factor": "12",
-    "params": {},
-    "segment_seq": null,
-    "include_series": false,
-    "overrides": {
-      "exec_price": "open",
-      "neutralize": "sector",
-      "decay": 0,
-      "truncation": 0.08
-    }
+课题和靶场都通过 `qworker` 评测已入库的因子并持久化结果。新因子须先通过 `POST /api/factors` 注册并登记谱系。评测时用字符串传入因子 ID 或名称，最小请求体为 `{"factor":"12"}`。提交成功返回 `202 Accepted`，响应包含 `task_id`、`eval_id` 和 `status: "queued"`。
+
+- **`POST /api/studies/{target}/factor-evals`** 使用课题当前样本段。省略 `segment_seq` 或传 `null` 时取 `current_segment_seq`，指定其他段返回 `409`。A 股历史补评（`backfill`）沿用原评测的归档区间。
+- **`POST /api/mining-arenas/{target}/factor-evals`** 使用靶场配置的起止日期，不支持指定 `segment_seq` 或 `backfill`。
+
+两个接口对 A 股和加密市场都不接受日期覆盖。请求体顶层或 `overrides` 中出现 `start_date` 或 `end_date`，即使只传一个字段，也会返回 `422 invalid_json`，由 `error.field` 指明字段。URL 查询参数不改变评测区间。`params` 用于传递公式参数，不能指定评测区间。
+
+下例在 A 股课题的当前样本段评测因子 `12`。
+
+```json
+{
+  "factor": "12",
+  "params": {},
+  "segment_seq": null,
+  "include_series": false,
+  "overrides": {
+    "exec_price": "open",
+    "neutralize": "sector",
+    "decay": 0,
+    "truncation": 0.08
   }
-  ```
-  - **严格入库与谱系纪律**：禁止无落库的临时表达式试探（取消 `--no-save`）；所有评测必须先通过 `POST /api/factors` 完成入库与谱系登记，再传入已入库因子 ID 或名称执行评测，评测结果持久化至对应 Study 样本段，杜绝隐蔽多重检验与数据窥探。
-  - 样本段严格受 Study 当前已解锁 `current_segment_seq` 门禁约束，禁止越界评测未解锁样本外区间。
-  - 返回 `202 Accepted` 及 `{ "eval_id": "...", "status": "queued" }`。
-- **`GET /api/studies/{target}/factor-evals/{eval_id}`**：轮询状态（`queued | running | succeeded | failed`），完成后返回完整评测报告（IC/Rank IC、IR、t 值、年化超额、Sharpe、MaxDD、换手、五分组收益、分年度明细；若 `include_series: true` 则附带逐日收益与逐日 IC 序列，供客户端落盘 CSV/JSON）。
+}
+```
+
+**`GET /api/studies/{target}/factor-evals/{eval_id}`** 和 **`GET /api/mining-arenas/{target}/factor-evals/{eval_id}`** 返回单评详情。状态为 `queued | running | cancelling | succeeded | failed | cancelled`。轮询至 `succeeded`、`failed` 或 `cancelled` 即可停止，失败原因见 `error`。
+
+- A 股评测成功后返回 `report` 和摘要 `eval`。报告包括 IC、Rank IC、IR、t 值、年化超额、Sharpe、最大回撤、换手和分年度明细，启用分组时还包括分组收益。`include_series: true` 会附带逐日收益和 IC 序列。
+- 加密评测成功后返回 `ts_report`，`report` 为 `null`。`include_series: true` 会附带逐日曲线。
+- 向详情路径追加 `/cancel` 并发送 `POST` 可请求取消。排队中取消直接返回 `cancelled`，运行中取消可能先返回 `cancelling`，此时需继续轮询详情。
 
 ### 4.6 课题回测明细导出
 
@@ -314,11 +324,14 @@ pub struct AuthPrincipal {
 | `qsuite study list \| show \| create \| seed [--wait]` | 课题列表、详情（含已解锁样本段边界）、创建与触发种子因子评估（默认不提供 `advance` 给非 admin，若调用由服务端 `403` 拦截） |
 | `qsuite factor check <file.toml \| ->` | 远程静态检查因子表达式与物理量纲 |
 | `qsuite factor create <file.toml> --name <n> --desc <d> [--parent <id>] [--source llm]` | 注册因子至 prod 因子库 |
-| `qsuite factor eval <id_or_name> [--wait] [--daily-csv <p>] [--ic-csv <p>] [--json]` | 在 Study 当前样本段通过 `qworker` 评测已入库因子并持久化记录 |
+| `qsuite factor eval <id_or_name> [--segment <seq> \| --arena <target>] [--wait \| --no-wait] [--daily-csv <p>] [--ic-csv <p>] [--json]` | 默认在课题当前段评测，`--arena` 改用靶场区间。无起止日期选项。默认等待终态，`--no-wait` 只取提交回执，不能同时导出 CSV。`--ic-csv` 仅适用于 A 股 |
+| `qsuite factor eval-show <eval_id>` / `qsuite factor eval-cancel <eval_id>` | 查询或取消课题单评，使用当前选定的课题 |
+| `qsuite factor eval-backfill --segment <seq> [--apply]` | 预览 A 股课题当前段中缺少研究指标或费率已变化的评测。加 `--apply` 按归档区间逐条补评 |
 | `qsuite factor list \| show \| status` | 查询因子库与更新因子评审状态 |
 | `qsuite curate stats \| run [--wait] \| show <factor> \| override <factor>` | 因子精选统计、触发精选计算与查看/覆盖精选状态 |
 | `qsuite factor-set list \| show \| create \| preview` | 管理课题候选因子集 |
 | `qsuite combine run --factor-set <id> --wait [--json]` / `list` / `show` | 触发与查看 LightGBM 因子组合训练与评测 |
+| `qsuite gp start --arena <target> [--wait] [--json]` | [GP 挖掘](gp-mining.md#62-远程-qsuite-cli-规范)默认立即返回运行记录。加 `--wait` 后成功返回最终记录，均从顶层读取 `task_id` 和 `status`。完整详情用 `qsuite gp show <task_id> --arena <target>` 查询 |
 | `qsuite strategy templates` / `init <dir> --template <key>` | 列出内置策略模板，或生成声明式策略目录与本地 `Cargo.toml` |
 | `qsuite strategy push <dir_or_toml> [--compile] [--force-compile] [--wait] [--json]` | 幂等 upsert 本地 `strategy.toml` + `strategy.rs` 至 prod；源码未变且已有成功 build 时默认复用已有产物，传入 `--force-compile` 强制重编 |
 | `qsuite strategy pull <name_or_id> <dir>` | 从 prod 拉取已有策略源码与元数据到本地 Git 目录 |

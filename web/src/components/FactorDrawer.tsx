@@ -15,7 +15,7 @@ import { preprocessing, targets, windows } from './combine';
 import { factorSources } from './rollingFactorSet';
 export { factorSources };
 import { useStudyLabels, universeLabel, neutralizeLabel, execPriceLabel } from './studyLabels';
-import { barIntervalLabel, parseTsEval } from './crypto';
+import { barIntervalLabel, cryptoNetSharpe, formatUtcMs, parseTsEval } from './crypto';
 import { formatEvalHorizonTag, selectDefaultFactorEval } from './arenaJobConfig';
 import type { Notify } from './ui';
 
@@ -351,20 +351,37 @@ function Evaluations({
     ?? selectDefaultFactorEval(items, { preferredEvalId, preferredIcHorizon });
   if (!selected) return <Empty>暂无评估记录</Empty>;
   const ts = parseTsEval(selected);
+  const isCrypto = selected.market === 'crypto' || ts != null;
+  const history = (
+    <div className="factor-eval-options" role="group" aria-label="历史评估">
+      {items.map((item) => {
+        const report = item === selected ? ts : parseTsEval(item);
+        const fee = item.fee_bps ?? report?.fee_bps ?? ts?.fee_bps;
+        return <button type="button" key={item.id} aria-pressed={item.id === selected.id}
+          className={`filter ${item.id === selected.id ? 'selected' : ''}`} onClick={() => setSelectedId(item.id)}>
+          {isCrypto ? <>
+            <span className="mono">
+              {barIntervalLabel(item.bar_interval ?? report?.interval)}　净夏普 {metric(cryptoNetSharpe(report?.metrics, item.ir))}
+              {'　'}回撤 {percent(report?.metrics.max_drawdown ?? item.max_drawdown)}
+            </span>
+            <span className="muted">{dateRange(item.start_date, item.end_date)}{fee != null && `　费率 ${fee} bps`}</span>
+          </> : <>
+            <span className="mono">{labels.universe(item.universe)} · {formatEvalHorizonTag(item.ic_horizon)}　IR {metric(item.ir)}　Fitness {metric(item.fitness)}</span>
+            <span className="muted">
+              {dateRange(item.start_date, item.end_date)}　{neutralizeLabel(item.neutralize)} / {execPriceLabel(item.exec_price)}
+              {item.fee_bps != null && item.fee_bps > 0 ? ` / ${item.fee_bps} bps` : ''}
+            </span>
+          </>}
+        </button>;
+      })}
+    </div>
+  );
   if (ts) {
     const m = ts.metrics;
+    const showTurnover = ts.subperiods.some((sp) => sp.daily_turnover != null);
     return (
       <>
-        <div className="factor-eval-options" role="group" aria-label="历史评估">
-          {items.map((item) => {
-            const t = parseTsEval(item);
-            return <button type="button" key={item.id} aria-pressed={item.id === selected.id}
-              className={`filter ${item.id === selected.id ? 'selected' : ''}`} onClick={() => setSelectedId(item.id)}>
-              <span className="mono">{barIntervalLabel(item.bar_interval)}　净夏普 {metric(t?.metrics.net_sharpe ?? item.ir)}　回撤 {percent(t?.metrics.max_drawdown ?? item.max_drawdown)}</span>
-              <span className="muted">{dateRange(item.start_date, item.end_date)}　费率 {item.fee_bps ?? ts.fee_bps} bps</span>
-            </button>;
-          })}
-        </div>
+        {history}
         <FactGrid items={[
           ['扣费净夏普 / 毛夏普', `${metric(m.net_sharpe)} / ${metric(m.gross_sharpe)}`],
           ['索提诺 / 卡玛', `${metric(m.net_sortino)} / ${metric(m.net_calmar)}`],
@@ -385,15 +402,19 @@ function Evaluations({
             <h3>分时段稳健性</h3>
             <div className="table-scroll"><table className="data-table compact">
               <thead><tr><th>时段</th><th className="numeric">Bar 数</th><th className="numeric">净收益</th>
-                <th className="numeric">净夏普</th><th className="numeric">最大回撤</th><th className="numeric">日均换手</th></tr></thead>
+                <th className="numeric">净夏普</th><th className="numeric">最大回撤</th>
+                {showTurnover && <th className="numeric">日均换手</th>}</tr></thead>
               <tbody>{ts.subperiods.map((sp) => (
-                <tr key={sp.label} className="mono">
-                  <td>{sp.label}</td>
+                <tr key={'index' in sp ? sp.index : `${sp.label}-${sp.start_time_ms}`} className="mono">
+                  <td>
+                    {'index' in sp ? `第 ${sp.index + 1} 段` : sp.label}
+                    <div className="muted">{formatUtcMs(sp.start_time_ms)} – {formatUtcMs(sp.end_time_ms)}</div>
+                  </td>
                   <td className="numeric">{sp.bars}</td>
-                  <td className="numeric">{percent(sp.total_net_return)}</td>
+                  <td className="numeric">{percent('net_return' in sp ? sp.net_return : sp.total_net_return)}</td>
                   <td className="numeric">{metric(sp.net_sharpe)}</td>
                   <td className="numeric">{percent(sp.max_drawdown)}</td>
-                  <td className="numeric">{percent(sp.daily_turnover)}</td>
+                  {showTurnover && <td className="numeric">{percent(sp.daily_turnover)}</td>}
                 </tr>
               ))}</tbody>
             </table></div>
@@ -405,16 +426,7 @@ function Evaluations({
   const { detail } = selected;
   return (
     <>
-      <div className="factor-eval-options" role="group" aria-label="历史评估">
-        {items.map((item) => <button type="button" key={item.id} aria-pressed={item.id === selected.id}
-          className={`filter ${item.id === selected.id ? 'selected' : ''}`} onClick={() => setSelectedId(item.id)}>
-          <span className="mono">{labels.universe(item.universe)} · {formatEvalHorizonTag(item.ic_horizon)}　IR {metric(item.ir)}　Fitness {metric(item.fitness)}</span>
-          <span className="muted">
-            {dateRange(item.start_date, item.end_date)}　{neutralizeLabel(item.neutralize)} / {execPriceLabel(item.exec_price)}
-            {item.fee_bps != null && item.fee_bps > 0 ? ` / ${item.fee_bps} bps` : ''}
-          </span>
-        </button>)}
-      </div>
+      {history}
       <FactGrid items={[
         ['IR', <span className={`mono ${irTone(selected.ir)}`}>{metric(selected.ir)}</span>],
         ['Fitness', <span className="mono">{metric(selected.fitness)}</span>],
