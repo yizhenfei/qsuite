@@ -346,7 +346,13 @@ impl WorkerCapabilities {
     pub fn probe(path: Option<&std::path::Path>) -> Self {
         Self {
             gru_backend: qsuite_gru::probe_gru_backend(),
-            ..Self::new(qsuite_lgbm::LgbmLibrary::load(path).is_ok())
+            ..Self::new(match qsuite_lgbm::LgbmLibrary::load(path) {
+                Ok(_) => true,
+                Err(error) => {
+                    eprintln!("LightGBM disabled: {error}");
+                    false
+                }
+            })
         }
     }
     pub fn new(lightgbm_available: bool) -> Self {

@@ -28,6 +28,8 @@ qsuite study list
 | 运行、CI 与验收 | Linux | x86_64 |
 | 开发 | Linux、macOS | Linux x86_64，macOS arm64 或 x86_64 |
 
+LightGBM 计算节点需要 Linux x86_64 GNU 和[经核验的 CPU 运行库](docs/design/factor-combine.md#21-运行库准入)。在节点上执行 `qworker check-lightgbm` 可离线检查。远程 `qsuite` 客户端无需安装这些库。
+
 ## 服务与隔离开发
 
 - `qsuited` 提供 Web、HTTP API、任务调度和 SQLite 持久化。配置见 [qsuited.toml.example](qsuited.toml.example)。

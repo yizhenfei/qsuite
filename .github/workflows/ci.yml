@@ -225,8 +225,6 @@ jobs:
       matrix:
         shard: [control, bins, crates]
     env:
-      LIGHTGBM_VERSION: v4.6.0
-      LIGHTGBM_SO_SHA256: 237f15e1362a5abab4be0fae14aebba7bb278763f3412a82c50ab9d1fc0dc8bd
       QSUITE_NEXTEST_PROFILE: ci
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
       CARGO_PROFILE_TEST_DEBUG: line-tables-only
@@ -257,14 +255,25 @@ jobs:
       - name: Install mold linker and LightGBM shared library (matches Dockerfile)
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends mold libgomp1
-          curl -fsSL "https://github.com/lightgbm-org/LightGBM/releases/download/${LIGHTGBM_VERSION}/lib_lightgbm.so" \
-            -o /tmp/lib_lightgbm.so
-          echo "${LIGHTGBM_SO_SHA256}  /tmp/lib_lightgbm.so" | sha256sum -c -
-          sudo install -m 0755 /tmp/lib_lightgbm.so /usr/local/lib/lib_lightgbm.so
-          sudo ldconfig
+          sudo apt-get install -y --no-install-recommends mold
+          pair="$(mktemp -d)"
+          scripts/fetch-ci-lightgbm.sh "$pair"
+          sudo install -D -m 0755 -t /usr/local/lib/qsuite-lightgbm "$pair/lib_lightgbm.so" "$pair/libgomp.so.1"
       - name: Run nextest shard (${{ matrix.shard }})
         run: scripts/qa-check.sh rust-nextest "${{ matrix.shard }}"
+      - name: Verify loaded LightGBM and OpenMP with qworker
+        if: matrix.shard == 'control'
+        run: |
+          set -euo pipefail
+          python3 scripts/verify_lightgbm.py ci target/debug/qworker | tee lightgbm-runtime.json
+      - name: Upload LightGBM runtime evidence
+        if: matrix.shard == 'control'
+        uses: actions/upload-artifact@v4
+        with:
+          name: lightgbm-runtime
+          path: lightgbm-runtime.json
+          if-no-files-found: error
+          overwrite: true
       - name: Upload JUnit test report
         if: always()
         uses: actions/upload-artifact@v4
@@ -304,9 +313,6 @@ jobs:
     permissions:
       contents: read
       pull-requests: write
-    env:
-      LIGHTGBM_VERSION: v4.6.0
-      LIGHTGBM_SO_SHA256: 237f15e1362a5abab4be0fae14aebba7bb278763f3412a82c50ab9d1fc0dc8bd
     steps:
       - name: Skip on docs-only PR or non-PR push
         if: needs.changes.outputs.docs_only == 'true' || github.event_name != 'pull_request'
@@ -420,13 +426,9 @@ jobs:
       - name: Install LightGBM shared library (for schema migration regression)
         if: steps.classify.outputs.schema == 'true'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libgomp1
-          curl -fsSL "https://github.com/lightgbm-org/LightGBM/releases/download/${LIGHTGBM_VERSION}/lib_lightgbm.so" \
-            -o /tmp/lib_lightgbm.so
-          echo "${LIGHTGBM_SO_SHA256}  /tmp/lib_lightgbm.so" | sha256sum -c -
-          sudo install -m 0755 /tmp/lib_lightgbm.so /usr/local/lib/lib_lightgbm.so
-          sudo ldconfig
+          pair="$(mktemp -d)"
+          scripts/fetch-ci-lightgbm.sh "$pair"
+          sudo install -D -m 0755 -t /usr/local/lib/qsuite-lightgbm "$pair/lib_lightgbm.so" "$pair/libgomp.so.1"
 
       - uses: actions/setup-python@v5
         if: steps.classify.outputs.quant == 'true'
@@ -451,8 +453,6 @@ jobs:
       contents: read
       pull-requests: write
     env:
-      LIGHTGBM_VERSION: v4.6.0
-      LIGHTGBM_SO_SHA256: 237f15e1362a5abab4be0fae14aebba7bb278763f3412a82c50ab9d1fc0dc8bd
       QSUITE_NEXTEST_PROFILE: ci
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
       CARGO_PROFILE_TEST_DEBUG: line-tables-only
@@ -553,12 +553,10 @@ jobs:
         if: steps.plan.outputs.has_prod_rust == 'true'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends mold libgomp1
-          curl -fsSL "https://github.com/lightgbm-org/LightGBM/releases/download/${LIGHTGBM_VERSION}/lib_lightgbm.so" \
-            -o /tmp/lib_lightgbm.so
-          echo "${LIGHTGBM_SO_SHA256}  /tmp/lib_lightgbm.so" | sha256sum -c -
-          sudo install -m 0755 /tmp/lib_lightgbm.so /usr/local/lib/lib_lightgbm.so
-          sudo ldconfig
+          sudo apt-get install -y --no-install-recommends mold
+          pair="$(mktemp -d)"
+          scripts/fetch-ci-lightgbm.sh "$pair"
+          sudo install -D -m 0755 -t /usr/local/lib/qsuite-lightgbm "$pair/lib_lightgbm.so" "$pair/libgomp.so.1"
 
       - name: Measure and evaluate Rust diff line coverage (>= 90%)
         id: measure

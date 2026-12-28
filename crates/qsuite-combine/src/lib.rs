@@ -49,13 +49,22 @@ pub enum CombineError {
     #[error(transparent)]
     Eval(#[from] EvalError),
     #[error(transparent)]
-    Lgbm(#[from] LgbmError),
+    Lgbm(LgbmError),
     #[error("temporary scratch space busy: {0}")]
     ScratchBusy(String),
     #[error("insufficient temporary scratch space: {0}")]
     InsufficientScratch(String),
     #[error("combination data error: {0}")]
     Data(String),
+}
+
+impl From<LgbmError> for CombineError {
+    fn from(err: LgbmError) -> Self {
+        match err {
+            LgbmError::Cancelled => Self::Cancelled,
+            other => Self::Lgbm(other),
+        }
+    }
 }
 
 impl From<CombineTypeError> for CombineError {

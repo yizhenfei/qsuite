@@ -59,7 +59,7 @@ usage() {
   --allow-dirty             仅允许与 --build-only 联用：允许未提交修改做本地构建（tag 附加 -dirty）
   --build-only              仅在本地构建 linux/amd64 产物，不校验 CI、不传输、不重启
   --no-cache                禁用 Docker 层缓存全量重建
-  --skip-ci-check           应急跳过 GitHub Actions CI 绿灯校验（台账记录 ci_verified=false）
+  --skip-ci-check           跳过通用 CI 绿灯校验，仍需运行库证明（台账记录 ci_verified=false）
   --force-redeploy          目标版本与线上基线相同时仍强制重新部署
   --health-timeout <secs>   覆盖发布后 /api/health 最长等待秒数（无迁移默认 120，含迁移默认 1800）
   --status                  只读查看生产运行版本、落后 PR 数、最近 5 条台账与回滚可用性
@@ -1518,6 +1518,9 @@ if [[ "${BUILD_ONLY}" -ne 1 ]]; then
     CI_VERIFIED=1
   fi
 
+  # Both normal and emergency releases require native runtime evidence.
+  python3 "${SCRIPT_DIR}/verify_lightgbm.py" release-ci "${TARGET_SHA}" "${SKIP_CI_CHECK}"
+
   # 2.3 读取线上基线并按累计 diff 自适应护航
   read_remote_baseline
   raw_live="$(resolve_live_sha_from_baseline)"
@@ -1843,6 +1846,12 @@ REMOTE_PACK
     "${MASTER_BASE_IMAGE_TAG}" "${WORKER_BASE_IMAGE_TAG}" \
     "${NEED_WORKER_FULL}" "${LOCAL_WORKER_IMAGE}"
 fi
+
+# Verify the two assembled immutable images before backup, migration or cutover.
+log "核对 master 和 worker 最终镜像中的 LightGBM、OpenMP 与模型重载结果..."
+runtime_proof="$(ssh "${SSH_OPTS[@]}" "${DEPLOY_SSH_TARGET}" python3 - images "${BUILD_SHA}" "${MASTER_REPO}" "${WORKER_REPO}" \
+  < "${SCRIPT_DIR}/verify_lightgbm.py")"
+printf '%s\n' "${runtime_proof}" | python3 "${SCRIPT_DIR}/verify_lightgbm.py" confirm "${BUILD_SHA}" "${MASTER_REPO}" "${WORKER_REPO}"
 
 # 6. 只有本次 B -> C 的新迁移能创建热备。同 SHA 重发不能用已迁移库覆盖原恢复点。
 if [[ "${NEED_PRE_MIGRATION_BACKUP}" -eq 1 ]]; then

@@ -29,25 +29,24 @@
 
 ## 2. `crates/qsuite-lgbm`：LightGBM C API 运行期动态加载封装
 
-### 2.1 动态库发现与配置加载（`libloading`）
+### 2.1 运行库准入
 
-为避免编译期强绑定本机 C 库路径或引入自定义构建环境变量，`qsuite-lgbm` 不在编译期硬链接 `lib_lightgbm`，而是通过 workspace 已有的 `libloading` 在运行期按需动态加载共享库并解析 C API 符号。库路径按以下优先级定位：
+`qsuite-lgbm` 在 Linux x86_64 GNU 上按需动态加载经过验证的 CPU 构建。进程只接受一对库文件。校验依赖可读的 `/proc/self/fd` 和 `/proc/self/maps`。其他平台、未验证的二进制、缺少符号或符号提供者不符时，节点记录原因并关闭 LightGBM 能力。其他计算及远程 CLI 的使用不需要这些库。
 
-1. **QSuite 统一配置文件**：在 `qsuited.toml`（通过 `--config`、`~/.config/qsuite/qsuited.toml` 或系统路径加载）中配置：
-   ```toml
-   [lightgbm]
-   library_path = "/opt/homebrew/opt/lightgbm/lib/lib_lightgbm.dylib"
-   ```
-   `library_path` 既可直接指向共享库文件（`lib_lightgbm.dylib` / `lib_lightgbm.so`），也可指向包含该共享库的目录。显式配置后仅加载指定路径，失败时直接报错而不静默回退；
-2. **默认自动探测**（未配置 `library_path` 时）：先尝试系统默认动态链接器搜索名（macOS `lib_lightgbm.dylib` / Linux `lib_lightgbm.so`），再依次探测平台标准目录：
-   - macOS（arm64 / x86_64）：`/opt/homebrew/opt/lightgbm/lib`、`/opt/homebrew/lib`、`/usr/local/opt/lightgbm/lib`、`/usr/local/lib`；
-   - Linux（x86_64）：`/usr/local/lib`、`/usr/lib/x86_64-linux-gnu`、`/usr/lib64`、`/usr/lib`。
+|文件|适用环境|SHA-256|
+|---|---|---|
+|官方 `lib_lightgbm.so` v4.6.0|发行、CI 与开发| `237f15e1362a5abab4be0fae14aebba7bb278763f3412a82c50ab9d1fc0dc8bd` |
+|Debian amd64 `libgomp1` 12.2.0-14+deb12u1 的 `libgomp.so.1`|发行、CI 与开发| `f9a9ad78a8dc39c0e90a265ffa551fae6c92a40f360889b44a7e141f9a2adfb1` |
+|Debian amd64 `libgomp1` 14.2.0-19 的 `libgomp.so.1`|开发| `6456b504ac347bd50c419667440b691f6966ad8aff5309d2f06c977fe2f9debe` |
 
-若均无法加载，返回结构化运行期错误并提示安装 LightGBM 或在配置文件 `[lightgbm].library_path` 中指定路径。`library_path` 属于运行环境路径，不参与因子定义指纹计算。
+1. `[lightgbm].library_path` 可指向文件或目录。指定后只尝试该位置。省略时按顺序查找 `/usr/local/lib/qsuite-lightgbm`、`/usr/local/lib`、`/usr/lib/x86_64-linux-gnu`、`/usr/lib64`、`/usr/lib` 下的第一个 `lib_lightgbm.so`。优先使用同目录的 `libgomp.so.1`，缺少时使用 `/usr/lib/x86_64-linux-gnu/libgomp.so.1`。同目录的库无效时直接报错。
+2. 两份文件均通过 SHA-256 校验后，从同一对打开的文件描述符加载。核对内部函数、全局量和 OpenMP 入口实际映射的设备号与 inode，拒绝全局符号覆盖。再次请求时复核身份、长度和变更时间。运行时禁止原地覆盖库或绕开封装修改共享状态。
+3. `qworker check-lightgbm [--library-path 文件或目录]` 不读节点配置、不连接服务。它实际建集、训练、验证、保存、异宽重载，逐位核对 64 个预测值，成功时输出构建标识和两份文件的原始摘要。开发者可用 `scripts/fetch-ci-lightgbm.sh "$dir"` 将 CI 配对下载到独立目录再传入探针。库路径和摘要不进入业务定义、模型或协议。
+4. 内部 ABI 依赖 v4.6.0 的 `OMP_SET_NUM_THREADS(0)` 恢复自动选择及 `OMP_NUM_THREADS()` 回退到调用线程的 OpenMP 设置。升级须复核共享变量、符号提供者、原生读写入口和真实团队大小，复跑[并发与逐位回归](combine-parallel-and-sharded-training.md#数值等价性与安全边界)，同时更新构建、加载器和[发布校验](release-model.md#52-scriptsdeploy-prodsh-升级后的执行流程)。
 
 ### 2.2 最小化 C API 绑定清单
 
-仅绑定 LightGBM 4.x 官方稳定 C API 中必需的函数（对应 `LightGBM/c_api.h`）：
+除上述线程选择接口和 OpenMP 入口外，业务操作使用 `LightGBM/c_api.h` 的 C API。
 
 - `LGBM_GetLastError`
 - `LGBM_DatasetCreateFromMat`（`C_API_DTYPE_FLOAT32 = 0`，`is_row_major = 1`）

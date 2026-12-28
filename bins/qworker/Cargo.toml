@@ -15,6 +15,7 @@ clap.workspace = true
 qsuite-data-engine.workspace = true
 qsuite-eval.workspace = true
 qsuite-factor-types.workspace = true
+qsuite-lgbm.workspace = true
 qsuite-strategy-sdk = { workspace = true, features = ["embed-sources"] }
 qsuite-storage = { workspace = true, default-features = false }
 qsuite-backtest-types.workspace = true

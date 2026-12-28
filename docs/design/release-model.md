@@ -224,7 +224,8 @@ flowchart LR
    - 校验工作区干净；`--allow-dirty` 仅允许与 `--build-only` 联用，**严禁向生产发布 `-dirty` 镜像**；
    - 执行 `git fetch origin main`，校验目标完整 SHA 严格位于 `git rev-list --first-parent origin/main` 链上（拒绝分支中间提交与本地未推送提交）；
    - 通过 `gh run list --commit <full_sha> --workflow ci.yml --json status,conclusion,event` 校验该精确提交的 `push` CI 已 `completed` 且 `conclusion == "success"`；
-   - 仅保留显式应急参数 `--skip-ci-check` 用于 GitHub Actions 故障等极端场景，触发后在发布台账中强制标记 `ci_verified: false`。
+   - `rust-test-control` 使用与 Bookworm 镜像相同的[固定运行库](factor-combine.md#21-运行库准入)执行 `qworker check-lightgbm`。把提交、运行 ID、两份文件摘要和预测核验结果作为 `lightgbm-runtime` 制品上传。发布前下载目标完整 SHA 对应的 main push CI 制品，校验事件、运行 ID、提交和实测结果。缺证、过期或不符时停止，需在原提交重跑验证。
+   - `--skip-ci-check` 仅跳过通用绿灯要求，台账标记 `ci_verified: false`。仍须可读取该提交已完成的 main push CI 运行库证明。回退沿用原有独立路径。
 
 2. **线上基线读取与差异自适应（Baseline Diff & Adaptive Safeguards）**：
    - 通过 SSH 读取生产机 `/data/qsuite/release-history.jsonl` 末条成功记录获取 `LIVE_SHA`（首次启用兼容读取旧 `/data/qsuite/.last_deployed_sha`）；
@@ -236,6 +237,7 @@ flowchart LR
      - 触及 `Dockerfile`、`.dockerignore` 或 `deploy/` → **自动启用 `FULL_IMAGE=1`**（避免漏传参数拿旧基座拼出异常镜像）；
      - 触及 Schema 迁移路径（`crates/qsuite-*-store/`、`crates/qsuite-jobs/src/store*`、`crates/qsuite-storage/` 中版本常量或迁移文件变更）→ **标记 `HAS_MIGRATION=1`**；
      - 触及 `crates/qsuite-worker-proto/src/lib.rs`（`PROTOCOL_VERSION`）或 `bins/qsuite/` → 标记并在发布末尾输出提示（核对 `qworker` `426` 热重连 / 提醒研究机升级 `qsuite` CLI）。
+   - 完整构建与增量装配均在两个不可变版本标签校验完成后，按各自注册表清单摘要运行最终 master 和 worker 内的 `qworker check-lightgbm`。容器断网、只读、禁止拉取镜像。逐一核对运行库摘要、目标构建 ID 和 64 个预测值的核验结果。发布端复查两份记录，任一缺失或不符均在备份、迁移和切换 `latest` 前终止。
 
 3. **迁移前的两份恢复点**
    - 首次部署须确认 Compose 绑定和配置一致，且没有旧容器、部署标记、主库、旧分库和旁车。无迁移沿用常规发布。同 SHA 重发验证并继承原迁移记录，禁止从已迁移库覆盖原备份。

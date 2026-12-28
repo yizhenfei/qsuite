@@ -27,7 +27,14 @@
   - 派发新折和收到折结果时按剩余工作调整租约。若有未派发的折且暂时无空闲线程，每 100 毫秒重新检查。扩租只取当时的空闲线程，收尾时归还多余线程，核秒按每段实际租用的线程数和持续时间累加。特征准备前的等待不计入训练核秒。
   - **严格按折号有序提交**：结果经 `BTreeMap<fold_index, FoldOutput>` 重排后，按升序执行 `SignalEma`、特征重要性累加、模型归档与进度回调。
   - **`run_time_series_combine`**：同步接入折级并发并在合并阶段按折号有序写回。
-- **OpenMP 线程数一致性约束（重要发现）**：实测 `lib_lightgbm.so` 4.6.0 的 `OMP_SET_NUM_THREADS` 为进程级全局状态，且 `L2Metric::Eval` 的浮点归约顺序随线程数有 1 ULP 差异。若主线程以不同于 `booster_threads` 的线程数并发调用 `Dataset::build_with_library`，会导致并发 `Booster` 的 `best_valid_loss` 出现 1 ULP 抖动。因此每次 `run_folds_inner` 内统一将 `params.num_threads = booster_threads` 用于该次运行的 `Dataset` 构建、训练与推理。
+### 进程内的线程数与排序保护
+
+固定构建的 `LGBM_DEFAULT_NUM_THREADS` 由同一进程中的任务和折共享。创建数据集、创建 Booster 和矩阵预测都会写入它，两个相同宽度的写入也要互斥。训练和验证建集、按种子训练、折内推理使用分配给 Booster 的线程数。归档冷加载和分块预测使用本次推理的预算，保留归档自己的线程配置。
+
+- 取得业务资源租约后，由同一 FIFO 一次授予默认值和排序表权限，再进入原生对象锁。默认值写者独占。设字段、添加验证集、更新、评估、保存和加载共享读权限，允许不同线程数的训练并行。
+- 排序目标创建和添加验证集独占 DCG 表。LambdaRank 梯度以及两个排序目标的 NDCG 评估共享读表。等待中的写者优先于后来入队的读者。
+- 每次调用保存并设置当前线程的 OpenMP 宽度。写调用退出时先恢复库的自动选择，再还原 OpenMP 设置，最后释放权限。读者发现旧默认值覆盖当前预算时释放读权限，独占复位后再排队复核。动态团队、嵌套或线程上限导致无法满足配置时显式报错。
+- 入队后由通知和 10 毫秒超时触发停止检查，取消时撤销队项并唤醒后继。已进入的原生调用到返回时释放，进程停服沿用在途任务排空流程。建集和预测竞争会增加短任务耗时。租约内等待仍按持有宽度和墙钟估算核秒，实际 CPU 时间与估算值分开解释。
 
 ### P1：跨 Worker 分布式折分片（`PROTOCOL_VERSION = 25`）
 
@@ -53,8 +60,9 @@
 
 ## 数值等价性与安全边界
 
-- 同一 `booster_threads` 下，`force_col_wise=true deterministic=true` 在多线程、多种子并发、折分片与 `ts_sma` 快进场景下均保持逐位一致（`fold_models`、`oos_signals.to_bits()`、`feature_importance`、`combo_hash`、`eval` 全字段相等）。
-- 跨不同 `booster_threads` 对比时，`model_str` 与预测信号严格一致，`best_valid_loss` 可能因 OpenMP `L2Metric::Eval` 归约序出现至多 1～4 ULP 差异。
+- 固定输入、种子及配置时，模型原文和归档逐字节比较，最佳轮次、实际停止轮次和预测位模式须一致。归档保留原文并按原始字节计算摘要。
+- 跨线程数比较时，先验证每份模型参数段恰有一行 `[num_threads: N]` 且值与该次训练宽度相符，再比较该行前后的全部原始字节。任何其他差异、缺行、重复行、最佳轮次、早停或预测变化均失败。各自原始摘要独立保留，不做归一化。OpenMP 验证指标的归约顺序可能改变末位，仍按原有严格比较选择最佳轮次，不调容差。
+- `crates/qsuite-combine/tests/lightgbm_threads.rs` 使用固定 64 只证券、232 日和种子 42 的 LambdaRank 样本验证自然早停。隔离及并发的 1、4 线程均须在第 3 轮停止、选中第 2 轮，并命中各自原始模型摘要。该回归覆盖此样本，其他近似平局仍需保留原始数值核查。
 - `FinalizeCombine` 附件受 `MAX_MESSAGE_BYTES - 4 MiB` 预算约束，超限时显式返回 `ProtoError::TooLarge` 而非静默截断。
 
 ## 升级与回退

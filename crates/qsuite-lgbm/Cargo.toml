@@ -10,6 +10,10 @@ qsuite-factor-types.workspace = true
 libloading.workspace = true
 thiserror.workspace = true
 
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))'.dependencies]
+sha2.workspace = true
+rustix.workspace = true
+
 [lints.rust]
 unsafe_code = "allow"
 

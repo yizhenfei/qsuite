@@ -73,7 +73,7 @@ FROM debian:bookworm-slim AS runtime-base
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
-    libgomp1 \
+    libgomp1=12.2.0-14+deb12u1 \
     libstdc++6 \
     tini \
     tzdata \

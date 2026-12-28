@@ -2006,7 +2006,7 @@ fn execute_fold_job(
         .library
         .ok_or_else(|| CombineError::Data("missing LightGBM library handle".into()))?;
     let train_data = job.train_data;
-    let train_ds = Dataset::build_with_library(
+    let train_ds = Dataset::build_cancellable(
         library,
         &train_data.x,
         &train_data.y,
@@ -2015,11 +2015,12 @@ fn execute_fold_job(
         local_features,
         params_ref,
         None,
+        stopped,
     )?;
     drop(train_data);
     check_stop(stopped)?;
     let valid_ds = if let Some(valid_data) = job.valid_data {
-        let ds = Dataset::build_with_library(
+        let ds = Dataset::build_cancellable(
             library,
             &valid_data.x,
             &valid_data.y,
@@ -2028,6 +2029,7 @@ fn execute_fold_job(
             local_features,
             params_ref,
             Some(&train_ds),
+            stopped,
         )?;
         drop(valid_data);
         Some(ds)
@@ -2106,7 +2108,12 @@ fn execute_fold_job(
     let archived: Vec<(usize, Booster)> = member_models
         .iter()
         .map(|m| {
-            let (b, _) = Booster::load_from_string(library, &m.model_str)?;
+            let (b, _) = Booster::load_cancellable(
+                library,
+                &m.model_str,
+                Some(shared.booster_threads),
+                stopped,
+            )?;
             Ok::<_, CombineError>((m.best_iteration, b))
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -2122,12 +2129,13 @@ fn execute_fold_job(
     for block in &job.pred_blocks {
         let mut all_preds = Vec::with_capacity(archived.len());
         for &(iter, ref booster) in &archived {
-            all_preds.push(booster.predict_row_major_f32_with_threads(
+            all_preds.push(booster.predict_cancellable(
                 &block.matrix,
                 block.sample_count,
                 local_features,
                 iter,
                 predict_threads,
+                stopped,
             )?);
             check_stop(stopped)?;
         }
@@ -2239,15 +2247,10 @@ fn train_one_seed(
     member_params.num_threads = i32::try_from(booster_threads.max(1))
         .map_err(|_| CombineError::InvalidConfig("thread count too large".into()))?;
     let (booster, summary) =
-        Booster::train_on_datasets(train_ds, valid_ds, &member_params, stopped).map_err(
-            |error| match error {
-                qsuite_lgbm::LgbmError::Cancelled => CombineError::Cancelled,
-                other => CombineError::Lgbm(other),
-            },
-        )?;
+        Booster::train_on_datasets(train_ds, valid_ds, &member_params, stopped)?;
     let gain = booster.feature_importance(summary.best_iteration, ImportanceType::Gain)?;
     let split = booster.feature_importance(summary.best_iteration, ImportanceType::Split)?;
-    let model_str = booster.save_model_to_string(summary.best_iteration)?;
+    let model_str = booster.save_cancellable(summary.best_iteration, stopped)?;
     drop(booster);
     Ok(SeedTrainResult {
         seed,
@@ -2547,9 +2550,7 @@ fn run_folds_inner(
             options.train_memory_budget_bytes.max(1),
         )
     };
-    // Keep Dataset construction and concurrent Booster threads on the same OpenMP
-    // thread count so LightGBM's process-wide OMP_SET_NUM_THREADS does not jitter
-    // L2 eval reduction order mid-run.
+    // Use the planned width for every native phase, including model reload.
     if !is_linear {
         params.num_threads = i32::try_from(booster_threads.max(1))
             .map_err(|_| CombineError::InvalidConfig("thread count too large".into()))?;
@@ -3444,7 +3445,12 @@ pub fn predict_on_view_with_progress(
                             .member_models()
                             .into_iter()
                             .map(|(_, best_iter, model_str)| {
-                                let (b, _) = Booster::load_from_string(lib, model_str)?;
+                                let (b, _) = Booster::load_cancellable(
+                                    lib,
+                                    model_str,
+                                    Some(threads),
+                                    &stopped,
+                                )?;
                                 Ok::<_, CombineError>((best_iter, b))
                             })
                             .collect::<Result<Vec<_>, _>>()?;
@@ -3453,12 +3459,13 @@ pub fn predict_on_view_with_progress(
                 };
                 let mut scores = Vec::with_capacity(member_boosters.len());
                 for &(best_iter, ref booster) in member_boosters.iter() {
-                    scores.push(booster.predict_row_major_f32_with_threads(
+                    scores.push(booster.predict_cancellable(
                         &matrix,
                         batch_samples.len(),
                         local_features,
                         best_iter,
                         Some(threads),
+                        &stopped,
                     )?);
                     check_stop(&stopped)?;
                 }
@@ -3974,7 +3981,7 @@ fn run_time_series_combine_with_threads(
             .as_ref()
             .ok_or_else(|| CombineError::Data("missing LightGBM library handle".into()))?;
         let mut valid_samples = 0_usize;
-        let (booster, summary) = Booster::train_owned_with_cancellation(
+        let (booster, summary) = Booster::train_owned_with_cancellation::<CombineError>(
             lib,
             train_x,
             train_y,
@@ -3991,23 +3998,20 @@ fn run_time_series_combine_with_threads(
             num_features,
             &params,
             stop_fn,
-        )
-        .map_err(|error| match error {
-            CombineError::Lgbm(qsuite_lgbm::LgbmError::Cancelled) => CombineError::Cancelled,
-            other => other,
-        })?;
+        )?;
         let gain = booster.feature_importance(summary.best_iteration, ImportanceType::Gain)?;
         let split = booster.feature_importance(summary.best_iteration, ImportanceType::Split)?;
-        let model_str = booster.save_model_to_string(summary.best_iteration)?;
+        let model_str = booster.save_cancellable(summary.best_iteration, stop_fn)?;
         let (pred_x, _, pred_cells) = build_slice(fold.pred.clone(), false);
         let pred_samples = pred_cells.len();
         let preds = if !pred_cells.is_empty() {
-            booster.predict_row_major_f32_with_threads(
+            booster.predict_cancellable(
                 &pred_x,
                 pred_samples,
                 num_features,
                 summary.best_iteration,
                 Some(booster_threads),
+                stop_fn,
             )?
         } else {
             Vec::new()

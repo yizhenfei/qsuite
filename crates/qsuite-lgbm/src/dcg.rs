@@ -14,34 +14,65 @@ mod tests;
 
 static DCG: LazyLock<Gate> = LazyLock::new(Gate::default);
 
+// Default width and DCG permissions are granted atomically before entering
+// native object locks. No lock upgrade or nested acquisition is needed.
+#[derive(Clone, Copy)]
 pub(super) enum Operation {
-    Initialize,
-    Gradient,
-    Evaluate,
+    SetDefault,
+    ReadDefault,
+    Create(Objective),
+    AddValid(Objective),
+    Gradient(Objective),
+    Evaluate(Objective),
 }
 
 impl Operation {
     pub(super) fn run<T>(
         self,
-        objective: Objective,
-        stopped: &impl Fn() -> bool,
+        api: &super::ffi::RawApi,
+        width: i32,
+        stopped: &dyn Fn() -> bool,
         call: impl FnOnce() -> Result<T, LgbmError>,
     ) -> Result<T, LgbmError> {
         use Objective::*;
-        let access = match (objective, self) {
-            (Regression | Huber, _) | (RankXendcg, Self::Gradient) => return call(),
-            (LambdaRank | RankXendcg, Self::Initialize) => Access::Write,
-            (LambdaRank, Self::Gradient) | (LambdaRank | RankXendcg, Self::Evaluate) => {
-                Access::Read
+        let access = match self {
+            Self::Create(LambdaRank | RankXendcg) | Self::AddValid(LambdaRank | RankXendcg) => {
+                Access::Write
             }
+            Self::Gradient(LambdaRank) | Self::Evaluate(LambdaRank | RankXendcg) => Access::Read,
+            _ => Access::None,
         };
-        let _permit = DCG.enter(access, stopped)?;
+        // Even identical values race. Each of these calls writes the default.
+        let writing = matches!(self, Self::SetDefault | Self::Create(_));
+        let threads = &api.images.threads;
+        let permit = DCG.enter(access, writing, stopped)?;
+        let scope = threads.bind(width, writing)?;
+        // A pre-existing positive LightGBM default overrides the caller's ICV.
+        // Never write it under shared access. Repair once, then fail closed.
+        if !writing && threads.effective() != scope.target {
+            drop(scope);
+            drop(permit);
+            {
+                let _repair = DCG.enter(Access::None, true, stopped)?;
+                threads.park();
+            }
+            let _permit = DCG.enter(access, false, stopped)?;
+            let restored = threads.bind(width, false)?;
+            if threads.effective() != restored.target {
+                return Err(LgbmError::Native(
+                    "LightGBM thread default is not isolated".into(),
+                ));
+            }
+            return call();
+        }
+        // Drop scope before permit on both error and unwind.
         call()
     }
 }
 
 #[derive(Clone, Copy)]
 enum Access {
+    None,
     Read,
     Write,
 }
@@ -54,14 +85,22 @@ struct Gate(Mutex<State>);
 
 #[derive(Default)]
 struct State {
+    active: usize,
+    setting: bool,
     readers: usize,
     writing: bool,
     queue: VecDeque<Arc<Condvar>>,
 }
 
 impl State {
-    fn available(&self, access: Access) -> bool {
-        !self.writing && (self.readers == 0 || matches!(access, Access::Read))
+    fn available(&self, access: Access, setting: bool) -> bool {
+        !self.setting
+            && (!setting || self.active == 0)
+            && match access {
+                Access::None => true,
+                Access::Read => !self.writing,
+                Access::Write => !self.writing && self.readers == 0,
+            }
     }
 
     fn wake_next(&self) {
@@ -74,21 +113,28 @@ impl State {
 struct Permit<'a> {
     gate: &'a Gate,
     access: Access,
+    setting: bool,
     waiting: Option<Arc<Condvar>>,
 }
 
 impl Gate {
-    fn enter(&self, access: Access, stopped: &impl Fn() -> bool) -> Result<Permit<'_>, LgbmError> {
+    fn enter(
+        &self,
+        access: Access,
+        setting: bool,
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<Permit<'_>, LgbmError> {
         if stopped() {
             return Err(LgbmError::Cancelled);
         }
         let mut permit = Permit {
             gate: self,
             access,
+            setting,
             waiting: None,
         };
         let mut state = self.0.lock().unwrap();
-        if !state.queue.is_empty() || !state.available(access) {
+        if !state.queue.is_empty() || !state.available(access, setting) {
             let ready = Arc::new(Condvar::new());
             state.queue.push_back(Arc::clone(&ready));
             permit.waiting = Some(Arc::clone(&ready));
@@ -104,7 +150,7 @@ impl Gate {
                 }
                 state = self.0.lock().unwrap();
                 if state.queue.front().is_some_and(|w| Arc::ptr_eq(w, &ready))
-                    && state.available(access)
+                    && state.available(access, setting)
                 {
                     state.queue.pop_front();
                     permit.waiting = None;
@@ -112,12 +158,15 @@ impl Gate {
                 }
             }
         }
+        state.active += 1;
+        state.setting = setting;
         match access {
-            Access::Read => {
-                state.readers += 1;
-                state.wake_next();
-            }
+            Access::None => {}
+            Access::Read => state.readers += 1,
             Access::Write => state.writing = true,
+        }
+        if !setting {
+            state.wake_next();
         }
         Ok(permit)
     }
@@ -129,7 +178,12 @@ impl Drop for Permit<'_> {
         if let Some(ready) = &self.waiting {
             state.queue.retain(|w| !Arc::ptr_eq(w, ready));
         } else {
+            state.active -= 1;
+            if self.setting {
+                state.setting = false;
+            }
             match self.access {
+                Access::None => {}
                 Access::Read => state.readers -= 1,
                 Access::Write => state.writing = false,
             }
@@ -137,3 +191,6 @@ impl Drop for Permit<'_> {
         state.wake_next();
     }
 }
+
+#[cfg(test)]
+mod width_tests;

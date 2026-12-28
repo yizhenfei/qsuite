@@ -13,6 +13,7 @@ import unittest
 from pathlib import Path
 
 from scripts import migration_snapshot as snapshot
+from scripts import verify_lightgbm
 
 ROOT = Path(__file__).resolve().parent.parent
 B, C = "b" * 64, "c" * 64
@@ -24,6 +25,12 @@ SSH = """#!/bin/bash
 while [[ "$1" == -o ]]; do shift 2; done
 [[ "$1" == isolated ]] || exit 99
 shift
+if [[ "$*" == "python3 - images ${C:0:12} qsuite qsuite-worker" ]]; then
+    cat >/dev/null
+    echo "runtime proofs" >> "$D/calls"
+    echo "$IMAGE_PROOFS"
+    exit 0
+fi
 if [[ "$*" == "python3 - create "* && "$FAULT" == no_remote ]]; then cat >/dev/null; exit 0; fi
 if [[ "$*" == "python3 - create "* && "$FAULT" == swapped ]]; then
     /bin/bash -c "$*" || exit $?
@@ -268,7 +275,11 @@ class DeployTest(unittest.TestCase):
         self.old = root / "backups/pre-release-a-to-b.db"
         self.old.write_bytes(b"previous")
         gh = """#!/bin/bash
-echo '[{"headSha":"'"$C"'","event":"push","status":"completed","conclusion":"success","databaseId":1}]'
+if [[ "$*" == "run download 1 --name lightgbm-runtime --dir "* ]]; then
+    echo "$CI_PROOF" > "$7/lightgbm-runtime.json"
+    exit
+fi
+echo '[{"headSha":"'"$C"'","headBranch":"main","event":"push","status":"completed","conclusion":"success","databaseId":1}]'
 """
         for cmd, body in dict(git=GIT, gh=gh, ssh=SSH, docker=DOCKER, curl=CURL, python3=PYTHON,
                               scp="#!/bin/bash\nexit 0\n").items():
@@ -280,7 +291,21 @@ echo '[{"headSha":"'"$C"'","event":"push","status":"completed","conclusion":"suc
         gate.chmod(0o700)
         self.env = dict(QSUITE_MIGRATION_GATE=str(gate), PATH=f"{root}/bin:/usr/bin:/bin", PY=sys.executable, D=str(root),
                         B=B, C=C, NAME=NAME, DEPLOY_PRE_RELEASE_BACKUP_KEEP="2")
+        runtime = dict(lightgbm_sha256=verify_lightgbm.LIGHTGBM, libgomp_sha256=verify_lightgbm.LIBGOMP,
+                       predictions_verified=64, build_id="dev-linux-x86_64")
+        self.env["CI_PROOF"] = json.dumps(dict(commit=C, run=1, runtime=runtime))
+        self.env["IMAGE_PROOFS"] = json.dumps([
+            dict(repo=repo, digest="sha256:" + digest, runtime=runtime | {"build_id": C[:12] + "-linux-x86_64"})
+            for repo, digest in [("qsuite", B), ("qsuite-worker", C)]
+        ])
         self.ledger = root / "release-history.jsonl"
+
+    def test_missing_worker_proof_blocks_before_backup_and_stop(self):
+        self.env["IMAGE_PROOFS"] = json.dumps(json.loads(self.env["IMAGE_PROOFS"])[:1])
+        calls = self.deploy("ok")
+        self.assertIn("runtime proofs", calls)
+        self.assertNotIn("storage backup", calls)
+        self.assertNotIn("stop qsuited", calls)
 
     def deploy(self, fault, *extra, success=False):
         (self.root / "calls").write_text("")

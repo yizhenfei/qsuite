@@ -2569,6 +2569,8 @@ version = "0.1.0"
 dependencies = [
  "libloading 0.8.9",
  "qsuite-factor-types",
+ "rustix",
+ "sha2",
  "thiserror 2.0.21",
 ]
 
@@ -2845,6 +2847,7 @@ dependencies = [
  "qsuite-eval",
  "qsuite-factor",
  "qsuite-factor-types",
+ "qsuite-lgbm",
  "qsuite-plugin-loader",
  "qsuite-storage",
  "qsuite-store",

@@ -1,5 +1,6 @@
 mod dcg;
 mod ffi;
+mod runtime;
 
 use dcg::Operation;
 use std::ffi::{CStr, CString, c_int, c_void};
@@ -29,9 +30,7 @@ const LIB_NAME: &str = "lib_lightgbm.dylib";
 const LIB_NAME: &str = "lib_lightgbm.so";
 
 const STANDARD_DIRS: &[&str] = &[
-    "/opt/homebrew/opt/lightgbm/lib",
-    "/opt/homebrew/lib",
-    "/usr/local/opt/lightgbm/lib",
+    "/usr/local/lib/qsuite-lightgbm",
     "/usr/local/lib",
     "/usr/lib/x86_64-linux-gnu",
     "/usr/lib64",
@@ -58,24 +57,23 @@ impl LgbmLibrary {
             return Ok(Self(Arc::new(api)));
         }
 
-        let mut failures = Vec::new();
-        let candidates = std::iter::once(Path::new(LIB_NAME).to_path_buf()).chain(
-            STANDARD_DIRS
-                .iter()
-                .map(|dir| Path::new(dir).join(LIB_NAME))
-                .filter(|path| path.is_file()),
-        );
-        for candidate in candidates {
-            match ffi::RawApi::load(&candidate) {
-                Ok(api) => return Ok(Self(Arc::new(api))),
-                Err(err) => failures.push(format!("{}: {err}", candidate.display())),
-            }
-        }
-        Err(LgbmError::LibraryLoad(format!(
-            "{}. On macOS run `brew install lightgbm`. On Linux install the LightGBM shared library \
-             or build it from source. You can set `[lightgbm] library_path` in the QSuite config file.",
-            failures.join("; ")
-        )))
+        // Name-only dlopen may load code before we can attest the file.
+        let candidate = STANDARD_DIRS
+            .iter()
+            .map(|dir| Path::new(dir).join(LIB_NAME))
+            .find(|path| path.is_file())
+            .ok_or_else(|| {
+                LgbmError::LibraryLoad(
+                    "verified Linux LightGBM 4.6.0 required, set [lightgbm] library_path".into(),
+                )
+            })?;
+        Self::load(Some(&candidate))
+    }
+
+    /// Hashes of the verified files backing this handle, in LightGBM, libgomp order.
+    pub fn runtime_sha256(&self) -> (&str, &str) {
+        let [lightgbm, libgomp] = &self.0.images.sha256;
+        (lightgbm, libgomp)
     }
 
     pub fn load_default() -> Result<Self, LgbmError> {
@@ -104,6 +102,7 @@ pub struct TrainSummary {
 #[derive(Debug)]
 pub struct Dataset {
     handle: NonNull<c_void>,
+    width: i32,
     api: Arc<ffi::RawApi>,
 }
 
@@ -123,10 +122,18 @@ impl Dataset {
         reference: Option<&Self>,
     ) -> Result<Self, LgbmError> {
         if let Some(reference) = reference {
-            return Self::from_matrix(&reference.api, data, nrow, ncol, params, Some(reference));
+            return Self::from_matrix(
+                &reference.api,
+                data,
+                nrow,
+                ncol,
+                params,
+                Some(reference),
+                &|| false,
+            );
         }
         let library = LgbmLibrary::load_default()?;
-        Self::from_matrix(&library.0, data, nrow, ncol, params, None)
+        Self::from_matrix(&library.0, data, nrow, ncol, params, None, &|| false)
     }
 
     fn from_matrix(
@@ -136,6 +143,7 @@ impl Dataset {
         ncol: usize,
         params: &TrainParams,
         reference: Option<&Self>,
+        stopped: &dyn Fn() -> bool,
     ) -> Result<Self, LgbmError> {
         let (nrow, native_ncol) = matrix_shape(data, nrow, ncol)?;
         if let Some(reference) = reference
@@ -145,25 +153,29 @@ impl Dataset {
                 "reference feature count differs from the matrix".into(),
             ));
         }
+        let width = params.num_threads;
         let params = native_params(params)?;
         let reference = reference.map_or(ptr::null_mut(), |dataset| dataset.handle.as_ptr());
         let mut handle = ptr::null_mut();
-        check_native(api, unsafe {
-            (api.dataset_create_from_mat)(
-                data.as_ptr().cast(),
-                ffi::C_API_DTYPE_FLOAT32,
-                nrow,
-                native_ncol,
-                1,
-                params.as_ptr(),
-                reference,
-                &mut handle,
-            )
+        Operation::SetDefault.run(api, width, stopped, || {
+            check_native(api, unsafe {
+                (api.dataset_create_from_mat)(
+                    data.as_ptr().cast(),
+                    ffi::C_API_DTYPE_FLOAT32,
+                    nrow,
+                    native_ncol,
+                    1,
+                    params.as_ptr(),
+                    reference,
+                    &mut handle,
+                )
+            })
         })?;
         let handle = NonNull::new(handle)
             .ok_or_else(|| LgbmError::Native("dataset handle is null".into()))?;
         Ok(Self {
             handle,
+            width,
             api: Arc::clone(api),
         })
     }
@@ -175,27 +187,34 @@ impl Dataset {
         ncol: usize,
         params: &TrainParams,
         reference: Option<&Self>,
+        stopped: &dyn Fn() -> bool,
     ) -> Result<Self, LgbmError> {
-        let mut dataset = Self::from_matrix(&library.0, x, y.len(), ncol, params, reference)?;
-        dataset.set_label_f32(y)?;
+        let mut dataset =
+            Self::from_matrix(&library.0, x, y.len(), ncol, params, reference, stopped)?;
+        dataset.set_label(y, stopped)?;
         Ok(dataset)
     }
 
     pub fn set_label_f32(&mut self, labels: &[f32]) -> Result<(), LgbmError> {
+        self.set_label(labels, &|| false)
+    }
+    fn set_label(&mut self, labels: &[f32], stopped: &dyn Fn() -> bool) -> Result<(), LgbmError> {
         if labels.len() != self.num_data()? || labels.iter().any(|label| !label.is_finite()) {
             return Err(LgbmError::InvalidInput(
                 "labels must contain one finite value per row".into(),
             ));
         }
         let len = checked_int(labels.len(), "label count")?;
-        check_native(&self.api, unsafe {
-            (self.api.dataset_set_field)(
-                self.handle.as_ptr(),
-                c"label".as_ptr(),
-                labels.as_ptr().cast(),
-                len,
-                ffi::C_API_DTYPE_FLOAT32,
-            )
+        Operation::ReadDefault.run(&self.api, self.width, stopped, || {
+            check_native(&self.api, unsafe {
+                (self.api.dataset_set_field)(
+                    self.handle.as_ptr(),
+                    c"label".as_ptr(),
+                    labels.as_ptr().cast(),
+                    len,
+                    ffi::C_API_DTYPE_FLOAT32,
+                )
+            })
         })
     }
 
@@ -210,17 +229,47 @@ impl Dataset {
         params: &TrainParams,
         reference: Option<&Self>,
     ) -> Result<Arc<Self>, LgbmError> {
-        let mut dataset = Self::labeled(library, x, y, ncol, params, reference)?;
+        Self::build_cancellable(
+            library,
+            x,
+            y,
+            weights,
+            groups,
+            ncol,
+            params,
+            reference,
+            &|| false,
+        )
+    }
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "dataset fields, reference and cancellation belong to one construction"
+    )]
+    pub fn build_cancellable(
+        library: &LgbmLibrary,
+        x: &[f32],
+        y: &[f32],
+        weights: Option<&[f32]>,
+        groups: Option<&[i32]>,
+        ncol: usize,
+        params: &TrainParams,
+        reference: Option<&Self>,
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<Arc<Self>, LgbmError> {
+        let mut dataset = Self::labeled(library, x, y, ncol, params, reference, stopped)?;
         if let Some(weights) = weights {
-            dataset.set_weight_f32(weights)?;
+            dataset.set_weight(weights, stopped)?;
         }
         if let Some(groups) = groups {
-            dataset.set_group_i32(groups)?;
+            dataset.set_group(groups, stopped)?;
         }
         Ok(Arc::new(dataset))
     }
 
     pub fn set_weight_f32(&mut self, weights: &[f32]) -> Result<(), LgbmError> {
+        self.set_weight(weights, &|| false)
+    }
+    fn set_weight(&mut self, weights: &[f32], stopped: &dyn Fn() -> bool) -> Result<(), LgbmError> {
         if weights.len() != self.num_data()?
             || weights.iter().any(|w| !w.is_finite() || *w < 0.0)
             || !weights.iter().any(|&w| w > 0.0)
@@ -231,18 +280,23 @@ impl Dataset {
             ));
         }
         let len = checked_int(weights.len(), "weight count")?;
-        check_native(&self.api, unsafe {
-            (self.api.dataset_set_field)(
-                self.handle.as_ptr(),
-                c"weight".as_ptr(),
-                weights.as_ptr().cast(),
-                len,
-                ffi::C_API_DTYPE_FLOAT32,
-            )
+        Operation::ReadDefault.run(&self.api, self.width, stopped, || {
+            check_native(&self.api, unsafe {
+                (self.api.dataset_set_field)(
+                    self.handle.as_ptr(),
+                    c"weight".as_ptr(),
+                    weights.as_ptr().cast(),
+                    len,
+                    ffi::C_API_DTYPE_FLOAT32,
+                )
+            })
         })
     }
 
     pub fn set_group_i32(&mut self, groups: &[i32]) -> Result<(), LgbmError> {
+        self.set_group(groups, &|| false)
+    }
+    fn set_group(&mut self, groups: &[i32], stopped: &dyn Fn() -> bool) -> Result<(), LgbmError> {
         let total = self.num_data()?;
         if groups.is_empty() || groups.iter().any(|&g| g <= 0) {
             return Err(LgbmError::InvalidInput(
@@ -258,14 +312,16 @@ impl Dataset {
             )));
         }
         let len = checked_int(groups.len(), "group count")?;
-        check_native(&self.api, unsafe {
-            (self.api.dataset_set_field)(
-                self.handle.as_ptr(),
-                c"group".as_ptr(),
-                groups.as_ptr().cast(),
-                len,
-                ffi::C_API_DTYPE_INT32,
-            )
+        Operation::ReadDefault.run(&self.api, self.width, stopped, || {
+            check_native(&self.api, unsafe {
+                (self.api.dataset_set_field)(
+                    self.handle.as_ptr(),
+                    c"group".as_ptr(),
+                    groups.as_ptr().cast(),
+                    len,
+                    ffi::C_API_DTYPE_INT32,
+                )
+            })
         })
     }
 
@@ -297,6 +353,7 @@ impl Drop for Dataset {
 #[derive(Debug)]
 pub struct Booster {
     handle: NonNull<c_void>,
+    width: i32,
     api: Arc<ffi::RawApi>,
     _train_ds: Option<Arc<Dataset>>,
     valid_ds: Option<Arc<Dataset>>,
@@ -334,11 +391,12 @@ impl Booster {
         params: &TrainParams,
         stopped: impl Fn() -> bool,
     ) -> Result<(Self, TrainSummary), LgbmError> {
-        let train_ds =
-            Dataset::build_with_library(library, train_x, train_y, None, None, ncol, params, None)?;
+        let train_ds = Dataset::build_cancellable(
+            library, train_x, train_y, None, None, ncol, params, None, &stopped,
+        )?;
         let valid_ds = valid
             .map(|(x, y)| {
-                Dataset::build_with_library(
+                Dataset::build_cancellable(
                     library,
                     x,
                     y,
@@ -347,6 +405,7 @@ impl Booster {
                     ncol,
                     params,
                     Some(&train_ds),
+                    &stopped,
                 )
             })
             .transpose()?;
@@ -365,8 +424,8 @@ impl Booster {
     where
         E: From<LgbmError>,
     {
-        let train_ds = Dataset::build_with_library(
-            library, &train_x, &train_y, None, None, ncol, params, None,
+        let train_ds = Dataset::build_cancellable(
+            library, &train_x, &train_y, None, None, ncol, params, None, &stopped,
         )?;
         drop(train_x);
         drop(train_y);
@@ -374,7 +433,7 @@ impl Booster {
             return Err(LgbmError::Cancelled.into());
         }
         let valid_ds = if let Some((vx, vy)) = build_valid()? {
-            let dataset = Dataset::build_with_library(
+            let dataset = Dataset::build_cancellable(
                 library,
                 &vx,
                 &vy,
@@ -383,6 +442,7 @@ impl Booster {
                 ncol,
                 params,
                 Some(&train_ds),
+                &stopped,
             )?;
             drop(vx);
             drop(vy);
@@ -399,11 +459,11 @@ impl Booster {
         params: &TrainParams,
         stopped: impl Fn() -> bool,
     ) -> Result<(Self, TrainSummary), LgbmError> {
-        let api = &train_ds.api;
+        let api = &Arc::clone(&train_ds.api);
         let native_params = native_params(params)?;
         let higher_is_better = params.objective.is_ranking();
         let mut handle = ptr::null_mut();
-        Operation::Initialize.run(params.objective, &stopped, || {
+        Operation::Create(params.objective).run(api, params.num_threads, &stopped, || {
             check_native(api, unsafe {
                 (api.booster_create)(
                     train_ds.handle.as_ptr(),
@@ -416,19 +476,25 @@ impl Booster {
             .ok_or_else(|| LgbmError::Native("booster handle is null".into()))?;
         let mut booster = Self {
             handle,
+            width: params.num_threads,
             api: Arc::clone(api),
             _train_ds: Some(train_ds),
             valid_ds,
         };
         if let Some(dataset) = &booster.valid_ds {
-            Operation::Initialize.run(params.objective, &stopped, || {
-                check_native(&booster.api, unsafe {
-                    (booster.api.booster_add_valid_data)(
-                        booster.handle.as_ptr(),
-                        dataset.handle.as_ptr(),
-                    )
-                })
-            })?;
+            Operation::AddValid(params.objective).run(
+                &booster.api,
+                booster.width,
+                &stopped,
+                || {
+                    check_native(&booster.api, unsafe {
+                        (booster.api.booster_add_valid_data)(
+                            booster.handle.as_ptr(),
+                            dataset.handle.as_ptr(),
+                        )
+                    })
+                },
+            )?;
         }
 
         let mut summary = TrainSummary {
@@ -440,12 +506,20 @@ impl Booster {
             if stopped() {
                 return Err(LgbmError::Cancelled);
             }
-            let finished = Operation::Gradient
-                .run(params.objective, &stopped, || booster.update_one_iter())?;
+            let finished = Operation::Gradient(params.objective).run(
+                api,
+                params.num_threads,
+                &stopped,
+                || booster.update_one_iter(),
+            )?;
             summary.iterations_run = iteration;
             if booster.valid_ds.is_some() {
-                let metric =
-                    Operation::Evaluate.run(params.objective, &stopped, || booster.get_eval(1))?;
+                let metric = Operation::Evaluate(params.objective).run(
+                    &booster.api,
+                    booster.width,
+                    &stopped,
+                    || booster.get_eval(1),
+                )?;
                 let improved = summary.best_valid_loss.is_none_or(|best| {
                     if higher_is_better {
                         metric > best
@@ -469,25 +543,40 @@ impl Booster {
                 break;
             }
         }
+        if stopped() {
+            return Err(LgbmError::Cancelled);
+        }
         Ok((booster, summary))
     }
 
     pub fn save_model_to_string(&self, num_iteration: usize) -> Result<String, LgbmError> {
+        self.save_cancellable(num_iteration, &|| false)
+    }
+    pub fn save_cancellable(
+        &self,
+        num_iteration: usize,
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<String, LgbmError> {
         let num_iteration = checked_int(num_iteration, "num_iteration")?;
         let mut buffer = vec![0_u8; 64 * 1024];
         loop {
             let mut out_len = 0;
-            check_native(&self.api, unsafe {
-                (self.api.booster_save_model_to_string)(
-                    self.handle.as_ptr(),
-                    0,
-                    num_iteration,
-                    ffi::C_API_FEATURE_IMPORTANCE_SPLIT,
-                    buffer.len() as i64,
-                    &mut out_len,
-                    buffer.as_mut_ptr().cast(),
-                )
+            Operation::ReadDefault.run(&self.api, self.width, stopped, || {
+                check_native(&self.api, unsafe {
+                    (self.api.booster_save_model_to_string)(
+                        self.handle.as_ptr(),
+                        0,
+                        num_iteration,
+                        ffi::C_API_FEATURE_IMPORTANCE_SPLIT,
+                        buffer.len() as i64,
+                        &mut out_len,
+                        buffer.as_mut_ptr().cast(),
+                    )
+                })
             })?;
+            if stopped() {
+                return Err(LgbmError::Cancelled);
+            }
             let len = usize::try_from(out_len)
                 .ok()
                 .filter(|&len| len > 0 && len <= isize::MAX as usize)
@@ -509,22 +598,41 @@ impl Booster {
         library: &LgbmLibrary,
         model_str: &str,
     ) -> Result<(Self, usize), LgbmError> {
+        Self::load_cancellable(library, model_str, None, &|| false)
+    }
+    pub fn load_cancellable(
+        library: &LgbmLibrary,
+        model_str: &str,
+        threads: Option<usize>,
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<(Self, usize), LgbmError> {
+        let width = thread_width(threads)?;
         let model = CString::new(model_str)
             .map_err(|_| LgbmError::InvalidInput("model contains a NUL byte".into()))?;
         let api = &library.0;
         let mut handle = ptr::null_mut();
         let mut num_iterations = 0;
-        check_native(api, unsafe {
-            (api.booster_load_model_from_string)(model.as_ptr(), &mut num_iterations, &mut handle)
+        Operation::ReadDefault.run(api, width, stopped, || {
+            check_native(api, unsafe {
+                (api.booster_load_model_from_string)(
+                    model.as_ptr(),
+                    &mut num_iterations,
+                    &mut handle,
+                )
+            })
         })?;
         let handle = NonNull::new(handle)
             .ok_or_else(|| LgbmError::Native("booster handle is null".into()))?;
         let booster = Self {
             handle,
+            width,
             api: Arc::clone(api),
             _train_ds: None,
             valid_ds: None,
         };
+        if stopped() {
+            return Err(LgbmError::Cancelled);
+        }
         let mut classes = 0;
         check_native(api, unsafe {
             (api.booster_get_num_classes)(handle.as_ptr(), &mut classes)
@@ -555,6 +663,18 @@ impl Booster {
         num_iteration: usize,
         num_threads: Option<usize>,
     ) -> Result<Vec<f64>, LgbmError> {
+        self.predict_cancellable(x, nrow, ncol, num_iteration, num_threads, &|| false)
+    }
+    pub fn predict_cancellable(
+        &self,
+        x: &[f32],
+        nrow: usize,
+        ncol: usize,
+        num_iteration: usize,
+        num_threads: Option<usize>,
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<Vec<f64>, LgbmError> {
+        let width = thread_width(num_threads)?;
         if nrow == 0 && x.is_empty() {
             return Ok(Vec::new());
         }
@@ -572,22 +692,27 @@ impl Booster {
         let param_ptr = param_cstr.as_ref().map_or(c"".as_ptr(), |s| s.as_ptr());
         let mut predictions = vec![0.0; nrow];
         let mut out_len = 0;
-        check_native(&self.api, unsafe {
-            (self.api.booster_predict_for_mat)(
-                self.handle.as_ptr(),
-                x.as_ptr().cast(),
-                ffi::C_API_DTYPE_FLOAT32,
-                native_nrow,
-                native_ncol,
-                1,
-                ffi::C_API_PREDICT_NORMAL,
-                0,
-                num_iteration,
-                param_ptr,
-                &mut out_len,
-                predictions.as_mut_ptr(),
-            )
+        Operation::SetDefault.run(&self.api, width, stopped, || {
+            check_native(&self.api, unsafe {
+                (self.api.booster_predict_for_mat)(
+                    self.handle.as_ptr(),
+                    x.as_ptr().cast(),
+                    ffi::C_API_DTYPE_FLOAT32,
+                    native_nrow,
+                    native_ncol,
+                    1,
+                    ffi::C_API_PREDICT_NORMAL,
+                    0,
+                    num_iteration,
+                    param_ptr,
+                    &mut out_len,
+                    predictions.as_mut_ptr(),
+                )
+            })
         })?;
+        if stopped() {
+            return Err(LgbmError::Cancelled);
+        }
         if out_len != i64::from(native_nrow) {
             return Err(LgbmError::Native(format!(
                 "unexpected prediction count {out_len}"
@@ -666,6 +791,12 @@ impl Drop for Booster {
     }
 }
 
+fn thread_width(threads: Option<usize>) -> Result<c_int, LgbmError> {
+    threads
+        .map(|n| checked_int(n.max(1), "thread count"))
+        .transpose()
+        .map(|w| w.unwrap_or(0))
+}
 fn matrix_shape(data: &[f32], nrow: usize, ncol: usize) -> Result<(i32, i32), LgbmError> {
     if nrow == 0 || ncol == 0 || nrow.checked_mul(ncol) != Some(data.len()) {
         return Err(LgbmError::InvalidInput(format!(
@@ -710,20 +841,37 @@ mod tests {
 
     #[test]
     fn training_can_stop_between_boosting_rounds() {
-        let library = LgbmLibrary::load_default().unwrap();
+        use std::sync::OnceLock;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        // Admission now checks cancellation before creating data too. Anchor this
+        // regression to a real completed update, not a count of stop callbacks.
+        type Update = unsafe extern "C" fn(ffi::BoosterHandle, *mut c_int) -> c_int;
+        static NATIVE: OnceLock<Update> = OnceLock::new();
+        static ROUNDS: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "C" fn update(handle: ffi::BoosterHandle, done: *mut c_int) -> c_int {
+            let Some(call) = NATIVE.get() else { return -1 };
+            // SAFETY: forward the two unchanged arguments to the original entry point.
+            let status = unsafe { call(handle, done) };
+            if status == 0 {
+                ROUNDS.fetch_add(1, Ordering::Relaxed);
+            }
+            status
+        }
+        let mut library = LgbmLibrary::load_default().unwrap();
+        let api = Arc::get_mut(&mut library.0).unwrap();
+        NATIVE.set(api.booster_update_one_iter).unwrap();
+        api.booster_update_one_iter = update;
         let x: Vec<_> = (0..100).map(|value| value as f32).collect();
         let params = TrainParams {
             min_data_in_leaf: 2,
             num_threads: 1,
             ..TrainParams::default()
         };
-        let checks = std::cell::Cell::new(0);
         let result = Booster::train_with_cancellation(&library, &x, &x, None, 1, &params, || {
-            checks.set(checks.get() + 1);
-            checks.get() == 2
+            ROUNDS.load(Ordering::Relaxed) > 0
         });
         assert!(matches!(result, Err(LgbmError::Cancelled)));
-        assert_eq!(checks.get(), 2);
+        assert_eq!(ROUNDS.load(Ordering::Relaxed), 1);
     }
 
     #[test]

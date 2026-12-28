@@ -2,7 +2,8 @@ use std::ffi::{c_char, c_double, c_int, c_void};
 
 use std::path::Path;
 
-use libloading::Library;
+use super::runtime;
+use std::sync::Arc;
 
 pub(crate) type DatasetHandle = *mut c_void;
 pub(crate) type BoosterHandle = *mut c_void;
@@ -94,13 +95,14 @@ pub(crate) struct RawApi {
     pub(crate) booster_get_num_classes:
         unsafe extern "C" fn(handle: BoosterHandle, out: *mut c_int) -> c_int,
     pub(crate) booster_free: unsafe extern "C" fn(handle: BoosterHandle) -> c_int,
-    _lib: Library,
+    pub(crate) images: Arc<runtime::Images>,
 }
 
 impl RawApi {
-    pub(crate) fn load(path: &Path) -> Result<Self, libloading::Error> {
+    pub(crate) fn load(path: &Path) -> Result<Self, Box<dyn std::error::Error>> {
         unsafe {
-            let lib = Library::new(path)?;
+            let images = runtime::open(path)?;
+            let lib = &images.lib;
             Ok(Self {
                 get_last_error: *lib.get(b"LGBM_GetLastError\0")?,
                 dataset_create_from_mat: *lib.get(b"LGBM_DatasetCreateFromMat\0")?,
@@ -120,7 +122,7 @@ impl RawApi {
                 booster_load_model_from_string: *lib.get(b"LGBM_BoosterLoadModelFromString\0")?,
                 booster_get_num_classes: *lib.get(b"LGBM_BoosterGetNumClasses\0")?,
                 booster_free: *lib.get(b"LGBM_BoosterFree\0")?,
-                _lib: lib,
+                images,
             })
         }
     }

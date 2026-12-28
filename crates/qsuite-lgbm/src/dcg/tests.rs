@@ -26,8 +26,8 @@ fn parallel_readers_let_an_earlier_writer_go_first() {
     let gate = Gate::default();
     let stop = AtomicBool::new(false);
     thread::scope(|scope| {
-        let first = gate.enter(Access::Read, &|| false).unwrap();
-        let second = gate.enter(Access::Read, &|| false).unwrap();
+        let first = gate.enter(Access::Read, false, &|| false).unwrap();
+        let second = gate.enter(Access::Read, false, &|| false).unwrap();
         assert_eq!(gate.0.lock().unwrap().readers, 2);
         let (queued, waiting) = mpsc::channel();
         let (entered, order) = mpsc::channel();
@@ -36,7 +36,7 @@ fn parallel_readers_let_an_earlier_writer_go_first() {
             let entered = entered.clone();
             let gate = &gate;
             scope.spawn(move || {
-                let _permit = gate.enter(access, &check).unwrap();
+                let _permit = gate.enter(access, false, &check).unwrap();
                 entered.send(access).unwrap();
             });
             waiting.recv_timeout(TIMEOUT).unwrap();
@@ -54,7 +54,7 @@ fn shutdown_cancels_waiters_without_waiting_for_native_call() {
     let gate = Gate::default();
     let stop = AtomicBool::new(false);
     thread::scope(|scope| {
-        let active = gate.enter(Access::Write, &|| false).unwrap();
+        let active = gate.enter(Access::Write, false, &|| false).unwrap();
         let (queued, waiting) = mpsc::channel();
         let (done, drained) = mpsc::channel();
         for access in [Access::Read, Access::Write] {
@@ -63,7 +63,7 @@ fn shutdown_cancels_waiters_without_waiting_for_native_call() {
             let done = done.clone();
             scope.spawn(move || {
                 assert!(matches!(
-                    gate.enter(access, &check),
+                    gate.enter(access, false, &check),
                     Err(LgbmError::Cancelled)
                 ));
                 done.send(()).unwrap();
@@ -77,7 +77,7 @@ fn shutdown_cancels_waiters_without_waiting_for_native_call() {
         assert!(gate.0.lock().unwrap().queue.is_empty());
         drop(active);
     });
-    assert!(gate.enter(Access::Write, &|| false).is_ok());
+    assert!(gate.enter(Access::Write, false, &|| false).is_ok());
 }
 
 #[test]
@@ -86,21 +86,21 @@ fn a_cancelled_writer_lets_the_next_reader_join_an_active_reader() {
     let stop_writer = AtomicBool::new(false);
     let keep_reading = AtomicBool::new(false);
     thread::scope(|scope| {
-        let active = gate.enter(Access::Read, &|| false).unwrap();
+        let active = gate.enter(Access::Read, false, &|| false).unwrap();
         let (queued, waiting) = mpsc::channel();
         let (acquired, reader) = mpsc::channel();
         let writer_check = stop_check(queued.clone(), &stop_writer);
         let gate = &gate;
         scope.spawn(move || {
             assert!(matches!(
-                gate.enter(Access::Write, &writer_check),
+                gate.enter(Access::Write, false, &writer_check),
                 Err(LgbmError::Cancelled)
             ));
         });
         waiting.recv_timeout(TIMEOUT).unwrap();
         let reader_check = stop_check(queued, &keep_reading);
         scope.spawn(move || {
-            let _reader = gate.enter(Access::Read, &reader_check).unwrap();
+            let _reader = gate.enter(Access::Read, false, &reader_check).unwrap();
             acquired.send(gate.0.lock().unwrap().readers).unwrap();
         });
         waiting.recv_timeout(TIMEOUT).unwrap();
@@ -187,6 +187,8 @@ fn native_calls_hold_only_the_required_permit_and_release_it_on_error() {
             assert_eq!(OBSERVED.take(), Some(expected), "{objective} {site:?}");
             let state = DCG.0.lock().unwrap();
             assert!(!state.writing && state.readers == 0 && state.queue.is_empty());
+            assert_eq!(state.active, 0);
+            assert!(!state.setting);
         }
     }
 }

@@ -1,6 +1,7 @@
 mod builder;
 mod cas;
 mod config;
+mod lightgbm_check;
 use builder::StrategyBuilder;
 use cas::CasMarketStore;
 use clap::Parser;
@@ -39,6 +40,11 @@ struct Args {
 }
 #[derive(clap::Subcommand)]
 enum Command {
+    /// Verify native identities and exercise training, reload and prediction offline.
+    CheckLightgbm {
+        #[arg(long)]
+        library_path: Option<PathBuf>,
+    },
     InspectStrategy {
         strategy: PathBuf,
         #[arg(long, default_value="json",value_parser=["json"])]
@@ -1125,6 +1131,9 @@ async fn run(config: PathBuf) -> Result<(), ProtoError> {
 }
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
+    if let Some(Command::CheckLightgbm { library_path }) = args.command {
+        return lightgbm_check::run(library_path.as_deref());
+    }
     if let Some(Command::InspectStrategy { strategy, .. }) = args.command {
         let p = qsuite_plugin_loader::inspect_plugin(&strategy)?;
         let m = p.metadata;
