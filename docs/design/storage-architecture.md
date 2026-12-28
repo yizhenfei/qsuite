@@ -23,7 +23,7 @@ QSuite 常驻服务（`qsuited`）的持久化存储围绕 **冷热分离、跨�
    - **为何模型权重与因子指纹走 `blobs/` CAS 而非塞入 SQLite BLOB**：
      - 单折 LightGBM 文本模型压缩后仅数十 KB，但量化时序神经网络（如 2~3 层 GRU，`hidden=128~256`）在“8~20 滚动折 × 3~5 随机种子集成”下，单个组合因子的稠密浮点权重可达 **10 MB ~ 120+ MB**（且 `fp32` 尾数熵高，`zstd` 压缩率不足 15%），多轮实验累计达数 GB 至数十 GB；
      - 同样地，全库数万条表达式因子的 `factor_fingerprints` 64 截面 `i8` 压缩指纹（单条约 80~200 KB）累计亦可达数 GB。若继续以内联 `BLOB` 留在 `qsuite.db` 中，不仅污染 SQLite 页缓存，更会导致每晚 `VACUUM INTO` 热备全量重写数 GB 静态载荷，11 份日/周保留备份造成 **11 倍磁盘与 I/O 放大**；
-     - 统一剥离至不可变 `blobs/` CAS 后，`qsuite.db` 仅保留轻量结构化元数据与 `blob_sha256` 指针，体积骤降至数十 MB 级；热备通过硬链接/增量去重同步至 `backups/blobs/`（同文件内容跨所有历史备份仅占 1 份物理块，且增量同步对同 inode/同长度已存在对象走快速路径跳过重复哈希），既实现恢复备份即刻温热免重算，又彻底消除多副本空间放大，并为 `qworker` 远程节点按 `sha256` 做本地 CAS 复用预留一致契约。
+     - 统一剥离至不可变 `blobs/` CAS 后，`qsuite.db` 保留元数据与 `blob_sha256` 指针。托管热备按快照所引对象增量同步至 `backups/blobs/`，优先硬链接，必要时原子复制。已有对象按 SHA-256 流式验真，各恢复点共享同一份内容。
    - **为何挖掘 `config_toml` 与维护状态必须进 SQLite 且禁止库内写绝对路径**：`qsuited` 已在进程内直接调度 `MineOrchestrator`，不足 1 KB 的无密钥 `config_toml` 若散落在磁盘并由库内保存绝对路径，既导致仅恢复 `qsuite.db` 后丢失任务配置，又会在 `init-dev-home.sh` 热备生产库拉起开发沙盒时因库内残留生产绝对路径引发跨目录串写风险。一切任务日志路径一律在运行期由 `(StorageLayout, task_id)` 确定性派生。
    - **为何策略动态库（`.so`/`.dylib`）归入 `cache/strategies/` 而非 `blobs/`**：不同于跨平台通用的模型权重，`.so`（Linux ELF）与 `.dylib`（macOS Mach-O）强绑定宿主 OS、CPU 架构及当前二进制的 `(ABI_VERSION, LAYOUT_HASH)`，且 Rust `cargo build` 非逐字节可复现构建。而 `strategy_builds.source_code` 已完整保存在 `qsuite.db` 中，生产容器与开发机均内置离线工具链与嵌入式 `qsuite-strategy-sdk`（增量构建仅需 0.5~1 秒）。将 `strategy_builds` 版本锚点解耦为纯跨平台 `source_sha256`，并将动态库置于 `cache/strategies/abi-v<ABI>-<HASH>-<OS>-<ARCH>/<source_sha256>.<ext>` 按需透明补编，可保证 **Linux 生产备份恢复至 macOS 沙盒、QSuite 升级 SDK ABI 或清空 `cache/` 时零人工干预、不污染 `build_seq`**。
 3. **生产级单库 SQLite，极简运维**：
@@ -230,16 +230,36 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 | 维护项 | 触发频率 | 执行动作 | 异常处置 |
 | --- | --- | --- | --- |
 | **WAL Checkpoint 与优化** | 每日低峰期（默认 UTC 19:00） | 对 `db/qsuite.db` 执行 `PRAGMA wal_checkpoint(TRUNCATE)` 与 `PRAGMA optimize`。 | 连续 3 天无法截断 WAL 时生成 `storage_alert` 维护事件。 |
-| **在线一致性热备、CAS 增量镜像与轮转** | 每日低峰期（紧接 checkpoint 之后） | 执行 `VACUUM INTO` 生成当日/当周一致性数据库备份；汇总快照引用的全部存活 CAS 对象（`factor_lgbm_specs.model_blob_sha256 ∪ factor_gru_specs.model_blob_sha256 ∪ factor_fingerprints.blob_sha256`）增量同步至 `<backup_dir>/blobs/`（同盘优先硬链接、跨盘原子复制，对同 inode/同长度已同步对象跳过重复哈希，新增或长度异常对象先校验源 SHA-256 后落盘）；按 `backup_keep_daily` / `backup_keep_weekly` 轮转删除超期 `.db` 后，自动回收 `<backup_dir>/blobs/` 中不再被任何保留备份引用的对象。*（注：`qsuited storage backup --dest <FILE>` 外部单文件导出不改写生产 `storage_last_backup_at` 也不触碰 `backup_dir`。）* | 备份失败时不删除任何既有备份与镜像 Blob，立即生成 `backup_failed` 维护事件。 |
+| **在线一致性热备、CAS 增量镜像与轮转** | 每日低峰期紧接 checkpoint，周日另作周备 | 在独立 WAL 只读连接执行 `VACUUM INTO`。日、周两个目标串行发布，使用同一份经校验的快照。同步该快照引用的模型、指纹、任务断点、回测归档、评分导出和行情统计对象。 | 保留恢复点，刷新 `backup_failed`。重启和整点巡检补做未完成的档位。 |
 | **数据库完整性巡检** | 每周一次（默认周日低峰期） | 执行 `PRAGMA quick_check` 校验 B-Tree 与索引完整性。 | 返回非 `"ok"` 时立即生成 `db_integrity_error` 维护事件并记录完整诊断。 |
 | **统一任务日志与守护进程日志压缩清理** | 每日低峰期 | 扫描 `tasks` 表全部终态任务对应的 `<log_dir>/tasks/<task_id>/` 及 `<log_dir>/qsuited.log.YYYY-MM-DD`：超过 `job_log_compress_after_days` 自动压缩为 `.gz`；超过 `job_log_retain_days` 自动删除日志分片，并在 `<task_id>/` 目录腾空后一并删除空目录。 | 单项失败记入日志并继续处理其余文件，不中断主维护循环。 |
-| **孤立 CAS Blobs 与策略构建缓存 GC** | 每日低峰期 | 1. 汇总 `factor_lgbm_specs.model_blob_sha256`、`factor_gru_specs.model_blob_sha256` 与 `factor_fingerprints.blob_sha256` 并集作为存活引用集，清理 `<home_dir>/blobs/` 中未引用且 `mtime` 超过安全宽限期（1 小时）的孤立 Blob 与空分片目录；<br>2. 汇总 `strategy_builds.source_sha256` 存活集，清理 `<cache_dir>/strategies/` 下过时的 `abi-v*` 目录、已删除策略的孤立动态库及 `<cache_dir>/strategy-build/` 下过时的 `sdk-v*` 目录。 | 任一查询或目录异常中止对应子项 GC 并上报 `storage_alert`。 |
+| **孤立 CAS Blobs 与策略构建缓存 GC** | 每日低峰期 | 1. 汇总在线库和保留的 `pre-release-*.db` 的全部 CAS 引用，包括模型、指纹、任务断点与归档，清理 `<home_dir>/blobs/` 中未引用且 `mtime` 超过安全宽限期（1 小时）的孤立 Blob 与空分片目录；<br>2. 汇总 `strategy_builds.source_sha256` 存活集，清理 `<cache_dir>/strategies/` 下过时的 `abi-v*` 目录、已删除策略的孤立动态库及 `<cache_dir>/strategy-build/` 下过时的 `sdk-v*` 目录。 | 任一查询或目录异常中止对应子项 GC 并上报 `storage_alert`。 |
 | **原始响应封存代** | 每日低峰期统计，离线核验后回收 | 自动维护及 `qsuited storage gc` 仅读元数据，不计可删。离线 `qdata gc` 按[原始响应与日志](research-contracts-and-market-gc.md#原始响应与日志)核验本轮开始前已归档、封存满 30 天的非活动代。 | 归属或完整性无法确认时保留。新归档保留到后续离线维护，在此期间原件继续占盘。 |
 | **行情历史清单 GC** | 每日低峰期 | 保护当前、固定及保留窗口内的历史清单，按原年龄和保留数裁剪本仓过期归档。独立 crypto 仓按自身规则执行。行情 Parquet 和旧 staging 均保留，容量估计须计入[残留文件](research-contracts-and-market-gc.md#跨仓归属与空间)。 | 校验 `manifest.json` 异常时中止本次 GC 并生成 `storage_alert` 维护事件，宁可不删也不误删。 |
 | **磁盘水位巡检** | 每小时一次 | 检查 `home_dir` 与 `backup_dir` 所在挂载点的可用空间与占比，刷新至 `GET /api/status`。 | 低于阈值时生成去重的 `disk_low_space` 维护事件；恢复正常后自动关闭旧事件。 |
 
-> [!IMPORTANT]
-> `VACUUM INTO` 是 SQLite 原生支持的在线一致性快照机制，在 WAL 模式下执行时不会阻塞正在进行的读查询；配合不可变 `blobs/` 的硬链接/增量镜像，既保证热备 100% 自包含（恢复后所有组合模型与策略均可直接工作），又彻底避免了将大体积模型权重塞入 SQLite 带来的 11 倍备份膨胀。
+#### 热备完成条件与补做
+
+- `storage_maintenance_state.last_daily_date` 记录每日通用维护。备份开始前，同一条设置中持久化日、周各一个到期日，旧设置缺字段时视为无待办。跨日或跨周时合并同档请求，不排队重放历史。当日通用维护已完成时，单独补备份不会重复执行 checkpoint、快检、日志与 GC。
+- 行情维护在[应用计划前停服](research-contracts-and-market-gc.md#停服与恢复)时，保留已发布的备份及其成功时钟。此时设置行中的完成日期仍为空或上次完成日期，待办仍可包含已发布的档位。重启后按原调度复核各档，已验明属于当期且可恢复的快照沿用原文件和成功时间，归属或依赖读取失败时保留待办并告警。未完成的每日维护在窗口内重新获取行情固定引用并规划，保留原 `storage_alert` 至维护复查。进入应用阶段后完成本轮清理，汇总告警并写入维护状态后退出。
+- 托管备份按顺序独占数据库目录和 `backup_dir/.backup.lock`，单文件导出和在线 CAS 回收共用第一把锁。锁内按 UTC 日期、周日所属 ISO 周和档位辨认目标。跳过前验证普通文件、无 SQLite 旁文件、QSuite 迁移记录、核心表、`quick_check`、外键和所引用的备份 CAS 内容。快照内的 `pending_backups.attempted_at` 提供采集时间。手动托管备份只在临时库内写入本次档位和时间，在线待办留给巡检复核。旧库缺字段时要求在线库的 `storage_last_backup_at` 落在到期当天，已带采集时间的跨期文件无法借用该时钟。原子发布后若进程中断，重启可从已验文件恢复时间。同一采集日的已验日备和周备可互相补齐。无历史快照时使用补做时的实际 UTC 日期和 ISO 周，日志记录原到期日，不把实时数据标为过去的快照。
+- 每次只写一个临时库，校验并同步后原子发布，再处理下一档。成功发布后记录 `storage_last_backup_at`，复用已记账文件不刷新时间。轮转遵循原日、周保留数，失败不预删恢复点。备份 CAS 回收保留日、周库及归档清单的引用。上线前的单库热备依赖在线 CAS，在线和离线回收均需保护这些引用。
+- `qsuited storage backup` 仍可显式刷新当期托管备份。`--dest <FILE>` 单文件导出仍拒绝覆盖，不轮转、不推进备份时钟。部署使用该通道创建迁移前快照，沿用原发布及回滚门槛。
+
+#### 恢复依赖与临时文件
+
+- 部署把宿主机的 `<compose_dir>` 挂载到容器的 `/data/qsuite`。以实际加载的 `qsuited.toml` 所在目录和其绑定的在线库定位发布前快照。即使 `home_dir` 为挂载内的 `live/`，快照仍在 `<compose_dir>/backups/`。回滚预留、托管备份、在线维护及离线 `storage gc` 共用该目录、`<home_dir>/backups/` 和配置的 `backup_dir` 中的 `pre-release-*.db`。维护器不向上遍历父目录。当前成功迁移的台账若指定了快照，该文件必须可读。
+- 备份与回收前复核在线库、两侧 CAS、日周备目录及分片的实际身份和包含关系。目录重合、归属不明、发布前库或依赖读取失败时，保留恢复点、关联对象和待办。服务仍可启动并报告 `backup_failed`。每日回收失败另报 `storage_alert`，下次该维护项成功后自动关闭。
+- 恢复日周备时配套使用托管 CAS。恢复发布前单库时保留原在线 CAS。另行保存需要恢复的行情清单和行情数据，历史清单到期后仅凭 Parquet 无法重建。维护前先核对[共用目录的版本兼容限制](../guides/aliyun-deploy.md#生产发布与升级检查)。
+- 在托管临时库或 CAS 副本开始写入前，先在所属日备或周备目录同步一份临时归属记录。正常发布或失败时随临时文件释放。重启后在原有两把锁内、测量写入余量前，核对数据库目录、备份锁、临时目录和文件的设备号与 inode，检查常规文件、链接数及文件系统提供的创建时间。只回收吻合的临时件。缺少归属证据的旧临时件保留，通用 CAS 回收只处理分片匹配的正式哈希对象。
+
+#### 空间预算
+
+按数据库、目标档位和增量 CAS 的实际文件系统读取普通用户可用字节（`f_bavail × f_frsize`）。同盘合算，不计保留块、预期覆盖释放量或未来轮转收益。每次写入前、两档交界及发布前重新取样，探测失败按不可写处理。
+
+- 业务水位取 `disk_warn_free_bytes` 与 `ceil(卷总字节 × disk_warn_free_percent / 100)` 的较大值。
+- 在线数据库所在卷另留回滚空间。主库、WAL、SHM 长度之和与最大保留 `pre-release-*.db` 长度取较大值，乘以[回滚规程](auto-release-and-cli-distribution.md)共用的[安全比例](../../data/rollback-safety-percent.txt)后向上取整。发布前快照按上述目录统一定位。
+- 目标卷还须容纳本次临时分配。首份将在线库及旁文件总长度按块向上取整，另计目录、归属记录和临时日志各一块。下一档按已发布文件长度向上取整，另计目录和归属记录各一块。SQLite 执行进度回调用已分配的数据块抵扣剩余需求，复制每 16 MiB 复核剩余需求，增量 CAS 复制先计入归属记录所在卷的一块开销，再在实际写入分片重新核算。可用字节等于总需求时放行。其他写者仍可能抢占空间，写入失败保留已发布文件，清理临时文件，下一轮复核。
 
 ### 6.2 告警发出与生命周期（站内控制面）
 
@@ -249,7 +269,7 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
    - 异常发生时写入 `status = 'pending'` 的维护事件，Web 顶栏「维护事件」自动显示待确认红点计数；
    - 同类未处理 `pending` 事件存在时执行去重（仅刷新最新快照与时间戳，不刷屏）；
    - 在[维护事件页](qsuited.md#7-web-控制台一期视图web)点击「确认关闭」仅关闭本次告警。下一次巡检仍有异常时创建新 ID 的 `pending` 事件。重复确认旧 ID 不影响新事件；
-   - 异常解除时自动关闭对应告警。例如磁盘两个探测点均恢复正常、热备成功或完整性检查通过；
+   - 空间不足时 `backup_failed` 写入待补档位、路径、可用字节、总需求、缺口、临时分配、业务水位、回滚余量和重试方式。探测失败时标明原因和缺口未知。全部待补档位通过验证后自动关闭。独立的 `disk_low_space` 在两个探测点均恢复正常后关闭。
    - 启动及每小时巡检时，在判断每日维护时间前清理停用项。关闭自动备份或日、周保留数均为零时关闭 `backup_failed`，`quick_check_interval_days = 0` 时关闭 `db_integrity_error`，磁盘两个告警阈值均为零时关闭 `disk_low_space`。仅周备份尚未到期、完整性检查尚未到期均保留原告警。通用 `storage_alert` 独立处理；
    - 上述关闭操作将事件置为 `resolved`，记录关闭时间及原因（人工确认、恢复或停用），移出 `storage.active_alerts` 和 `pending_maintenance_events` 计数，保留历史诊断。
 2. **状态接口实时暴露（`GET /api/status`）**：

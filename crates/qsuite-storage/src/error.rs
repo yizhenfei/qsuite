@@ -16,6 +16,8 @@ pub enum StorageError {
     },
     #[error("invalid input: {0}")]
     InvalidInput(&'static str),
+    #[error("unsafe backup layout: {} overlaps {}", .0.display(), .1.display())]
+    BackupOverlap(PathBuf, PathBuf),
     #[error("task migration failed: {0}")]
     TaskMigration(String),
     #[error("{0}")]

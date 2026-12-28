@@ -283,6 +283,12 @@ fn check_backup_and_gc_run_offline() {
     let seeded = SeededHome::new();
     fs::remove_dir_all(seeded.target.join("backups")).unwrap();
     let config = storage_config(seeded.root.path(), &seeded.target);
+    fs::write(
+        &config,
+        fs::read_to_string(&config).unwrap()
+            + "[storage]\ndisk_warn_free_bytes = 1048576\ndisk_warn_free_percent = 1\n",
+    )
+    .unwrap();
     let mut check = cli(seeded.root.path());
     let output = success(
         check

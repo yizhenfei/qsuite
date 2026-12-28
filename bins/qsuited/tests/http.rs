@@ -2912,7 +2912,12 @@ async fn status_reports_manual_backups_and_pending_storage_alerts() {
             .last_backup_at
             .is_none()
     );
-    backup_now(manager.layout(), &StorageSettings::default(), now, None).unwrap();
+    let settings = StorageSettings {
+        disk_warn_free_bytes: 1024 * 1024,
+        disk_warn_free_percent: 1,
+        ..StorageSettings::default()
+    };
+    backup_now(manager.layout(), &settings, now, None).unwrap();
     manager
         .store()
         .upsert_storage_alert(

@@ -63,7 +63,8 @@ DEFAULT_SSH_HOST = "qsuite-prod"
 DEFAULT_COMPOSE_DIR = "/data/qsuite"
 DEFAULT_DB_RELPATH = "db/qsuite.db"
 DEFAULT_HEALTH_TIMEOUT = 180
-DISK_SAFETY_MULTIPLIER = 1.5
+# Also compiled into qsuited's scheduled backup admission check.
+DISK_SAFETY_MULTIPLIER = int((REPO_ROOT / "data/rollback-safety-percent.txt").read_text()) / 100
 REQUIRED_NONEMPTY_TABLES: tuple[str, ...] = ("schema_migrations", "factors")
 
 HEX_PREFIX_RE = re.compile(r"^[0-9a-f]{7,64}$")
@@ -3260,7 +3261,7 @@ def _rollback_release_core(
                 step=3,
                 reason=(
                     f"insufficient /data free space (free={free_bytes} < required={required_bytes} "
-                    f"= 1.5 * max(db={live_db_size}, backup={recheck_size})); qsuited left running"
+                    f"= {DISK_SAFETY_MULTIPLIER} * max(db={live_db_size}, backup={recheck_size})); qsuited left running"
                 ),
                 steps=steps,
             )
