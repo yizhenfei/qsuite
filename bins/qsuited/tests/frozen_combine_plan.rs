@@ -1,6 +1,10 @@
+#[path = "frozen_combine_plan/admission.rs"]
+mod admission;
 #[path = "support/combine_market.rs"]
 mod combine_market;
 mod common;
+#[path = "frozen_combine_plan/features.rs"]
+mod features;
 
 use axum::{
     Router,

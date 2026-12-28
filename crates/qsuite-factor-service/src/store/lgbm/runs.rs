@@ -476,15 +476,6 @@ fn admit<'a>(
     })
 }
 
-fn bind_calendar(tx: &Transaction<'_>, id: i64, snapshot: Option<&str>, stamp: &str) -> Result<()> {
-    if let Some(snapshot) = snapshot {
-        tx.execute("INSERT INTO task_checkpoints(task_id,schema_version,commit_seq,snapshot_ref,cursor_json,updated_at)
-            SELECT task_id,1,1,?2,json_object('segment',segment_seq,'inputs',input_factor_ids_json,'config',combine_config_json),?3
-            FROM study_combine_runs WHERE task_id=?1",params![id,snapshot,stamp])?;
-    }
-    Ok(())
-}
-
 impl FactorService {
     pub fn dry_run_study_combine(
         &self,
@@ -524,28 +515,23 @@ impl FactorService {
             config: &run.combine_config,
             dates,
         };
+        if let Some(id) = tx.query_row(
+            "SELECT reuse_factor_id FROM study_combine_runs WHERE task_id=?",
+            [task_id],
+            |r| r.get::<_, Option<i64>>(0),
+        )? {
+            Self::require_combine_inputs_in(tx, id)?;
+        }
         let plan = inputs.restore(tx, &run)?;
         let reuse = inputs.reserve(tx, &plan, None, None)?;
         // A retry is a fresh task. Do not rewrite the failed parent's
         // checkpoint, accounting or missing legacy evidence.
+        let pending: bool = tx.query_row(
+            "SELECT json_type(training_plan_json,'$.folds') IS 'null' FROM study_combine_runs WHERE task_id=?",
+            [task_id], |row| row.get(0),
+        )?;
+        let plan = if pending { plan.pending() } else { plan };
         Ok((run.target_name, serde_json::to_string(&plan)?, reuse))
-    }
-
-    pub fn bind_combine_retry_in(
-        tx: &Transaction<'_>,
-        id: i64,
-        old: i64,
-        stamp: &str,
-    ) -> Result<()> {
-        let snapshot: Option<String> = tx
-            .query_row(
-                "SELECT snapshot_ref FROM task_checkpoints WHERE task_id=?",
-                [old],
-                |r| r.get(0),
-            )
-            .optional()?
-            .flatten();
-        bind_calendar(tx, id, snapshot.as_deref(), stamp)
     }
 
     pub fn create_study_combine_run(
@@ -562,7 +548,7 @@ impl FactorService {
         input: &CreateStudyCombineRunInput,
         submitted_by: Option<&str>,
     ) -> Result<StudyCombineRunRecord> {
-        let (snapshot, dates) = self.combine_calendar_snapshot();
+        let (_, dates) = self.combine_calendar_snapshot();
         self.write_tx(|tx| {
             let study = load_study(tx, Some(study::resolve_id(tx, study_target)?))?;
             let Admission { name, ids, config: normalized_config, plan, reuse } =
@@ -601,11 +587,10 @@ impl FactorService {
                     serde_json::to_string(&ids)?,
                     serde_json::to_string(&normalized_config)?,
                     input.factor_set_id,
-                    serde_json::to_string(&plan)?,
+                    serde_json::to_string(&plan.pending())?,
                     reuse,
                 ],
             )?;
-            bind_calendar(tx, task_id, snapshot.as_deref(), &stamp)?;
             run_record(tx, task_id)
         })
     }
@@ -1002,20 +987,28 @@ impl FactorService {
             .iter()
             .map(|&id| record(&tx, study.id, id))
             .collect::<Result<_>>()?;
-        let (reuse, needs_plan): (Option<i64>, bool) = tx.query_row(
-            "SELECT reuse_factor_id,training_plan_json IS NULL OR json_type(training_plan_json,'$.folds')='null'
-             FROM study_combine_runs WHERE task_id=?",
-            [run.id], |r| Ok((r.get(0)?, r.get(1)?)),
+        let (reuse, needs_plan, epoch): (Option<i64>, bool, i64) = tx.query_row(
+            "SELECT reuse_factor_id,json_type(training_plan_json,'$.key_version') IS NULL
+                    OR json_type(training_plan_json,'$.folds')='null',run_epoch
+             FROM study_combine_runs JOIN tasks USING(task_id) WHERE task_id=?",
+            [run.id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
+        if let Some(id) = reuse {
+            Self::require_combine_inputs_in(&tx, id)?;
+        }
         drop(tx);
         drop(db);
         let reuse = if persist && needs_plan {
             let raw = serde_json::to_string(&plan)?;
             self.write_tx(|tx| {
                 let reuse = inputs.reserve(tx, &plan, run.target_name.as_deref(), Some(run.id))?;
-                tx.execute("UPDATE study_combine_runs SET training_plan_json=?,reuse_factor_id=? WHERE task_id=?
-                    AND (training_plan_json IS NULL OR json_type(training_plan_json,'$.folds')='null')",
-                    params![raw, reuse, run.id])?;
+                if tx.execute("UPDATE study_combine_runs SET training_plan_json=?1,reuse_factor_id=?2 WHERE task_id=?3
+                    AND EXISTS(SELECT 1 FROM tasks WHERE task_id=?3 AND run_epoch=?4 AND status='running')
+                    AND (json_type(training_plan_json,'$.key_version') IS NULL OR json_type(training_plan_json,'$.folds')='null')",
+                    params![raw, reuse, run.id, epoch])? != 1 {
+                    return Err(FactorServiceError::Interrupted("combine task state changed".into()));
+                }
                 Ok(reuse)
             })?
         } else {
@@ -1139,12 +1132,14 @@ impl FactorService {
                 .iter()
                 .copied()
                 .map(Some))
-                || !extra_factors.iter().map(|f| f.id).eq(run
-                    .combine_config
-                    .extra_factor_ids
+                || !extra_factors
                     .iter()
-                    .flatten()
-                    .copied()
+                    .map(|f| f.id)
+                    .eq(plan::extra_ids_in_feature_order(
+                        &run.input_factor_ids,
+                        &run.combine_config,
+                    )?
+                    .into_iter()
                     .map(Some))
                 || report.combine_config.canonical_dedup_key()?
                     != run.combine_config.canonical_dedup_key()?
@@ -1558,6 +1553,9 @@ pub(crate) fn enqueue_segment_eval_in(
         .collect::<rusqlite::Result<Vec<i64>>>()?;
     if factor_ids.is_empty() {
         return Ok(None);
+    }
+    for &id in &factor_ids {
+        FactorService::require_combine_inputs_in(tx, id)?;
     }
     let after_combine_task_id: i64 = tx.query_row(
         "SELECT coalesce(max(task_id), 0) FROM study_combine_runs WHERE study_id = ?1",

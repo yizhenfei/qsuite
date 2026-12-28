@@ -13520,29 +13520,36 @@ mod top5_screen {
             .store
             .save_factor_eval("alpha", &report(&factor, "all-stock"))
             .unwrap();
-        let db = Connection::open(f.store.path()).unwrap();
-        db.execute_batch(
-            "DROP TRIGGER trg_factors_invalidate_top5_screens;
-             DROP TABLE factor_top5_screens;
-             DROP INDEX IF EXISTS idx_factor_gru_seg_models_blob;
-             DROP TABLE IF EXISTS factor_gru_segment_models;
-             ALTER TABLE mining_arenas DROP COLUMN max_two_sided_turnover;
-             ALTER TABLE mining_arenas DROP COLUMN min_margin_bps;
-             ALTER TABLE mining_arenas DROP COLUMN min_rank_autocorr_1d;
-             ALTER TABLE mining_arenas DROP COLUMN ic_horizon;
-             ALTER TABLE mining_arenas DROP COLUMN min_rank_ic;
-             ALTER TABLE mining_arenas DROP COLUMN min_rank_ic_ann_ir;
-             ALTER TABLE mining_arena_rejections DROP COLUMN ic_horizon;
-             ALTER TABLE factors DROP COLUMN field_groups_json;
-             ALTER TABLE study_factor_sets DROP COLUMN quota_shortfalls_json;
-             ALTER TABLE study_factor_set_slices DROP COLUMN quota_shortfalls_json;
-             DROP INDEX IF EXISTS idx_mining_arena_factors_arena_job;
-             DROP INDEX IF EXISTS idx_mining_arena_rejections_arena_job;
-             ALTER TABLE mining_arena_factors DROP COLUMN job_id;
-             ALTER TABLE mining_arena_rejections DROP COLUMN job_id;
-             DELETE FROM schema_migrations WHERE namespace='factor' AND version>=32;",
+        // Copy only the archived rows and columns present in a genuine v31 database.
+        let path = f.dir.join("v31.db");
+        let db = FactorService::open_at_version(&path, 31).unwrap();
+        db.execute(
+            "ATTACH DATABASE ? AS fixture",
+            [f.store.path().to_str().unwrap()],
         )
         .unwrap();
+        for table in [
+            "studies",
+            "study_segments",
+            "factors",
+            "study_factors",
+            "factor_evals",
+            "study_segment_evals",
+        ] {
+            let columns: String = db
+                .query_row(
+                    "SELECT group_concat(name) FROM pragma_table_info(?,'main')",
+                    [table],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            db.execute_batch(&format!(
+                "INSERT INTO main.{table}({columns}) SELECT {columns} FROM fixture.{table}"
+            ))
+            .unwrap();
+        }
+        db.execute_batch("DETACH DATABASE fixture").unwrap();
+        assert_fk(&db);
         assert_eq!(factor_version(&db), 31);
         let archived = || {
             db.query_row(
@@ -13558,7 +13565,7 @@ mod top5_screen {
             .unwrap()
         };
         let before = archived();
-        let store = FactorService::open_pool_default(f.store.path()).unwrap();
+        let store = FactorService::open_pool_default(&path).unwrap();
         assert_eq!(factor_version(&db), CURRENT_DB_VERSION);
         assert!(
             store
@@ -13577,7 +13584,7 @@ mod top5_screen {
             .upsert_top5_screens("all-stock", 5, from_ref(&item))
             .unwrap();
         drop(store);
-        let reopened = FactorService::open_pool_default(f.store.path()).unwrap();
+        let reopened = FactorService::open_pool_default(&path).unwrap();
         assert_eq!(
             reopened
                 .load_top5_screens("all-stock", 5, &[factor.id])
@@ -14705,50 +14712,9 @@ fn crypto_study_rejects_ownership_sample_filter_before_phase_conflict() {
 
 #[test]
 fn migration_v35_allows_linear_target_kind_preserving_rows_indexes_and_fks() {
-    let f = Fixture::new();
-    let mut db = Connection::open(f.store.path()).unwrap();
-    db.pragma_update(None, "foreign_keys", true).unwrap();
+    let mut db = FactorService::open_at_version(":memory:", 34).unwrap();
     db.execute_batch(
-        "PRAGMA foreign_keys = OFF;
-         DROP TABLE factor_eval_tasks;
-         CREATE TABLE factor_eval_tasks (
-             task_id             INTEGER PRIMARY KEY REFERENCES tasks(task_id) ON DELETE CASCADE,
-             mining_arena_id     INTEGER REFERENCES mining_arenas(id) ON DELETE CASCADE,
-             study_id            INTEGER REFERENCES studies(id) ON DELETE CASCADE,
-             segment_seq         INTEGER,
-             factor_id           INTEGER REFERENCES factors(id) ON DELETE SET NULL,
-             target_kind         TEXT    NOT NULL CHECK (target_kind IN ('expr', 'lgbm', 'gru')),
-             request_json        TEXT    NOT NULL,
-             result_summary_json TEXT,
-             created_at          TEXT    NOT NULL,
-             updated_at          TEXT    NOT NULL,
-             CHECK (
-                 (mining_arena_id IS NOT NULL AND study_id IS NULL AND segment_seq IS NULL)
-                 OR (mining_arena_id IS NULL AND study_id IS NOT NULL AND segment_seq IS NOT NULL)
-             )
-         );
-         CREATE INDEX idx_factor_eval_tasks_arena
-             ON factor_eval_tasks(mining_arena_id, task_id DESC)
-             WHERE mining_arena_id IS NOT NULL;
-         CREATE INDEX idx_factor_eval_tasks_study
-             ON factor_eval_tasks(study_id, segment_seq, task_id DESC);
-         ALTER TABLE mining_arenas DROP COLUMN max_two_sided_turnover;
-         ALTER TABLE mining_arenas DROP COLUMN min_margin_bps;
-         ALTER TABLE mining_arenas DROP COLUMN min_rank_autocorr_1d;
-         ALTER TABLE mining_arenas DROP COLUMN ic_horizon;
-         ALTER TABLE mining_arenas DROP COLUMN min_rank_ic;
-         ALTER TABLE mining_arenas DROP COLUMN min_rank_ic_ann_ir;
-         ALTER TABLE mining_arena_rejections DROP COLUMN ic_horizon;
-         ALTER TABLE factors DROP COLUMN field_groups_json;
-         ALTER TABLE study_factor_sets DROP COLUMN quota_shortfalls_json;
-         ALTER TABLE study_factor_set_slices DROP COLUMN quota_shortfalls_json;
-         DROP INDEX IF EXISTS idx_mining_arena_factors_arena_job;
-         DROP INDEX IF EXISTS idx_mining_arena_rejections_arena_job;
-         ALTER TABLE mining_arena_factors DROP COLUMN job_id;
-         ALTER TABLE mining_arena_rejections DROP COLUMN job_id;
-         DELETE FROM schema_migrations WHERE namespace='factor' AND version>=35;
-         PRAGMA foreign_keys = ON;
-         INSERT INTO mining_arenas(id,market,bar_interval,fee_bps,name,description,universe,benchmark,min_list_days,neutralize,exec_price,start_date,end_date,status,created_at,updated_at)
+        "INSERT INTO mining_arenas(id,market,bar_interval,fee_bps,name,description,universe,benchmark,min_list_days,neutralize,exec_price,start_date,end_date,status,created_at,updated_at)
          VALUES(91,'cn_a','1d',0.0,'arena_v34','','all-stock','000300.SH',60,'sector','open','2020-01-01','2024-12-31','active','2026-01-01','2026-01-01');
          INSERT INTO studies(id,market,name,description,universe,benchmark,min_list_days,neutralize,exec_price,current_segment_seq,status,created_at,updated_at)
          VALUES(91,'cn_a','study_v34','','all-stock','000300.SH',60,'sector','open',1,'active','2026-01-01','2026-01-01');

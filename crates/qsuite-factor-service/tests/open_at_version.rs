@@ -1,3 +1,5 @@
+#[path = "open_at_version/plan_schema_history.rs"]
+mod plan_schema_history;
 use qsuite_core::MarketDomain;
 use qsuite_factor_service::{
     CURRENT_DB_VERSION, CreateFactorCmd, CreateFactorOutcome, DuplicatePolicy, FACTOR_MIGRATIONS,

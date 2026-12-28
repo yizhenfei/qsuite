@@ -636,6 +636,9 @@ impl JobManager {
         let arena_id = range.id;
         let tx_start = observe::now();
         let task_id = self.db_pool().write_tx(|tx| {
+            if matches!(factor.kind, FactorKind::Lgbm | FactorKind::Linear) {
+                FactorService::require_combine_inputs_in(tx, factor_id)?;
+            }
             let task_id = TaskStore::create_task_in(
                 tx,
                 TaskKind::FactorEval,
@@ -1537,6 +1540,9 @@ fn insert_factor_eval_task_in(
     prep: &PreparedFactorEval,
     stamp: &str,
 ) -> Result<i64> {
+    if matches!(prep.target_kind.as_str(), "lgbm" | "linear") {
+        FactorService::require_combine_inputs_in(tx, prep.factor_id)?;
+    }
     let task_id = TaskStore::create_task_with_submitter_in(
         tx,
         TaskKind::FactorEval,

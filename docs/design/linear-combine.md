@@ -297,6 +297,8 @@ impl CombineConfig {
 - **LGBM 零字节漂移**：`CombineConfig::default()` 中 `linear` 为 `None` 且标注 `skip_serializing_if = "Option::is_none"`，所有既有 LGBM 配置 JSON 序列与历史 `combo_hash` **逐字节不变**。
 - **Linear 身份与对比**。`canonical_dedup_key` 和 `CombineDiff` 排除无关的 `lgbm` 字段。预检和注册使用[有效训练计划](multifactor-rolling-pipeline.md#linear-与-lightgbm-训练计划)。工作节点保留 `combo_hash` 的执行口径，其中滚动和按列配置路径含完整请求。
 
+- **额外列与权重**。重合的额外列沿用原特征下标。权重和活跃列下标沿用训练时的统一列序，模型公式按因子 ID 与训练时的表达式哈希关联。请求中的额外列顺序和重要性排名均不能确定权重位置。
+
 ### 4.4 `FoldSummary` 与 `FeatureImportanceRow` 扩展
 
 - **`FoldSummary` / `TsFoldSummary`**：新增可选诊断字段：

@@ -2013,7 +2013,7 @@ fn lgbm_eval_request_and_archived_eval_include_context_factors() {
             .map(|(i, e)| LgbmInputFactorSnapshot {
                 id: Some(i as i64 + 1),
                 name: format!("f{i}"),
-                expr_hash: format!("ih{i}"),
+                expr_hash: report.factors[i].expr_hash.clone(),
                 warmup_days: 2,
                 expr_toml: (*e).into(),
             })
@@ -2021,7 +2021,7 @@ fn lgbm_eval_request_and_archived_eval_include_context_factors() {
         extra_factors: vec![LgbmInputFactorSnapshot {
             id: Some(100),
             name: "ctx0".into(),
-            expr_hash: "ch0".into(),
+            expr_hash: report.extra_factors[0].expr_hash.clone(),
             warmup_days: 2,
             expr_toml: ctx_expr.into(),
         }],

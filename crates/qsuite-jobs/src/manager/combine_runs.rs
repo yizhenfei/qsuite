@@ -53,7 +53,7 @@ fn retry_delay(error: &FactorServiceError, failures: usize) -> Option<Duration> 
 }
 
 impl JobManager {
-    /// A retry starts at zero and keeps the frozen columns and data revision.
+    /// A retry starts at zero with the frozen inputs and its own first binding.
     /// Recheck today's calendar outside the write transaction. The transaction
     /// validates authorization, state and equivalence to the frozen folds.
     pub(super) fn combine_retry_dates(

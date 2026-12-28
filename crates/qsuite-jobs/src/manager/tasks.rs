@@ -2229,7 +2229,6 @@ impl TaskManager {
                     tx.execute("UPDATE tasks SET progress_unit='折' WHERE task_id=?",[new])?;
                     if tx.execute("INSERT INTO study_combine_runs(task_id,study_id,segment_seq,target_name,description,tags_json,base_factor_id,input_factor_ids_json,combine_config_json,factor_set_id,training_plan_json,reuse_factor_id)
                         SELECT ?1,study_id,segment_seq,?4,description,tags_json,base_factor_id,input_factor_ids_json,combine_config_json,factor_set_id,?5,?6 FROM study_combine_runs WHERE task_id=?3",params![new,stamp,id,resolved_name,combine_plan,reuse])?!=1{return Err(conflict(id))}
-                    FactorService::bind_combine_retry_in(tx,new,id,&stamp)?;
                     None
                 }
                 TaskKind::Backtest=>{
@@ -2248,8 +2247,16 @@ impl TaskManager {
                         SELECT ?1,study_id,segment_seq,?4,strategy_id,strategy_build_id,request_json FROM backtest_tasks WHERE task_id=?3",params![new,stamp,id,resolved_name])?!=1{return Err(conflict(id))}
                     None
                 }
-                TaskKind::FactorEval=>Some("INSERT INTO factor_eval_tasks(task_id,mining_arena_id,study_id,segment_seq,factor_id,target_kind,request_json,created_at,updated_at)
-                    SELECT ?1,mining_arena_id,study_id,segment_seq,factor_id,target_kind,request_json,?2,?2 FROM factor_eval_tasks WHERE task_id=?3"),
+                TaskKind::FactorEval=>{
+                    let factor_id: Option<i64> = tx.query_row(
+                        "SELECT factor_id FROM factor_eval_tasks WHERE task_id=?", [id], |r| r.get(0),
+                    )?;
+                    if let Some(fid) = factor_id {
+                        FactorService::require_combine_inputs_in(tx, fid)?;
+                    }
+                    Some("INSERT INTO factor_eval_tasks(task_id,mining_arena_id,study_id,segment_seq,factor_id,target_kind,request_json,created_at,updated_at)
+                    SELECT ?1,mining_arena_id,study_id,segment_seq,factor_id,target_kind,request_json,?2,?2 FROM factor_eval_tasks WHERE task_id=?3")
+                },
                 TaskKind::SegmentEval=>{
                     let (study_id, segment_seq, raw_ids): (i64, i32, String) = tx.query_row(
                         "SELECT study_id, segment_seq, factor_ids_json FROM study_segment_eval_tasks WHERE task_id=?1",
@@ -2285,6 +2292,9 @@ impl TaskManager {
                         .collect::<rusqlite::Result<_>>()?;
                     if pending_ids.is_empty() {
                         return Err(conflict(id));
+                    }
+                    for &fid in &pending_ids {
+                        FactorService::require_combine_inputs_in(tx, fid)?;
                     }
                     let after_combine: i64 = tx.query_row(
                         "SELECT coalesce(max(task_id), 0) FROM study_combine_runs WHERE study_id=?1",

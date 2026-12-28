@@ -763,9 +763,24 @@ pub struct RelatedFactorSummary {
 pub struct LgbmInputFactorSnapshot {
     pub id: Option<i64>,
     pub name: String,
+    #[serde(default)]
     pub expr_hash: String,
     pub warmup_days: usize,
+    #[serde(default)]
     pub expr_toml: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CombineInputIssueKind {
+    Mismatch,
+    Unverified,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CombineInputIssue {
+    pub kind: CombineInputIssueKind,
+    pub message: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -849,6 +864,8 @@ pub struct FactorDetail {
     #[serde(default, alias = "segment_evals")]
     pub segment_history: Vec<FactorSegmentEval>,
     pub evals: Vec<FactorEvalSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_issue: Option<CombineInputIssue>,
     pub lgbm_spec: Option<LgbmFactorSpec>,
     #[serde(default)]
     pub gru_spec: Option<FactorGruSpec>,
@@ -875,6 +892,8 @@ pub struct FactorFullDetail {
     #[serde(default, alias = "segment_evals")]
     pub segment_history: Vec<FactorSegmentEval>,
     pub evals: Vec<FactorEvalWithDetail>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_issue: Option<CombineInputIssue>,
     pub lgbm_spec: Option<LgbmFactorSpec>,
     #[serde(default)]
     pub gru_spec: Option<FactorGruSpec>,

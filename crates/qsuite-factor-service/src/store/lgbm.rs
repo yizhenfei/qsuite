@@ -4,6 +4,8 @@ use qsuite_storage::blobs::{put_blob, validate_sha256};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 mod active_folds;
+mod input_proof;
+pub(super) use input_proof::{archived_issue, require_editable};
 mod plan;
 pub(super) use plan::check_continuation;
 mod runs;
@@ -210,6 +212,7 @@ fn register(
         .map_err(|e| FactorServiceError::InvalidInput(e.to_string()))?;
     let study = load_study(tx, Some(study_id))?;
     require_phase(&study, PhaseKind::FactorCombine)?;
+    input_proof::validate_registration(&input)?;
     let report = input.report;
     eval::check_range(
         &study,
@@ -262,6 +265,7 @@ fn register(
     }
 
     let (id, already_attached) = if let Some((id, attached)) = reusable_result? {
+        FactorService::require_combine_inputs_in(tx, id)?;
         let train_end: String = tx.query_row(
             "SELECT train_end_date FROM factor_combine_specs WHERE factor_id=?",
             [id],

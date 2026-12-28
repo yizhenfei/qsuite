@@ -186,6 +186,7 @@ pub fn evaluate_archived_lgbm_factor(
     config: &EvalConfig,
     factor: &FactorRecord,
 ) -> Result<FactorEvalReport> {
+    spec.require_verified_inputs()?;
     if let Some(pn) = &spec.combine_config.post_neutralize {
         pn.validate().map_err(invalid)?;
     }
@@ -243,6 +244,9 @@ pub(super) fn execute_study_combine_run_with_backend(
     if run.status != StudyCombineRunStatus::Running || stop.load(Ordering::Acquire) {
         return Ok(run);
     }
+    // The scheduler owns first binding, including publication backoff,
+    // epoch checks and reuse of an already pinned recovery checkpoint.
+    backend.bind_market_snapshot(stop).map_err(combine_error)?;
     let CombineExecution {
         study,
         factors,
@@ -720,38 +724,8 @@ pub(super) fn execute_study_combine_run_with_backend(
     {
         return Err(invalid("invalid combination result"));
     }
-    let snapshots = report
-        .factors
-        .iter()
-        .zip(&factors)
-        .map(|(meta, f)| {
-            Ok::<_, FactorServiceError>(LgbmInputFactorSnapshot {
-                id: meta.id,
-                name: meta.name.clone(),
-                expr_hash: meta.expr_hash.clone(),
-                warmup_days: meta.warmup_days,
-                expr_toml: f.expr_toml.clone().ok_or_else(|| {
-                    FactorServiceError::InvalidInput(format!("factor #{} missing expr_toml", f.id))
-                })?,
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let extra_snapshots = report
-        .extra_factors
-        .iter()
-        .zip(&extra_factors)
-        .map(|(meta, f)| {
-            Ok::<_, FactorServiceError>(LgbmInputFactorSnapshot {
-                id: meta.id,
-                name: meta.name.clone(),
-                expr_hash: meta.expr_hash.clone(),
-                warmup_days: meta.warmup_days,
-                expr_toml: f.expr_toml.clone().ok_or_else(|| {
-                    FactorServiceError::InvalidInput(format!("factor #{} missing expr_toml", f.id))
-                })?,
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let snapshots = archive_inputs(&report.factors, &factors)?;
+    let extra_snapshots = archive_inputs(&report.extra_factors, &extra_factors)?;
     let sha = put_blob(blobs_dir, model_bytes)?;
     if !sha.eq_ignore_ascii_case(&output.model_sha256) {
         return Err(invalid("combination model CAS digest mismatch"));
@@ -773,12 +747,50 @@ pub(super) fn execute_study_combine_run_with_backend(
     }
 }
 
+// Report metadata is in feature order, which can differ from request
+// order when an extra marks a primary column. Use only the input records
+// captured for this execution, never a fresh lookup by name or position.
+fn archive_inputs(
+    metadata: &[qsuite_factor_types::combine::CombineFactorMeta],
+    inputs: &[FactorRecord],
+) -> Result<Vec<LgbmInputFactorSnapshot>> {
+    let mut records: std::collections::BTreeMap<_, _> = inputs.iter().map(|f| (f.id, f)).collect();
+    if records.len() != inputs.len() || metadata.len() != inputs.len() {
+        return Err(invalid("missing or ambiguous combination inputs"));
+    }
+    metadata
+        .iter()
+        .map(|meta| {
+            let f = meta
+                .id
+                .and_then(|id| records.remove(&id))
+                .filter(|f| meta.expr_hash == f.expr_hash)
+                .ok_or_else(|| {
+                    invalid(
+                        "combination feature ID or expression does not match its training input",
+                    )
+                })?;
+            Ok(LgbmInputFactorSnapshot {
+                id: meta.id,
+                name: meta.name.clone(),
+                expr_hash: meta.expr_hash.clone(),
+                warmup_days: meta.warmup_days,
+                expr_toml: f
+                    .expr_toml
+                    .clone()
+                    .ok_or_else(|| invalid(format!("factor #{} missing expr_toml", f.id)))?,
+            })
+        })
+        .collect()
+}
+
 pub fn lgbm_eval_request(
     spec: LgbmFactorSpec,
     factor_expr_hash: String,
     eval_template: EvalConfig,
     blobs_dir: &Path,
 ) -> Result<ComputeRequest> {
+    spec.require_verified_inputs()?;
     let ts_zscore_col_indices = spec.ts_zscore_col_indices();
     lgbm_eval_request_for_model(
         spec.input_factors,
@@ -937,8 +949,15 @@ pub(crate) fn ensure_segment_continuation_model(
     blobs_dir: &Path,
     stop: &AtomicBool,
 ) -> Result<SegmentCombineModelRecord> {
+    spec.require_verified_inputs()?;
     if let Some(existing) = store.get_segment_combine_model(factor.id, study.id, segment_seq)? {
+        spec.check_segment_inputs(&existing.input_factors, &existing.extra_factors)?;
         return Ok(existing);
+    }
+    let previous =
+        store.latest_segment_combine_model_up_to(factor.id, study.id, segment_seq - 1)?;
+    if let Some(prev) = &previous {
+        spec.check_segment_inputs(&prev.input_factors, &prev.extra_factors)?;
     }
     let slice_records = if let Some(plan) =
         store.combine_continuation_plan(study, factor.id, segment_seq)?
@@ -965,25 +984,24 @@ pub(crate) fn ensure_segment_continuation_model(
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    let (prev_inputs, prev_extra, prev_sha, prev_summaries, prev_cells) = if let Some(prev) =
-        store.latest_segment_combine_model_up_to(factor.id, study.id, segment_seq - 1)?
-    {
-        (
-            prev.input_factors,
-            prev.extra_factors,
-            prev.model_blob_sha256,
-            prev.folds,
-            prev.oos_predicted_cells,
-        )
-    } else {
-        (
-            spec.input_factors.clone(),
-            spec.extra_factors.clone(),
-            spec.model_blob_sha256.clone(),
-            spec.folds.clone(),
-            spec.oos_predicted_cells,
-        )
-    };
+    let (prev_inputs, prev_extra, prev_sha, prev_summaries, prev_cells) =
+        if let Some(prev) = previous {
+            (
+                prev.input_factors,
+                prev.extra_factors,
+                prev.model_blob_sha256,
+                prev.folds,
+                prev.oos_predicted_cells,
+            )
+        } else {
+            (
+                spec.input_factors.clone(),
+                spec.extra_factors.clone(),
+                spec.model_blob_sha256.clone(),
+                spec.folds.clone(),
+                spec.oos_predicted_cells,
+            )
+        };
     let prev_bytes = read_blob(blobs_dir, &prev_sha)?;
     qsuite_worker_proto::verify_blob_sha256(&prev_bytes, &prev_sha).map_err(combine_error)?;
     let mut prev_folds = decode_fold_models_blob(&prev_bytes)
@@ -1001,6 +1019,12 @@ pub(crate) fn ensure_segment_continuation_model(
             }
         }
         for fid in extra_needed {
+            // A newly selected primary can already be an archived extra.
+            // Keep its original formula when moving it into the primary matrix.
+            if let Some(archived) = prev_extra.iter().find(|f| f.id == Some(fid)) {
+                new_inputs.push(archived.clone());
+                continue;
+            }
             let rec = store.get_factor_in_study(Some(study.id), &fid.to_string())?;
             let expr_toml = rec.expr_toml.ok_or_else(|| {
                 FactorServiceError::InvalidInput(format!("factor #{fid} missing expr_toml"))
@@ -1517,6 +1541,9 @@ pub(super) fn evaluate_frozen_lgbm_on_segment_with_backend(
         lgbm_models.retain(|(factor, _)| allowed_set.contains(&factor.id));
         gru_models.retain(|(factor, _)| allowed_set.contains(&factor.id));
     }
+    for (_, spec) in &lgbm_models {
+        spec.require_verified_inputs()?;
+    }
     let pending_len = lgbm_models.len() + gru_models.len();
     if pending_len == 0 || stop.load(Ordering::Acquire) {
         return Ok(0);
@@ -1662,3 +1689,6 @@ pub(super) fn evaluate_frozen_lgbm_on_segment_with_backend(
     }
     Ok(count)
 }
+
+#[cfg(test)]
+mod archive_inputs_tests;
