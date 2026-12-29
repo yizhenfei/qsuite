@@ -25,6 +25,18 @@ qsuite factor-set show "$SET_ID" --json
 qsuite factor-set create --name "$SET_NAME" --factors "$FACTOR_IDS" --json
 ```
 
+## 可选的合成后中性化
+
+对 A 股股票截面，可在每日信号合成后、EMA 平滑前削弱市值和波动率暴露。以下命令预检联合中性化，保留行业均值，移除两个方向各 80% 的行业内线性暴露。
+
+```bash
+qsuite combine run --factor-set "$SET_ID" \
+  --overrides '{"post_neutralize":{"style":"vol_size","strength":0.8}}' \
+  --dry-run --json
+```
+
+预检通过后保留同一组参数，去掉 `--dry-run` 提交。只处理市值时用 `size`，只处理波动率时用 `vol`。`size` 和 `vol_size` 默认控制行业，不能指定 `sector_size`。`vol` 默认控制行业和市值。满强度消除受控方向的线性暴露，报告中的秩相关仍可能非零。详细计算口径见[合成后中性化](../design/combine-post-neutralize.md)。
+
 ## 提交与追踪
 
 ```bash

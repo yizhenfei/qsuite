@@ -55,6 +55,7 @@ export const qualityFailureLabels: Record<QualityFailure, string> = {
   low_rank_autocorr: '1 日秩自相关过低',
   unstable_periods: '分年稳定性不足',
   single_period_concentration: '单年收益过度集中',
+  style_exposure: '风格暴露不符合限制',
 };
 export const taskScopeLabels: Record<'mining_arena' | 'study' | 'global', string> = {
   mining_arena: '挖掘靶场',

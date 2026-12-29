@@ -63,6 +63,11 @@ impl Fixture {
                 },
                 "",
                 None,
+                &self.store.mining_defaults().unwrap(),
+                &FactorService::from_pool(self.store.pool().clone())
+                    .get_mining_arena(&self.arena.to_string())
+                    .unwrap()
+                    .arena,
             )
             .unwrap();
         let task = self

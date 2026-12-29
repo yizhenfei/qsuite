@@ -1,3 +1,6 @@
+#[path = "orchestrator_e2e/style_probe.rs"]
+mod style_probe;
+
 use qsuite_core::*;
 use qsuite_eval::{DedupPanelCache, EvalContext, FingerprintConfig};
 use qsuite_factor::{FactorSpec, check_factor};

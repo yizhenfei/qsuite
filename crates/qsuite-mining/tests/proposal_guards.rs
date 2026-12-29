@@ -1,3 +1,6 @@
+#[path = "proposal_guards/style_limits.rs"]
+mod style_limits;
+
 use qsuite_core::*;
 use qsuite_factor_service::*;
 use qsuite_mining::*;
@@ -247,6 +250,7 @@ fn config_validation_and_hash_invariance_for_exclude_groups_and_style_gate() {
     with_style.style_gate = StyleGateConfig {
         min_corr_vol: Some(-0.2),
         min_corr_size: Some(-0.3),
+        ..Default::default()
     };
     assert!(with_style.validate().is_ok());
     assert_ne!(base.config_hash(), with_style.config_hash());
@@ -265,18 +269,22 @@ fn config_validation_and_hash_invariance_for_exclude_groups_and_style_gate() {
         StyleGateConfig {
             min_corr_vol: Some(1.1),
             min_corr_size: None,
+            ..Default::default()
         },
         StyleGateConfig {
             min_corr_vol: Some(f64::NAN),
             min_corr_size: None,
+            ..Default::default()
         },
         StyleGateConfig {
             min_corr_vol: None,
             min_corr_size: Some(-1.01),
+            ..Default::default()
         },
         StyleGateConfig {
             min_corr_vol: None,
             min_corr_size: Some(f64::INFINITY),
+            ..Default::default()
         },
     ] {
         assert!(bad.validate().is_err());
@@ -326,8 +334,11 @@ fn prompt_and_coverage_respect_exclude_groups_and_no_auto_flip() {
         max_ast_nodes: Some(24),
         max_ast_depth: Some(5),
         auto_flip_sign: Some(false),
-        min_corr_vol: Some(-0.15),
-        min_corr_size: Some(-0.25),
+        style_gate: StyleGateConfig {
+            min_corr_vol: Some(-0.15),
+            min_corr_size: Some(-0.25),
+            ..Default::default()
+        },
     });
     assert!(brief.contains("Excluded field groups (hard ban"));
     assert!(brief.contains("fundamental, industry"));
@@ -414,8 +425,11 @@ fn prompt_examples_baseline_and_style_precision_follow_effective_config() {
         max_ast_nodes: None,
         max_ast_depth: None,
         auto_flip_sign: Some(false),
-        min_corr_vol: Some(0.1234),
-        min_corr_size: Some(-0.0567),
+        style_gate: StyleGateConfig {
+            min_corr_vol: Some(0.1234),
+            min_corr_size: Some(-0.0567),
+            ..Default::default()
+        },
     });
     assert!(
         brief_cna.contains("baseline price/volume fields"),
@@ -513,8 +527,11 @@ fn prompt_examples_baseline_and_style_precision_follow_effective_config() {
         max_ast_nodes: None,
         max_ast_depth: None,
         auto_flip_sign: None,
-        min_corr_vol: None,
-        min_corr_size: None,
+        style_gate: StyleGateConfig {
+            min_corr_vol: None,
+            min_corr_size: None,
+            ..Default::default()
+        },
     });
     assert!(
         brief_crypto.contains("baseline OHLCV, orderflow fields"),
@@ -721,6 +738,7 @@ fn window_probe_trigger_respects_auto_flip_sign() {
     let style_cfg = StyleGateConfig {
         min_corr_vol: Some(-0.2),
         min_corr_size: Some(-0.3),
+        ..Default::default()
     };
     assert_eq!(
         evaluate_style_gate(&report, &style_cfg),
@@ -787,6 +805,7 @@ fn orchestrator_enforces_exclude_groups_no_auto_flip_and_style_gate_without_tigh
     cfg.style_gate = StyleGateConfig {
         min_corr_vol: Some(0.5),
         min_corr_size: Some(0.5),
+        ..Default::default()
     };
     let cfg_toml = toml::to_string(&cfg).unwrap();
 

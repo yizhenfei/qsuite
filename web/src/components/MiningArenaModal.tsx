@@ -1,7 +1,9 @@
+import { StyleGateFields } from './StyleGateFields';
+import { parseStyleGate, styleConstraints, styleInputs } from './styleGate';
 import { useState } from 'react';
 import type { FormEvent } from 'react';
 import { api } from '../api/client';
-import type { MarketDomain, MiningArenaDetail, MiningArenaRecord } from '../api/types';
+import type { MarketDomain, MiningArenaDetail, MiningArenaRecord, StyleGateConfig } from '../api/types';
 import { marketLabels } from './crypto';
 import { Dialog, ErrorText, errorMessage, useQuery } from './ui';
 import { execPriceLabel, isStockOnlyNeutralize, neutralizeLabel, neutralizeOptions } from './studyLabels';
@@ -63,6 +65,7 @@ export default function MiningArenaModal({
   const [minRankIcAnnIr, setMinRankIcAnnIr] = useState(
     existing?.arena.min_rank_ic_ann_ir != null ? String(existing.arena.min_rank_ic_ann_ir) : '',
   );
+  const [style, setStyle] = useState(() => styleInputs(existing?.arena));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
 
@@ -77,6 +80,7 @@ export default function MiningArenaModal({
     let parsedMinRankAutocorr: number | null = null;
     let parsedMinRankIc: number | null = null;
     let parsedMinRankIcAnnIr: number | null = null;
+    let parsedStyle: StyleGateConfig = {};
     if (!isLocked) {
       if (!startDate || !endDate) return setError('挖掘靶场必须指定闭合时间窗（起止日期均必填）');
       if (startDate > endDate) return setError('起始日期不能晚于截止日期');
@@ -99,6 +103,9 @@ export default function MiningArenaModal({
           minRankIcAnnIr,
         });
         if (!gates.ok) return setError(gates.error);
+        const limits = parseStyleGate(style, universe, isEdit);
+        if (!limits.ok) return;
+        parsedStyle = limits.value;
         parsedMaxTurnover = gates.value.max_two_sided_turnover;
         parsedMinMarginBps = gates.value.min_margin_bps;
         parsedMinRankAutocorr = gates.value.min_rank_autocorr_1d;
@@ -125,6 +132,7 @@ export default function MiningArenaModal({
               start_date: startDate,
               end_date: endDate,
               ...(isCrypto ? {} : {
+                ...parsedStyle,
                 ic_horizon: parsedIcHorizon,
                 max_two_sided_turnover: parsedMaxTurnover,
                 min_margin_bps: parsedMinMarginBps,
@@ -149,6 +157,7 @@ export default function MiningArenaModal({
           start_date: startDate,
           end_date: endDate,
           ...(isCrypto ? {} : {
+            ...parsedStyle,
             ic_horizon: parsedIcHorizon,
             max_two_sided_turnover: parsedMaxTurnover ?? undefined,
             min_margin_bps: parsedMinMarginBps ?? undefined,
@@ -212,6 +221,7 @@ export default function MiningArenaModal({
                 {existing.arena.min_rank_autocorr_1d != null && (
                   <span>最低 1 日秩自相关 {existing.arena.min_rank_autocorr_1d}</span>
                 )}
+                {styleConstraints(existing.arena).map((text) => <span key={text}>{text}</span>)}
                 {existing.arena.min_rank_ic != null && (
                   <span>最低主周期 RankIC {existing.arena.min_rank_ic}</span>
                 )}
@@ -334,6 +344,7 @@ export default function MiningArenaModal({
                         value={minRankAutocorr} onChange={(e) => setMinRankAutocorr(e.target.value)} />
                     </label>
                   </div>
+                  <StyleGateFields values={style} onChange={setStyle} universe={universe} />
                 </>
               )}
 

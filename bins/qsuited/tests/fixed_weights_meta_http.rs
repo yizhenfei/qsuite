@@ -107,7 +107,10 @@ async fn fixed_weights_meta_combine_end_to_end_http_watermark_dedup_export_and_c
 
     // 1. Check GET /api/capabilities exposes fixed_weights contract.
     let caps = get(&router, "/api/capabilities").await;
-    assert_eq!(caps["protocol_version"], 52);
+    assert_eq!(
+        caps["protocol_version"],
+        qsuite_worker_proto::PROTOCOL_VERSION
+    );
     let methods = caps["combine"]["linear_methods"].as_array().unwrap();
     assert!(methods.iter().any(|v| v == "fixed_weights"));
     assert_eq!(

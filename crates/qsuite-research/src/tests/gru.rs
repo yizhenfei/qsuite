@@ -1,3 +1,4 @@
+mod style_gate;
 use super::*;
 use crate::gru::{RunConfig, execute};
 use qsuite_factor_types::gru::*;

@@ -2471,12 +2471,35 @@ pub struct MiningArenaRecord {
     pub min_rank_ic: Option<f64>,
     #[serde(default)]
     pub min_rank_ic_ann_ir: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_corr_vol: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_corr_size: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_corr_vol: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_abs_corr_vol: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_corr_size: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_abs_corr_size: Option<f64>,
     pub status: MiningArenaStatus,
     pub created_at: String,
     pub updated_at: String,
 }
 
 impl MiningArenaRecord {
+    pub fn style_gate(&self) -> qsuite_factor_types::gate::StyleGateConfig {
+        qsuite_factor_types::gate::StyleGateConfig {
+            min_corr_vol: self.min_corr_vol,
+            min_corr_size: self.min_corr_size,
+            max_corr_vol: self.max_corr_vol,
+            max_abs_corr_vol: self.max_abs_corr_vol,
+            max_corr_size: self.max_corr_size,
+            max_abs_corr_size: self.max_abs_corr_size,
+        }
+    }
+
     /// Returns this arena's configured cross-sectional admission gates, if any are set.
     pub fn admission_gate(&self) -> Option<qsuite_factor_types::gate::ArenaAdmissionGate> {
         let gate = qsuite_factor_types::gate::ArenaAdmissionGate {
@@ -2485,6 +2508,12 @@ impl MiningArenaRecord {
             min_rank_autocorr_1d: self.min_rank_autocorr_1d,
             min_rank_ic: self.min_rank_ic,
             min_rank_ic_ann_ir: self.min_rank_ic_ann_ir,
+            min_corr_vol: self.min_corr_vol,
+            min_corr_size: self.min_corr_size,
+            max_corr_vol: self.max_corr_vol,
+            max_abs_corr_vol: self.max_abs_corr_vol,
+            max_corr_size: self.max_corr_size,
+            max_abs_corr_size: self.max_abs_corr_size,
         };
         (!gate.is_empty()).then_some(gate)
     }
@@ -2504,6 +2533,7 @@ impl MiningArenaRecord {
     /// Execution-time monotonic floor enforcement for GP runs (never down-scales
     /// explicit `min_ic_periods` or overwrites resolved RankIC thresholds).
     pub fn enforce_gp_floors(&self, cfg: &mut qsuite_factor_types::gp::GpMineConfig) {
+        cfg.style_gate.tighten(self.style_gate());
         self.enforce_quality_gate_floors(&mut cfg.quality_gate);
         if let Some(floor) = self.min_rank_autocorr_1d {
             cfg.fitness.min_rank_autocorr = cfg.fitness.min_rank_autocorr.max(floor);
@@ -2557,6 +2587,7 @@ impl MiningArenaRecord {
         explicit_fitness_min_ic_periods: bool,
     ) {
         self.tighten_quality_gate_with_explicit(&mut cfg.quality_gate, explicit_qg);
+        cfg.style_gate.tighten(self.style_gate());
         if let Some(floor) = self.min_rank_autocorr_1d {
             cfg.fitness.min_rank_autocorr = cfg.fitness.min_rank_autocorr.max(floor);
         }
@@ -2588,6 +2619,12 @@ pub struct CreateMiningArenaInput<'a> {
     pub min_rank_autocorr_1d: Option<f64>,
     pub min_rank_ic: Option<f64>,
     pub min_rank_ic_ann_ir: Option<f64>,
+    pub min_corr_vol: Option<f64>,
+    pub min_corr_size: Option<f64>,
+    pub max_corr_vol: Option<f64>,
+    pub max_abs_corr_vol: Option<f64>,
+    pub max_corr_size: Option<f64>,
+    pub max_abs_corr_size: Option<f64>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -2609,6 +2646,12 @@ pub struct UpdateMiningArenaInput<'a> {
     pub min_rank_autocorr_1d: Option<Option<f64>>,
     pub min_rank_ic: Option<Option<f64>>,
     pub min_rank_ic_ann_ir: Option<Option<f64>>,
+    pub min_corr_vol: Option<Option<f64>>,
+    pub min_corr_size: Option<Option<f64>>,
+    pub max_corr_vol: Option<Option<f64>>,
+    pub max_abs_corr_vol: Option<Option<f64>>,
+    pub max_corr_size: Option<Option<f64>>,
+    pub max_abs_corr_size: Option<Option<f64>>,
     pub status: Option<MiningArenaStatus>,
 }
 

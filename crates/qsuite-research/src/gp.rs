@@ -843,22 +843,30 @@ fn run_gp_batch(
     eval: &EvalConfig,
     fp: Option<FingerprintConfig>,
     warmup_days: usize,
-    subperiod_count: usize,
-    fitness: &qsuite_factor_types::gp::GpFitnessConfig,
+    training: bool,
+    config: &GpMineConfig,
     items: Vec<EvalGpBatchItem>,
     stop: &AtomicBool,
 ) -> Result<EvalGpBatchOutput> {
     check_stop(Some(stop))?;
+    let fitness = &config.fitness;
     let req = EvalGpBatchRequest {
         eval: eval.clone(),
         fp,
         warmup_days,
         extra_fields: Vec::new(),
-        subperiod_count,
+        subperiod_count: if training { 4 } else { 2 },
         min_coverage_ratio: fitness.min_coverage_ratio,
         max_tie_ratio: fitness.max_tie_ratio,
         min_ic_periods: fitness.min_ic_periods,
         min_rank_autocorr: fitness.min_rank_autocorr,
+        // The holdout is only an IC stability test. Never use its style to select parents.
+        style_gate: if training {
+            config.style_gate
+        } else {
+            StyleGateConfig::default()
+        },
+        auto_flip_sign: config.quality_gate.auto_flip_sign,
         items,
     };
     let ComputeResponse::GpBatchEvaluated(out) =
@@ -984,6 +992,64 @@ fn attach_rejection_report_metrics(
         "top5_ann_excess_5d".into(),
         serde_json::json!(research.and_then(|r| r.top5_ann_excess_5d)),
     );
+}
+
+/// Evaluate the oriented report returned by the worker. A task-only rejection
+/// must not prevent other jobs from trying this expression in the same arena.
+struct GpStyleCheck {
+    failures: Vec<StyleFailure>,
+    task_only: bool,
+}
+
+impl GpStyleCheck {
+    fn apply(
+        eval: &mut CandidateEvaluation,
+        config: &GpMineConfig,
+        range: &MiningArenaRecord,
+    ) -> Self {
+        let failures = config.style_gate.evaluate(&eval.report);
+        let task_only = qsuite_worker_proto::gate::is_task_only_style_rejection(
+            &failures,
+            &eval.report,
+            eval.universe_avg,
+            range.admission_gate().as_ref(),
+        );
+        if !failures.is_empty() {
+            eval.verdict.passed = false;
+        }
+        Self {
+            failures,
+            task_only,
+        }
+    }
+
+    fn detail(&self, eval: &CandidateEvaluation) -> serde_json::Value {
+        let mut detail = serde_json::json!(eval.verdict);
+        if !self.failures.is_empty() {
+            detail["style_failures"] = serde_json::json!(self.failures);
+        }
+        attach_rejection_report_metrics(&mut detail, &eval.report);
+        detail
+    }
+}
+
+fn gp_gate1_rejection<'a>(
+    arena_id: i64,
+    run_id: i64,
+    checked: &'a qsuite_factor::CheckedFactor,
+    summary_json: &'a str,
+    task_only: bool,
+) -> Option<SaveArenaRejectionCmd<'a>> {
+    (!task_only).then_some(SaveArenaRejectionCmd {
+        arena_id,
+        job_id: Some(run_id),
+        checked,
+        origin: ArenaRejectionOrigin::Gp,
+        source_model: Some("stgp"),
+        hypothesis: None,
+        reason: ArenaRejectReason::QualityFailed,
+        summary_json,
+    })
 }
 
 #[derive(Default)]
@@ -1249,6 +1315,10 @@ pub fn execute_gp_run(
     config.validate().map_err(invalid)?;
     range.enforce_gp_floors(&mut config);
     config.validate().map_err(invalid)?;
+    config
+        .style_gate
+        .validate_for_market(MarketDomain::CnA, &range.universe)
+        .map_err(invalid)?;
 
     let split = compute_split_dates(
         &range.start_date,
@@ -1399,8 +1469,8 @@ pub fn execute_gp_run(
                 &train_eval,
                 (!accepted_ids.is_empty()).then(|| fp_cfg.clone()),
                 warmup_days,
-                4,
-                &config.fitness,
+                true,
+                &config,
                 items,
                 stop,
             )?
@@ -1520,14 +1590,7 @@ pub fn execute_gp_run(
         })
         .collect();
     let val_out = run_gp_batch(
-        backend,
-        &val_eval,
-        None,
-        val_warmup,
-        2,
-        &config.fitness,
-        val_items,
-        stop,
+        backend, &val_eval, None, val_warmup, false, &config, val_items, stop,
     )?;
     let val_by_key: BTreeMap<usize, GpFastMetrics> = val_out
         .items
@@ -1675,6 +1738,7 @@ pub fn execute_gp_run(
         original_expr_toml: String,
         original_diag: String,
         original_report: Box<qsuite_eval::FactorEvalReport>,
+        task_only: bool,
         candidate_windows: Vec<i64>,
         variants: Vec<(i64, String, usize)>,
     }
@@ -1694,7 +1758,7 @@ pub fn execute_gp_run(
             .checked
             .remove(&pos)
             .ok_or_else(|| invalid("missing checked GP candidate"))?;
-        let eval_res = match res.evaluation {
+        let mut eval_res = match res.evaluation {
             Ok(Some(eval)) => eval,
             Ok(None) => {
                 store.write_tx(|tx| {
@@ -1751,10 +1815,9 @@ pub fn execute_gp_run(
             }
         };
 
+        let style = GpStyleCheck::apply(&mut eval_res, &config, &range);
         if !eval_res.verdict.passed || eval_res.fingerprint.is_none() {
-            let mut diag_val = serde_json::json!(eval_res.verdict);
-            attach_rejection_report_metrics(&mut diag_val, &eval_res.report);
-            let diag = finalists.diagnostic(pos, diag_val);
+            let diag = finalists.diagnostic(pos, style.detail(&eval_res));
             let orig_ic = res.raw_rank_ic_mean.or(eval_res.report.rank_ic.mean);
             let has_blocking = eval_res.verdict.failures.iter().any(|f| {
                 matches!(
@@ -1829,6 +1892,7 @@ pub fn execute_gp_run(
                             original_expr_toml: res.expr_toml.clone(),
                             original_diag: diag,
                             original_report: Box::new(eval_res.report),
+                            task_only: style.task_only,
                             candidate_windows: valid_windows,
                             variants,
                         });
@@ -1837,19 +1901,11 @@ pub fn execute_gp_run(
                 }
             }
             store.write_tx(|tx| {
-                FactorService::save_rejected_candidate_in(
-                    tx,
-                    qsuite_factor_service::SaveArenaRejectionCmd {
-                        arena_id: range.id,
-                        job_id: Some(run_id),
-                        checked: &checked,
-                        origin: qsuite_factor_service::ArenaRejectionOrigin::Gp,
-                        source_model: Some("stgp"),
-                        hypothesis: None,
-                        reason: qsuite_factor_service::ArenaRejectReason::QualityFailed,
-                        summary_json: &diag,
-                    },
-                )?;
+                if let Some(cmd) =
+                    gp_gate1_rejection(range.id, run_id, &checked, &diag, style.task_only)
+                {
+                    FactorService::save_rejected_candidate_in(tx, cmd)?;
+                }
                 FactorService::record_gp_elite_in(
                     tx,
                     run_id,
@@ -1962,6 +2018,8 @@ pub fn execute_gp_run(
                 two_sided_turnover: f64::INFINITY,
             }];
             let mut tested_windows = Vec::new();
+            let mut rejected_styles = BTreeMap::new();
+            let mut task_only = pc.task_only;
             let mut passed_evals: BTreeMap<
                 i64,
                 (String, qsuite_worker_proto::CandidateEvaluation),
@@ -1981,8 +2039,13 @@ pub fn execute_gp_run(
                             two_sided_turnover: f64::INFINITY,
                         });
                     }
-                    Ok(Some(ev)) => {
+                    Ok(Some(mut ev)) => {
                         tested_windows.push(*w);
+                        let style = GpStyleCheck::apply(&mut ev, &config, &range);
+                        if !style.failures.is_empty() {
+                            task_only |= style.task_only;
+                            rejected_styles.insert(*w, style.failures);
+                        }
                         let ic = p_res
                             .raw_rank_ic_mean
                             .or(ev.report.rank_ic.mean)
@@ -2071,23 +2134,18 @@ pub fn execute_gp_run(
                         .unwrap_or(serde_json::Value::Null),
                 });
                 attach_rejection_report_metrics(&mut diag_val, &pc.original_report);
+                if !rejected_styles.is_empty() {
+                    diag_val["window_probe"]["style_failures"] = serde_json::json!(rejected_styles);
+                }
                 let diag = diag_val.to_string();
                 let compiled = qsuite_factor::compile_expr(market, &pc.original_expr_toml)
                     .map_err(FactorServiceError::Factor)?;
                 store.write_tx(|tx| {
-                    FactorService::save_rejected_candidate_in(
-                        tx,
-                        qsuite_factor_service::SaveArenaRejectionCmd {
-                            arena_id: range.id,
-                            job_id: Some(run_id),
-                            checked: &compiled,
-                            origin: qsuite_factor_service::ArenaRejectionOrigin::Gp,
-                            source_model: Some("stgp"),
-                            hypothesis: None,
-                            reason: qsuite_factor_service::ArenaRejectReason::QualityFailed,
-                            summary_json: &diag,
-                        },
-                    )?;
+                    if let Some(cmd) =
+                        gp_gate1_rejection(range.id, run_id, &compiled, &diag, task_only)
+                    {
+                        FactorService::save_rejected_candidate_in(tx, cmd)?;
+                    }
                     FactorService::record_gp_elite_in(
                         tx,
                         run_id,
@@ -2159,32 +2217,26 @@ pub fn execute_gp_run(
                 let idx = rebind_indices[res.key_id];
                 let survivor = &mut gate1_passed[idx];
                 match res.evaluation {
-                    Ok(Some(eval))
+                    Ok(Some(mut eval))
                         if res.expr_toml == survivor.expr_toml
                             && eval.report.expr_hash == survivor.checked.expr_hash =>
                     {
+                        let style = GpStyleCheck::apply(&mut eval, &config, &range);
                         if eval.verdict.passed && eval.fingerprint.is_some() {
                             survivor.eval_res = eval;
                             survivor.blob_source = SurvivorBlobs::ProbeStored;
                         } else {
-                            let mut diag_val = serde_json::json!(eval.verdict);
-                            attach_rejection_report_metrics(&mut diag_val, &eval.report);
-                            let diag = finalists.diagnostic(survivor.pos, diag_val);
+                            let diag = finalists.diagnostic(survivor.pos, style.detail(&eval));
                             store.write_tx(|tx| {
-                                FactorService::save_rejected_candidate_in(
-                                    tx,
-                                    qsuite_factor_service::SaveArenaRejectionCmd {
-                                        arena_id: range.id,
-                                        job_id: Some(run_id),
-                                        checked: &survivor.checked,
-                                        origin: qsuite_factor_service::ArenaRejectionOrigin::Gp,
-                                        source_model: Some("stgp"),
-                                        hypothesis: None,
-                                        reason:
-                                            qsuite_factor_service::ArenaRejectReason::QualityFailed,
-                                        summary_json: &diag,
-                                    },
-                                )?;
+                                if let Some(cmd) = gp_gate1_rejection(
+                                    range.id,
+                                    run_id,
+                                    &survivor.checked,
+                                    &diag,
+                                    style.task_only,
+                                ) {
+                                    FactorService::save_rejected_candidate_in(tx, cmd)?;
+                                }
                                 FactorService::record_gp_elite_in(
                                     tx,
                                     run_id,

@@ -1,10 +1,11 @@
 use crate::{JobsError, Result};
+use qsuite_factor_service::MiningArenaRecord;
 use qsuite_llm_client::LlmConfig;
-use qsuite_mining::{MineConfig, MineEvalConfig};
+use qsuite_mining::{MineConfig, MineEvalConfig, StyleGateConfig};
 use serde::{Deserialize, Serialize};
 use toml::{Table, Value};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MiningDefaults {
     pub config_toml: String,
@@ -90,10 +91,40 @@ impl MiningDefaults {
         Self::from_config(config, self.window_secs)
     }
 
-    pub(crate) fn fill_missing(&self, task: &mut Table) -> Result<()> {
+    pub(crate) fn fill_for_arena(
+        &self,
+        task: &mut Table,
+        arena: &MiningArenaRecord,
+        mut style: StyleGateConfig,
+    ) -> Result<()> {
         qsuite_mining::check_legacy_mining_toml_keys(task).map_err(JobsError::Invalid)?;
-        let defaults: Table = toml::from_str(&self.config_toml)
+        let mut defaults: Table = toml::from_str(&self.config_toml)
             .map_err(|_| JobsError::Invalid("invalid stored mining defaults".into()))?;
+        // Style limits always intersect. A task cannot relax a site or arena limit.
+        let market = arena
+            .market
+            .parse::<qsuite_core::MarketDomain>()
+            .map_err(|e| JobsError::Invalid(e.to_string()))?;
+        for source in [&mut defaults, &mut *task] {
+            if let Some(section) = source.remove("style_gate") {
+                let gate: StyleGateConfig = section
+                    .try_into()
+                    .map_err(|e: toml::de::Error| JobsError::Invalid(e.message().into()))?;
+                gate.validate_for_market(market, &arena.universe)
+                    .map_err(JobsError::Invalid)?;
+                style.tighten(gate);
+            }
+        }
+        style.tighten(arena.style_gate());
+        style
+            .validate_for_market(market, &arena.universe)
+            .map_err(JobsError::Invalid)?;
+        if !style.is_empty() {
+            task.insert(
+                "style_gate".into(),
+                Value::try_from(style).map_err(|e| JobsError::Invalid(e.to_string()))?,
+            );
+        }
         for (name, values) in defaults {
             let section = task
                 .entry(&name)

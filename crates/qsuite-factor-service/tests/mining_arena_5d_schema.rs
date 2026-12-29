@@ -199,6 +199,7 @@ fn arena_5d_validation_crypto_rejection_and_lock_enforcement() {
             min_rank_autocorr_1d: Some(0.80),
             min_rank_ic: Some(0.009),
             min_rank_ic_ann_ir: Some(1.531),
+            ..Default::default()
         })
         .unwrap();
     assert_eq!(arena5.ic_horizon, 5);

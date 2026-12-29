@@ -7,36 +7,13 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::{QualityFailure, QualityVerdict, StyleGateConfig};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum StyleFailure {
-    LowCorrVol,
-    LowCorrSize,
-}
+pub use qsuite_factor_types::gate::StyleFailure;
 
 pub fn evaluate_style_gate(
     report: &qsuite_eval::FactorEvalReport,
     cfg: &StyleGateConfig,
 ) -> Vec<StyleFailure> {
-    let mut failures = Vec::new();
-    let research = report.research.as_ref();
-    if let Some(min_vol) = cfg.min_corr_vol {
-        let ok = research
-            .and_then(|r| r.corr_vol)
-            .is_some_and(|v| v.is_finite() && v >= min_vol);
-        if !ok {
-            failures.push(StyleFailure::LowCorrVol);
-        }
-    }
-    if let Some(min_size) = cfg.min_corr_size {
-        let ok = research
-            .and_then(|r| r.corr_size)
-            .is_some_and(|v| v.is_finite() && v >= min_size);
-        if !ok {
-            failures.push(StyleFailure::LowCorrSize);
-        }
-    }
-    failures
+    cfg.evaluate(report)
 }
 
 pub(crate) fn parse_excluded_field_groups(groups: &[String]) -> HashSet<FieldGroup> {

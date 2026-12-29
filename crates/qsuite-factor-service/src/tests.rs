@@ -1,4 +1,5 @@
 mod rolling_last_window;
+mod style_admission;
 
 use super::*;
 use std::path::Path;

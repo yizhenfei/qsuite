@@ -1,8 +1,8 @@
 use super::*;
 use qsuite_factor_service::{MiningArenaRecord, MiningArenaStatus};
 use qsuite_mining::{
-    TargetedResearchBrief, format_targeted_research_brief_full, normalize_excluded_field_groups,
-    normalize_preferred_field_groups,
+    StyleGateConfig, TargetedResearchBrief, format_targeted_research_brief_full,
+    normalize_excluded_field_groups, normalize_preferred_field_groups,
 };
 use qsuite_storage::tasks::{TaskStatus, TaskStore};
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -111,6 +111,14 @@ pub struct CreateLlmMiningProposalInput {
     pub min_corr_vol: Option<f64>,
     #[serde(default)]
     pub min_corr_size: Option<f64>,
+    #[serde(default)]
+    pub max_corr_vol: Option<f64>,
+    #[serde(default)]
+    pub max_abs_corr_vol: Option<f64>,
+    #[serde(default)]
+    pub max_corr_size: Option<f64>,
+    #[serde(default)]
+    pub max_abs_corr_size: Option<f64>,
     #[serde(default = "default_max_candidates")]
     pub max_candidates: usize,
     #[serde(default)]
@@ -190,6 +198,10 @@ pub struct LlmMiningProposalRecord {
     pub auto_flip_sign: Option<bool>,
     pub min_corr_vol: Option<f64>,
     pub min_corr_size: Option<f64>,
+    pub max_corr_vol: Option<f64>,
+    pub max_abs_corr_vol: Option<f64>,
+    pub max_corr_size: Option<f64>,
+    pub max_abs_corr_size: Option<f64>,
     pub max_candidates: usize,
     pub max_rounds: Option<usize>,
     #[serde(with = "rust_decimal::serde::str_option")]
@@ -214,6 +226,10 @@ pub struct LlmMiningProposalRecord {
     pub effective_auto_flip_sign: bool,
     pub effective_min_corr_vol: Option<f64>,
     pub effective_min_corr_size: Option<f64>,
+    pub effective_max_corr_vol: Option<f64>,
+    pub effective_max_abs_corr_vol: Option<f64>,
+    pub effective_max_corr_size: Option<f64>,
+    pub effective_max_abs_corr_size: Option<f64>,
     pub model_available: bool,
     pub model_unavailable_reason: Option<String>,
     pub effective_config_hash: String,
@@ -244,8 +260,7 @@ struct RawProposalRow {
     max_ast_nodes: Option<usize>,
     max_ast_depth: Option<usize>,
     auto_flip_sign: Option<bool>,
-    min_corr_vol: Option<f64>,
-    min_corr_size: Option<f64>,
+    style_gate: StyleGateConfig,
     max_candidates: usize,
     max_rounds: Option<usize>,
     max_total_cost: Option<Decimal>,
@@ -283,8 +298,7 @@ struct ProposalSynthesisInput<'a> {
     max_ast_nodes: Option<usize>,
     max_ast_depth: Option<usize>,
     auto_flip_sign: Option<bool>,
-    min_corr_vol: Option<f64>,
-    min_corr_size: Option<f64>,
+    style_gate: StyleGateConfig,
     max_candidates: usize,
     max_rounds: Option<usize>,
     reasoning_effort: Option<&'a str>,
@@ -303,8 +317,7 @@ impl RawProposalRow {
             max_ast_nodes: self.max_ast_nodes,
             max_ast_depth: self.max_ast_depth,
             auto_flip_sign: self.auto_flip_sign,
-            min_corr_vol: self.min_corr_vol,
-            min_corr_size: self.min_corr_size,
+            style_gate: self.style_gate,
             max_candidates: self.max_candidates,
             max_rounds: self.max_rounds,
             reasoning_effort: self.reasoning_effort.as_deref(),
@@ -358,6 +371,7 @@ const PROPOSAL_SELECT: &str = "SELECT
     p.preferred_field_groups_json, p.excluded_field_groups_json, p.guidance_notes,
     p.max_two_sided_turnover, p.max_ast_nodes, p.max_ast_depth,
     p.auto_flip_sign, p.min_corr_vol, p.min_corr_size,
+    p.max_corr_vol, p.max_abs_corr_vol, p.max_corr_size, p.max_abs_corr_size,
     p.max_candidates, p.max_rounds, p.max_total_cost, p.max_total_output_tokens,
     p.requested_model_id, p.approved_model_id,
     p.reasoning_effort, p.temperature, p.batch_size, p.model_explicit,
@@ -397,17 +411,6 @@ fn validate_turnover(v: Option<f64>) -> Result<Option<f64>> {
         return Err(JobsError::Invalid(
             "max_two_sided_turnover must be finite in (0.0, 2.0]".into(),
         ));
-    }
-    Ok(v)
-}
-
-fn validate_corr_floor(v: Option<f64>, field: &str) -> Result<Option<f64>> {
-    if let Some(val) = v
-        && (!val.is_finite() || !(-1.0..=1.0).contains(&val))
-    {
-        return Err(JobsError::Invalid(format!(
-            "{field} must be finite in [-1.0, 1.0]"
-        )));
     }
     Ok(v)
 }
@@ -629,8 +632,14 @@ fn decode_raw_proposal_row(row: &Row<'_>) -> rusqlite::Result<RawProposalRow> {
             .get::<_, Option<i64>>("max_ast_depth")?
             .map(|v| v as usize),
         auto_flip_sign,
-        min_corr_vol: row.get("min_corr_vol")?,
-        min_corr_size: row.get("min_corr_size")?,
+        style_gate: StyleGateConfig {
+            min_corr_vol: row.get("min_corr_vol")?,
+            min_corr_size: row.get("min_corr_size")?,
+            max_corr_vol: row.get("max_corr_vol")?,
+            max_abs_corr_vol: row.get("max_abs_corr_vol")?,
+            max_corr_size: row.get("max_corr_size")?,
+            max_abs_corr_size: row.get("max_abs_corr_size")?,
+        },
         max_candidates: row.get::<_, i64>("max_candidates")? as usize,
         max_rounds: row.get::<_, Option<i64>>("max_rounds")?.map(|v| v as usize),
         max_total_cost,
@@ -847,8 +856,12 @@ impl<'a> ProposalHydrationCtx<'a> {
                     max_ast_nodes: raw.max_ast_nodes,
                     max_ast_depth: raw.max_ast_depth,
                     auto_flip_sign: raw.auto_flip_sign,
-                    min_corr_vol: raw.min_corr_vol,
-                    min_corr_size: raw.min_corr_size,
+                    min_corr_vol: raw.style_gate.min_corr_vol,
+                    min_corr_size: raw.style_gate.min_corr_size,
+                    max_corr_vol: raw.style_gate.max_corr_vol,
+                    max_abs_corr_vol: raw.style_gate.max_abs_corr_vol,
+                    max_corr_size: raw.style_gate.max_corr_size,
+                    max_abs_corr_size: raw.style_gate.max_abs_corr_size,
                     max_candidates: raw.max_candidates,
                     max_rounds: Some(eff_rounds),
                     max_total_cost: raw.max_total_cost,
@@ -872,6 +885,10 @@ impl<'a> ProposalHydrationCtx<'a> {
                     effective_auto_flip_sign: job_cfg.quality_gate.auto_flip_sign,
                     effective_min_corr_vol: job_cfg.style_gate.min_corr_vol,
                     effective_min_corr_size: job_cfg.style_gate.min_corr_size,
+                    effective_max_corr_vol: job_cfg.style_gate.max_corr_vol,
+                    effective_max_abs_corr_vol: job_cfg.style_gate.max_abs_corr_vol,
+                    effective_max_corr_size: job_cfg.style_gate.max_corr_size,
+                    effective_max_abs_corr_size: job_cfg.style_gate.max_abs_corr_size,
                     model_available,
                     model_unavailable_reason: None,
                     effective_config_hash,
@@ -972,8 +989,7 @@ impl<'a> ProposalHydrationCtx<'a> {
             effective_max_ast_nodes,
             effective_max_ast_depth,
             effective_auto_flip_sign,
-            effective_min_corr_vol,
-            effective_min_corr_size,
+            effective_style,
             effective_config_hash,
         ) = match synth_result {
             Some((arena, model, Ok(synth))) => {
@@ -1004,8 +1020,7 @@ impl<'a> ProposalHydrationCtx<'a> {
                     Some(synth.parsed.complexity_gate.max_ast_nodes),
                     Some(synth.parsed.complexity_gate.max_ast_depth),
                     synth.parsed.quality_gate.auto_flip_sign,
-                    synth.parsed.style_gate.min_corr_vol,
-                    synth.parsed.style_gate.min_corr_size,
+                    synth.parsed.style_gate,
                     hash,
                 )
             }
@@ -1049,8 +1064,7 @@ impl<'a> ProposalHydrationCtx<'a> {
                     raw.max_ast_nodes,
                     raw.max_ast_depth,
                     raw.auto_flip_sign.unwrap_or(true),
-                    raw.min_corr_vol,
-                    raw.min_corr_size,
+                    raw.style_gate,
                     hash,
                 )
             }
@@ -1080,8 +1094,7 @@ impl<'a> ProposalHydrationCtx<'a> {
                     raw.max_ast_nodes,
                     raw.max_ast_depth,
                     raw.auto_flip_sign.unwrap_or(true),
-                    raw.min_corr_vol,
-                    raw.min_corr_size,
+                    raw.style_gate,
                     hash,
                 )
             }
@@ -1104,8 +1117,12 @@ impl<'a> ProposalHydrationCtx<'a> {
                 max_ast_nodes: raw.max_ast_nodes,
                 max_ast_depth: raw.max_ast_depth,
                 auto_flip_sign: raw.auto_flip_sign,
-                min_corr_vol: raw.min_corr_vol,
-                min_corr_size: raw.min_corr_size,
+                min_corr_vol: raw.style_gate.min_corr_vol,
+                min_corr_size: raw.style_gate.min_corr_size,
+                max_corr_vol: raw.style_gate.max_corr_vol,
+                max_abs_corr_vol: raw.style_gate.max_abs_corr_vol,
+                max_corr_size: raw.style_gate.max_corr_size,
+                max_abs_corr_size: raw.style_gate.max_abs_corr_size,
                 max_candidates: raw.max_candidates,
                 max_rounds: raw.max_rounds,
                 max_total_cost: raw.max_total_cost,
@@ -1127,8 +1144,12 @@ impl<'a> ProposalHydrationCtx<'a> {
                 effective_max_ast_nodes,
                 effective_max_ast_depth,
                 effective_auto_flip_sign,
-                effective_min_corr_vol,
-                effective_min_corr_size,
+                effective_min_corr_vol: effective_style.min_corr_vol,
+                effective_min_corr_size: effective_style.min_corr_size,
+                effective_max_corr_vol: effective_style.max_corr_vol,
+                effective_max_abs_corr_vol: effective_style.max_abs_corr_vol,
+                effective_max_corr_size: effective_style.max_corr_size,
+                effective_max_abs_corr_size: effective_style.max_abs_corr_size,
                 model_available,
                 model_unavailable_reason,
                 effective_config_hash,
@@ -1218,7 +1239,7 @@ fn synthesize_targeted_mine_config(
             .or_insert_with(|| toml::Value::Table(toml::Table::new()))
             .as_table_mut()
             .expect("inserted llm table");
-        // Precedence: proposal explicit/snapshotted -> model default_* -> MiningDefaults::fill_missing
+        // Precedence: proposal explicit/snapshotted -> model default_* -> MiningDefaults::fill_for_arena
         if let Some(effort) = proposal
             .reasoning_effort
             .or(model.default_reasoning_effort.as_deref())
@@ -1256,7 +1277,7 @@ fn synthesize_targeted_mine_config(
         validate_effort(llm, model)?;
     }
 
-    defaults.fill_missing(&mut table)?;
+    defaults.fill_for_arena(&mut table, arena, proposal.style_gate)?;
 
     // Sanitize [llm] after filling site defaults
     let llm = table
@@ -1309,15 +1330,6 @@ fn synthesize_targeted_mine_config(
     };
     let effective_auto_flip =
         base_config.quality_gate.auto_flip_sign && proposal.auto_flip_sign.unwrap_or(true);
-    let max_floor = |a: Option<f64>, b: Option<f64>| match (a, b) {
-        (Some(x), Some(y)) => Some(x.max(y)),
-        (Some(x), None) | (None, Some(x)) => Some(x),
-        (None, None) => None,
-    };
-    let effective_min_corr_vol =
-        max_floor(base_config.style_gate.min_corr_vol, proposal.min_corr_vol);
-    let effective_min_corr_size =
-        max_floor(base_config.style_gate.min_corr_size, proposal.min_corr_size);
     let mut effective_excluded_groups = base_config.llm.exclude_field_groups.clone();
     for g in proposal.excluded_field_groups {
         if !effective_excluded_groups
@@ -1378,19 +1390,6 @@ fn synthesize_targeted_mine_config(
             quality.insert("min_rank_autocorr_1d".into(), toml::Value::Float(floor));
         }
     }
-    if effective_min_corr_vol.is_some() || effective_min_corr_size.is_some() {
-        let style = table
-            .entry("style_gate")
-            .or_insert_with(|| toml::Value::Table(toml::Table::new()))
-            .as_table_mut()
-            .ok_or_else(|| JobsError::Invalid("style_gate must be a table".into()))?;
-        if let Some(floor) = effective_min_corr_vol {
-            style.insert("min_corr_vol".into(), toml::Value::Float(floor));
-        }
-        if let Some(floor) = effective_min_corr_size {
-            style.insert("min_corr_size".into(), toml::Value::Float(floor));
-        }
-    }
 
     let market = arena
         .market
@@ -1410,8 +1409,7 @@ fn synthesize_targeted_mine_config(
         max_ast_nodes: proposal.max_ast_nodes.map(|_| effective_nodes),
         max_ast_depth: proposal.max_ast_depth.map(|_| effective_depth),
         auto_flip_sign: (!effective_auto_flip).then_some(false),
-        min_corr_vol: effective_min_corr_vol,
-        min_corr_size: effective_min_corr_size,
+        style_gate: base_config.style_gate,
     });
     let llm_tbl = table["llm"].as_table_mut().expect("llm table");
     llm_tbl.insert("extra_prompt".into(), toml::Value::String(brief));
@@ -1690,8 +1688,14 @@ impl JobManager {
             )));
         }
         let max_two_sided_turnover = validate_turnover(input.max_two_sided_turnover)?;
-        let min_corr_vol = validate_corr_floor(input.min_corr_vol, "min_corr_vol")?;
-        let min_corr_size = validate_corr_floor(input.min_corr_size, "min_corr_size")?;
+        let style_gate = StyleGateConfig {
+            min_corr_vol: input.min_corr_vol,
+            min_corr_size: input.min_corr_size,
+            max_corr_vol: input.max_corr_vol,
+            max_abs_corr_vol: input.max_abs_corr_vol,
+            max_corr_size: input.max_corr_size,
+            max_abs_corr_size: input.max_abs_corr_size,
+        };
         if input.max_ast_nodes.is_some_and(|n| n < 4) {
             return Err(JobsError::Invalid("max_ast_nodes must be >= 4".into()));
         }
@@ -1733,25 +1737,9 @@ impl JobManager {
                 .market
                 .parse::<qsuite_core::MarketDomain>()
                 .map_err(|e| JobsError::Invalid(e.to_string()))?;
-            if market == qsuite_core::MarketDomain::Crypto {
-                let mut unsupported = Vec::new();
-                if min_corr_vol.is_some() {
-                    unsupported.push("min_corr_vol");
-                }
-                if min_corr_size.is_some() {
-                    unsupported.push("min_corr_size");
-                }
-                if !unsupported.is_empty() {
-                    return Err(JobsError::Invalid(format!(
-                        "{} not supported for crypto market",
-                        unsupported.join(", ")
-                    )));
-                }
-            } else if qsuite_mining::is_etf_universe(&arena.universe) && min_corr_size.is_some() {
-                return Err(JobsError::Invalid(
-                    "min_corr_size is not supported for all-etf universe".into(),
-                ));
-            }
+            style_gate
+                .validate_for_market(market, &arena.universe)
+                .map_err(JobsError::Invalid)?;
             if arena.status != MiningArenaStatus::Active {
                 return Err(JobsError::Conflict(format!(
                     "mining arena {:?} is archived and read-only",
@@ -1818,8 +1806,7 @@ impl JobManager {
                     max_ast_nodes: input.max_ast_nodes,
                     max_ast_depth: input.max_ast_depth,
                     auto_flip_sign,
-                    min_corr_vol,
-                    min_corr_size,
+                    style_gate,
                     max_candidates,
                     max_rounds: Some(frozen_max_rounds),
                     reasoning_effort: frozen_effort.as_deref(),
@@ -1835,10 +1822,11 @@ impl JobManager {
                     title, topic, preferred_field_groups_json, excluded_field_groups_json, guidance_notes,
                     max_two_sided_turnover, max_ast_nodes, max_ast_depth,
                     auto_flip_sign, min_corr_vol, min_corr_size,
+                    max_corr_vol, max_abs_corr_vol, max_corr_size, max_abs_corr_size,
                     max_candidates, max_rounds, max_total_cost, max_total_output_tokens,
                     requested_model_id, reasoning_effort, temperature, batch_size, model_explicit,
                     created_at, updated_at
-                 ) VALUES (?1, 'pending', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, 1, ?23, ?23)",
+                 ) VALUES (?1, 'pending', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, 1, ?27, ?27)",
                 params![
                     arena.id,
                     submitted_by,
@@ -1852,8 +1840,12 @@ impl JobManager {
                     input.max_ast_nodes.map(|v| v as i64),
                     input.max_ast_depth.map(|v| v as i64),
                     auto_flip_sign.map(i64::from),
-                    min_corr_vol,
-                    min_corr_size,
+                    style_gate.min_corr_vol,
+                    style_gate.min_corr_size,
+                    style_gate.max_corr_vol,
+                    style_gate.max_abs_corr_vol,
+                    style_gate.max_corr_size,
+                    style_gate.max_abs_corr_size,
                     max_candidates as i64,
                     frozen_max_rounds as i64,
                     max_total_cost.map(|d| d.to_string()),

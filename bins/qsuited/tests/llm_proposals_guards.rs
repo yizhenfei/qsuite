@@ -1,3 +1,6 @@
+#[path = "llm_proposals_guards/style_limits.rs"]
+mod style_limits;
+
 use axum::{
     body::{Body, to_bytes},
     http::{Method, Request, StatusCode, header},

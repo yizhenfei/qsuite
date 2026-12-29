@@ -504,16 +504,20 @@ fn run_trials(
                 mine.eval.ic_horizon = cfg.eval.ic_horizon;
                 mine.quality_gate.validate().map_err(invalid)?;
                 range.enforce_quality_gate_floors(&mut mine.quality_gate);
-            } else {
-                if let Some(existing) = &cfg.arena_admission_gate {
-                    existing.validate().map_err(invalid)?;
+            }
+            if let Some(existing) = &cfg.arena_admission_gate {
+                existing.validate().map_err(invalid)?;
+            }
+            if let Some(arena_gate) = range.admission_gate() {
+                match &mut cfg.arena_admission_gate {
+                    Some(existing) => existing.tighten(arena_gate),
+                    None => cfg.arena_admission_gate = Some(arena_gate),
                 }
-                if let Some(arena_gate) = range.admission_gate() {
-                    match &mut cfg.arena_admission_gate {
-                        Some(existing) => existing.tighten(arena_gate),
-                        None => cfg.arena_admission_gate = Some(arena_gate),
-                    }
-                }
+            }
+            if let Some(gate) = cfg.arena_admission_gate {
+                gate.style_gate()
+                    .validate_for_market(qsuite_core::MarketDomain::CnA, &range.universe)
+                    .map_err(invalid)?;
             }
             (GruScope::Arena(range.id), enforce_arena_ic_horizon)
         }
@@ -1327,15 +1331,27 @@ impl Run<'_> {
             .to_compressed(&output.blobs)
             .map_err(proto_error)?;
         let mut diagnostic = json!({"oos_predicted_cells": output.oos_predicted_cells, "rank_ic": report.rank_ic, "portfolio": report.portfolio});
-        if let Some(mine) = &self.cfg.mine {
-            let verdict = evaluate_quality_gate(report, self.universe_avg, &mine.quality_gate);
-            diagnostic["quality_gate"] = json!(verdict);
-            if !verdict.passed {
-                self.record(trial, started, Outcome::QualityFailed, diagnostic)?;
-                return Ok(false);
+        let style_failures = self
+            .cfg
+            .arena_admission_gate
+            .map(|g| g.style_gate().evaluate(report))
+            .unwrap_or_default();
+        if !style_failures.is_empty() {
+            diagnostic["style_failures"] = json!(style_failures);
+        }
+        let verdict = if let Some(mine) = &self.cfg.mine {
+            let mut verdict = evaluate_quality_gate(report, self.universe_avg, &mine.quality_gate);
+            if !style_failures.is_empty() {
+                verdict.passed = false;
+                verdict.failures.push(QualityFailure::StyleExposure);
             }
-        } else if let Some(gate) = self.cfg.arena_admission_gate {
-            let verdict = evaluate_arena_admission_gate(report, self.universe_avg, &gate);
+            Some(verdict)
+        } else {
+            self.cfg
+                .arena_admission_gate
+                .map(|gate| evaluate_arena_admission_gate(report, self.universe_avg, &gate))
+        };
+        if let Some(verdict) = verdict {
             diagnostic["quality_gate"] = json!(verdict);
             if !verdict.passed {
                 self.record(trial, started, Outcome::QualityFailed, diagnostic)?;

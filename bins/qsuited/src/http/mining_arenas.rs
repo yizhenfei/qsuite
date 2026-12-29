@@ -169,6 +169,18 @@ struct CreateRangeBody {
     min_rank_ic: Option<f64>,
     #[serde(default)]
     min_rank_ic_ann_ir: Option<f64>,
+    #[serde(default)]
+    min_corr_vol: Option<f64>,
+    #[serde(default)]
+    min_corr_size: Option<f64>,
+    #[serde(default)]
+    max_corr_vol: Option<f64>,
+    #[serde(default)]
+    max_abs_corr_vol: Option<f64>,
+    #[serde(default)]
+    max_corr_size: Option<f64>,
+    #[serde(default)]
+    max_abs_corr_size: Option<f64>,
 }
 
 async fn create(
@@ -197,6 +209,12 @@ async fn create(
                 min_rank_autocorr_1d: body.min_rank_autocorr_1d,
                 min_rank_ic: body.min_rank_ic,
                 min_rank_ic_ann_ir: body.min_rank_ic_ann_ir,
+                min_corr_vol: body.min_corr_vol,
+                min_corr_size: body.min_corr_size,
+                max_corr_vol: body.max_corr_vol,
+                max_abs_corr_vol: body.max_abs_corr_vol,
+                max_corr_size: body.max_corr_size,
+                max_abs_corr_size: body.max_abs_corr_size,
             })
     })
     .await?;
@@ -237,6 +255,18 @@ struct UpdateRangeBody {
     min_rank_ic: Option<Option<f64>>,
     #[serde(default, deserialize_with = "deserialize_double_option_f64")]
     min_rank_ic_ann_ir: Option<Option<f64>>,
+    #[serde(default, deserialize_with = "deserialize_double_option_f64")]
+    min_corr_vol: Option<Option<f64>>,
+    #[serde(default, deserialize_with = "deserialize_double_option_f64")]
+    min_corr_size: Option<Option<f64>>,
+    #[serde(default, deserialize_with = "deserialize_double_option_f64")]
+    max_corr_vol: Option<Option<f64>>,
+    #[serde(default, deserialize_with = "deserialize_double_option_f64")]
+    max_abs_corr_vol: Option<Option<f64>>,
+    #[serde(default, deserialize_with = "deserialize_double_option_f64")]
+    max_corr_size: Option<Option<f64>>,
+    #[serde(default, deserialize_with = "deserialize_double_option_f64")]
+    max_abs_corr_size: Option<Option<f64>>,
     status: Option<MiningArenaStatus>,
 }
 
@@ -267,6 +297,12 @@ async fn update(
                     min_rank_autocorr_1d: body.min_rank_autocorr_1d,
                     min_rank_ic: body.min_rank_ic,
                     min_rank_ic_ann_ir: body.min_rank_ic_ann_ir,
+                    min_corr_vol: body.min_corr_vol,
+                    min_corr_size: body.min_corr_size,
+                    max_corr_vol: body.max_corr_vol,
+                    max_abs_corr_vol: body.max_abs_corr_vol,
+                    max_corr_size: body.max_corr_size,
+                    max_abs_corr_size: body.max_abs_corr_size,
                     status: body.status,
                 },
             )

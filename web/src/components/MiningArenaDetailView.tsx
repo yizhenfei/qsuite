@@ -1,3 +1,4 @@
+import { styleConstraints } from './styleGate';
 import { useCallback, useEffect, useState } from 'react';
 import { api } from '../api/client';
 import type {
@@ -84,6 +85,9 @@ function RangeOverview({
   if (r.min_rank_autocorr_1d != null) {
     gateEntries.push(['最低 1 日秩自相关', `>= ${r.min_rank_autocorr_1d}`]);
   }
+
+  const style = styleConstraints(r);
+  if (style.length) gateEntries.push(['风格准入', style.join(' · ')]);
 
   return (
     <section className="view" aria-label="靶场概览">

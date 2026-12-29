@@ -4203,8 +4203,14 @@ fn segment_eval_allows_cross_study_static_factor_set_and_rejects_cross_study_rol
     }
 }
 
+mod post_neutralize;
+
 #[test]
 fn rolling_continuation_inherits_post_neutralize_and_preserves_segment1() {
+    assert_post_neutralize_continuation(qsuite_combine::PostNeutralizeStyle::Vol);
+}
+
+fn assert_post_neutralize_continuation(style: qsuite_combine::PostNeutralizeStyle) {
     use qsuite_core::*;
     use qsuite_factor_types::FactorSourceSpec;
     use qsuite_factor_types::combine::{
@@ -4340,10 +4346,10 @@ fn rolling_continuation_inherits_post_neutralize_and_preserves_segment1() {
     }
 
     let pn = PostNeutralizeConfig {
-        style: PostNeutralizeStyle::Vol,
+        style,
         lookback_days: 20,
         strength: 0.6,
-        controls: PostNeutralizeControls::SectorSize,
+        controls: style.default_controls(),
     };
     let cfg = CombineConfig {
         train_window: 24,

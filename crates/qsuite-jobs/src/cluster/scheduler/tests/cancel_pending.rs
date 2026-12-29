@@ -12,6 +12,8 @@ fn gp(items: usize) -> ComputeRequest {
         max_tie_ratio: 0.4,
         min_ic_periods: 60,
         min_rank_autocorr: 0.5,
+        style_gate: Default::default(),
+        auto_flip_sign: true,
         items: (0..items)
             .map(|key_id| EvalGpBatchItem {
                 key_id,

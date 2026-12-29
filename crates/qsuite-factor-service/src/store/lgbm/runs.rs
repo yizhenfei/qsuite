@@ -557,10 +557,14 @@ fn admit<'a>(
         ));
     }
     require_phase(study, PhaseKind::FactorCombine)?;
-    input
-        .combine_config
-        .validate()
-        .map_err(|e| InvalidInput(e.to_string()))?;
+    if study.universe == "all-etf" {
+        input
+            .combine_config
+            .validate_for_universe(&qsuite_factor_types::eval::UniverseSpec::AllEtf)
+    } else {
+        input.combine_config.validate()
+    }
+    .map_err(|e| InvalidInput(e.to_string()))?;
     let name = input
         .target_name
         .as_deref()

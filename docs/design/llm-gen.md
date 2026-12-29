@@ -49,7 +49,7 @@
 3. **客观的库内覆盖统计（`LibraryCoverageStats`）与任务级可选策略（`llm.extra_prompt`）**：
    - 系统层坚持“机制与策略分离”原则：不再固化预设探索方向，也不再把几十条历史有效公式塞进 Prompt 造成锚定效应。
    - 每次 `mining_run` 启动时，解析当前全部 `accepted` 因子的 AST，提供纯客观的已入库总数 `accepted_count` 以及各允许字段、各允许算子的使用因子计数（含 `0` 次项）。
-   - 若本次任务希望指定探索偏好，由用户在配置中通过可选的 `llm.extra_prompt` 传入；留空则由模型基于客观信息自由发挥。
+   - 任务可通过 `llm.extra_prompt` 传入探索偏好。配置[风格准入](mining-style-exposure.md#单因子准入)时，开场提示词展示生效的市值和波动率相关限制。
 4. **高频重复 / 已拒绝黑名单（`Avoid-List`）**：
    - `mining_run` 启动时从历史 `mining_attempts` 与 `factors(rejected)` 提取 `hash_dup` 次数最高及近期被拒的表达式摘要（配置项 `llm.rejected_avoid_limit`，默认 `20`，设为 `0` 可关闭），仅附带 180 字符公式预览、失败类别与重复次数，严禁包含任何数值指标或 `status_note`。
 5. **连续多轮对话与直白脱敏反馈**：
@@ -57,7 +57,7 @@
    - **新 `mining_run` 轻装重启**：不回放上一次 run 的对话历史，直接基于最新数据库统计与黑名单开启新对话；同一 `mining_run` 的 `--resume <run_id>` 则从该 run 的历史 `mining_attempts` 还原已完成轮次继续对话。
    - **6 种直白脱敏裁决结果**：
      - `accepted`：通过全部质检与去重，落盘入库，并按 `^[a-z][a-z0-9_]*$` 校验落盘 LLM 提出的因子名（重名自动加 `_2` 等短后缀，`rejected` 因子不占名）与 `description`（`hypothesis`）；
-     - `quality_failed`：仅提供 `coverage` / `stability` 定性分桶（`low`/`medium`/`high`）与 `failed_checks` 未通过项列表；
+     - `quality_failed` 提供 `coverage` / `stability` 定性分桶（`low`/`medium`/`high`）和 `failed_checks` 未通过项列表。`style_failures` 记录触发的风格限制，隐藏实测暴露数值。
      - `too_correlated`：直接附带全库中被撞因子的 180 字符 `conflict_expr_preview` 与 `correlation` 定性分桶，100% 覆盖全库；
      - `exact_duplicate`：附带 `previous_status`（`accepted` 或 `rejected`）；
      - `too_complex`：附带超限项 `reasons`；
@@ -94,7 +94,8 @@
         ▼
 [4. Gate 1：训练集评测与四维质量裁决] (仅跑 Train 区间)
         ├── 若 rank_ic_mean < 0 且开启 auto_flip_sign ──► 取反表达式复核 expr_hash 并重判
-        └── 未达标 ──► 写入 factors(rejected) + factor_evals + 脱敏诊断反馈
+        ├── 最终方向的风格暴露未通过 ──► 写入 mining_attempts 并反馈 style_failures
+        └── 其他质量检查未通过 ──► 依候补规则保留因子并反馈失败原因
         │
         ▼
 [5. Gate 2：两阶段相关性去重] (仅与 Train 同口径 accepted 库比对)
@@ -134,7 +135,7 @@ LLM 经常提出经济直觉正确但符号相反的表达式。开启 `auto_fli
 
 ## 4. 评测准入门槛（Gate 0 & Gate 1）
 
-所有门槛全部收敛至本地 TOML 配置文件（由研究者按目标股票池单独维护，不暴露给 LLM）。以下给出面向宽基/中小盘股票池的推荐默认配置：
+普通任务与[定向提案](targeted-llm-mining-proposals.md)都将任务、站点与靶场的风格限制取交集。普通任务在提交的写事务中复核站点配置和靶场，期间若发生变化则返回冲突。试运行和实际运行使用同一组阈值，主评、探窗和表达式重评按最终信号方向检查。以下为股票池任务的配置示例。
 
 ```toml
 [eval]
@@ -150,12 +151,12 @@ decay = 0
 booksize = 10000000.0
 ic_horizon = 1
 
-[gate0_complexity]
+[complexity_gate]
 max_ast_nodes = 64
 max_ast_depth = 10
 max_params = 6
 
-[gate1_quality]
+[quality_gate]
 auto_flip_sign = true
 # 1. 有效性与可交易底线
 min_coverage_ratio = 0.70          # avg_pool_count / 股票池日均有效总数
@@ -175,7 +176,12 @@ max_two_sided_turnover = 1.20      # 可选上限，防止极端高频噪声
 min_positive_year_ratio = 0.75     # 正超额年份占比
 max_single_year_pnl_share = 0.50   # 单年最大超额贡献占比上限
 
-[gate2_dedup]
+[style_gate]                       # 可选，省略时继承站点和靶场限制
+min_corr_vol = -0.15
+max_corr_vol = 0.30
+max_abs_corr_size = 0.20
+
+[dedup_gate]
 max_abs_rank_corr = 0.60           # 相关性去重阈值
 coarse_margin = 0.10               # 粗筛缓冲带：>= 0.50 进入精算
 sample_days = 60                   # 抽样指纹交易日数

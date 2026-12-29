@@ -1,5 +1,8 @@
 use serde::{Deserialize, Serialize};
 
+mod style;
+pub use style::{StyleFailure, StyleGateConfig};
+
 section! { ComplexityGateConfig, "complexity_gate",
     max_ast_nodes: usize = 64 => |v| *v > 0,
     max_ast_depth: usize = 10 => |v| *v > 0,
@@ -108,15 +111,39 @@ pub struct ArenaAdmissionGate {
     pub min_rank_ic: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_rank_ic_ann_ir: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_corr_vol: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_corr_size: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_corr_vol: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_abs_corr_vol: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_corr_size: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_abs_corr_size: Option<f64>,
 }
 
 impl ArenaAdmissionGate {
+    pub fn style_gate(&self) -> StyleGateConfig {
+        StyleGateConfig {
+            min_corr_vol: self.min_corr_vol,
+            min_corr_size: self.min_corr_size,
+            max_corr_vol: self.max_corr_vol,
+            max_abs_corr_vol: self.max_abs_corr_vol,
+            max_corr_size: self.max_corr_size,
+            max_abs_corr_size: self.max_abs_corr_size,
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.max_two_sided_turnover.is_none()
             && self.min_margin_bps.is_none()
             && self.min_rank_autocorr_1d.is_none()
             && self.min_rank_ic.is_none()
             && self.min_rank_ic_ann_ir.is_none()
+            && self.style_gate().is_empty()
     }
 
     pub fn validate(&self) -> Result<(), &'static str> {
@@ -145,10 +172,18 @@ impl ArenaAdmissionGate {
         {
             return Err("arena_admission_gate.min_rank_ic_ann_ir");
         }
-        Ok(())
+        self.style_gate().validate()
     }
 
     pub fn tighten(&mut self, other: Self) {
+        let mut style = self.style_gate();
+        style.tighten(other.style_gate());
+        self.min_corr_vol = style.min_corr_vol;
+        self.min_corr_size = style.min_corr_size;
+        self.max_corr_vol = style.max_corr_vol;
+        self.max_abs_corr_vol = style.max_abs_corr_vol;
+        self.max_corr_size = style.max_corr_size;
+        self.max_abs_corr_size = style.max_abs_corr_size;
         if let Some(cap) = other.max_two_sided_turnover {
             self.max_two_sided_turnover = Some(match self.max_two_sided_turnover {
                 Some(cur) => cur.min(cap),

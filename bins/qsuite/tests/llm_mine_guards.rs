@@ -1,3 +1,6 @@
+#[path = "llm_mine_guards/style_limits.rs"]
+mod style_limits;
+
 use serde_json::{Value, json};
 use std::{
     fs,

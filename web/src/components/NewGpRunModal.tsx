@@ -1,3 +1,5 @@
+import { StyleGateFields } from './StyleGateFields';
+import { parseStyleGate, styleInputs } from './styleGate';
 import { useCallback, useMemo, useState } from 'react';
 import type { FormEvent } from 'react';
 import { api } from '../api/client';
@@ -291,6 +293,7 @@ export default function NewGpRunModal({
   const [corrThreshold, setCorrThreshold] = useState('0.50');
   const [corrPenalty, setCorrPenalty] = useState('0.85');
 
+  const [style, setStyle] = useState(() => styleInputs());
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [minFitness, setMinFitness] = useState('0.25');
   const [minIr, setMinIr] = useState('0.80');
@@ -354,6 +357,9 @@ export default function NewGpRunModal({
       cfg.fitness.corr_threshold = Number(corrThreshold);
       cfg.fitness.corr_penalty = Number(corrPenalty);
 
+      const limits = parseStyleGate(style, targetRange.universe, false, targetRange);
+      if (!limits.ok) return setShowAdvanced(true);
+      if (Object.keys(limits.value).length) cfg.style_gate = limits.value;
       cfg.quality_gate.min_fitness = Number(minFitness);
       cfg.quality_gate.min_ir = Number(minIr);
       const tRaw = maxTurnover.trim();
@@ -583,8 +589,11 @@ export default function NewGpRunModal({
             style={{ justifySelf: 'start' }}
             onClick={() => setShowAdvanced((v) => !v)}
           >
-            {showAdvanced ? '收起高级入库门控' : '展开高级入库门控（质量与去重阈值）'}
+            {showAdvanced ? '收起高级门控' : '展开高级门控（风格、质量与去重阈值）'}
           </button>
+          {showAdvanced && targetRange && (
+            <StyleGateFields values={style} onChange={setStyle} universe={targetRange.universe} inherited={targetRange} />
+          )}
           {showAdvanced && (
             <div className="field-grid three">
               <label>最低 Fitness

@@ -1129,23 +1129,27 @@ impl JobManager {
         })
     }
 
-    fn active_mining_arena(&self, id: i64) -> Result<MiningArenaRecord> {
+    fn mining_arena(&self, id: i64) -> Result<MiningArenaRecord> {
         if id <= 0 {
             return Err(JobsError::Invalid(
                 "mining_arena_id must be positive".into(),
             ));
         }
         match self.factor_service().get_mining_arena(&id.to_string()) {
-            Ok(detail) if detail.arena.status != MiningArenaStatus::Active => {
-                Err(JobsError::Conflict(format!(
-                    "mining range {:?} is archived and read-only",
-                    detail.arena.name
-                )))
-            }
             Ok(detail) => Ok(detail.arena),
             Err(FactorServiceError::NotFound(_)) => Err(JobsError::NotFound("mining range")),
             Err(error) => Err(JobsError::Invalid(error.to_string())),
         }
+    }
+
+    fn ensure_active_mining_arena(arena: &MiningArenaRecord) -> Result<()> {
+        if arena.status != MiningArenaStatus::Active {
+            return Err(JobsError::Conflict(format!(
+                "mining range {:?} is archived and read-only",
+                arena.name
+            )));
+        }
+        Ok(())
     }
 
     pub fn submit_mining_job(&self, req: SubmitMiningJobRequest) -> Result<Job> {
@@ -1246,8 +1250,9 @@ impl JobManager {
             .and_then(toml::Value::as_table)
             .and_then(|t| t.get("ic_horizon"))
             .cloned();
-        defaults.fill_missing(&mut config)?;
-        let range = self.active_mining_arena(req.mining_arena_id)?;
+        let range = self.mining_arena(req.mining_arena_id)?;
+        defaults.fill_for_arena(&mut config, &range, Default::default())?;
+        Self::ensure_active_mining_arena(&range)?;
         req.mining_arena_id = range.id;
         if let Some(val) = raw_eval_ic_horizon {
             let h = val.as_integer().ok_or_else(|| {
@@ -1331,7 +1336,9 @@ impl JobManager {
             }
         }
         let effort = config["llm"].as_table().and_then(reasoning_effort);
-        let job = self.store().submit(&req, &snapshot, effort)?;
+        let job = self
+            .store()
+            .submit(&req, &snapshot, effort, &defaults, &range)?;
         self.inner.wake.notify_one();
         self.inner.autoscaler.wake.notify_one();
         Ok(job)
@@ -1932,7 +1939,7 @@ async fn wait_retry(id: i64, rx: &mut broadcast::Receiver<i64>) {
 
 impl JobManager {
     fn wave_command(&self, job: &Job) -> Result<WaveCommand> {
-        self.active_mining_arena(job.mining_arena_id)?;
+        Self::ensure_active_mining_arena(&self.mining_arena(job.mining_arena_id)?)?;
         let config = parse_mining_config(&job.config_toml)?;
         let llm = config["llm"].as_table().expect("validated llm table");
         let model = self.store().get_model(job.model_id)?;

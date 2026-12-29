@@ -1033,19 +1033,28 @@ fn execute_cn_a(
         ..QualityGateConfig::default()
     };
     arena.tighten_quality_gate(&mut quality_gate);
+    let style_gate = arena.style_gate();
 
     let mut passers = Vec::new();
     for item in ready {
         check_import_stop(store, run_id, Some(stop))?;
         let verdict = evaluate_quality_gate(&item.report, universe_avg, &quality_gate);
-        if !verdict.passed {
-            let detail = serde_json::json!({
+        let style_failures = style_gate.evaluate(&item.report);
+        if !verdict.passed || !style_failures.is_empty() {
+            let mut detail = serde_json::json!({
                 "failures": verdict.failures,
                 "coverage_ratio": verdict.coverage_ratio,
                 "positive_period_ratio": verdict.positive_period_ratio,
                 "max_single_period_share": verdict.max_single_period_share,
-            })
-            .to_string();
+            });
+            if !style_failures.is_empty() {
+                detail["style_failures"] = serde_json::json!(style_failures);
+                detail["corr_vol"] =
+                    serde_json::json!(item.report.research.and_then(|r| r.corr_vol));
+                detail["corr_size"] =
+                    serde_json::json!(item.report.research.and_then(|r| r.corr_size));
+            }
+            let detail = detail.to_string();
             let reject_arg = opts.record_rejections.then_some((
                 &item.checked,
                 ArenaRejectReason::QualityFailed,

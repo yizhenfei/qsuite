@@ -248,6 +248,7 @@ fn create_cn_a_arena(
         min_margin_bps: Some(5.0),
         max_two_sided_turnover: Some(0.8),
         min_rank_autocorr_1d: Some(0.5),
+        ..Default::default()
     })
     .unwrap()
     .id
@@ -894,6 +895,7 @@ fn selection_filters_caches_and_crypto_validation() {
             min_margin_bps: None,
             max_two_sided_turnover: None,
             min_rank_autocorr_1d: None,
+            ..Default::default()
         })
         .unwrap();
     let bad_crypto = svc.preview_arena_import(

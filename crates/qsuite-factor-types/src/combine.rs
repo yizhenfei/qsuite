@@ -1,7 +1,7 @@
 mod folds;
 pub use folds::*;
 mod sampling;
-use crate::eval::FactorEvalReport;
+use crate::eval::{FactorEvalReport, UniverseSpec};
 use qsuite_core::TradeDate;
 use qsuite_factor::FactorSpec;
 pub use sampling::*;
@@ -1206,12 +1206,34 @@ fn default_post_neutralize_lookback_days() -> usize {
 #[serde(rename_all = "snake_case")]
 pub enum PostNeutralizeStyle {
     Vol,
+    Size,
+    VolSize,
+}
+
+impl PostNeutralizeStyle {
+    pub fn has_size(self) -> bool {
+        matches!(self, Self::Size | Self::VolSize)
+    }
+
+    pub fn has_vol(self) -> bool {
+        matches!(self, Self::Vol | Self::VolSize)
+    }
+
+    pub fn default_controls(self) -> PostNeutralizeControls {
+        if self.has_size() {
+            PostNeutralizeControls::Sector
+        } else {
+            PostNeutralizeControls::SectorSize
+        }
+    }
 }
 
 impl fmt::Display for PostNeutralizeStyle {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Vol => "vol",
+            Self::Size => "size",
+            Self::VolSize => "vol_size",
         })
     }
 }
@@ -1222,6 +1244,7 @@ pub enum PostNeutralizeControls {
     #[default]
     SectorSize,
     None,
+    Sector,
 }
 
 impl fmt::Display for PostNeutralizeControls {
@@ -1229,23 +1252,75 @@ impl fmt::Display for PostNeutralizeControls {
         f.write_str(match self {
             Self::SectorSize => "sector_size",
             Self::None => "none",
+            Self::Sector => "sector",
         })
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct PostNeutralizeConfig {
     pub style: PostNeutralizeStyle,
-    #[serde(default = "default_post_neutralize_lookback_days")]
     pub lookback_days: usize,
     pub strength: f64,
-    #[serde(default)]
     pub controls: PostNeutralizeControls,
 }
 
+impl<'de> Deserialize<'de> for PostNeutralizeConfig {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Input {
+            style: PostNeutralizeStyle,
+            #[serde(default = "default_post_neutralize_lookback_days")]
+            lookback_days: usize,
+            strength: f64,
+            controls: Option<PostNeutralizeControls>,
+        }
+        let input = Input::deserialize(deserializer)?;
+        Ok(Self {
+            style: input.style,
+            lookback_days: input.lookback_days,
+            strength: input.strength,
+            controls: input
+                .controls
+                .unwrap_or_else(|| input.style.default_controls()),
+        })
+    }
+}
+
 impl PostNeutralizeConfig {
+    pub fn needs_circ_cap(&self) -> bool {
+        self.style.has_size() || self.controls == PostNeutralizeControls::SectorSize
+    }
+
+    pub fn warmup_days(&self) -> usize {
+        if self.style.has_vol() {
+            self.lookback_days
+        } else {
+            0
+        }
+    }
+
+    pub fn validate_for_universe(&self, universe: &UniverseSpec) -> Result<(), CombineTypeError> {
+        self.validate()?;
+        self.check_universe(universe)
+    }
+
+    fn check_universe(&self, universe: &UniverseSpec) -> Result<(), CombineTypeError> {
+        if self.style.has_size() && *universe == UniverseSpec::AllEtf {
+            return Err(CombineTypeError::InvalidConfig(
+                "post_neutralize.style size and vol_size are not supported for all-etf".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<(), CombineTypeError> {
+        if self.style.has_size() && self.controls == PostNeutralizeControls::SectorSize {
+            return Err(CombineTypeError::InvalidConfig(
+                "post_neutralize.controls sector_size conflicts with style size or vol_size".into(),
+            ));
+        }
         if !(MIN_POST_NEUTRALIZE_LOOKBACK_DAYS..=MAX_POST_NEUTRALIZE_LOOKBACK_DAYS)
             .contains(&self.lookback_days)
         {
@@ -1667,6 +1742,14 @@ impl CombineConfig {
         } else {
             history.checked_add(self.valid_window)?.checked_add(embargo)
         }
+    }
+
+    pub fn validate_for_universe(&self, universe: &UniverseSpec) -> Result<(), CombineTypeError> {
+        self.validate()?;
+        if let Some(pn) = &self.post_neutralize {
+            pn.check_universe(universe)?;
+        }
+        Ok(())
     }
 
     pub fn validate(&self) -> Result<(), CombineTypeError> {
