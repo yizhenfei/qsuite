@@ -386,6 +386,7 @@ fn wire_error(e: ComputeErrorWire) -> ProtoError {
         ErrorKind::AbiMismatch => ProtoError::AbiMismatch(e.message),
         ErrorKind::PluginCacheMiss => ProtoError::PluginCacheMiss(e.message),
         ErrorKind::ManifestMismatch => ProtoError::ManifestMismatch(e.message),
+        ErrorKind::UnreadableFingerprint(id) => ProtoError::UnreadableFingerprint(id),
         ErrorKind::Transient => ProtoError::Storage(e.message),
         ErrorKind::DeterministicInput if e.message == ProtoError::TooLarge.to_string() => {
             ProtoError::TooLarge
@@ -2445,6 +2446,11 @@ impl ClusterComputeBackend {
             }
             ComputeResponse::GpBatchEvaluated(v) => {
                 self.dispatch.scope.clone_from(&v.meta.panel_scope);
+            }
+            ComputeResponse::EvalGru(reply) => {
+                if let EvalGruResponse::Fingerprints(v) = reply.as_ref() {
+                    self.dispatch.scope.clone_from(&v.meta.panel_scope);
+                }
             }
             ComputeResponse::FingerprintsComputed(v) => {
                 self.dispatch.scope.clone_from(&v.meta.panel_scope)

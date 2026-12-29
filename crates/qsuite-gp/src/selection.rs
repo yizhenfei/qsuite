@@ -28,6 +28,21 @@ mod inner {
         cfg: &GpFitnessConfig,
         auto_flip_sign: bool,
     ) -> Option<f64> {
+        score_fitness(metrics, ast_nodes, max_range_corr, cfg, auto_flip_sign).map(|s| s.fitness)
+    }
+
+    pub(crate) struct FitnessScore {
+        pub fitness: f64,
+        pub correlation_penalized: bool,
+    }
+
+    pub(crate) fn score_fitness(
+        metrics: &GpFastMetrics,
+        ast_nodes: usize,
+        max_range_corr: f64,
+        cfg: &GpFitnessConfig,
+        auto_flip_sign: bool,
+    ) -> Option<FitnessScore> {
         if !metrics.viable {
             return None;
         }
@@ -79,7 +94,10 @@ mod inner {
         let size_excess = ast_nodes.saturating_sub(cfg.size_free_nodes) as f64;
         let fitness = effective_icir * p_stab * p_turn.max(0.0) * p_corr.max(0.0)
             - cfg.size_penalty * size_excess;
-        fitness.is_finite().then_some(fitness)
+        fitness.is_finite().then_some(FitnessScore {
+            fitness,
+            correlation_penalized: p_corr < 1.0,
+        })
     }
 
     /// One-shot internal holdout circuit-breaker (`docs/design/gp-mining.md` section 3.1).

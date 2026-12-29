@@ -29,8 +29,10 @@ mod combine;
 pub mod gp;
 pub mod gru;
 mod shard_checkpoint;
+mod stored_screen;
 pub use arena_import::execute_arena_import_run_with_backend;
 pub use combine::{evaluate_archived_lgbm_factor, lgbm_eval_request, segment_template};
+use stored_screen::StoredScreen;
 
 mod factor_sets;
 pub trait FactorResearchExt {

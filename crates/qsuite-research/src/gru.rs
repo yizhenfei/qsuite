@@ -74,7 +74,7 @@ pub(crate) fn inputs(extras: &[GruExtraFactorSnapshot]) -> Vec<WireCombineInputF
         .collect()
 }
 
-fn dispatch(
+pub(super) fn dispatch(
     backend: &mut dyn KernelBackend,
     eval: &EvalConfig,
     fp: &FingerprintConfig,
@@ -1552,17 +1552,12 @@ impl Run<'_> {
         ids: &[i64],
         threshold: f64,
     ) -> Result<Option<(i64, f64)>> {
-        use qsuite_worker_proto::{
-            DEFAULT_SCREEN_SHARDS, LogicalScreenRequest, LogicalScreenShard, ScreenRepChunk,
-            ScreenShardDelta, ScreenShardProvider, StreamDecision, WireCurationRep,
-            compute_screen_shard_revision, screen_shard_index,
-        };
         if ids.is_empty() {
             return Ok(None);
         }
         // Page accepted factor fingerprint metadata without loading raw blobs into memory.
         let allowed: std::collections::BTreeSet<i64> = ids.iter().copied().collect();
-        let mut cached_meta = std::collections::BTreeMap::<i64, (String, usize)>::new();
+        let mut cached_meta = BTreeMap::new();
         let mut uncached_ids = Vec::<i64>::new();
         let mut after_id = i64::MIN;
         loop {
@@ -1596,8 +1591,8 @@ impl Run<'_> {
                     continue;
                 }
                 match row.fp {
-                    Some(pair) => {
-                        cached_meta.insert(row.factor_id, pair);
+                    Some((sha, _)) => {
+                        cached_meta.insert(row.factor_id, sha);
                     }
                     None => uncached_ids.push(row.factor_id),
                 }
@@ -1607,147 +1602,8 @@ impl Run<'_> {
 
         // 1. Screen all cached-fingerprint historical factors via shared logical-shard stream.
         if !cached_meta.is_empty() {
-            let total = DEFAULT_SCREEN_SHARDS;
-            let mut groups: Vec<Vec<i64>> = vec![Vec::new(); total];
-            let mut shas: Vec<std::collections::BTreeMap<i64, String>> =
-                vec![std::collections::BTreeMap::new(); total];
-            for (&id, (sha, _)) in &cached_meta {
-                let idx = screen_shard_index(id, total);
-                groups[idx].push(id);
-                shas[idx].insert(id, sha.clone());
-            }
-            let sample_bytes = cached_meta
-                .values()
-                .next()
-                .map_or(340 * 1024, |(_, exp)| (*exp).max(1024));
-            let shards: Vec<LogicalScreenShard> = groups
-                .iter()
-                .enumerate()
-                .filter(|(_, g)| !g.is_empty())
-                .map(|(idx, g)| {
-                    let target_revision = compute_screen_shard_revision(
-                        fp.fp_config_hash.as_str(),
-                        idx,
-                        total,
-                        g.iter()
-                            .map(|&id| (id, shas[idx].get(&id).map(String::as_str))),
-                    );
-                    LogicalScreenShard {
-                        shard_id: idx as u32,
-                        total_shards: total as u32,
-                        probe_base_revision: Some(target_revision),
-                        target_revision,
-                        representative_count: g.len(),
-                        estimated_bytes: (g.len() as u64)
-                            .saturating_mul(sample_bytes.saturating_add(4096) as u64),
-                    }
-                })
-                .collect();
-            struct GruShardProvider<'a> {
-                store: &'a FactorService,
-                fp_hash: &'a str,
-                dims: (usize, usize),
-                groups: &'a [Vec<i64>],
-                shas: &'a [std::collections::BTreeMap<i64, String>],
-            }
-            impl ScreenShardProvider for GruShardProvider<'_> {
-                fn delta_for(
-                    &self,
-                    _shard_id: u32,
-                    _base_revision: u64,
-                ) -> Option<ScreenShardDelta> {
-                    None
-                }
-                fn full_ids(
-                    &self,
-                    shard_id: u32,
-                    range: std::ops::Range<usize>,
-                ) -> std::result::Result<Vec<i64>, ProtoError> {
-                    let Some(ids) = self.groups.get(shard_id as usize) else {
-                        return Err(ProtoError::Invalid("unknown GRU screen shard"));
-                    };
-                    let start = range.start.min(ids.len());
-                    let end = range.end.min(ids.len());
-                    Ok(ids[start..end].to_vec())
-                }
-                fn load_reps(
-                    &self,
-                    ids: &[i64],
-                    max_expanded_bytes: usize,
-                    max_blob_bytes: usize,
-                    stop: &AtomicBool,
-                ) -> std::result::Result<(usize, ScreenRepChunk), ProtoError> {
-                    if stop.load(Ordering::Acquire) {
-                        return Err(ProtoError::Cancelled);
-                    }
-                    let batch = &ids[..ids.len().min(64)];
-                    let rows = self
-                        .store
-                        .list_fingerprints(self.fp_hash, batch)
-                        .map_err(|e| ProtoError::Storage(e.to_string()))?;
-                    let mut by_id: std::collections::BTreeMap<i64, _> =
-                        rows.into_iter().map(|r| (r.factor_id, r)).collect();
-                    let blobs_dir = self.store.blobs_dir();
-                    let mut reps = Vec::new();
-                    let mut builder = BlobAttachmentBuilder::with_max_bytes(max_blob_bytes.max(1));
-                    let mut expanded = 0usize;
-                    let mut consumed = 0usize;
-                    for &id in batch {
-                        let Some(rec) = by_id.remove(&id) else {
-                            return Err(ProtoError::Storage(format!(
-                                "missing fingerprint blob for factor #{id}"
-                            )));
-                        };
-                        if rec.fp_config_hash.as_str() != self.fp_hash
-                            || (rec.security_count, rec.sample_days) != self.dims
-                        {
-                            return Err(ProtoError::Storage(format!(
-                                "fingerprint context mismatch for factor #{id}"
-                            )));
-                        }
-                        if let Some(expected_sha) = self
-                            .shas
-                            .get(screen_shard_index(id, self.shas.len()))
-                            .and_then(|m| m.get(&id))
-                            && rec.blob_sha256.as_str() != *expected_sha
-                        {
-                            return Err(ProtoError::Storage(format!(
-                                "fingerprint blob sha256 mismatch for factor #{id}"
-                            )));
-                        }
-                        let est = rec
-                            .sample_days
-                            .checked_mul(rec.security_count)
-                            .ok_or(ProtoError::TooLarge)?;
-                        if consumed > 0 && expanded.saturating_add(est) > max_expanded_bytes.max(1)
-                        {
-                            break;
-                        }
-                        let snap = builder.clone();
-                        let wire = match pack_wire_fingerprint(&rec, &blobs_dir, &mut builder) {
-                            Ok(w) => w,
-                            Err(ProtoError::TooLarge) if consumed > 0 => {
-                                builder = snap;
-                                break;
-                            }
-                            Err(e) => return Err(e),
-                        };
-                        expanded = expanded.saturating_add(est);
-                        reps.push(WireCurationRep {
-                            factor_id: id,
-                            fingerprint: wire,
-                        });
-                        consumed += 1;
-                    }
-                    Ok((
-                        consumed,
-                        ScreenRepChunk {
-                            reps,
-                            blobs: builder.into_bytes(),
-                        },
-                    ))
-                }
-            }
+            let provider = StoredScreen::new(self.store, &self.meta, cached_meta);
+            let shards = provider.shards(true);
             let mut candidate_blobs = Vec::new();
             let candidate_wire = WireFingerprint::attach_compressed(fp, &mut candidate_blobs)
                 .map_err(proto_error)?;
@@ -1773,13 +1629,6 @@ impl Run<'_> {
                     fingerprint: candidate_wire,
                 }],
                 candidate_blobs,
-            };
-            let provider = GruShardProvider {
-                store: self.store,
-                fp_hash: fp.fp_config_hash.as_str(),
-                dims: self.meta.expected_dims,
-                groups: &groups,
-                shas: &shas,
             };
             backend
                 .execute_screen_stream(req, &provider, self.stop, &mut |chunk| {

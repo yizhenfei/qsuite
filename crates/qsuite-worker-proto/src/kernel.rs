@@ -2939,6 +2939,46 @@ impl EvalMemoryPlan {
                 let workspace = checked_add(signal_f64, 16 * MIB, "eval_workspace")?;
                 checked_add(recompute, workspace, "eval_total")?
             }
+            GruEvalTask::Fingerprints { sources } => {
+                let mut serial = 0;
+                let mut pooled = Vec::new();
+                for (id, source) in sources {
+                    let workspace = match source {
+                        WireFactorSource::Expr { .. } => {
+                            self.expression_bytes(*id, days, securities, false)?
+                        }
+                        _ => checked_add(
+                            estimate_source_recompute_bytes(source, days, securities)?,
+                            signal_f64,
+                            "fingerprint_alignment",
+                        )?,
+                    };
+                    if source.has_gru() {
+                        serial = serial.max(workspace);
+                    } else {
+                        pooled.push(workspace);
+                    }
+                }
+                pooled.sort_unstable_by(|a, b| b.cmp(a));
+                let parallel = pooled
+                    .into_iter()
+                    .take(threads.max(1))
+                    .try_fold(0, |a, b| checked_add(a, b, "fingerprint_parallel"))?;
+                let projection = checked_add(
+                    self.base_bytes(days, securities)?,
+                    serial.max(parallel),
+                    "fingerprint_projection",
+                )?;
+                let sample = checked_mul(
+                    days.min(req.fp.sample_days as u64),
+                    securities,
+                    "fingerprint_sample",
+                )?;
+                // Retained rows, compressed attachments and one encoder/verification workspace.
+                let response =
+                    checked_mul(sample, 2 * sources.len() as u64 + 2, "fingerprint_response")?;
+                checked_add(projection, response, "fingerprint_total")?
+            }
             GruEvalTask::Screen { history, .. } => {
                 let mut cached_bytes = 0u64;
                 let mut source_peaks = Vec::new();

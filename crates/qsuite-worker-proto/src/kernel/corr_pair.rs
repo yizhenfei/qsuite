@@ -134,6 +134,15 @@ impl EvalMemoryPlan {
         let mut plan = Self::default();
         let eval = &req.eval;
         match &req.task {
+            GruEvalTask::Fingerprints { sources } => {
+                plan.base = Grid::new(eval, 0, FieldSet::new())?;
+                for (id, src) in sources {
+                    if let WireFactorSource::Expr { expr_toml } = src {
+                        plan.sources
+                            .insert(*id, ExprWorkspace::new(expr_toml, eval)?);
+                    }
+                }
+            }
             GruEvalTask::CorrMatrix { queries, targets } => {
                 plan.base = Grid::new(eval, 0, FieldSet::new())?;
                 let mut seen = HashSet::new();
