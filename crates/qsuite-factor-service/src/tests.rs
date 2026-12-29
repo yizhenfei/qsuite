@@ -1,4 +1,6 @@
 mod arena_intake;
+mod fingerprint_entries;
+mod gp_correlation_stats;
 mod rolling_last_window;
 mod style_admission;
 

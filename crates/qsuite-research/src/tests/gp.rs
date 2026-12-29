@@ -1,8 +1,9 @@
+mod evolution_corr;
 mod style_gate;
 use super::*;
 use crate::gp::{
     GpCheckpointState, GpRunOutcome, ScreenBatchCtx, ScreenCandidate, ScreenFrameLimits,
-    execute_gp_run, screen_evolution_corrs, screen_gate2_suspects,
+    compute_split_dates, execute_gp_run, screen_gate2_suspects,
 };
 use qsuite_core::MarketDomain;
 use qsuite_factor_types::gp::{
@@ -107,6 +108,35 @@ fn mock_report(expr_hash: &str, end_date: &str) -> FactorEvalReport {
     }
 }
 
+const MOCK_TRAIN_FP: &str = "gp-mock-train-fp";
+
+fn seed_mock_training_cache(
+    svc: &FactorService,
+    arena_id: i64,
+    cfg: &GpMineConfig,
+    sample: &FactorFingerprint,
+) {
+    let split = compute_split_dates(
+        &sample.start_date.to_string(),
+        &sample.end_date.to_string(),
+        cfg.split.evo_train_ratio,
+    )
+    .unwrap();
+    let fp = FactorFingerprint {
+        fp_config_hash: MOCK_TRAIN_FP.parse().unwrap(),
+        start_date: split.train_start,
+        end_date: split.train_end,
+        ..sample.clone()
+    };
+    let rows: Vec<_> = svc
+        .accepted_factor_ids_in_arena(arena_id)
+        .unwrap()
+        .into_iter()
+        .map(|id| (id, &fp))
+        .collect();
+    svc.evals().upsert_fingerprints(&rows).unwrap();
+}
+
 fn mock_wire_fp(
     tag: &str,
     blobs_dir: &Path,
@@ -173,17 +203,18 @@ impl KernelBackend for GpMockBackend {
                                 rank_autocorr_1d: Some(0.5),
                                 viable: true,
                             }),
-                            fingerprint: batch
-                                .fp
-                                .as_ref()
-                                .map(|_| mock_wire_fp("gp-mock-fp", &self.blobs_dir, &mut builder)),
+                            fingerprint: batch.fp.as_ref().map(|_| WireFingerprint {
+                                start_date: batch.eval.start.to_string(),
+                                end_date: batch.eval.end.unwrap().to_string(),
+                                ..mock_wire_fp(MOCK_TRAIN_FP, &self.blobs_dir, &mut builder)
+                            }),
                         }
                     })
                     .collect();
                 Ok(ComputeResponse::GpBatchEvaluated(EvalGpBatchOutput {
                     meta: ContextMeta {
                         warmup_days: batch.warmup_days,
-                        fp_config_hash: "gp-mock-fp".into(),
+                        fp_config_hash: MOCK_TRAIN_FP.into(),
                         panel_scope: "mock_scope".into(),
                         expected_dims: (4, 4),
                     },
@@ -301,11 +332,13 @@ impl KernelBackend for GpMockBackend {
                         approx_abs_corr: 0.95,
                         approx_corr: 0.95,
                     });
-                    matches[1].push(CoarseMatchWire {
-                        id: -1,
-                        approx_abs_corr: 0.94,
-                        approx_corr: 0.94,
-                    });
+                    if batch.include_intra_candidates {
+                        matches[1].push(CoarseMatchWire {
+                            id: -1,
+                            approx_abs_corr: 0.94,
+                            approx_corr: 0.94,
+                        });
+                    }
                 }
                 Ok(ComputeResponse::CurationScreened(
                     CurateScreenOutput::Screened {
@@ -580,6 +613,7 @@ fn execute_gp_run_covers_seeding_screening_dedup_admission_and_guards() {
         ..Default::default()
     };
 
+    seed_mock_training_cache(svc, arena.id, &cfg, &fp);
     let mut backend = GpMockBackend {
         hist_factor_id: saved.factor.id,
         arena_end: "2024-12-31".into(),
@@ -851,7 +885,7 @@ fn curate_screen_chunks_within_json_envelope_and_expanded_budgets_without_droppi
     let mut rows: Vec<qsuite_factor_types::FingerprintRecord> = (1..=12)
         .map(|id| seed_fp_record(&blobs_dir, id, tag, 4, 4, 1))
         .collect();
-    // Append one missing-blob record to ensure unreadable historical blobs are skipped without failing.
+    // A missing blob goes directly to exact review alongside the candidates found by screening.
     let mut missing = seed_fp_record(&blobs_dir, 99, tag, 4, 4, 2);
     missing.blob_sha256 = qsuite_factor_types::BlobSha256::new("0".repeat(64)).unwrap();
     rows.push(missing);
@@ -880,14 +914,11 @@ fn curate_screen_chunks_within_json_envelope_and_expanded_budgets_without_droppi
         limits: json_limits,
         stop: &stop,
     };
-    // Sparse key_ids (2, 5) also verify candidate IDs stay negative and map back by key_id, not row index.
-    let max_corrs = screen_evolution_corrs(
-        &mut ctx,
-        vec![(2, fp_a.clone()), (5, fp_b.clone())],
-        &cand_blobs,
-        &rows,
-    )
-    .unwrap();
+    let candidates = [
+        ScreenCandidate::new(-1, fp_a, &cand_blobs).unwrap(),
+        ScreenCandidate::new(-2, fp_b, &cand_blobs).unwrap(),
+    ];
+    let suspects = screen_gate2_suspects(&mut ctx, &candidates, &[2, 5], &rows).unwrap();
     assert!(
         backend.frames.len() >= 3,
         "expected JSON-budget chunking, got {} frames",
@@ -904,9 +935,10 @@ fn curate_screen_chunks_within_json_envelope_and_expanded_budgets_without_droppi
         assert!(!frame.include_intra);
         assert!(frame.cand_ids.iter().all(|&id| id < 0));
     }
-    assert_eq!(max_corrs.get(&2).copied(), Some(0.50));
-    assert_eq!(max_corrs.get(&5).copied(), Some(0.50));
-    assert!(!max_corrs.contains_key(&0));
+    let expected = (1..=12).chain([50, 99]).collect::<Vec<_>>();
+    assert_eq!(suspects.hist_by_pos[&2], expected);
+    assert_eq!(suspects.hist_by_pos[&5], expected);
+    assert_eq!(suspects.positions, BTreeSet::from([2, 5]));
 
     // Expanded-bytes budget forces chunking across BOTH candidates and reps, including cross-chunk intra pairs.
     let expanded_rows = vec![
@@ -1138,6 +1170,7 @@ fn curate_screen_propagates_errors_instead_of_silently_bypassing_gate2() {
         ..Default::default()
     };
 
+    seed_mock_training_cache(svc, arena.id, &cfg, &hist_fp);
     for (label, fail_call, kind, expect_substr) in [
         (
             "evo_too_large",
@@ -1205,7 +1238,7 @@ fn curate_screen_propagates_errors_instead_of_silently_bypassing_gate2() {
 fn gp_window_probe_and_quota_exceeded_are_recorded() {
     let f = Fixture::empty();
     let svc = &f.store;
-    let blobs_dir = f.dir.join("blobs");
+    let blobs_dir = svc.blobs_dir();
     let arena = svc
         .create_mining_arena(CreateMiningArenaInput {
             market: "cn_a",
@@ -1333,8 +1366,10 @@ fn gp_window_probe_and_quota_exceeded_are_recorded() {
                                     rank_autocorr_1d: Some(0.5),
                                     viable: true,
                                 }),
-                                fingerprint: batch.fp.as_ref().map(|_| {
-                                    mock_wire_fp("gp-mock-fp", &self.blobs_dir, &mut builder)
+                                fingerprint: batch.fp.as_ref().map(|_| WireFingerprint {
+                                    start_date: batch.eval.start.to_string(),
+                                    end_date: batch.eval.end.unwrap().to_string(),
+                                    ..mock_wire_fp(MOCK_TRAIN_FP, &self.blobs_dir, &mut builder)
                                 }),
                             }
                         })
@@ -1342,7 +1377,7 @@ fn gp_window_probe_and_quota_exceeded_are_recorded() {
                     Ok(ComputeResponse::GpBatchEvaluated(EvalGpBatchOutput {
                         meta: ContextMeta {
                             warmup_days: batch.warmup_days,
-                            fp_config_hash: "gp-mock-fp".into(),
+                            fp_config_hash: MOCK_TRAIN_FP.into(),
                             panel_scope: "probe_scope".into(),
                             expected_dims: (4, 4),
                         },
@@ -1473,6 +1508,7 @@ fn gp_window_probe_and_quota_exceeded_are_recorded() {
     }
 
     for (label, probe_pass) in [("pass", true), ("fail", false)] {
+        seed_mock_training_cache(svc, arena.id, &cfg, &hist_fp);
         let run = svc
             .create_gp_mining_run(CreateGpMiningRunInput {
                 mining_arena_id: arena.id,

@@ -440,11 +440,20 @@ impl WireFingerprint {
     }
 
     pub fn unpack(self, blobs: &[u8]) -> Result<FactorFingerprint, ProtoError> {
+        self.unpack_with_rep_id(blobs, None)
+    }
+
+    pub(crate) fn unpack_with_rep_id(
+        self,
+        blobs: &[u8],
+        rep_id: Option<i64>,
+    ) -> Result<FactorFingerprint, ProtoError> {
         let raw = self.data.bytes(blobs)?;
         let expected = self.expanded_len()?;
         let mut expanded;
         let data = match self.encoding {
-            FingerprintEncoding::Raw => raw,
+            FingerprintEncoding::Raw if expected == raw.len() => raw,
+            FingerprintEncoding::Raw => return Err(ProtoError::Invalid("fingerprint dimensions")),
             FingerprintEncoding::Zlib => {
                 if !self.blob_sha256.is_empty()
                     && !sha256_hex_slice(raw).eq_ignore_ascii_case(&self.blob_sha256)
@@ -454,21 +463,29 @@ impl WireFingerprint {
                 if self.expanded_len != 0 && self.expanded_len != expected {
                     return Err(ProtoError::Invalid("fingerprint expanded length mismatch"));
                 }
+                // Only a failed decode of a stored representative triggers a targeted rebuild.
+                // Attachment and metadata errors still indicate an invalid request.
+                let decode_error = |reason| {
+                    rep_id.map_or(
+                        ProtoError::Invalid(reason),
+                        ProtoError::UnreadableFingerprint,
+                    )
+                };
                 use flate2::{Decompress, FlushDecompress, Status};
                 let mut decoder = Decompress::new(true);
                 expanded = Vec::with_capacity(expected.saturating_add(1));
                 let status = decoder
                     .decompress_vec(raw, &mut expanded, FlushDecompress::Finish)
-                    .map_err(|_| ProtoError::Invalid("compressed fingerprint"))?;
+                    .map_err(|_| decode_error("compressed fingerprint"))?;
                 if status != Status::StreamEnd || decoder.total_in() != raw.len() as u64 {
-                    return Err(ProtoError::Invalid("compressed fingerprint length"));
+                    return Err(decode_error("compressed fingerprint length"));
+                }
+                if expected != expanded.len() {
+                    return Err(decode_error("fingerprint dimensions"));
                 }
                 expanded.as_slice()
             }
         };
-        if expected != data.len() {
-            return Err(ProtoError::Invalid("fingerprint dimensions"));
-        }
         let date = |s: String| s.parse().map_err(|_| ProtoError::Invalid("date"));
         Ok(FactorFingerprint {
             fp_config_hash: qsuite_factor_types::FingerprintConfigHash::new(self.fp_config_hash)

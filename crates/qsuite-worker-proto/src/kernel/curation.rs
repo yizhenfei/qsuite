@@ -4,6 +4,9 @@ use qsuite_core::TradeDate;
 use qsuite_eval::{NeutralizeMode, UniverseSpec};
 use qsuite_factor::evaluate_on_panel;
 type Result<T> = std::result::Result<T, ProtoError>;
+#[cfg(test)]
+mod unreadable_fingerprint;
+
 fn date(value: &str) -> TradeDate {
     value.parse().expect("valid anchor date")
 }
@@ -601,19 +604,22 @@ impl KernelSession<'_> {
             return Ok(NeedsFullSync);
         }
         let added = added_reps.len();
-        let jobs = added_reps.into_iter().chain(candidates).collect();
+        let jobs = added_reps
+            .into_iter()
+            .chain(candidates)
+            .enumerate()
+            .collect();
         let hash = fp_config_hash;
         let (prepared, _) =
             self.pool
-                .evaluate_cancellable(jobs, stop, move |rep, stop| -> Result<_> {
+                .evaluate_cancellable(jobs, stop, move |(idx, rep), stop| -> Result<_> {
                     check_stop(stop)?;
                     if rep.fingerprint.fp_config_hash != hash {
                         return Err(ProtoError::Invalid("curation fingerprint config"));
                     }
-                    Ok((
-                        rep.factor_id,
-                        Arc::new(PreparedFingerprint::new(rep.fingerprint.unpack(&blobs)?)),
-                    ))
+                    let rep_id = (idx < added).then_some(rep.factor_id);
+                    let fp = rep.fingerprint.unpack_with_rep_id(&blobs, rep_id)?;
+                    Ok((rep.factor_id, Arc::new(PreparedFingerprint::new(fp))))
                 });
         check_stop(stop)?;
         let mut prepared = prepared.into_iter().collect::<Result<Vec<_>>>()?;

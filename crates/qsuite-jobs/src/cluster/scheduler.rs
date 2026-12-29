@@ -292,6 +292,7 @@ pub(super) enum CostBucket {
     Kind(ComputeKind),
     GruPrepare,
     GruEvaluate,
+    GruFingerprints,
     GruScreen,
     GruExact,
     LgbmFold,
@@ -317,6 +318,7 @@ impl From<&ComputeRequest> for CostBucket {
             ComputeRequest::EvalGru(eval) => match &eval.task {
                 GruEvalTask::Prepare => Self::GruPrepare,
                 GruEvalTask::Evaluate(_) => Self::GruEvaluate,
+                GruEvalTask::Fingerprints { .. } => Self::GruFingerprints,
                 GruEvalTask::Screen { .. } => Self::GruScreen,
                 GruEvalTask::Exact { .. }
                 | GruEvalTask::CorrMatrix { .. }
@@ -342,6 +344,7 @@ impl CostBucket {
             Self::Kind(kind) => format!("{kind:?}"),
             Self::GruPrepare => "EvalGru.Prepare".into(),
             Self::GruEvaluate => "EvalGru.Evaluate".into(),
+            Self::GruFingerprints => "EvalGru.Fingerprints".into(),
             Self::GruScreen => "EvalGru.Screen".into(),
             Self::GruExact => "EvalGru.Exact".into(),
             Self::LgbmFold => "EvalCombine.Fold".into(),
@@ -353,6 +356,7 @@ impl CostBucket {
         match self {
             Self::Kind(kind) => cold(kind),
             Self::GruPrepare | Self::GruEvaluate => cold(ComputeKind::EvalGru),
+            Self::GruFingerprints => ("factor", cold(ComputeKind::EvalGru).1),
             Self::GruScreen | Self::GruExact => cold(ComputeKind::ExactDedup),
             Self::LgbmFold => ("fold", cold(ComputeKind::EvalCombine).1),
             Self::CombineFoldSeed => ("fold_seed", 15.),
@@ -2636,7 +2640,7 @@ impl ComputeScheduler {
             ) || matches!(
                 &b.input.payload,
                 ComputeRequest::EvalGru(r)
-                    if matches!(r.task, GruEvalTask::Prepare | GruEvalTask::Evaluate(_))
+                    if b.input.max_parallelism == 1 && r.task.parallelism_limit().is_some()
             )
         };
         let mounted_parallel_backtest = matches!(

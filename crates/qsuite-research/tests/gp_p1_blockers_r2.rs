@@ -270,10 +270,12 @@ enum ExactErrorMode {
 impl RealDedupGpBackend<'_, '_> {
     fn eval_real_candidate(
         &mut self,
+        eval: Option<&EvalConfig>,
         expr_toml: &str,
         warmup_days: usize,
         blobs: &mut Vec<u8>,
     ) -> (FactorEvalReport, WireFingerprint, ContextMeta) {
+        let eval = eval.unwrap_or(&self.eval);
         let spec = FactorSpec::parse_toml(expr_toml).unwrap();
         let checked = check_factor(&spec).unwrap();
         let eff_w = warmup_days.max(checked.warmup_days);
@@ -281,18 +283,18 @@ impl RealDedupGpBackend<'_, '_> {
         let view = self
             .session
             .data
-            .prepare_shared(&self.eval.data_request(eff_w, fields).unwrap())
+            .prepare_shared(&eval.data_request(eff_w, fields).unwrap())
             .unwrap();
         let ctx = EvalContext(&view);
-        let (report, signal) = ctx.evaluate_with_signal(&spec, &self.eval).unwrap();
+        let (report, signal) = ctx.evaluate_with_signal(&spec, eval).unwrap();
         let (_panel, fp) = ctx
-            .dedup_panel_and_fingerprint(&signal, checked.warmup_days, &self.eval, &self.fp_cfg)
+            .dedup_panel_and_fingerprint(&signal, checked.warmup_days, eval, &self.fp_cfg)
             .unwrap();
         let wire = WireFingerprint::attach(fp, blobs).unwrap();
         let meta = ContextMeta {
             warmup_days: view.max_warmup_days,
-            panel_scope: ctx.panel_cache_scope(&self.eval),
-            fp_config_hash: ctx.fingerprint_config_hash(&self.eval, &self.fp_cfg),
+            panel_scope: ctx.panel_cache_scope(eval),
+            fp_config_hash: ctx.fingerprint_config_hash(eval, &self.fp_cfg),
             expected_dims: ctx.fingerprint_dimensions(&self.fp_cfg),
         };
         (report, wire, meta)
@@ -318,6 +320,7 @@ impl KernelBackend for RealDedupGpBackend<'_, '_> {
                 let mut evo_wire = None;
                 if !batch.items.is_empty() {
                     let (_, wire, m) = self.eval_real_candidate(
+                        Some(&batch.eval),
                         "[steps]\noutput = 'cs_rank(ts_mean(close, 20))'",
                         batch.warmup_days,
                         &mut blobs,
@@ -392,7 +395,7 @@ impl KernelBackend for RealDedupGpBackend<'_, '_> {
                             max_cand_w
                         };
                         let (report, wire, meta) =
-                            self.eval_real_candidate(&expr_toml, cand_w, &mut blobs);
+                            self.eval_real_candidate(None, &expr_toml, cand_w, &mut blobs);
                         last_meta = Some(meta);
                         items.push(EvalCandidateResult {
                             key_id: item.key_id,
@@ -441,7 +444,8 @@ impl KernelBackend for RealDedupGpBackend<'_, '_> {
                     blobs,
                 }))
             }
-            ComputeRequest::CurateScreen(batch) => {
+            // Count and inject concurrent admissions at Gate 2, after training has finished.
+            ComputeRequest::CurateScreen(batch) if batch.bucket_key.is_none() => {
                 self.screen_calls += 1;
                 let res = self
                     .session
@@ -1035,8 +1039,8 @@ fn gp_index_constituent_exit_34_vs_36_cols_minimal_and_mixed_history_match_full_
     let fp_hash_min: String = rusqlite::Connection::open(svc_min.path())
         .unwrap()
         .query_row(
-            "SELECT fp_config_hash FROM factor_fingerprints WHERE factor_id = ?1",
-            [fid_min],
+            "SELECT fp_config_hash FROM factor_fingerprints WHERE factor_id = ?1 AND end_date = ?2",
+            rusqlite::params![fid_min, arena_min.end_date],
             |r| r.get(0),
         )
         .unwrap();
@@ -2413,19 +2417,19 @@ fn gp_cross_bucket_intra_bad_hist_and_exact_error_variants() {
         "[steps]\noutput = 'ts_mean(volume, 20)'",
         20,
     );
-    svc_a
-        .write_tx(|tx| {
+    let corrupt_before_review = || {
+        svc_a.write_tx(|tx| {
             tx.execute(
-                "UPDATE factors SET expr_toml = '[steps]\noutput = ''unknown_bad_op(close)''' WHERE id = ?1",
-                params![bad_hist_fid],
+                "UPDATE factors SET expr_toml = ?1 WHERE id = ?2",
+                params!["[steps]\noutput = 'unknown_bad_op(close)'", bad_hist_fid],
             )?;
             tx.execute(
-                "DELETE FROM factor_fingerprints WHERE factor_id = ?1",
-                params![bad_hist_fid],
+                "DELETE FROM factor_fingerprints WHERE factor_id = ?1 AND end_date = ?2",
+                params![bad_hist_fid, arena_a.end_date],
             )?;
             Ok(())
         })
-        .unwrap();
+    };
 
     let cfg_a = base_gp_config(0.91, 5);
     let run_a = svc_a
@@ -2465,7 +2469,7 @@ fn gp_cross_bucket_intra_bad_hist_and_exact_error_variants() {
             None,
             &stop,
             &pause,
-            |_| Ok(()),
+            |_| corrupt_before_review(),
             None,
         )
         .unwrap()

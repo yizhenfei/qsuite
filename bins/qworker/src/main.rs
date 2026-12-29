@@ -1,6 +1,10 @@
 mod builder;
 mod cas;
 mod config;
+#[cfg(test)]
+mod model_fingerprint_tests;
+#[cfg(test)]
+mod unreadable_fingerprint_tests;
 use builder::StrategyBuilder;
 use cas::CasMarketStore;
 use clap::Parser;
@@ -325,6 +329,10 @@ fn response_panel_scope(result: &Result<ComputeResponse, ProtoError>) -> Option<
         Ok(ComputeResponse::SeedsEvaluated(out)) => Some(&out.panel_scope),
         Ok(ComputeResponse::CandidatesEvaluated(out)) => Some(&out.meta.panel_scope),
         Ok(ComputeResponse::GpBatchEvaluated(out)) => Some(&out.meta.panel_scope),
+        Ok(ComputeResponse::EvalGru(reply)) => match reply.as_ref() {
+            EvalGruResponse::Fingerprints(out) => Some(&out.meta.panel_scope),
+            _ => None,
+        },
         Ok(
             ComputeResponse::FingerprintsComputed(out)
             | ComputeResponse::FingerprintsRefreshed(out),
@@ -1015,8 +1023,9 @@ async fn session(
                                 | ComputeRequest::EvalSingleFactor(_)
                                 | ComputeRequest::PrepareCuration(_)
                                 | ComputeRequest::PrepareSeedEval(_) => 1,
-                                ComputeRequest::EvalGru(r)
-                                    if matches!(r.task, GruEvalTask::Prepare | GruEvalTask::Evaluate(_)) => 1,
+                                ComputeRequest::EvalGru(r) => r.task.parallelism_limit()
+                                    .unwrap_or(usize::MAX)
+                                    .min(worker.kernel.num_threads().max(1)),
                                 _ => worker.kernel.num_threads().max(1),
                             };
                             reports.estimates.lock().unwrap().insert(

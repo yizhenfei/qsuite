@@ -880,6 +880,75 @@ impl KernelSession<'_> {
                     ctx.evaluate_signal_matrix(&values, spec_hash, warmup, &eval)?,
                 ))
             }
+            GruEvalTask::Fingerprints { sources } => {
+                check_stop(stop)?;
+                let mut seen = HashSet::new();
+                if sources.is_empty() || sources.iter().any(|(id, _)| !seen.insert(*id)) {
+                    return Err(ProtoError::Invalid(
+                        "empty or duplicate fingerprint sources",
+                    ));
+                }
+                for (_, source) in &sources {
+                    source.validate_combine_projection()?;
+                }
+                let mut perf = DataEnginePerf::default();
+                let base = prepare_fields(
+                    self.data,
+                    0,
+                    &eval,
+                    FieldSet::new(),
+                    &mut perf,
+                    PreparePhase::Sync,
+                )?;
+                let meta = meta(&base, &eval, &fp);
+                let project = move |(pos, (id, source)): (usize, (i64, WireFactorSource)),
+                                    stop: &AtomicBool| {
+                    let fingerprint = project_source(
+                        &mut sessions.open(),
+                        &base,
+                        &eval,
+                        &source,
+                        &blobs,
+                        library.as_deref(),
+                        false,
+                        stop,
+                        |signals| {
+                            EvalContext(&base).fingerprint_from_signal(signals, 0, &eval, &fp)
+                        },
+                    )?;
+                    Ok::<_, ProtoError>((pos, id, fingerprint))
+                };
+                let mut rows = Vec::with_capacity(sources.len());
+                let (gru, pool): (Vec<_>, Vec<_>) = sources
+                    .into_iter()
+                    .enumerate()
+                    .partition(|(_, (_, source))| source.has_gru());
+                // Release the external lease before submitting work to a possibly single-core pool.
+                if !gru.is_empty() {
+                    let _lease = self.lease_external(1, stop)?;
+                    for item in gru {
+                        rows.push(project(item, stop)?);
+                    }
+                }
+                let (projected, _) = self.pool.evaluate_cancellable(pool, stop, project);
+                check_stop(stop)?;
+                for item in projected {
+                    rows.push(item?);
+                }
+                rows.sort_unstable_by_key(|r| r.0);
+                let mut blobs = Vec::new();
+                let mut fingerprints = Vec::with_capacity(rows.len());
+                for (_, id, fingerprint) in rows {
+                    check_stop(stop)?;
+                    fingerprints.push((id, WireFingerprint::attach(fingerprint, &mut blobs)?));
+                }
+                EvalGruResponse::Fingerprints(ComputeFingerprintsOutput {
+                    meta,
+                    fingerprints,
+                    perf,
+                    blobs,
+                })
+            }
             GruEvalTask::Screen {
                 candidate,
                 threshold,

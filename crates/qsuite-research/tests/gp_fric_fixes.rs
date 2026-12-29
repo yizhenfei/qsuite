@@ -20,7 +20,7 @@ use qsuite_factor_types::gp::{
     GpEliteOutcome, GpEvolutionConfig, GpFastMetrics, GpMineConfig, GpSeedConfig, GpSeedMode,
     GpSeedSource,
 };
-use qsuite_research::gp::{GpRunOutcome, execute_gp_run};
+use qsuite_research::gp::{GpRunOutcome, compute_split_dates, execute_gp_run};
 use qsuite_storage::blobs::blob_path;
 use qsuite_worker_proto::{
     BlobAttachmentBuilder, CandidateEvaluation, ComputeRequest, ComputeResponse, ContextMeta,
@@ -105,8 +105,10 @@ fn rich_report(expr_hash: &str, end_date: &str, rank_ic_mean: f64, ir: f64) -> F
     }
 }
 
-fn wire_fp(tag: &str, blobs_dir: &Path, builder: &mut BlobAttachmentBuilder) -> WireFingerprint {
-    let fp = FactorFingerprint {
+const FRIC_TRAIN_FP: &str = "gp-fric-train-fp";
+
+fn fric_fp(tag: &str) -> FactorFingerprint {
+    FactorFingerprint {
         fp_config_hash: qsuite_factor_types::FingerprintConfigHash::new(tag).unwrap(),
         data_latest_date: "2024-12-31".parse().unwrap(),
         start_date: "2020-01-01".parse().unwrap(),
@@ -117,7 +119,27 @@ fn wire_fp(tag: &str, blobs_dir: &Path, builder: &mut BlobAttachmentBuilder) -> 
         security_count: 4,
         coverage_ratio: 1.0,
         data: vec![1i8, 2, -1, -2, 3, -3, 4, -4, 1, 2, -1, -2, 3, -3, 4, -4],
+    }
+}
+
+fn seed_training_cache(svc: &FactorService, arena_id: i64, cfg: &GpMineConfig) {
+    let split = compute_split_dates("2020-01-01", "2024-12-31", cfg.split.evo_train_ratio).unwrap();
+    let fp = FactorFingerprint {
+        start_date: split.train_start,
+        end_date: split.train_end,
+        ..fric_fp(FRIC_TRAIN_FP)
     };
+    let rows: Vec<_> = svc
+        .accepted_factor_ids_in_arena(arena_id)
+        .unwrap()
+        .into_iter()
+        .map(|id| (id, &fp))
+        .collect();
+    svc.evals().upsert_fingerprints(&rows).unwrap();
+}
+
+fn wire_fp(tag: &str, blobs_dir: &Path, builder: &mut BlobAttachmentBuilder) -> WireFingerprint {
+    let fp = fric_fp(tag);
     let sha = FactorService::prepare_fingerprint_blob_in(blobs_dir, &fp).unwrap();
     let bytes = std::fs::read(blob_path(blobs_dir, &sha).unwrap()).unwrap();
     let data = builder.attach_bytes(&sha, &bytes).unwrap();
@@ -147,18 +169,7 @@ fn seed_accepted_factor(
 ) -> i64 {
     let checked = qsuite_factor::compile_expr(MarketDomain::CnA, expr_toml).unwrap();
     let report = rich_report(&checked.expr_hash, "2024-12-31", 0.05, 2.0);
-    let fp = FactorFingerprint {
-        fp_config_hash: qsuite_factor_types::FingerprintConfigHash::new("gp-fric-fp").unwrap(),
-        data_latest_date: "2024-12-31".parse().unwrap(),
-        start_date: "2020-01-01".parse().unwrap(),
-        end_date: "2024-12-31".parse().unwrap(),
-        universe: "all-stock".into(),
-        neutralize: NeutralizeMode::Sector,
-        sample_days: 4,
-        security_count: 4,
-        coverage_ratio: 1.0,
-        data: vec![1i8, 2, -1, -2, 3, -3, 4, -4, 1, 2, -1, -2, 3, -3, 4, -4],
-    };
+    let fp = fric_fp("gp-fric-fp");
     let sha = FactorService::prepare_fingerprint_blob_in(blobs_dir, &fp).unwrap();
     let prepared_fp = PreparedRawFingerprint {
         factor_id: 0,
@@ -325,17 +336,18 @@ fn gp_exact_dedup_adapts_warmup_to_250d_history_and_isolates_corrupt_history_and
                                     rank_autocorr_1d: Some(0.7),
                                     viable: true,
                                 }),
-                                fingerprint: batch
-                                    .fp
-                                    .as_ref()
-                                    .map(|_| wire_fp("gp-fric-fp", &self.blobs_dir, &mut builder)),
+                                fingerprint: batch.fp.as_ref().map(|_| WireFingerprint {
+                                    start_date: batch.eval.start.to_string(),
+                                    end_date: batch.eval.end.unwrap().to_string(),
+                                    ..wire_fp(FRIC_TRAIN_FP, &self.blobs_dir, &mut builder)
+                                }),
                             }
                         })
                         .collect();
                     Ok(ComputeResponse::GpBatchEvaluated(EvalGpBatchOutput {
                         meta: ContextMeta {
                             warmup_days: batch.warmup_days,
-                            fp_config_hash: "gp-fric-fp".into(),
+                            fp_config_hash: FRIC_TRAIN_FP.into(),
                             panel_scope: "fric_scope".into(),
                             expected_dims: (4, 4),
                         },
@@ -412,6 +424,9 @@ fn gp_exact_dedup_adapts_warmup_to_250d_history_and_isolates_corrupt_history_and
                             let mut row: Vec<qsuite_worker_proto::CoarseMatchWire> = self
                                 .suspect_hist_ids
                                 .iter()
+                                .filter(|&&id| {
+                                    batch.added_reps.iter().any(|rep| rep.factor_id == id)
+                                })
                                 .map(|&id| qsuite_worker_proto::CoarseMatchWire {
                                     id,
                                     approx_abs_corr: 0.65,
@@ -430,7 +445,8 @@ fn gp_exact_dedup_adapts_warmup_to_250d_history_and_isolates_corrupt_history_and
                         .collect();
                     Ok(ComputeResponse::CurationScreened(
                         CurateScreenOutput::Screened {
-                            comparisons: 10,
+                            comparisons: (batch.candidates.len() * batch.representative_count)
+                                as u64,
                             matches,
                         },
                     ))
@@ -467,6 +483,7 @@ fn gp_exact_dedup_adapts_warmup_to_250d_history_and_isolates_corrupt_history_and
 
     // Scenario A: 200d + 250d + corrupt historical factor -> warmup_days >= 250, corrupt skipped,
     // valid elites accepted!
+    seed_training_cache(&svc, arena.id, &cfg);
     let run_a = svc
         .create_gp_mining_run(CreateGpMiningRunInput {
             mining_arena_id: arena.id,
@@ -529,6 +546,7 @@ fn gp_exact_dedup_adapts_warmup_to_250d_history_and_isolates_corrupt_history_and
     // elites still succeed and get accepted!
     let mut cfg_b = cfg.clone();
     cfg_b.evolution.rng_seed = 99;
+    seed_training_cache(&svc, arena.id, &cfg_b);
     let run_b = svc
         .create_gp_mining_run(CreateGpMiningRunInput {
             mining_arena_id: arena.id,
@@ -679,17 +697,18 @@ fn gp_short_circuits_negative_gate1_window_probe_and_populates_rejection_summary
                                     rank_autocorr_1d: Some(0.75),
                                     viable: true,
                                 }),
-                                fingerprint: batch
-                                    .fp
-                                    .as_ref()
-                                    .map(|_| wire_fp("gp-fric-fp", &self.blobs_dir, &mut builder)),
+                                fingerprint: batch.fp.as_ref().map(|_| WireFingerprint {
+                                    start_date: batch.eval.start.to_string(),
+                                    end_date: batch.eval.end.unwrap().to_string(),
+                                    ..wire_fp(FRIC_TRAIN_FP, &self.blobs_dir, &mut builder)
+                                }),
                             }
                         })
                         .collect();
                     Ok(ComputeResponse::GpBatchEvaluated(EvalGpBatchOutput {
                         meta: ContextMeta {
                             warmup_days: batch.warmup_days,
-                            fp_config_hash: "gp-fric-fp".into(),
+                            fp_config_hash: FRIC_TRAIN_FP.into(),
                             panel_scope: "probe_sum_scope".into(),
                             expected_dims: (4, 4),
                         },
@@ -806,6 +825,7 @@ fn gp_short_circuits_negative_gate1_window_probe_and_populates_rejection_summary
         }
     }
 
+    seed_training_cache(&svc, arena.id, &cfg);
     let run = svc
         .create_gp_mining_run(CreateGpMiningRunInput {
             mining_arena_id: arena.id,

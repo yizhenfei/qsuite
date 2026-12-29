@@ -694,6 +694,37 @@ pub struct GpGenerationSummary {
     pub elapsed_ms: u64,
 }
 
+/// Task-level correlation diagnostics, stored alongside scheduler counters.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GpCorrelationStats {
+    pub evolution: GpEvolutionCorrelationStats,
+    pub final_review: GpFinalReviewStats,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GpEvolutionCorrelationStats {
+    pub total: usize,
+    pub cache_hits: usize,
+    pub missing: usize,
+    pub unreadable: usize,
+    pub dimension_mismatch: usize,
+    pub query_failures: usize,
+    pub backfilled: usize,
+    pub available: usize,
+    pub failed: usize,
+    /// Candidates fully screened across all shards, summed over committed generations.
+    pub compared: usize,
+    /// Candidates with a valid fitness and a correlation multiplier below one.
+    pub penalized: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GpFinalReviewStats {
+    pub total: usize,
+    pub screened: usize,
+    pub exact: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GpLiveProgress {
     pub generation: usize,

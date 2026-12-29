@@ -2,7 +2,7 @@ use super::*;
 use FactorServiceError::{InvalidInput, NotFound};
 use qsuite_core::MarketDomain;
 use qsuite_factor_types::gp::{
-    GpEliteOutcome, GpGenerationSummary, GpMineConfig, GpSeedMode, GpStage,
+    GpCorrelationStats, GpEliteOutcome, GpGenerationSummary, GpMineConfig, GpSeedMode, GpStage,
 };
 use qsuite_storage::tasks::{TaskKind, TaskPriority, TaskStatus, TaskStore};
 use serde::{Deserialize, Serialize};
@@ -327,7 +327,7 @@ impl FactorService {
                 new_cp.updated_at,
             ],
         )?;
-        tx.execute(
+        let copied_generations = tx.execute(
             "INSERT OR REPLACE INTO gp_generation_stats(
                 run_id, generation, evaluated_count, dedup_skipped_count, viable_count,
                 best_fitness, best_train_icir, median_train_icir,
@@ -342,6 +342,14 @@ impl FactorService {
              WHERE run_id = ?2",
             params![new_id, old_id],
         )?;
+        // Only committed generations carry over. The new attempt will run Gate 2
+        // against a fresh arena snapshot and account for its own worker calls.
+        if copied_generations > 0
+            && let Some(mut stats) = Self::gp_correlation_stats_in(tx, old_id)?
+        {
+            stats.final_review = Default::default();
+            Self::record_gp_correlation_stats_in(tx, new_id, &stats)?;
+        }
         tx.execute(
             "UPDATE gp_mining_runs
              SET generations_completed = (SELECT generations_completed FROM gp_mining_runs WHERE task_id = ?2),
@@ -372,6 +380,50 @@ impl FactorService {
         )
         .optional()?
         .ok_or_else(|| NotFound(format!("gp mining run #{task_id}")))
+    }
+
+    pub fn gp_correlation_stats(&self, run_id: i64) -> Result<Option<GpCorrelationStats>> {
+        Self::gp_correlation_stats_in(&self.pool.read(), run_id)
+    }
+
+    fn gp_correlation_stats_in(
+        conn: &Connection,
+        run_id: i64,
+    ) -> Result<Option<GpCorrelationStats>> {
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT json_extract(biz_counters_json, '$.gp_correlation')
+                 FROM task_stats WHERE task_id = ?1",
+                [run_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        Ok(raw.map(|s| serde_json::from_str(&s)).transpose()?)
+    }
+
+    /// Replace this task's snapshot without disturbing worker accounting.
+    pub fn record_gp_correlation_stats_in(
+        tx: &Transaction<'_>,
+        run_id: i64,
+        stats: &GpCorrelationStats,
+    ) -> Result<()> {
+        let changed = tx.execute(
+            "INSERT INTO task_stats(task_id, last_run_epoch, biz_counters_json, updated_at)
+             SELECT task_id, run_epoch, json_object('gp_correlation', json(?2)), ?3
+             FROM tasks WHERE task_id = ?1 AND kind = 'gp'
+             ON CONFLICT(task_id) DO UPDATE SET
+                 biz_counters_json = json_set(task_stats.biz_counters_json, '$.gp_correlation', json(?2)),
+                 updated_at = excluded.updated_at
+             WHERE task_stats.is_finalized = 0 AND task_stats.last_run_epoch = excluded.last_run_epoch",
+            params![run_id, serde_json::to_string(stats)?, now()],
+        )?;
+        if changed == 0 {
+            return Err(FactorServiceError::Conflict(format!(
+                "cannot update correlation stats for GP task #{run_id}"
+            )));
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]

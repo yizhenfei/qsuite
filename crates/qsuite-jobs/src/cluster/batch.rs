@@ -32,6 +32,10 @@ pub(super) fn result_size(out: &ComputeResponse) -> Result<usize, ProtoError> {
             CombineCompleted(v) => v.blobs.len(),
             CurationInspected(v) => v.blobs.len(),
             FingerprintsComputed(v) | FingerprintsRefreshed(v) => v.blobs.len(),
+            EvalGru(v) => match v.as_ref() {
+                EvalGruResponse::Fingerprints(o) => o.blobs.len(),
+                _ => 0,
+            },
             CandidatesEvaluated(v) => v.blobs.len(),
             GpBatchEvaluated(v) => v.blobs.len(),
             StrategyCompiled(v) => v.blobs.len(),
@@ -303,11 +307,7 @@ impl Input {
                 Vec::new()
             }
             EvalGru(b) => {
-                if matches!(b.task, GruEvalTask::Prepare | GruEvalTask::Evaluate(_)) {
-                    max_parallelism = 1;
-                } else {
-                    max_parallelism = work_units;
-                }
+                max_parallelism = b.task.parallelism_limit().unwrap_or(work_units);
                 Vec::new()
             }
             EvalSingleFactor(_) => {
@@ -701,17 +701,25 @@ fn validate_pair(
             }
             !model.is_empty() && b.fingerprint.is_some() == o.fingerprint.is_some()
         }
-        (ComputeRequest::EvalGru(b), ComputeResponse::EvalGru(o)) => matches!(
-            (&b.task, o.as_ref()),
+        (ComputeRequest::EvalGru(b), ComputeResponse::EvalGru(o)) => match (&b.task, o.as_ref()) {
+            (GruEvalTask::Fingerprints { sources }, EvalGruResponse::Fingerprints(o)) => {
+                check_blobs(&o.meta, &o.blobs, o.fingerprints.iter().map(|i| &i.1))?;
+                !sources.is_empty()
+                    && sources
+                        .iter()
+                        .map(|s| s.0)
+                        .eq(o.fingerprints.iter().map(|i| i.0))
+            }
             (GruEvalTask::Prepare, EvalGruResponse::Prepared { .. })
-                | (GruEvalTask::Evaluate(_), EvalGruResponse::Evaluated(_))
-                | (GruEvalTask::Screen { .. }, EvalGruResponse::Screened(_))
-                | (GruEvalTask::Exact { .. }, EvalGruResponse::Exact(_))
-                | (
-                    GruEvalTask::CorrMatrix { .. } | GruEvalTask::CorrPairSpill { .. },
-                    EvalGruResponse::CorrPairs(_)
-                )
-        ),
+            | (GruEvalTask::Evaluate(_), EvalGruResponse::Evaluated(_))
+            | (GruEvalTask::Screen { .. }, EvalGruResponse::Screened(_))
+            | (GruEvalTask::Exact { .. }, EvalGruResponse::Exact(_))
+            | (
+                GruEvalTask::CorrMatrix { .. } | GruEvalTask::CorrPairSpill { .. },
+                EvalGruResponse::CorrPairs(_),
+            ) => true,
+            _ => false,
+        },
         (PrepareCombine(_), CombinePrepared(_)) => true,
         (RunCombineShard(req), CombineShardCompleted(o)) => {
             let model = o.model_blob.bytes(&o.blobs)?;

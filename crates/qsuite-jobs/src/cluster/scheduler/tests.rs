@@ -8,6 +8,7 @@ mod autoscaler_precision;
 mod cancel_pending;
 mod combine_demand;
 mod gru_occupancy;
+mod model_fingerprints;
 mod observation_tests;
 mod prefetch;
 mod study_dispatch;
