@@ -13,7 +13,9 @@ qsuite factor-set show "$SET_ID" --json
 
 将 `SET_ID` 设为列表中的因子集编号。在 Web「研究课题 → 因子合成 → 因子集」也能查看构建状态与成员。至少要有两个不同的公式因子，均属当前课题且状态为 `evaluated` 或 `accepted`。检查样本段、评测口径与成员相关性。组合模型和 GRU 模型不能代作公式输入。
 
-滚动因子集的 `ready` 表示切片已发布。`accepted_only=false` 时，建集候选可以包含当前课题的 `draft` 或 `rejected` 因子，自动导入会保留这些已有状态。Linear 和 LightGBM 初训要求每片引用的公式均在当前课题可用且处于 `evaluated` 或 `accepted` 状态。显式指定 `input_factor_ids` 时，主输入与 `combine_config.extra_factor_ids` 合起来须覆盖全部切片。
+从指定靶场选因子时，先[导入固定快照并创建滚动集](../design/arena-study-intake.md)，再将滚动集编号作为 `SET_ID`。滚动集沿用提交时的快照版本。复导后希望采用新名单时，选用新版快照重建的滚动集。
+
+滚动因子集的 `ready` 表示切片已发布。靶场快照会排除当前课题的草稿和拒绝记录。其他来源在 `accepted_only=false` 时可以包含当前课题的 `draft` 或 `rejected` 因子，自动导入会保留这些已有状态。Linear 和 LightGBM 初训要求每片引用的公式均在当前课题可用且处于 `evaluated` 或 `accepted` 状态。显式指定 `input_factor_ids` 时，主输入与 `combine_config.extra_factor_ids` 合起来须覆盖全部切片。
 
 每折选中的切片与 `combine_config.extra_factor_ids` 合计至少要有两个不同的公式。若该片只有公式 1，再指定 `[1]` 仍只有一列，指定另一项合格的公式 `[2]` 可以补足。额外列在所有折中生效。未选中的单列片仍须通过引用检查，但不受每折列数限制。
 

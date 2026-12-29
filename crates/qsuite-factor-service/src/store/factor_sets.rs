@@ -14,6 +14,10 @@ use std::{
 const PREVIEW_ITEMS_LIMIT: usize = 500;
 const SQL_BATCH_SIZE: usize = 500;
 
+pub(crate) mod arena;
+mod snapshot;
+use snapshot::rebuild_snapshot_children_in;
+pub(super) use snapshot::{snapshot_members, snapshot_version};
 mod dispatch;
 mod publication;
 pub use dispatch::StudyDispatchGuard;
@@ -23,6 +27,7 @@ pub(super) use publication::BuildClock;
 struct PoolEntry {
     item: FactorSetItemSummary,
     eval_id: Option<i64>,
+    attached: bool,
     accepted: bool,
     source: FactorSource,
     discovery_end_date: Option<String>,
@@ -154,6 +159,22 @@ fn resolve_rolling_watermark_cutoff(
         // means ignore the automatic cutoff, even if the study later changes.
         None => (!frozen && !study.ignore_discovery_watermark).then_some(scope.window_end),
     };
+    if spec.parent_snapshot_version.is_some() {
+        // Snapshot inputs always have a discovery date, even for studies
+        // that disable automatic discovery checks for ordinary parents.
+        let segment_end = study
+            .segment(scope.segment_seq)
+            .and_then(|seg| seg.end_date.as_deref())
+            .map(|raw| study::segment_end_trade_date(&study.market, raw))
+            .transpose()?
+            .unwrap_or(scope.resolved_segment_end);
+        return Ok(
+            [auto_cutoff, spec.max_discovery_end_date, Some(segment_end)]
+                .into_iter()
+                .flatten()
+                .min(),
+        );
+    }
     Ok(match (auto_cutoff, spec.max_discovery_end_date) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (Some(a), None) => Some(a),
@@ -758,8 +779,8 @@ fn load_best_evals(
             static_eligible_sql("?6")
         )
     } else {
-        "AND a.factor_id IN (SELECT i.factor_id FROM study_factor_set_items i
-            JOIN study_factor_sets fs ON fs.id=i.set_id WHERE fs.study_id=?1 AND (?3 IS NULL OR i.set_id=?3))".into()
+        "AND a.factor_id IN (SELECT factor_id FROM study_factor_set_current_items
+            WHERE set_id IN (SELECT id FROM study_factor_sets WHERE study_id=?1 AND (?3 IS NULL OR id=?3)))".into()
     };
     let fee_bps = qsuite_factor_types::eval::normalize_fee_bps(s.fee_bps);
     let mut stmt = db.prepare(&format!(
@@ -843,13 +864,17 @@ fn pool(
     let filter = if eligible_pool {
         static_eligible_sql("?2")
     } else {
-        "f.id IN (SELECT i.factor_id FROM study_factor_set_items i
-            JOIN study_factor_sets fs ON fs.id=i.set_id WHERE fs.study_id=?1 AND (?2 IS NULL OR i.set_id=?2))".to_owned()
+        "f.id IN (SELECT factor_id FROM study_factor_set_current_items
+            WHERE set_id IN (SELECT id FROM study_factor_sets WHERE study_id=?1 AND (?2 IS NULL OR id=?2)))".to_owned()
+    };
+    let members = if eligible_pool {
+        "study_factors sf JOIN factors f ON f.id=sf.factor_id AND sf.study_id=?1"
+    } else {
+        "factors f LEFT JOIN study_factors sf ON sf.factor_id=f.id AND sf.study_id=?1"
     };
     let mut stmt = db.prepare(&format!(
         "SELECT f.id,f.name,f.description,sf.status='accepted',c.rank_autocorr_1d,f.source,f.discovery_end_date,f.field_groups_json
-        FROM study_factors sf JOIN factors f ON f.id=sf.factor_id
-        LEFT JOIN factor_curations c ON c.factor_id=f.id WHERE sf.study_id=?1 AND {filter}"
+        FROM {members} LEFT JOIN factor_curations c ON c.factor_id=f.id WHERE {filter}"
     ))?;
     let mut rows = if eligible_pool {
         stmt.query(params![s.id, discovery_end, scope(s)])?
@@ -865,6 +890,7 @@ fn pool(
         n += 1;
         let factor_id: i64 = r.get(0)?;
         let ev = evals.get(&factor_id).copied();
+        let accepted: Option<bool> = r.get(3)?;
         let field_groups = parse_field_groups_json(r.get(7)?)?;
         out.insert(
             factor_id,
@@ -890,7 +916,8 @@ fn pool(
                     total_slices: 0,
                 },
                 eval_id: ev.map(|e| e.eval_id),
-                accepted: r.get(3)?,
+                attached: accepted.is_some(),
+                accepted: accepted.unwrap_or(false),
                 source: parse_stored(r.get(5)?)?,
                 discovery_end_date: r.get(6)?,
             },
@@ -1031,7 +1058,7 @@ fn static_candidate_ids(
             return Ok(eligible.keys().copied().collect());
         };
         Ok(db
-            .prepare("SELECT factor_id FROM study_factor_set_items WHERE set_id=?")?
+            .prepare("SELECT factor_id FROM study_factor_set_current_items WHERE set_id=?")?
             .query_map([id], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?)
     };
@@ -1405,8 +1432,9 @@ fn summarize_cycle_mix(items: &[FactorSetItemSummary]) -> Option<String> {
 fn expand_excluded_ids(db: &Connection, s: &FactorSetFilterSpec) -> Result<HashSet<i64>> {
     let mut excluded: HashSet<i64> = s.exclude_ids.iter().copied().collect();
     if !s.exclude_set_ids.is_empty() {
-        let mut stmt =
-            db.prepare_cached("SELECT factor_id FROM study_factor_set_items WHERE set_id = ?")?;
+        let mut stmt = db.prepare_cached(
+            "SELECT factor_id FROM study_factor_set_current_items WHERE set_id = ?",
+        )?;
         for &set_id in &s.exclude_set_ids {
             let rows = stmt.query_map([set_id], |r| r.get::<_, i64>(0))?;
             for row in rows {
@@ -1442,7 +1470,7 @@ fn scalar_items(
                 .collect());
         };
         Ok(db
-            .prepare("SELECT factor_id FROM study_factor_set_items WHERE set_id=?")?
+            .prepare("SELECT factor_id FROM study_factor_set_current_items WHERE set_id=?")?
             .query_map([id], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?)
     };
@@ -1621,10 +1649,13 @@ fn records(
         SetView::Detail(id) | SetView::GruInputs(id) => Some(id),
     };
     let mut stmt = db.prepare("SELECT s.*,p.name AS parent_name,b.name AS secondary_name,m.name AS model_name,
- t.task_id,t.status,t.stage,t.progress_done,t.progress_total,t.error_message,fst.segment_seq AS build_segment_seq,
+ t.task_id,t.status,t.stage,t.progress_done,t.progress_total,t.error_message,coalesce(v.segment_seq,fst.segment_seq) AS build_segment_seq,
+ v.version AS snapshot_version, json_extract(v.options_json,'$.source_arena_ids') AS source_arena_ids,
  (SELECT COUNT(*) FROM study_factor_set_slices WHERE set_id=s.id) AS slice_count,
  (SELECT eval_config_hash FROM study_factor_set_slices WHERE set_id=s.id ORDER BY slice_seq DESC LIMIT 1) AS last_slice_hash
  FROM study_factor_sets s
+ LEFT JOIN study_factor_set_arena_versions v ON v.set_id=s.id AND v.version=(
+     SELECT MAX(av.version) FROM study_factor_set_arena_versions av WHERE av.set_id=s.id)
  LEFT JOIN study_factor_set_tasks fst ON fst.task_id=(SELECT task_id FROM study_factor_set_tasks WHERE set_id=s.id ORDER BY task_id DESC LIMIT 1)
  LEFT JOIN tasks t ON t.task_id=fst.task_id
  LEFT JOIN study_factor_sets p ON p.id=s.parent_set_id LEFT JOIN study_factor_sets b ON b.id=s.secondary_set_id
@@ -1633,7 +1664,7 @@ fn records(
     let mut result = Vec::new();
     let all = pool(db, study, false, id, None)?;
     let mut members = db.prepare(
-        "SELECT factor_id,folded_count,active_slices,total_slices FROM study_factor_set_items WHERE set_id=?",
+        "SELECT factor_id,folded_count,active_slices,total_slices FROM study_factor_set_current_items WHERE set_id=?",
     )?;
     while let Some(r) = rows.next()? {
         let include_items = id.is_some();
@@ -1663,6 +1694,8 @@ fn records(
             ));
         }
         let mut items = Vec::with_capacity(member_rows.len());
+        let snapshot_version: Option<i64> = r.get("snapshot_version")?;
+        let mut unattached_ids = Vec::new();
         if let Some(ref hash) = eval_hash {
             let member_ids: Vec<i64> = member_rows.iter().map(|&(fid, _, _, _)| fid).collect();
             let window_map = load_window_evals_by_hash_in(db, hash, &member_ids)?;
@@ -1744,6 +1777,14 @@ fn records(
         } else if !spec.is_rolling() {
             for (fid, folded, active_slices, total_slices) in member_rows {
                 if let Some(pool_entry) = all.get(&fid) {
+                    if !pool_entry.attached {
+                        if snapshot_version.is_none() {
+                            continue;
+                        }
+                        if include_items {
+                            unattached_ids.push(fid);
+                        }
+                    }
                     let mut item = pool_entry.item.clone();
                     item.folded_count = folded;
                     item.active_slices = active_slices;
@@ -1785,6 +1826,12 @@ fn records(
                 .unwrap_or_default(),
             archived_at: r.get("archived_at").unwrap_or(None),
             source_kind: parse_stored(r.get("source_kind")?)?,
+            snapshot_version,
+            source_arena_ids: r
+                .get::<_, Option<String>>("source_arena_ids")?
+                .map(|raw| serde_json::from_str(&raw))
+                .transpose()?
+                .unwrap_or_default(),
             parent_set_id: spec.parent_set_id,
             secondary_set_id: spec.secondary_set_id,
             parent_set_name: r.get("parent_name")?,
@@ -1829,6 +1876,7 @@ fn records(
             set,
             task_id,
             factor_ids: items.iter().map(|i| i.factor_id).collect(),
+            unattached_ids,
             field_group_counts,
             quota_shortfalls,
             items,
@@ -1872,6 +1920,11 @@ impl FactorService {
         let mut db = self.initialized_reader()?;
         let tx = db.transaction()?;
         let study = resolve(&tx, target)?;
+        if spec.parent_snapshot_version.is_some() {
+            return Err(InvalidInput(
+                "parent_snapshot_version is assigned by the server".into(),
+            ));
+        }
         if spec.is_point_in_time() {
             return Err(InvalidInput(
                 "point-in-time factor set preview is not supported; use factor-set create with --wait".into(),
@@ -2153,239 +2206,261 @@ impl FactorService {
     ) -> Result<StudyFactorSetDetail> {
         self.write_tx(|db| {
             let study = editable(db, target)?;
-            if !study.is_phase_active(PhaseKind::FactorScreening)
-                && input.source_kind != FactorSetSourceKind::ModelPrune
-            {
-                return Err(StudyBoundaryViolation(
-                    "after factor_screening locks, only model_prune factor sets may be saved".into(),
-                ));
+            Self::create_set_in(db, study, input, submitted_by)
+        })
+    }
+
+    fn create_set_in(
+        db: &Transaction<'_>,
+        study: StudyRecord,
+        input: &CreateStudyFactorSetInput,
+        submitted_by: Option<&str>,
+    ) -> Result<StudyFactorSetDetail> {
+        if !study.is_phase_active(PhaseKind::FactorScreening)
+            && (input.source_kind != FactorSetSourceKind::ModelPrune || input.spec.is_rolling())
+        {
+            return Err(StudyBoundaryViolation(
+                "after factor_screening locks, only model_prune factor sets may be saved".into(),
+            ));
+        }
+        let sid = study.id;
+        let name = check_name(db, sid, &input.name, 0)?;
+        let mut spec = input.spec.clone();
+        snapshot::bind_parent(db, &study, &mut spec)?;
+        let spec = &spec;
+        let explicit_ids = input
+            .factor_ids
+            .as_deref()
+            .map(|ids| validate_explicit_ids(&study, spec, ids))
+            .transpose()?;
+        validate(db, &study, spec)?;
+        let pit_window = resolve_pit_window(&study, spec)?;
+        let is_pit = pit_window.is_some();
+        let is_rolling = spec.is_rolling();
+        if let Some(mid) = input.source_model_id {
+            let valid = db
+                .prepare(
+                    "SELECT 1 FROM study_factors sf JOIN factors f ON f.id=sf.factor_id
+            WHERE sf.study_id=? AND f.id=? AND f.kind='lgbm'",
+                )?
+                .exists([sid, mid])?;
+            if !valid {
+                return Err(InvalidInput(format!("invalid source model #{mid}")));
             }
-            let sid = study.id;
-            let name = check_name(db, sid, &input.name, 0)?;
-            let spec = &input.spec;
-            let explicit_ids = input.factor_ids.as_deref()
-                .map(|ids| validate_explicit_ids(&study, spec, ids))
-                .transpose()?;
-            validate(db, &study, spec)?;
-            let pit_window = resolve_pit_window(&study, spec)?;
-            let is_pit = pit_window.is_some();
-            let is_rolling = spec.is_rolling();
-            if let Some(mid) = input.source_model_id {
-                let valid = db
-                    .prepare(
-                        "SELECT 1 FROM study_factors sf JOIN factors f ON f.id=sf.factor_id
-                WHERE sf.study_id=? AND f.id=? AND f.kind='lgbm'",
-                    )?
-                    .exists([sid, mid])?;
-                if !valid {
-                    return Err(InvalidInput(format!("invalid source model #{mid}")));
+        }
+        let build = explicit_ids.is_none()
+            && (spec.max_abs_rank_corr.is_some()
+                || is_pit
+                || is_rolling
+                || effective_neutralize_override(&study, spec).is_some());
+        let excluded = expand_excluded_ids(db, spec)?;
+        let mut static_shortfalls: Vec<FieldGroupQuotaShortfall> = Vec::new();
+        let ranked_build = spec.exact_orthogonal || !spec.field_group_quotas.is_empty();
+        let (ids, frozen_candidates, metric_passed_count) = if is_rolling && build {
+            (BTreeSet::new(), Vec::new(), 0)
+        } else if is_pit && build {
+            let eligible = static_eligible_pool(db, &study, spec, None)?;
+            for &id in &spec.include_ids {
+                if !eligible.contains_key(&id) {
+                    return Err(InvalidInput(format!(
+                        "include_ids factor #{id} is not an evaluated or accepted expression in this study"
+                    )));
                 }
             }
-            let build = explicit_ids.is_none()
-                && (spec.max_abs_rank_corr.is_some()
-                    || is_pit
-                    || is_rolling
-                    || effective_neutralize_override(&study, spec).is_some());
-            let excluded = expand_excluded_ids(db, spec)?;
-            let mut static_shortfalls: Vec<FieldGroupQuotaShortfall> = Vec::new();
-            let ranked_build = spec.exact_orthogonal || !spec.field_group_quotas.is_empty();
-            let (ids, frozen_candidates, metric_passed_count) = if is_rolling && build {
-                (BTreeSet::new(), Vec::new(), 0)
-            } else if is_pit && build {
-                let eligible = static_eligible_pool(db, &study, spec, None)?;
-                for &id in &spec.include_ids {
-                    if !eligible.contains_key(&id) {
+            let mut ids = static_candidate_ids(db, spec, &eligible)?;
+            for id in &excluded {
+                ids.remove(id);
+            }
+            let frozen_candidates: Vec<i64> = ids.iter().copied().collect();
+            let count = frozen_candidates.len();
+            (ids, frozen_candidates, count)
+        } else {
+            let all = pool(db, &study, true, None, None)?;
+            if let Some(unique_ids) = explicit_ids {
+                let ann = study_periods_per_year(&study)?;
+                let max_wm = spec.max_discovery_end_date.map(|d| d.to_string());
+                let ratios = if spec.min_positive_year_ratio.is_some() {
+                    let eval_ids = unique_ids
+                        .iter()
+                        .filter_map(|id| all.get(id)?.eval_id)
+                        .collect();
+                    load_positive_year_ratios(db, eval_ids, None)?
+                } else {
+                    HashMap::new()
+                };
+                let resolved_quotas = spec.resolved_field_group_quotas().map_err(InvalidInput)?;
+                let mut tracker = QuotaTracker::new(resolved_quotas.clone(), None);
+                for &id in &unique_ids {
+                    let Some(entry) = all.get(&id) else {
                         return Err(InvalidInput(format!(
-                            "include_ids factor #{id} is not an evaluated or accepted expression in this study"
+                            "factor #{id} is not an evaluated or accepted expression in this study"
+                        )));
+                    };
+                    if let Some(field) = entry_filter_violation(entry, spec, max_wm.as_deref())
+                        .or_else(|| scalar_filter_violation(&entry.item, spec, ann, study.fee_bps))
+                    {
+                        return Err(InvalidInput(format!(
+                            "factor_ids member #{id} violates spec.{field}"
                         )));
                     }
+                    if let Some(min) = spec.min_positive_year_ratio
+                        && !entry
+                            .eval_id
+                            .and_then(|eid| ratios.get(&eid))
+                            .is_some_and(|&v| v >= min)
+                    {
+                        return Err(InvalidInput(format!(
+                            "factor_ids member #{id} violates spec.min_positive_year_ratio"
+                        )));
+                    }
+                    if !tracker.can_admit_upper(&entry.item.field_groups) {
+                        let exceeded = entry
+                            .item
+                            .field_groups
+                            .iter()
+                            .copied()
+                            .find(|&g| {
+                                resolved_quotas
+                                    .get(&g)
+                                    .and_then(|q| q.max)
+                                    .is_some_and(|max| tracker.count(g) >= max)
+                            })
+                            .unwrap();
+                        let max = resolved_quotas[&exceeded].max.unwrap();
+                        return Err(InvalidInput(format!(
+                            "factor_ids exceed field_group_quotas.{exceeded} max ({max})"
+                        )));
+                    }
+                    tracker.record(&entry.item.field_groups);
                 }
-                let mut ids = static_candidate_ids(db, spec, &eligible)?;
+                static_shortfalls = tracker.shortfalls();
+                (unique_ids, Vec::new(), 0)
+            } else if !build || ranked_build {
+                if (ranked_build || spec.max_factors.is_some())
+                    && let Some(id) = spec.include_ids.iter().find(|id| !all.contains_key(*id))
+                {
+                    return Err(InvalidInput(format!(
+                        "include_ids factor #{id} is not an evaluated or accepted expression in this study"
+                    )));
+                }
+                let (_, mut items) = scalar_items(db, &study, spec, &all, None)?;
+                rank_static_candidates(&mut items, &study, spec, &all, &excluded);
+                if build {
+                    let frozen: Vec<_> = items.iter().map(|i| i.factor_id).collect();
+                    let count = frozen.len();
+                    (frozen.iter().copied().collect(), frozen, count)
+                } else {
+                    let (ids, shortfalls) = select_static_members(&items, spec)?;
+                    static_shortfalls = shortfalls;
+                    (ids, Vec::new(), 0)
+                }
+            } else {
+                // Legacy correlation builds freeze the scalar pool before include/exclude.
+                let (_, mut items) = scalar_items(db, &study, spec, &all, None)?;
+                sort_for_study(&mut items, &study, spec);
+                let frozen_candidates: Vec<i64> = items.iter().map(|i| i.factor_id).collect();
+                let count = items.len();
+                let mut ids: BTreeSet<_> = items.into_iter().map(|i| i.factor_id).collect();
                 for id in &excluded {
                     ids.remove(id);
                 }
-                let frozen_candidates: Vec<i64> = ids.iter().copied().collect();
-                let count = frozen_candidates.len();
+                let max_wm = spec.max_discovery_end_date.map(|d| d.to_string());
+                ids.extend(
+                    spec.include_ids
+                        .iter()
+                        .filter(|id| {
+                            all.get(id)
+                                .is_some_and(|e| entry_passes_filters(e, spec, max_wm.as_deref()))
+                        })
+                        .copied(),
+                );
                 (ids, frozen_candidates, count)
-            } else {
-                let all = pool(db, &study, true, None, None)?;
-                if let Some(unique_ids) = explicit_ids {
-                    let ann = study_periods_per_year(&study)?;
-                    let max_wm = spec.max_discovery_end_date.map(|d| d.to_string());
-                    let ratios = if spec.min_positive_year_ratio.is_some() {
-                        let eval_ids = unique_ids.iter().filter_map(|id| all.get(id)?.eval_id).collect();
-                        load_positive_year_ratios(db, eval_ids, None)?
-                    } else {
-                        HashMap::new()
-                    };
-                    let resolved_quotas = spec.resolved_field_group_quotas().map_err(InvalidInput)?;
-                    let mut tracker = QuotaTracker::new(resolved_quotas.clone(), None);
-                    for &id in &unique_ids {
-                        let Some(entry) = all.get(&id) else {
-                            return Err(InvalidInput(format!(
-                                "factor #{id} is not an evaluated or accepted expression in this study"
-                            )));
-                        };
-                        if let Some(field) = entry_filter_violation(entry, spec, max_wm.as_deref())
-                            .or_else(|| scalar_filter_violation(&entry.item, spec, ann, study.fee_bps))
-                        {
-                            return Err(InvalidInput(format!(
-                                "factor_ids member #{id} violates spec.{field}"
-                            )));
-                        }
-                        if let Some(min) = spec.min_positive_year_ratio
-                            && !entry.eval_id.and_then(|eid| ratios.get(&eid)).is_some_and(|&v| v >= min)
-                        {
-                            return Err(InvalidInput(format!(
-                                "factor_ids member #{id} violates spec.min_positive_year_ratio"
-                            )));
-                        }
-                        if !tracker.can_admit_upper(&entry.item.field_groups) {
-                            let exceeded = entry
-                                .item
-                                .field_groups
-                                .iter()
-                                .copied()
-                                .find(|&g| {
-                                    resolved_quotas
-                                        .get(&g)
-                                        .and_then(|q| q.max)
-                                        .is_some_and(|max| tracker.count(g) >= max)
-                                })
-                                .unwrap();
-                            let max = resolved_quotas[&exceeded].max.unwrap();
-                            return Err(InvalidInput(format!(
-                                "factor_ids exceed field_group_quotas.{exceeded} max ({max})"
-                            )));
-                        }
-                        tracker.record(&entry.item.field_groups);
-                    }
-                    static_shortfalls = tracker.shortfalls();
-                    (unique_ids, Vec::new(), 0)
-                } else if !build || ranked_build {
-                    if (ranked_build || spec.max_factors.is_some())
-                        && let Some(id) = spec.include_ids.iter().find(|id| !all.contains_key(*id))
-                    {
-                        return Err(InvalidInput(format!(
-                            "include_ids factor #{id} is not an evaluated or accepted expression in this study"
-                        )));
-                    }
-                    let (_, mut items) = scalar_items(db, &study, spec, &all, None)?;
-                    rank_static_candidates(&mut items, &study, spec, &all, &excluded);
-                    if build {
-                        let frozen: Vec<_> = items.iter().map(|i| i.factor_id).collect();
-                        let count = frozen.len();
-                        (frozen.iter().copied().collect(), frozen, count)
-                    } else {
-                        let (ids, shortfalls) = select_static_members(&items, spec)?;
-                        static_shortfalls = shortfalls;
-                        (ids, Vec::new(), 0)
-                    }
-                } else {
-                    // Legacy correlation builds freeze the scalar pool before include/exclude.
-                    let (_, mut items) = scalar_items(db, &study, spec, &all, None)?;
-                    sort_for_study(&mut items, &study, spec);
-                    let frozen_candidates: Vec<i64> = items.iter().map(|i| i.factor_id).collect();
-                    let count = items.len();
-                    let mut ids: BTreeSet<_> = items.into_iter().map(|i| i.factor_id).collect();
-                    for id in &excluded {
-                        ids.remove(id);
-                    }
-                    let max_wm = spec.max_discovery_end_date.map(|d| d.to_string());
-                    ids.extend(
-                        spec.include_ids
-                            .iter()
-                            .filter(|id| {
-                                all.get(id)
-                                    .is_some_and(|e| entry_passes_filters(e, spec, max_wm.as_deref()))
-                            })
-                            .copied(),
-                    );
-                    (ids, frozen_candidates, count)
-                }
-            };
-            if !(is_rolling && build) && ids.is_empty() {
-                return Err(InvalidInput(
-                    "factor set must contain at least one factor".into(),
-                ));
             }
-            if !build
-                && let Some(cap) = spec.max_factors
-                && ids.len() > cap
-            {
-                return Err(InvalidInput(format!(
-                    "factor_ids count ({}) exceeds max_factors ({cap})",
-                    ids.len()
-                )));
-            }
-            let stamp = now();
-            let norm_tags = qsuite_core::meta::normalize_tags(&input.tags)
-                .map_err(InvalidInput)?;
-            let norm_desc = qsuite_core::meta::normalize_note(input.description.as_deref())
-                .map_err(InvalidInput)?;
-            let shortfalls_json = if build {
-                None
+        };
+        if !(is_rolling && build) && ids.is_empty() {
+            return Err(InvalidInput(
+                "factor set must contain at least one factor".into(),
+            ));
+        }
+        if !build
+            && let Some(cap) = spec.max_factors
+            && ids.len() > cap
+        {
+            return Err(InvalidInput(format!(
+                "factor_ids count ({}) exceeds max_factors ({cap})",
+                ids.len()
+            )));
+        }
+        let stamp = now();
+        let norm_tags = qsuite_core::meta::normalize_tags(&input.tags).map_err(InvalidInput)?;
+        let norm_desc = qsuite_core::meta::normalize_note(input.description.as_deref())
+            .map_err(InvalidInput)?;
+        let shortfalls_json = if build {
+            None
+        } else {
+            serialize_shortfalls_json(&static_shortfalls)?
+        };
+        db.execute(
+            "INSERT INTO study_factor_sets(study_id, name, description, tags_json,
+            source_kind, parent_set_id, secondary_set_id, source_model_id,
+            spec_json, quota_shortfalls_json, factor_count, created_at, updated_at) VALUES(?1, ?2,
+            ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12)",
+            params![
+                sid,
+                name,
+                norm_desc,
+                serde_json::to_string(&norm_tags)?,
+                input.source_kind.to_string(),
+                spec.parent_set_id,
+                spec.secondary_set_id,
+                input.source_model_id,
+                serde_json::to_string(spec)?,
+                shortfalls_json,
+                if build { 0 } else { ids.len() },
+                stamp
+            ],
+        )?;
+        let id = db.last_insert_rowid();
+        if build {
+            let task_label = if is_rolling {
+                format!("滚动建集 · {name}")
             } else {
-                serialize_shortfalls_json(&static_shortfalls)?
+                format!("正交建集 · {name}")
             };
+            let task = TaskStore::create_task_with_submitter_in(
+                db,
+                TaskKind::FactorSet,
+                &task_label,
+                Some(sid),
+                TaskPriority::Normal,
+                None,
+                submitted_by,
+                &stamp,
+            )?;
             db.execute(
-                "INSERT INTO study_factor_sets(study_id, name, description, tags_json,
-                source_kind, parent_set_id, secondary_set_id, source_model_id,
-                spec_json, quota_shortfalls_json, factor_count, created_at, updated_at) VALUES(?1, ?2,
-                ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12)",
+                "UPDATE tasks SET stage='排队等待执行', progress_done=0,
+                 progress_total=?, progress_unit=? WHERE task_id=?",
                 params![
-                    sid,
-                    name,
-                    norm_desc,
-                    serde_json::to_string(&norm_tags)?,
-                    input.source_kind.to_string(),
-                    spec.parent_set_id,
-                    spec.secondary_set_id,
-                    input.source_model_id,
-                    serde_json::to_string(spec)?,
-                    shortfalls_json,
-                    if build { 0 } else { ids.len() },
-                    stamp
+                    metric_passed_count,
+                    if is_rolling { "切片" } else { "因子" },
+                    task
                 ],
             )?;
-            let id = db.last_insert_rowid();
-            if build {
-                let task_label = if is_rolling {
-                    format!("滚动建集 · {name}")
-                } else {
-                    format!("正交建集 · {name}")
-                };
-                let task = TaskStore::create_task_with_submitter_in(
-                    db,
-                    TaskKind::FactorSet,
-                    &task_label,
-                    Some(sid),
-                    TaskPriority::Normal,
-                    None,
-                    submitted_by,
-                    &stamp,
-                )?;
-                db.execute(
-                    "UPDATE tasks SET stage='排队等待执行', progress_done=0,
-                     progress_total=?, progress_unit=? WHERE task_id=?",
-                    params![metric_passed_count, if is_rolling { "切片" } else { "因子" }, task],
-                )?;
-                db.execute(
-                    "INSERT INTO study_factor_set_tasks(task_id,study_id,set_id,segment_seq)
-                     VALUES(?,?,?,?)",
-                    params![task, sid, id, study.current_segment_seq],
-                )?;
-                let mut input_stmt = db.prepare_cached(
-                    "INSERT INTO study_factor_set_inputs(task_id, seq, factor_id) VALUES (?1, ?2, ?3)",
-                )?;
-                for (seq, factor_id) in frozen_candidates.iter().enumerate() {
-                    input_stmt.execute(params![task, seq as i64, factor_id])?;
-                }
-            } else {
-                save_items(db, id, ids.into_iter().map(|id| (id, 0)))?;
+            db.execute(
+                "INSERT INTO study_factor_set_tasks(task_id,study_id,set_id,segment_seq)
+                 VALUES(?,?,?,?)",
+                params![task, sid, id, study.current_segment_seq],
+            )?;
+            let mut input_stmt = db.prepare_cached(
+                "INSERT INTO study_factor_set_inputs(task_id, seq, factor_id) VALUES (?1, ?2, ?3)",
+            )?;
+            for (seq, factor_id) in frozen_candidates.iter().enumerate() {
+                input_stmt.execute(params![task, seq as i64, factor_id])?;
             }
-            detail(db, &study, id)
-        })
+        } else {
+            save_items(db, id, ids.into_iter().map(|id| (id, 0)))?;
+        }
+        detail(db, &study, id)
     }
 
     pub fn update_study_factor_set(
@@ -2467,6 +2542,7 @@ impl FactorService {
     pub fn delete_study_factor_set(&self, target: Option<&str>, id: i64) -> Result<bool> {
         self.write_tx(|db| {
             let study = editable(db, target)?;
+            snapshot::guard_delete(db, study.id, id)?;
             if exists(db, study.id, id)?
                 && matches!(
                     set_status(db, id)?,
@@ -2498,6 +2574,7 @@ impl FactorService {
         if !exists(db, study.id, id)? {
             return Err(NotFound(format!("set #{id}")));
         }
+        snapshot::guard_delete(db, study.id, id)?;
         let mut stmt = db.prepare(
             "SELECT fst.task_id
              FROM study_factor_set_tasks fst
@@ -3273,9 +3350,19 @@ impl FactorService {
         let db = reader.transaction()?;
         let study = load_study(&db, Some(scope_ctx.study_id))?;
         let frozen_parent = frozen.and_then(|p| p.parent_ids.as_deref());
-        let effective_cutoff =
-            resolve_rolling_watermark_cutoff(&study, spec, scope_ctx, frozen.is_some())?
-                .map(|d| d.to_string());
+        let cutoff = resolve_rolling_watermark_cutoff(&study, spec, scope_ctx, frozen.is_some())?;
+        if spec.parent_snapshot_version.is_some() {
+            return snapshot::candidates(&db, &study, spec, frozen, cutoff);
+        }
+        let missing_version = match (frozen, spec.parent_set_id) {
+            (Some(plan), _) => plan.parent_snapshot.is_some(),
+            (None, Some(parent)) => snapshot_version(&db, parent)?.is_some(),
+            _ => false,
+        };
+        if missing_version {
+            return Err(Conflict("missing parent snapshot version".into()));
+        }
+        let effective_cutoff = cutoff.map(|d| d.to_string());
         let win_end_str = scope_ctx.window_end.to_string();
         let excluded = expand_excluded_ids(&db, spec)?;
         let auto_import = spec.rolling.as_ref().is_some_and(|r| r.auto_import_global);
@@ -3466,6 +3553,7 @@ impl FactorService {
                 ));
             }
             let stamp = now();
+            snapshot::validate_new(db,&study,set_id,slices,None)?;
             insert_slices_in(db, set_id, slices, &stamp)?;
             validate_rolling_publication_in(db, &study, set_id, RollingMembers::Slices(None))?;
             let union_count = recompute_rolling_items_in(db, study_id, set_id, &stamp)?;
@@ -3541,6 +3629,7 @@ impl FactorService {
                 }
             }
             let stamp = now();
+            snapshot::validate_new(db, &study, set_id, new_slices, None)?;
             insert_slices_in(db, set_id, new_slices, &stamp)?;
             validate_rolling_publication_in(
                 db,
@@ -3863,6 +3952,7 @@ pub(super) fn attach_detached_in(
     plan: &CombineRollingPlan,
     slices: &[FactorSetSliceRecord],
 ) -> Result<()> {
+    snapshot::validate_new(tx, study, plan.slices[0].set_id, slices, Some(plan))?;
     check_rolling_members(
         tx,
         study,

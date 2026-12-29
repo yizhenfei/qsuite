@@ -8,6 +8,7 @@ use qsuite_worker_proto::{
 use serde_json::{Value, json};
 use std::sync::atomic::AtomicBool;
 
+mod arena_snapshot;
 mod dimensions;
 mod elapsed;
 mod publication;

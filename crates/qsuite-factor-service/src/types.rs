@@ -1759,12 +1759,21 @@ pub fn net_top5_excess(
     )
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArenaSnapshotMember {
+    pub factor_id: i64,
+    pub discovery_end_date: String,
+    pub expr_hash: String,
+}
+
 /// Immutable selection inputs. Parent and exclusion set IDs have been
 /// resolved to members, so evaluation never needs a deleted dependency.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CombineRollingPlan {
     pub spec: FactorSetFilterSpec,
     pub parent_ids: Option<Vec<i64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_snapshot: Option<Vec<ArenaSnapshotMember>>,
     pub slices: Vec<FactorSetSliceRecord>,
 }
 
@@ -1775,6 +1784,9 @@ pub struct FactorSetFilterSpec {
     #[serde(default)]
     pub accepted_only: bool,
     pub parent_set_id: Option<i64>,
+    /// Assigned by the store when the rolling build is submitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_snapshot_version: Option<i64>,
     pub secondary_set_id: Option<i64>,
     pub combine_op: Option<FactorSetCombineOp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1829,6 +1841,7 @@ pub struct FactorSetFilterSpec {
 const FACTOR_SET_SPEC_OWN_FIELDS: &[&str] = &[
     "accepted_only",
     "parent_set_id",
+    "parent_snapshot_version",
     "secondary_set_id",
     "combine_op",
     "eval_start",
@@ -1894,6 +1907,9 @@ impl<'de> Deserialize<'de> for FactorSetFilterSpec {
                     match key.as_str() {
                         "accepted_only" => spec.accepted_only = next_or_default(&mut map)?,
                         "parent_set_id" => spec.parent_set_id = map.next_value()?,
+                        "parent_snapshot_version" => {
+                            spec.parent_snapshot_version = map.next_value()?
+                        }
                         "secondary_set_id" => spec.secondary_set_id = map.next_value()?,
                         "combine_op" => spec.combine_op = map.next_value()?,
                         "eval_start" => spec.eval_start = map.next_value()?,
@@ -2155,6 +2171,10 @@ factor_set_records! {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         archived_at: Option<String>,
         source_kind: FactorSetSourceKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        snapshot_version: Option<i64>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        source_arena_ids: Vec<i64>,
         source_model_id: Option<i64>,
         spec: FactorSetFilterSpec,
         parent_set_id: Option<i64>,
@@ -2181,6 +2201,8 @@ factor_set_records! {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         task_id: Option<i64>,
         factor_ids: Vec<i64>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        unattached_ids: Vec<i64>,
         #[serde(default)]
         field_group_counts: BTreeMap<FieldGroup, usize>,
         #[serde(default)]

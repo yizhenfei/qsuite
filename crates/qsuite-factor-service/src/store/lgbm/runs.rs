@@ -364,7 +364,7 @@ fn validated_inputs(
     let accepted = db
         .prepare(
             "SELECT f.id FROM study_factors sf JOIN factors f ON f.id=sf.factor_id
- WHERE sf.study_id=?1 AND (sf.status='accepted' OR (?3 AND sf.status='evaluated')) AND f.kind='expr' AND (?2 IS NULL OR f.id IN (SELECT factor_id FROM study_factor_set_items WHERE set_id=?2)) ORDER BY f.id",
+ WHERE sf.study_id=?1 AND (sf.status='accepted' OR (?3 AND sf.status='evaluated')) AND f.kind='expr' AND (?2 IS NULL OR f.id IN (SELECT factor_id FROM study_factor_set_current_items WHERE set_id=?2)) ORDER BY f.id",
         )?
         .query_map(
             params![study.id, set_id.filter(|_| requested.is_none()), requested.is_some() || set_id.is_some()],

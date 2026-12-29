@@ -1,4 +1,4 @@
-pub const CURRENT_DB_VERSION: i32 = 42;
+pub const CURRENT_DB_VERSION: i32 = 43;
 
 mod error;
 mod facades;
@@ -17,6 +17,7 @@ pub use store::convergence::converge_factor_tasks_in;
 pub use store::curation::{
     CurationBatch, ResearchSession, SeedCandidate, SeedCheckpoint, SeedExecution, check_stop,
 };
+pub use store::factor_sets::arena::*;
 pub use store::factor_sets::{
     FactorSetBuildCandidate, FactorSetBuildPlan, FactorSetFingerprint, FactorSetProgress,
     ROLLING_CHECKPOINT_KEY, ROLLING_STAGE, RollingBuildProgress, RollingPhase, RollingPosition,

@@ -27,19 +27,73 @@ fn missing(what: &str) -> FactorServiceError {
     ))
 }
 
-fn set_members(db: &Connection, study: i64, id: i64) -> Result<Vec<i64>> {
+fn require_set(db: &Connection, study: i64, id: i64) -> Result<()> {
     if !db
         .prepare_cached("SELECT 1 FROM study_factor_sets WHERE study_id=? AND id=?")?
         .exists(params![study, id])?
     {
         return Err(missing("筛选依赖集合的成员"));
     }
+    Ok(())
+}
+
+fn set_members(db: &Connection, study: i64, id: i64) -> Result<Vec<i64>> {
+    require_set(db, study, id)?;
     Ok(db
         .prepare_cached(
-            "SELECT factor_id FROM study_factor_set_items WHERE set_id=? ORDER BY factor_id",
+            "SELECT factor_id FROM study_factor_set_current_items WHERE set_id=? ORDER BY factor_id",
         )?
         .query_map([id], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?)
+}
+
+// Direct training must never train on just the already attached subset.
+pub(in crate::store) fn check_direct_snapshot(
+    db: &Connection,
+    study: &StudyRecord,
+    set_id: i64,
+) -> Result<()> {
+    let Some(version) = factor_sets::snapshot_version(db, set_id)? else {
+        return Ok(());
+    };
+    factor_sets::snapshot_members(db, set_id, version)?;
+    if db
+        .prepare_cached(
+            "SELECT 1 FROM study_factor_set_current_items m
+         LEFT JOIN study_factors sf ON sf.study_id=?2 AND sf.factor_id=m.factor_id
+         WHERE m.set_id=?1 AND (sf.status IS NULL OR sf.status NOT IN ('evaluated','accepted'))",
+        )?
+        .exists(params![set_id, study.id])?
+    {
+        return Err(FactorServiceError::InvalidInput(format!(
+            "factor set #{set_id} requires all snapshot members to be evaluated or accepted in this study"
+        )));
+    }
+    Ok(())
+}
+
+fn check_snapshot(plan: &CombineRollingPlan) -> Result<()> {
+    let Some(members) = &plan.parent_snapshot else {
+        return if plan.spec.parent_snapshot_version.is_none() {
+            Ok(())
+        } else {
+            Err(missing("滚动父集的靶场快照"))
+        };
+    };
+    let ids = plan.parent_ids.as_deref().unwrap_or_default();
+    if plan.spec.parent_snapshot_version.is_none_or(|v| v <= 0)
+        || members.is_empty()
+        || !ids.iter().copied().eq(members.iter().map(|m| m.factor_id))
+        || ids.windows(2).any(|pair| pair[0] >= pair[1])
+        || plan
+            .slices
+            .iter()
+            .flat_map(|s| &s.factor_ids)
+            .any(|id| ids.binary_search(id).is_err())
+    {
+        return Err(missing("与已发布切片一致的滚动父集快照"));
+    }
+    Ok(())
 }
 
 fn selection(db: &Connection, study: &StudyRecord, id: i64) -> Result<Source> {
@@ -68,7 +122,9 @@ fn selection(db: &Connection, study: &StudyRecord, id: i64) -> Result<Source> {
     {
         return Err(missing("按生效日期排列的已发布切片"));
     }
-    if rule.watermark_mode.is_none() && !study.ignore_discovery_watermark {
+    if rule.watermark_mode.is_none()
+        && (spec.parent_snapshot_version.is_some() || !study.ignore_discovery_watermark)
+    {
         rule.watermark_mode = Some(RollingWatermarkMode::SliceEnd);
     }
     // Rolling windows have their own schedule and correlation pass. These
@@ -76,11 +132,25 @@ fn selection(db: &Connection, study: &StudyRecord, id: i64) -> Result<Source> {
     spec.eval_start = None;
     spec.eval_end = None;
     spec.exact_orthogonal = false;
-    let parent_ids = spec
-        .parent_set_id
-        .take()
-        .map(|sid| set_members(db, study.id, sid))
-        .transpose()?;
+    let (parent_ids, parent_snapshot) =
+        match (spec.parent_set_id.take(), spec.parent_snapshot_version) {
+            (Some(parent), Some(version)) => {
+                require_set(db, study.id, parent)?;
+                let members = factor_sets::snapshot_members(db, parent, version)?;
+                (
+                    Some(members.iter().map(|m| m.factor_id).collect()),
+                    Some(members),
+                )
+            }
+            (Some(parent), None) => {
+                if factor_sets::snapshot_version(db, parent)?.is_some() {
+                    return Err(missing("滚动父集的靶场快照版本"));
+                }
+                (Some(set_members(db, study.id, parent)?), None)
+            }
+            (None, Some(_)) => return Err(missing("绑定快照的滚动父集")),
+            (None, None) => (None, None),
+        };
     for excluded in std::mem::take(&mut spec.exclude_set_ids) {
         spec.exclude_ids
             .extend(set_members(db, study.id, excluded)?);
@@ -101,17 +171,22 @@ fn selection(db: &Connection, study: &StudyRecord, id: i64) -> Result<Source> {
     {
         spec.neutralize = None;
     }
-    Ok(Source::Rolling(Box::new(CombineRollingPlan {
+    let plan = CombineRollingPlan {
         spec,
         parent_ids,
+        parent_snapshot,
         slices,
-    })))
+    };
+    check_snapshot(&plan)?;
+    Ok(Source::Rolling(Box::new(plan)))
 }
 
 // Canonicalize only the identity. Keep the published rules intact for
 // continuation, including checkpoint fingerprints and window details.
 fn effective_rule(spec: &FactorSetFilterSpec) -> Result<FactorSetFilterSpec> {
     let mut spec = spec.clone();
+    // Version numbers are local to a set. Frozen members identify the pool.
+    spec.parent_snapshot_version = None;
     let mut seen = BTreeSet::new();
     // Mandatory factors fill seats in first-occurrence order.
     spec.include_ids.retain(|&id| seen.insert(id));
@@ -182,7 +257,10 @@ pub(super) fn submission_source(
 ) -> Result<Source> {
     match set_id {
         None => Ok(Source::Fixed),
-        Some(id) => selection(db, study, id),
+        Some(id) => {
+            check_direct_snapshot(db, study, id)?;
+            selection(db, study, id)
+        }
     }
 }
 
@@ -190,6 +268,53 @@ pub(super) fn slices(source: &Source) -> &[FactorSetSliceRecord] {
     match source {
         Source::Fixed => &[],
         Source::Rolling(p) => &p.slices,
+    }
+}
+
+fn gru_publication(
+    db: &Connection,
+    study_id: i64,
+    set_id: i64,
+) -> Result<(Vec<FactorSetSliceRecord>, Option<String>)> {
+    let bound: bool = db
+        .query_row(
+            "SELECT json_extract(spec_json,'$.parent_snapshot_version') IS NOT NULL
+             OR (json_type(spec_json,'$.rolling') IS 'object'
+                 AND EXISTS (SELECT 1 FROM study_factor_set_arena_versions WHERE set_id=s.parent_set_id))
+         FROM study_factor_sets s WHERE study_id=? AND id=?",
+            params![study_id, set_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .ok_or_else(|| missing("GRU 训练使用的课题因子集"))?;
+    if !bound {
+        return Ok((factor_sets::load_factor_set_slices_in(db, set_id)?, None));
+    }
+    let study = load_study(db, Some(study_id))?;
+    let Source::Rolling(plan) = selection(db, &study, set_id)? else {
+        return Err(missing("GRU 续滚切片"));
+    };
+    // GRU extends a study-local set. Identical worker inputs may still
+    // correspond to different candidate pools or rules in later segments.
+    let key = serde_json::to_vec(&(
+        "gru_arena_parent_v1",
+        study_id,
+        effective_rule(&plan.spec)?,
+        &plan.parent_snapshot,
+        plan.slices[0].segment_seq,
+    ))?;
+    Ok((plan.slices, Some(format!("{:x}", Sha256::digest(key)))))
+}
+
+impl FactorService {
+    pub fn gru_training_publication(
+        &self,
+        study_id: i64,
+        set_id: i64,
+    ) -> Result<(Vec<FactorSetSliceRecord>, Option<String>)> {
+        let mut db = self.initialized_reader()?;
+        let tx = db.transaction()?;
+        gru_publication(&tx, study_id, set_id)
     }
 }
 
@@ -311,6 +436,9 @@ impl Inputs<'_> {
                     .map(|_| p.slices[0].segment_seq),
                 incumbents,
             ))?);
+            if let Some(snapshot) = &p.parent_snapshot {
+                digest.update(serde_json::to_vec(&("arena_snapshot_v1", snapshot))?);
+            }
         } else {
             digest.update(b"fixed");
         }
@@ -373,6 +501,9 @@ impl Inputs<'_> {
                 .ok_or_else(|| missing("固定列或滚动列的来源、原切片及续滚选列规则"))?;
             (selection(db, self.study, sid)?, None)
         };
+        if let Source::Rolling(p) = &source {
+            check_snapshot(p)?;
+        }
         super::runs::validate_frozen_inputs(db, run, slices(&source), self.study)?;
         let plan = self.resolve(source, Conflict)?;
         if legacy
@@ -668,6 +799,7 @@ impl FactorService {
             if plan.slices.is_empty() {
                 return Err(missing("续滚历史切片"));
             }
+            check_snapshot(&plan)?;
         }
         Ok(Some(*plan))
     }
@@ -681,10 +813,11 @@ fn model_source(db: &Connection, study: &StudyRecord, id: i64) -> Result<Source>
     )?;
     if let Some(raw) = raw {
         let source = serde_json::from_str::<FrozenPlan>(&raw)?.source;
-        if let Source::Rolling(p) = &source
-            && (p.spec.rolling.is_none() || p.slices.is_empty())
-        {
-            return Err(missing("原滚动切片或续滚选列规则"));
+        if let Source::Rolling(p) = &source {
+            if p.spec.rolling.is_none() || p.slices.is_empty() {
+                return Err(missing("原滚动切片或续滚选列规则"));
+            }
+            check_snapshot(p)?;
         }
         return Ok(source);
     }
@@ -747,6 +880,7 @@ fn matching_publication(
     };
     let same = live.spec == plan.spec
         && live.parent_ids == plan.parent_ids
+        && live.parent_snapshot == plan.parent_snapshot
         && live.slices.len() >= plan.slices.len()
         && live.slices.iter().zip(&plan.slices).all(|(a, b)| {
             a.segment_seq == b.segment_seq
@@ -805,3 +939,7 @@ impl FactorService {
 #[cfg(test)]
 #[path = "plan_rules_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "arena_plan_tests.rs"]
+mod arena_tests;
