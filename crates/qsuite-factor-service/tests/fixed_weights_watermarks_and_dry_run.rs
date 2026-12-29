@@ -48,6 +48,7 @@ fn make_eval_report(expr_hash: &str, cfg_hash: &str, fee_bps: f64) -> FactorEval
     let d1: TradeDate = "2020-01-02".parse().unwrap();
     let d2: TradeDate = "2020-06-30".parse().unwrap();
     FactorEvalReport {
+        scope_coverage: None,
         expr_hash: expr_hash.into(),
         eval_config_hash: cfg_hash.into(),
         param_overrides_json: "{}".into(),

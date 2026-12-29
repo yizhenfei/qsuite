@@ -7,18 +7,57 @@ use qsuite_core::TradeDate;
 use qsuite_factor_types::combine::{CombineColumns, CombineSlice, FoldSummary};
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-pub(super) enum Source {
+pub(in crate::store) enum Source {
     Fixed,
+    ScopedFixed(String),
     Rolling(Box<CombineRollingPlan>),
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub(super) struct FrozenPlan {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    scope: Option<TrainingScope>,
     #[serde(default)]
     key_version: u8,
     pub key: String,
     source: Source,
     folds: Option<Vec<TrainingFold>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct TrainingScope {
+    #[serde(flatten)]
+    sampling: qsuite_factor_types::combine::Sampling,
+    selection_scope: Option<String>,
+    benchmark: String,
+    min_list_days: i32,
+}
+
+impl TrainingScope {
+    fn from_config(
+        config: &CombineConfig,
+        benchmark: &str,
+        min_list_days: i32,
+        source: &Source,
+    ) -> Result<Option<Self>> {
+        let selection_scope = match source {
+            Source::Fixed => None,
+            Source::ScopedFixed(scope) => Some(scope.clone()),
+            Source::Rolling(p) => p.spec.scope_universe.clone(),
+        };
+        if selection_scope.is_some() && selection_scope != config.scope_universe {
+            return Err(missing("与选片范围一致的 scope_universe"));
+        }
+        Ok(config
+            .sampling()
+            .filter(|s| s.scope_universe.is_some())
+            .map(|sampling| Self {
+                sampling,
+                selection_scope,
+                benchmark: benchmark.to_owned(),
+                min_list_days,
+            }))
+    }
 }
 
 fn missing(what: &str) -> FactorServiceError {
@@ -72,7 +111,7 @@ pub(in crate::store) fn check_direct_snapshot(
     Ok(())
 }
 
-fn check_snapshot(plan: &CombineRollingPlan) -> Result<()> {
+pub(in crate::store) fn check_snapshot(plan: &CombineRollingPlan) -> Result<()> {
     let Some(members) = &plan.parent_snapshot else {
         return if plan.spec.parent_snapshot_version.is_none() {
             Ok(())
@@ -96,7 +135,7 @@ fn check_snapshot(plan: &CombineRollingPlan) -> Result<()> {
     Ok(())
 }
 
-fn selection(db: &Connection, study: &StudyRecord, id: i64) -> Result<Source> {
+pub(in crate::store) fn selection(db: &Connection, study: &StudyRecord, id: i64) -> Result<Source> {
     let raw: String = db
         .query_row(
             "SELECT spec_json FROM study_factor_sets WHERE study_id=? AND id=?",
@@ -110,7 +149,9 @@ fn selection(db: &Connection, study: &StudyRecord, id: i64) -> Result<Source> {
     let slices = factor_sets::load_factor_set_slices_in(db, id)?;
     let Some(rule) = spec.rolling.as_mut() else {
         return if slices.is_empty() {
-            Ok(Source::Fixed)
+            Ok(spec
+                .scope_universe
+                .map_or(Source::Fixed, Source::ScopedFixed))
         } else {
             Err(missing("续滚选列规则"))
         };
@@ -183,7 +224,7 @@ fn selection(db: &Connection, study: &StudyRecord, id: i64) -> Result<Source> {
 
 // Canonicalize only the identity. Keep the published rules intact for
 // continuation, including checkpoint fingerprints and window details.
-fn effective_rule(spec: &FactorSetFilterSpec) -> Result<FactorSetFilterSpec> {
+pub(in crate::store) fn effective_rule(spec: &FactorSetFilterSpec) -> Result<FactorSetFilterSpec> {
     let mut spec = spec.clone();
     // Version numbers are local to a set. Frozen members identify the pool.
     spec.parent_snapshot_version = None;
@@ -266,7 +307,7 @@ pub(super) fn submission_source(
 
 pub(super) fn slices(source: &Source) -> &[FactorSetSliceRecord] {
     match source {
-        Source::Fixed => &[],
+        Source::Fixed | Source::ScopedFixed(_) => &[],
         Source::Rolling(p) => &p.slices,
     }
 }
@@ -439,6 +480,8 @@ impl Inputs<'_> {
             if let Some(snapshot) = &p.parent_snapshot {
                 digest.update(serde_json::to_vec(&("arena_snapshot_v1", snapshot))?);
             }
+        } else if let Source::ScopedFixed(scope) = &source {
+            digest.update(serde_json::to_vec(&("scoped_fixed", scope))?);
         } else {
             digest.update(b"fixed");
         }
@@ -474,6 +517,12 @@ impl Inputs<'_> {
             }
         }
         Ok(FrozenPlan {
+            scope: TrainingScope::from_config(
+                self.config,
+                &study.benchmark,
+                study.min_list_days,
+                &source,
+            )?,
             key_version,
             key: format!("{:x}", digest.finalize()),
             source,
@@ -494,7 +543,19 @@ impl Inputs<'_> {
         let legacy = saved.is_none();
         let prior_key = saved.as_ref().is_some_and(|p| p.key_version == 0);
         let (source, saved_key) = if let Some(plan) = saved {
+            if plan.scope
+                != TrainingScope::from_config(
+                    self.config,
+                    &self.study.benchmark,
+                    self.study.min_list_days,
+                    &plan.source,
+                )?
+            {
+                return Err(missing("与原模型一致的 scope_universe 与预测设置"));
+            }
             (plan.source, plan.folds.map(|_| plan.key))
+        } else if self.config.scope_universe.is_some() {
+            return Err(missing("子池任务的冻结计划"));
         } else {
             let sid = run
                 .factor_set_id
@@ -608,7 +669,12 @@ fn archived_source(
 impl Inputs<'_> {
     fn legacy_model_key(&self, db: &Connection, id: i64) -> Result<Option<String>> {
         let spec = load_spec(db, self.study.id, id)?;
-        if spec.train_universe != self.study.universe
+        if &spec.train_universe
+            != self
+                .config
+                .scope_universe
+                .as_ref()
+                .unwrap_or(&self.study.universe)
             || spec.train_benchmark != self.study.benchmark
             || spec.train_min_list_days != self.study.min_list_days
             || spec.combine_config.canonical_dedup_key()? != self.config.canonical_dedup_key()?
@@ -805,6 +871,31 @@ impl FactorService {
     }
 }
 
+pub(super) fn model_selection(
+    raw: Option<&str>,
+    config: &CombineConfig,
+    benchmark: &str,
+    min_list_days: i32,
+) -> Result<String> {
+    // Detail and replay need the archived policy, not every rolling window.
+    #[derive(serde::Deserialize)]
+    struct Header {
+        scope: TrainingScope,
+    }
+    let frozen = raw
+        .and_then(|raw| serde_json::from_str::<Header>(raw).ok())
+        .ok_or_else(|| missing("子池模型的冻结计划"))?
+        .scope;
+    if frozen.benchmark != benchmark
+        || frozen.min_list_days != min_list_days
+        || config.sampling().as_ref() != Some(&frozen.sampling)
+        || frozen.selection_scope.is_some() && frozen.selection_scope != config.scope_universe
+    {
+        return Err(missing("归档模型的 scope_universe 与预测设置"));
+    }
+    Ok(frozen.selection_scope.unwrap_or_else(|| "all-stock".into()))
+}
+
 fn model_source(db: &Connection, study: &StudyRecord, id: i64) -> Result<Source> {
     let raw: Option<String> = db.query_row(
         "SELECT training_plan_json FROM factor_combine_specs WHERE factor_id=?",
@@ -812,7 +903,19 @@ fn model_source(db: &Connection, study: &StudyRecord, id: i64) -> Result<Source>
         |r| r.get(0),
     )?;
     if let Some(raw) = raw {
-        let source = serde_json::from_str::<FrozenPlan>(&raw)?.source;
+        let plan = serde_json::from_str::<FrozenPlan>(&raw)?;
+        let spec = load_spec(db, study.id, id)?;
+        if plan.scope
+            != TrainingScope::from_config(
+                &spec.combine_config,
+                &spec.train_benchmark,
+                spec.train_min_list_days,
+                &plan.source,
+            )?
+        {
+            return Err(missing("归档模型的 scope_universe 与预测设置"));
+        }
+        let source = plan.source;
         if let Source::Rolling(p) = &source {
             if p.spec.rolling.is_none() || p.slices.is_empty() {
                 return Err(missing("原滚动切片或续滚选列规则"));
@@ -821,7 +924,11 @@ fn model_source(db: &Connection, study: &StudyRecord, id: i64) -> Result<Source>
         }
         return Ok(source);
     }
-    archived_source(db, study, id, &load_spec(db, study.id, id)?)
+    let spec = load_spec(db, study.id, id)?;
+    if spec.combine_config.scope_universe.is_some() {
+        return Err(missing("子池模型的冻结计划"));
+    }
+    archived_source(db, study, id, &spec)
 }
 
 pub(in crate::store) fn check_continuation(
@@ -875,7 +982,7 @@ fn matching_publication(
         .set_id;
     let live = match selection(db, study, id) {
         Ok(Source::Rolling(p)) => p,
-        Err(Conflict(_)) | Ok(Source::Fixed) => return Ok(None),
+        Err(Conflict(_)) | Ok(Source::Fixed | Source::ScopedFixed(_)) => return Ok(None),
         Err(e) => return Err(e),
     };
     let same = live.spec == plan.spec

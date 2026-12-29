@@ -605,7 +605,13 @@ fn run_trials(
     let (records, parent) = if let GruScope::Study { study_id, .. } = scope
         && let Some(set_id) = cfg.factor_set_id
     {
-        store.gru_training_publication(study_id, set_id)?
+        store.gru_run_publication(
+            run.id,
+            study_id,
+            set_id,
+            &candidates[0].train_config,
+            &cfg.extra_factors,
+        )?
     } else {
         (Vec::new(), None)
     };
@@ -1310,7 +1316,8 @@ impl Run<'_> {
             .fingerprint
             .as_ref()
             .ok_or_else(|| invalid("missing GRU fingerprint"))?;
-        if report.expr_hash != trial.worker_hash
+        if trial.candidate.train_config.scope_universe.is_some() != report.scope_coverage.is_some()
+            || report.expr_hash != trial.worker_hash
             || c.end_date != self.resolved_end
             || c.data_latest_date != self.latest
             || c.start_date < eval.start
@@ -1343,6 +1350,10 @@ impl Run<'_> {
             .to_compressed(&output.blobs)
             .map_err(proto_error)?;
         let mut diagnostic = json!({"oos_predicted_cells": output.oos_predicted_cells, "rank_ic": report.rank_ic, "portfolio": report.portfolio});
+        if let Some(coverage) = &report.scope_coverage {
+            diagnostic["prediction_coverage"] = json!(coverage.prediction_ratio);
+            diagnostic["universe_coverage"] = json!(coverage.universe_ratio);
+        }
         let style_failures = self
             .cfg
             .arena_admission_gate
@@ -1728,7 +1739,10 @@ impl Run<'_> {
                 .map_err(proto_error)?;
             let candidate = Box::new(WireFactorSource::Gru {
                 spec_hash: trial.hash.clone(),
-                train_universe: self.cfg.eval.universe.clone(),
+                train_universe: match &trial.candidate.train_config.scope_universe {
+                    Some(scope) => parse_stored(scope.clone())?,
+                    None => self.cfg.eval.universe.clone(),
+                },
                 train_benchmark: self.cfg.eval.resolved_benchmark(),
                 train_min_list_days: self.cfg.eval.min_list_days,
                 gru_config: trial.candidate.train_config.clone(),

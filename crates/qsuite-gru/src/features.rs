@@ -56,6 +56,15 @@ pub fn required_warmup_days(set: BuiltinFeatureSet, extra_warmup: usize, seq_len
         .saturating_add(seq_len.saturating_sub(1))
 }
 
+fn validate_pool(config: &GruTrainConfig, pool: Option<&SamplePool>) -> Result<(), GruError> {
+    if config.walk_forward().sampling().as_ref() != pool.map(|p| &p.policy) {
+        return Err(GruError::Data(
+            "scope_universe and sample_filter require a matching market view".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub struct FeatureGrid {
     features: usize,
     securities: usize,
@@ -91,8 +100,13 @@ pub(crate) struct FoldTensorCache {
 }
 
 /// Feature-major `[steps, features, securities]` prediction batch for one trading day.
+#[derive(Default)]
 pub(crate) struct PredictDaySection {
     pub(crate) securities: Vec<usize>,
+    /// Positions used to fit the seed transform when predicting outside the reference.
+    pub(crate) reference: Option<Vec<usize>>,
+    /// Visible columns when the transform needs additional, filtered-out rows.
+    pub(crate) output: Option<Vec<bool>>,
     pub(crate) values: Vec<f32>,
 }
 
@@ -222,11 +236,7 @@ impl FeatureGrid {
         pool: Option<&SamplePool>,
     ) -> Result<Self, GruError> {
         config.validate(extras.len())?;
-        if config.sample_filter.is_some() != pool.is_some() {
-            return Err(GruError::Data(
-                "sample_filter requires the matching market view".into(),
-            ));
-        }
+        validate_pool(config, pool)?;
         if config.preprocess == FeaturePreprocess::TsZscore {
             return Err(GruError::InvalidConfig(
                 "ts_zscore preprocess requires crypto time-series GRU (train_crypto_gru)".into(),
@@ -444,11 +454,7 @@ impl<'a> RollingFeatureWindow<'a> {
         stop: &AtomicBool,
     ) -> Result<Self, GruError> {
         config.validate(extras.len())?;
-        if config.sample_filter.is_some() != pool.is_some() {
-            return Err(GruError::Data(
-                "sample_filter requires the matching market view".into(),
-            ));
-        }
+        validate_pool(config, pool)?;
         let rows = panel.rows();
         let securities = panel.securities.len();
         if origin > rows {
@@ -760,29 +766,40 @@ impl<'a> RollingFeatureWindow<'a> {
     ) -> PredictDaySection {
         let seq_len = self.config.seq_len;
         if day >= self.rows || day + 1 < seq_len {
-            return PredictDaySection {
-                securities: Vec::new(),
-                values: Vec::new(),
-            };
+            return PredictDaySection::default();
         }
         let start = day + 1 - seq_len;
         if start.max(self.origin) < self.base_row || day >= self.next_row {
-            return PredictDaySection {
-                securities: Vec::new(),
-                values: Vec::new(),
-            };
+            return PredictDaySection::default();
         }
         let Some(today) = self.day_row(day) else {
-            return PredictDaySection {
-                securities: Vec::new(),
-                values: Vec::new(),
-            };
+            return PredictDaySection::default();
         };
         let ratio = self.config.min_valid_steps_ratio;
         let rows_in_seq: Vec<Option<&DayFeatureRow>> =
             (start..=day).map(|r| self.day_row(r)).collect();
+        // rank_within_filtered=false can require fitting on more rows than we emit.
+        let scoped = self
+            .pool
+            .filter(|pool| pool.policy.scope_universe.is_some());
+        let expanded = scoped.filter(|pool| {
+            !pool.policy.rank_within_filtered
+                && pool.policy.predict_scope == qsuite_combine::PredictScope::Filtered
+        });
         let mut cols = Vec::with_capacity(self.securities);
-        for (col, &is_member) in today.members.iter().enumerate().take(self.securities) {
+        let base = day * self.securities;
+        let mut fit_members = Vec::new();
+        let members = if let Some(reference) = expanded.and_then(SamplePool::reference) {
+            fit_members.resize(self.securities, false);
+            fill_base_investable_row(self.panel, self.mask, day, &mut fit_members);
+            for (col, valid) in fit_members.iter_mut().enumerate() {
+                *valid &= reference[base + col];
+            }
+            &fit_members
+        } else {
+            &today.members
+        };
+        for (col, &is_member) in members.iter().enumerate() {
             if !is_member {
                 continue;
             }
@@ -793,6 +810,20 @@ impl<'a> RollingFeatureWindow<'a> {
             if valid_steps as f64 / seq_len as f64 >= ratio {
                 cols.push(col);
             }
+        }
+        // Fit each seed's output transform on the same population in both
+        // prediction modes. A day without any reference has no usable scores.
+        let reference = scoped
+            .filter(|p| p.policy.predict_scope == qsuite_combine::PredictScope::All)
+            .and_then(SamplePool::reference)
+            .map(|members| {
+                cols.iter()
+                    .enumerate()
+                    .filter_map(|(i, &col)| members[base + col].then_some(i))
+                    .collect::<Vec<_>>()
+            });
+        if reference.as_ref().is_some_and(Vec::is_empty) {
+            return PredictDaySection::default();
         }
         let n_cols = cols.len();
         let f_len = self.features;
@@ -823,6 +854,8 @@ impl<'a> RollingFeatureWindow<'a> {
             }
         }
         PredictDaySection {
+            reference,
+            output: expanded.map(|_| today.members.clone()),
             securities: cols,
             values,
         }
@@ -918,6 +951,10 @@ fn fill_day_features(
         for (f, slot) in raw[builtin_count..].iter_mut().enumerate() {
             *slot = extra_at(f, col);
         }
+        // A scoped channel is valid only after a successful reference transform.
+        if config.scope_universe.is_some() {
+            continue;
+        }
         let b_valid = raw[..builtin_count].iter().any(|value| value.is_finite());
         let mut any_extra = false;
         if let Some((ref mut builtin_valid, ref mut extra_valid)) = per_channel_valid {
@@ -938,8 +975,8 @@ fn fill_day_features(
             let raw = daily[col * features + feature];
             raw.is_finite().then_some((col, raw))
         }));
-        if let Some(reference) = pool.filter(|p| p.policy.rank_within_filtered) {
-            let ref_row = &reference.members[day * securities..(day + 1) * securities];
+        if let Some(reference) = pool.and_then(SamplePool::reference) {
+            let ref_row = &reference[day * securities..(day + 1) * securities];
             preprocess_section(section, config.preprocess, Some(&|col| ref_row[col]));
         } else {
             preprocess_section(section, config.preprocess, None);
@@ -948,6 +985,16 @@ fn fill_day_features(
             let value = value as f32;
             if value.is_finite() {
                 out_row[col * features + feature] = value;
+                if config.scope_universe.is_some() {
+                    valid_row[col] = true;
+                    if let Some((ref mut builtin_valid, ref mut extra_valid)) = per_channel_valid {
+                        if feature < builtin_count {
+                            builtin_valid[col] = true;
+                        } else {
+                            extra_valid[col * extra_count + feature - builtin_count] = true;
+                        }
+                    }
+                }
             }
         }
     }

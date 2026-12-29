@@ -110,6 +110,8 @@ export const priorities = {
 
 export function formatFactorSetRules(s: FactorSetFilterSpec): string[] {
   const tags: string[] = [];
+  if (s.scope_universe) tags.push(`选因子股票池 ${s.scope_universe}`);
+  if (s.eval_start || s.eval_end) tags.push(`评测 ${s.eval_start || '样本段开始'} ~ ${s.eval_end || '样本段结束'}`);
   const add = (label: string, value?: number | null, ratio = false) => {
     if (value != null) tags.push(label + ' ' + (ratio ? Number((value * 100).toFixed(6)) + '%' : value));
   };

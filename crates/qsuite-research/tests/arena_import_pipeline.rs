@@ -177,6 +177,7 @@ fn cn_a_report(
     )
     .unwrap();
     FactorEvalReport {
+        scope_coverage: None,
         research: Some(ResearchMetrics {
             corr_vol: Some(-0.1),
             corr_size: Some(0.05),

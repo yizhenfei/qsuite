@@ -378,7 +378,7 @@ impl KernelSession<'_> {
                             eval_start,
                             eval_end: Some(end),
                             warmup_days: warmup,
-                            universe: train_universe,
+                            universe: train_universe.clone(),
                             benchmark: Some(train_benchmark),
                             min_list_days: train_min_list_days,
                             fields,
@@ -489,7 +489,10 @@ impl KernelSession<'_> {
                             eval_start: if extend_for_ema { earliest } else { start },
                             eval_end: Some(end),
                             warmup_days: warmup,
-                            universe: train_universe,
+                            universe: qsuite_factor_types::combine::projection_universe(
+                                &train_universe,
+                                sampling.as_ref().and_then(|s| s.scope_universe.as_deref()),
+                            ),
                             benchmark: Some(train_benchmark),
                             min_list_days: train_min_list_days,
                             fields,
@@ -507,8 +510,9 @@ impl KernelSession<'_> {
                         let threads = lease
                             .as_ref()
                             .map_or_else(|| self.pool.num_threads(), ExternalThreadLease::threads);
-                        let mut rows = qsuite_combine::predict_on_view_with_progress(
+                        let mut rows = qsuite_combine::predict_on_view_for_window(
                             view,
+                            start,
                             qsuite_combine::Projection {
                                 preprocess,
                                 sampling,
@@ -582,7 +586,10 @@ impl KernelSession<'_> {
                     let view = data.prepare(&DataRequest {
                         eval_start: start,
                         eval_end: Some(end),
-                        universe: train_universe,
+                        universe: qsuite_factor_types::combine::projection_universe(
+                            &train_universe,
+                            gru_config.scope_universe.as_deref(),
+                        ),
                         benchmark: Some(train_benchmark),
                         min_list_days: train_min_list_days,
                         warmup_days: warmup,
@@ -899,6 +906,7 @@ mod tests {
             };
 
             let eval_req = ComputeRequest::EvalCombine(EvalCombineRequest {
+                scope_parent: None,
                 segment_start: eval.start,
                 segment_end: eval.end,
                 eval_template: eval.clone(),
@@ -986,6 +994,7 @@ mod tests {
             let mut later_eval = eval.clone();
             later_eval.start = dates[85];
             let ema_eval_req = ComputeRequest::EvalCombine(EvalCombineRequest {
+                scope_parent: None,
                 segment_start: later_eval.start,
                 segment_end: later_eval.end,
                 eval_template: later_eval,
@@ -1298,6 +1307,7 @@ mod tests {
             };
 
             let bad_eval = ComputeRequest::EvalCombine(EvalCombineRequest {
+                scope_parent: None,
                 segment_start: eval.start,
                 segment_end: eval.end,
                 eval_template: eval.clone(),
@@ -1329,6 +1339,7 @@ mod tests {
             ));
 
             let good_eval = ComputeRequest::EvalCombine(EvalCombineRequest {
+                scope_parent: None,
                 segment_start: eval.start,
                 segment_end: eval.end,
                 eval_template: eval.clone(),
@@ -1540,6 +1551,7 @@ mod tests {
         ];
         for bad_pn in invalid_pns {
             let bad_eval = EvalCombineRequest {
+                scope_parent: None,
                 segment_start: eval.start,
                 segment_end: eval.end,
                 eval_template: eval.clone(),

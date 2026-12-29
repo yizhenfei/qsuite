@@ -664,6 +664,7 @@ fn boundary_report() -> FactorEvalReport {
         })
         .collect();
     FactorEvalReport {
+        scope_coverage: None,
         research: None,
         expr_hash: String::new(),
         eval_config_hash: String::new(),

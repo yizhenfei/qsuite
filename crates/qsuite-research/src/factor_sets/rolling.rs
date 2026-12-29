@@ -256,7 +256,7 @@ impl Plan<'_> {
             self.study,
             start,
             end,
-            self.spec.neutralize,
+            Some(self.spec),
             self.custom_head,
             self.ppy,
             backend,
@@ -283,7 +283,7 @@ impl Plan<'_> {
             self.study,
             start,
             Some(scope.window_end),
-            self.spec.neutralize,
+            Some(self.spec),
             self.custom_head,
             self.ppy,
             backend,
@@ -527,10 +527,21 @@ pub(super) fn build_rolling_slices_with_backend(
             head_quantile: rolling.head_quantile,
         }),
     };
-    let calendar = plan.prepare(
-        backend,
+    // The segment calendar can include gaps between observation windows and
+    // dates after the last rebalance. Check constituent history in the actual
+    // windows below. The checkpoint digest also includes the full set spec.
+    let calendar = prepare_seed_eval_with_overrides(
+        study,
         seg_start,
         seg.end_date.clone().map(parse_stored).transpose()?,
+        Some(&FactorSetFilterSpec {
+            neutralize: spec.neutralize,
+            ..Default::default()
+        }),
+        plan.custom_head,
+        plan.ppy,
+        backend,
+        stop,
     )?;
     let dates = calendar
         .calendar_dates

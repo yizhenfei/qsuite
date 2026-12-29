@@ -131,8 +131,13 @@ pub fn evaluate_quality_gate(
 ) -> QualityVerdict {
     let p = &report.portfolio;
     let ic = &report.rank_ic;
+    // Scoped GRU search measures completeness within the requested prediction domain.
+    let (pool_count, universe_count) = match &report.scope_coverage {
+        Some(coverage) => (coverage.prediction_ratio.unwrap_or(f64::NAN), 1.0),
+        None => (p.avg_pool_count, universe_avg_size),
+    };
     let (coverage_ratio, [coverage, periods, mean, ir, t_stat]) =
-        signal_checks(ic, p.avg_pool_count, universe_avg_size, cfg);
+        signal_checks(ic, pool_count, universe_count, cfg);
     let (yearly_valid, share_valid, positive_period_ratio, max_single_period_share) =
         yearly_period_stats(report);
     let monotonicity = report.quantiles.as_ref().and_then(|q| q.monotonicity);
@@ -533,7 +538,7 @@ pub fn validate_cross_sectional_eval_report(
     let expected_neutralize = expected
         .neutralize
         .unwrap_or_else(|| qsuite_eval::NeutralizeMode::default_for(&expected.universe));
-    let expected_universe = expected.universe.to_string();
+    let expected_universe = expected.sample_universe();
     let expected_benchmark = expected.resolved_benchmark().to_string();
     let expected_fee_bps = qsuite_eval::normalize_fee_bps(expected.fee_bps);
     if !report.config.fee_bps.is_finite()
@@ -1006,6 +1011,7 @@ mod ts_gate_tests {
             win_rate: None,
         };
         let mut report = FactorEvalReport {
+            scope_coverage: None,
             research: None,
             expr_hash: "h".into(),
             eval_config_hash: "c".into(),

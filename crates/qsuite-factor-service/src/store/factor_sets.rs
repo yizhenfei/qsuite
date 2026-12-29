@@ -225,18 +225,23 @@ fn resolve(db: &Connection, target: Option<&str>) -> Result<StudyRecord> {
 
 fn editable(db: &Connection, target: Option<&str>) -> Result<StudyRecord> {
     let s = resolve(db, target)?;
+    ensure_editable(&s)?;
+    Ok(s)
+}
+
+fn ensure_editable(s: &StudyRecord) -> Result<()> {
     if s.status != StudyStatus::Active {
         return Err(StudyBoundaryViolation(format!(
             "study {} is {} and read-only",
             s.name, s.status
         )));
     }
-    if !is_editable_study(&s) {
+    if !is_editable_study(s) {
         return Err(StudyBoundaryViolation(
             "factor sets are read-only in this study phase".into(),
         ));
     }
-    Ok(s)
+    Ok(())
 }
 
 pub fn is_editable_study(s: &StudyRecord) -> bool {
@@ -475,6 +480,7 @@ fn validate_explicit_ids(
 ) -> Result<BTreeSet<i64>> {
     let unsupported: Vec<_> = [
         ("rolling", s.is_rolling()),
+        ("scope_universe", s.scope_universe.is_some()),
         ("eval_start", s.eval_start.is_some()),
         ("eval_end", s.eval_end.is_some()),
         (
@@ -513,6 +519,13 @@ fn validate_explicit_ids(
 
 fn validate(db: &Connection, study: &StudyRecord, s: &FactorSetFilterSpec) -> Result<()> {
     let sid = study.id;
+    FactorService::validate_scope_universe(study, s.scope_universe.as_deref())?;
+    if s.scope_universe.is_some() && !s.is_point_in_time() && !s.is_rolling() {
+        return Err(InvalidInput(
+            "spec.scope_universe requires rolling or an evaluation window (eval_start/eval_end)"
+                .into(),
+        ));
+    }
     s.research.validate()?;
     let _ = resolve_pit_window(study, s)?;
     for id in [s.parent_set_id, s.secondary_set_id]
@@ -1160,6 +1173,31 @@ fn load_window_evals_by_hash_in(
     Ok(out)
 }
 
+fn scoped_window_fingerprints(
+    db: &Connection,
+    eval_hash: &str,
+    items: &mut [FactorSetItemSummary],
+) -> Result<()> {
+    if items.is_empty() {
+        return Ok(());
+    }
+    let hash =
+        qsuite_factor_types::eval::FingerprintConfig::default().scoped_window_hash(eval_hash);
+    let ids = items.iter().map(|item| item.factor_id).collect::<Vec<_>>();
+    let mut stmt = db.prepare_cached(
+        "SELECT factor_id FROM factor_fingerprints
+         WHERE fp_config_hash=?1 AND factor_id IN (SELECT value FROM json_each(?2))
+           AND sample_days>0 AND security_count>0",
+    )?;
+    let matches = stmt
+        .query_map(params![hash, serde_json::to_string(&ids)?], |r| r.get(0))?
+        .collect::<rusqlite::Result<HashSet<i64>>>()?;
+    for item in items {
+        item.has_fingerprint = matches.contains(&item.factor_id);
+    }
+    Ok(())
+}
+
 fn populate_has_fingerprint_bounded(
     db: &Connection,
     study: &StudyRecord,
@@ -1749,7 +1787,10 @@ fn records(
                     }
                 }
             }
-            if include_items {
+            if include_items && spec.scope_universe.is_some() {
+                scoped_window_fingerprints(db, hash, &mut items)?;
+                sort_for_study(&mut items, study, &spec);
+            } else if include_items {
                 let effective_neutralize = spec
                     .neutralize
                     .map(|m| m.to_string())
@@ -1774,7 +1815,7 @@ fn records(
                 }
                 sort_for_study(&mut items, study, &spec);
             }
-        } else if !spec.is_rolling() {
+        } else if !spec.is_rolling() && spec.scope_universe.is_none() {
             for (fid, folded, active_slices, total_slices) in member_rows {
                 if let Some(pool_entry) = all.get(&fid) {
                     if !pool_entry.attached {
@@ -1920,6 +1961,11 @@ impl FactorService {
         let mut db = self.initialized_reader()?;
         let tx = db.transaction()?;
         let study = resolve(&tx, target)?;
+        if spec.scope_universe.is_some() {
+            return Err(InvalidInput(
+                "spec.scope_universe does not support synchronous preview; use factor-set create --wait".into(),
+            ));
+        }
         if spec.parent_snapshot_version.is_some() {
             return Err(InvalidInput(
                 "parent_snapshot_version is assigned by the server".into(),
@@ -2060,9 +2106,15 @@ impl FactorService {
         let mut db = self.initialized_reader()?;
         let tx = db.transaction()?;
         let study = resolve(&tx, target)?;
-        if !exists(&tx, study.id, set_id)? {
-            return Err(NotFound(format!("set #{set_id}")));
-        }
+        let scope_universe = tx
+            .query_row(
+                "SELECT json_extract(spec_json, '$.scope_universe') FROM study_factor_sets
+             WHERE id=?1 AND study_id=?2",
+                params![set_id, study.id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .ok_or_else(|| NotFound(format!("set #{set_id}")))?;
         let slice = tx
             .query_row(
                 "SELECT set_id, segment_seq, slice_seq, window_start, window_end, effective_date,
@@ -2164,13 +2216,13 @@ impl FactorService {
                 );
             }
         }
-        let items = load_slice_factor_summaries_in(
+        let mut items = load_slice_factor_summaries_in(
             &tx,
             &slice.eval_config_hash,
             &active_counts,
             &slice.factor_ids,
         )?;
-        let dropped_items = if dropped_ids.is_empty() {
+        let mut dropped_items = if dropped_ids.is_empty() {
             Vec::new()
         } else {
             load_slice_factor_summaries_in(
@@ -2180,8 +2232,13 @@ impl FactorService {
                 &dropped_ids,
             )?
         };
+        if scope_universe.is_some() {
+            scoped_window_fingerprints(&tx, &slice.eval_config_hash, &mut items)?;
+            scoped_window_fingerprints(&tx, &slice.eval_config_hash, &mut dropped_items)?;
+        }
         Ok(FactorSetSliceDetail {
             slice,
+            scope_universe,
             items,
             prev_slice_seq,
             added_ids,
@@ -2205,7 +2262,9 @@ impl FactorService {
         submitted_by: Option<&str>,
     ) -> Result<StudyFactorSetDetail> {
         self.write_tx(|db| {
-            let study = editable(db, target)?;
+            let study = resolve(db, target)?;
+            Self::validate_scope_universe(&study, input.spec.scope_universe.as_deref())?;
+            ensure_editable(&study)?;
             Self::create_set_in(db, study, input, submitted_by)
         })
     }

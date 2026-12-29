@@ -14,7 +14,7 @@ import type {
   AutoscalerEventPageDto, AutoscalerSnapshot, SystemAlertPageDto, TaskAction, TaskEventPageDto,
   TaskPageDto, TaskViewDto, UpdateAutoscalerSettingsInput, WorkerClusterSummary, WorkerMetricSeriesDto,
   StudyFactorSetRecord, StudyFactorSetPage, FactorSetFilterSpec, FactorSetPreview, StudyFactorSetDetail, FactorSetSliceDetail, CreateStudyFactorSetInput, UpdateStudyFactorSetInput,
-  CombineRunListFilter, CreateStudyCombineRunInput, StudyCombineRunRecord, StudyCombineRunDetail, SingleFactorBenchmark,
+  CombineRunListFilter, CreateStudyCombineRunInput, StudyCombineDryRun, StudyCombineRunRecord, StudyCombineRunDetail, SingleFactorBenchmark,
   StudyTemplate, StudyStatus, StudySortField, FactorSortOrder, StudyRecord, StudyPage, StudyDetail, CreateStudyInput, UpdateStudyInput,
   AuthState, ManagedTaskPage, MiningLlmReconcileAction, TaskStatusFilter,
   CurationOverride, CurationRunMode, CurationTask, CurationStats, EventStatus,
@@ -266,6 +266,8 @@ export const api = {
     write<StudyFactorSetDetail>(`/studies/${studyId}/factor-sets/${setId}/retry`, 'POST'),
   studyCombineRuns: (studyId: number, params: { status?: CombineRunListFilter; limit?: number } = {}, signal?: AbortSignal) =>
     request<StudyCombineRunRecord[]>(`/studies/${studyId}/combine-runs${queryString(params)}`, { signal }),
+  dryRunStudyCombine: (studyId: number, input: CreateStudyCombineRunInput) =>
+    write<StudyCombineDryRun>(`/studies/${studyId}/combine-runs/dry-run`, 'POST', input),
   startStudyCombineRun: (studyId: number, input: CreateStudyCombineRunInput) =>
     write<StudyCombineRunRecord>(`/studies/${studyId}/combine-runs`, 'POST', input),
   studyCombineRun: (studyId: number, runId: number, signal?: AbortSignal) =>

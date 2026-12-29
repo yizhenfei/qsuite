@@ -1,3 +1,5 @@
+#[cfg(test)]
+mod scope_tests;
 use super::*;
 use crate::cluster::WorkloadId;
 use chrono::TimeDelta;
@@ -138,6 +140,15 @@ fn feed_source_spec_version_hash(h: &mut Sha256, spec: &qsuite_factor_types::Fac
         h.update((bytes.len() as u64).to_le_bytes());
         h.update(bytes);
     };
+    if has_scope(spec) {
+        // A fitted model may have identical bytes for distinct output domains.
+        // Hash the frozen contract, including nested legs, without reading CAS.
+        feed(h, b"scoped_model_v1");
+        let mut identity = Sha256::new();
+        serde_json::to_writer(&mut identity, spec).expect("serializable model source");
+        feed(h, &identity.finalize());
+        return;
+    }
     match spec {
         qsuite_factor_types::FactorSourceSpec::Expr { expr_toml, .. } => {
             feed(h, b"expr");
@@ -170,6 +181,17 @@ fn feed_source_spec_version_hash(h: &mut Sha256, spec: &qsuite_factor_types::Fac
     }
 }
 
+fn has_scope(spec: &qsuite_factor_types::FactorSourceSpec) -> bool {
+    use qsuite_factor_types::FactorSourceSpec::*;
+    match spec {
+        Expr { .. } => false,
+        Gru { gru_config, .. } => gru_config.scope_universe.is_some(),
+        Combine { sampling, .. } => sampling
+            .as_ref()
+            .is_some_and(|s| s.scope_universe.is_some()),
+    }
+}
+
 pub(super) fn source_spec_version_hash(
     spec: &qsuite_factor_types::FactorSourceSpec,
     expr_hash: &str,
@@ -178,13 +200,16 @@ pub(super) fn source_spec_version_hash(
         qsuite_factor_types::FactorSourceSpec::Expr { .. } => expr_hash.to_owned(),
         qsuite_factor_types::FactorSourceSpec::Gru {
             model_blob_sha256, ..
-        } => model_blob_sha256.as_str().to_ascii_lowercase(),
+        } if !has_scope(spec) => model_blob_sha256.as_str().to_ascii_lowercase(),
         qsuite_factor_types::FactorSourceSpec::Combine {
             model_blob_sha256,
             leg_sources,
             ..
-        } if leg_sources.is_empty() => model_blob_sha256.as_str().to_ascii_lowercase(),
-        qsuite_factor_types::FactorSourceSpec::Combine { .. } => {
+        } if leg_sources.is_empty() && !has_scope(spec) => {
+            model_blob_sha256.as_str().to_ascii_lowercase()
+        }
+        qsuite_factor_types::FactorSourceSpec::Combine { .. }
+        | qsuite_factor_types::FactorSourceSpec::Gru { .. } => {
             let mut h = Sha256::new();
             h.update(b"meta_combine_version:v1");
             feed_source_spec_version_hash(&mut h, spec);

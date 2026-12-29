@@ -1361,6 +1361,7 @@ pub const COMBINE_CONFIG_FIELDS: &[&str] = &[
     "ensemble_seeds",
     "signal_ema_halflife",
     "post_neutralize",
+    "scope_universe",
     "sample_filter",
     "rank_within_filtered",
     "predict_scope",
@@ -1394,6 +1395,8 @@ pub struct CombineConfig {
     pub signal_ema_halflife: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub post_neutralize: Option<PostNeutralizeConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope_universe: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sample_filter: Option<Box<crate::combine::SampleFilter>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1431,6 +1434,7 @@ impl Default for CombineConfig {
             ensemble_seeds: None,
             signal_ema_halflife: None,
             post_neutralize: None,
+            scope_universe: None,
             sample_filter: None,
             rank_within_filtered: None,
             predict_scope: None,
@@ -1575,6 +1579,9 @@ impl CombineConfig {
                 "linear": self.linear,
             })
         };
+        if let Some(scope) = &self.scope_universe {
+            view["scope_universe"] = serde_json::Value::String(scope.clone());
+        }
         if let Some(pn) = &self.post_neutralize {
             view.as_object_mut()
                 .expect("linear hash view is object")
@@ -1589,7 +1596,7 @@ impl CombineConfig {
     /// Canonical serialized identity key for enqueue-time duplicate checks and stale-fee model reuse.
     pub fn canonical_dedup_key(&self) -> Result<String, serde_json::Error> {
         let mut config = self.clone();
-        if config.sample_filter.is_some() {
+        if config.sample_filter.is_some() || config.scope_universe.is_some() {
             config.predict_scope = Some(config.predict_scope.unwrap_or_default());
             config.rank_within_filtered = Some(config.rank_within_filtered.unwrap_or(true));
         } else {
@@ -1687,8 +1694,9 @@ impl CombineConfig {
         Ok(out)
     }
     pub fn sampling(&self) -> Option<Sampling> {
-        self.sample_filter.as_ref().map(|filter| Sampling {
-            filter: filter.clone(),
+        (self.sample_filter.is_some() || self.scope_universe.is_some()).then(|| Sampling {
+            scope_universe: self.scope_universe.clone(),
+            filter: self.sample_filter.clone().unwrap_or_default(),
             rank_within_filtered: self.rank_within_filtered.unwrap_or(true),
             predict_scope: self.predict_scope.unwrap_or_default(),
         })
@@ -1746,6 +1754,11 @@ impl CombineConfig {
 
     pub fn validate_for_universe(&self, universe: &UniverseSpec) -> Result<(), CombineTypeError> {
         self.validate()?;
+        if self.scope_universe.is_some() && *universe != UniverseSpec::AllStock {
+            return Err(CombineTypeError::InvalidConfig(
+                "scope_universe requires an all-stock parent".into(),
+            ));
+        }
         if let Some(pn) = &self.post_neutralize {
             pn.check_universe(universe)?;
         }
@@ -1778,6 +1791,11 @@ impl CombineConfig {
         }
         if let Some(sampling) = self.sampling() {
             sampling.validate()?;
+            if self.sample_filter.is_none() && self.rank_within_filtered == Some(false) {
+                return Err(CombineTypeError::InvalidConfig(
+                    "rank_within_filtered=false requires sample_filter".into(),
+                ));
+            }
         } else if self.rank_within_filtered == Some(false)
             || self.predict_scope == Some(PredictScope::All)
         {
@@ -1888,12 +1906,13 @@ impl CombineConfig {
                             .into(),
                     ));
                 }
-                if self.sample_filter.is_some()
+                if self.scope_universe.is_some()
+                    || self.sample_filter.is_some()
                     || self.rank_within_filtered.is_some()
                     || self.predict_scope.is_some()
                 {
                     return Err(CombineTypeError::InvalidConfig(
-                        "linear.method=fixed_weights does not support sample_filter, rank_within_filtered, or predict_scope"
+                        "linear.method=fixed_weights does not support sample_filter, rank_within_filtered, predict_scope or scope_universe"
                             .into(),
                     ));
                 }

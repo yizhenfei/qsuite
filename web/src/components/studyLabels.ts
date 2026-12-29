@@ -17,8 +17,11 @@ const names: Record<string, string> = {
 
 export { isStockOnlyNeutralize, neutralizeLabel, neutralizeOptions };
 
-export const universeLabel = (id: string, list?: MiningUniverse[]) =>
-  list?.find((entry) => entry.id === id)?.name || names[id] || id;
+export function universeLabel(id: string, list?: MiningUniverse[]) {
+  const index = id.startsWith('all-stock&') ? id.slice('all-stock&'.length) : id;
+  const label = list?.find((entry) => entry.id === index)?.name || names[index] || index;
+  return index === id ? label : `全市场 A 股 · ${label} 子池`;
+}
 export const benchmarkLabel = (id: string, list?: MiningBenchmark[]) =>
   list?.find((entry) => entry.id === id)?.name || names[id] || id;
 export const execPriceLabel = (id: string) => names[id] ?? id;
@@ -27,6 +30,7 @@ export function useStudyLabels() {
   const universes = useQuery(api.miningUniverses);
   const benchmarks = useQuery(api.miningBenchmarks);
   return {
+    universes,
     universe: (id: string) => universeLabel(id, universes.data),
     benchmark: (id: string) => benchmarkLabel(id, benchmarks.data),
     neutralize: neutralizeLabel,

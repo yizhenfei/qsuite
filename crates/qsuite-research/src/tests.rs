@@ -1997,6 +1997,7 @@ fn lgbm_eval_request_and_archived_eval_include_context_factors() {
         qsuite_factor_types::combine::encode_fold_models_blob(&report.fold_models).unwrap();
     let sha = qsuite_storage::blobs::put_blob(&blobs_dir, &model_bytes).unwrap();
     let spec = LgbmFactorSpec {
+        selection_universe: None,
         factor_set_id: None,
         factor_set_name: None,
         base_factor_id: None,
@@ -4204,6 +4205,7 @@ fn segment_eval_allows_cross_study_static_factor_set_and_rejects_cross_study_rol
 }
 
 mod post_neutralize;
+mod scope_universe;
 
 #[test]
 fn rolling_continuation_inherits_post_neutralize_and_preserves_segment1() {
@@ -4457,6 +4459,7 @@ fn assert_post_neutralize_continuation(style: qsuite_combine::PostNeutralizeStyl
     });
     assert!(
         crate::combine::lgbm_eval_request_for_model(
+            None,
             seg1_spec_after.input_factors.clone(),
             seg1_spec_after.extra_factors.clone(),
             seg1_spec_after.model_blob_sha256.clone(),

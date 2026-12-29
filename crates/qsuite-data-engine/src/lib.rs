@@ -6,6 +6,7 @@ mod loader;
 mod panel;
 pub mod quotes;
 mod sampling;
+mod scope;
 mod shared;
 pub use sampling::SamplePool;
 mod simulation;
@@ -67,6 +68,7 @@ impl Restrictions {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SimContextRequest {
+    pub scope_universe: Option<SecurityId>,
     pub neutralize: NeutralizeMode,
     pub exec_price: ExecPriceMode,
     pub decay: usize,
@@ -147,6 +149,8 @@ pub struct DataView {
     pub panel: MarketPanel,
     pub fingerprint_columns: Option<FingerprintColumns>,
     pub mask: UniverseMask,
+    /// Evaluation membership only. Expressions always use the original mask.
+    pub scope_mask: Option<UniverseMask>,
     pub obs_groups: Vec<Vec<u16>>,
     pub first: usize,
     pub prices: Vec<Vec<f64>>,
@@ -662,6 +666,20 @@ impl JobDataSession {
         } else {
             0
         };
+        let scope_bytes =
+            if will_rebuild_sim && c.sim_context.is_some_and(|s| s.scope_universe.is_some()) {
+                grid.as_ref()
+                    .map(|g| g.dates.len().saturating_mul(g.securities.len()))
+                    .or_else(|| {
+                        self.resident
+                            .as_ref()
+                            .map(|r| r.view.panel.rows().saturating_mul(r.view.panel.cols()))
+                    })
+                    .unwrap_or(0) as u64
+            } else {
+                0
+            };
+        let sim_output_bytes = sim_output_bytes.saturating_add(scope_bytes);
         let mut fields_dropped = 0;
         if let Some(r) = &mut self.resident {
             let columns = &mut Arc::make_mut(&mut r.view).panel.loaded;
@@ -755,6 +773,7 @@ impl JobDataSession {
                 panel,
                 fingerprint_columns,
                 mask,
+                scope_mask: None,
                 obs_groups: vec![],
                 first: 0,
                 prices: vec![],
@@ -803,6 +822,22 @@ impl JobDataSession {
         let rebuild = view.sim_context != c.sim_context
             || (!projection && c.sim_context.is_some() && view.prices.is_empty());
         if rebuild {
+            view.scope_mask = c
+                .sim_context
+                .and_then(|sim| sim.scope_universe)
+                .map(|id| {
+                    let observations = qsuite_factor_types::eval::observation_range(
+                        view.dates.len() - view.eval_dates.len()..view.dates.len(),
+                        c.lookback(),
+                    );
+                    let members = view.index_members(&snap, id, observations)?;
+                    Ok::<_, DataEngineError>(UniverseMask::new(
+                        view.mask.rows(),
+                        view.mask.cols(),
+                        members,
+                    )?)
+                })
+                .transpose()?;
             view.sim_context = None;
             view.obs_dates = vec![];
             view.obs_groups = vec![];

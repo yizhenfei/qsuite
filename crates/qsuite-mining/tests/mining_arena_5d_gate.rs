@@ -43,6 +43,7 @@ fn make_report(
         fitness: Some(0.55),
     };
     FactorEvalReport {
+        scope_coverage: None,
         research: Some(ResearchMetrics {
             rank_ic_1d: Some(0.008),
             rank_ic_5d: Some(rank_ic_mean),

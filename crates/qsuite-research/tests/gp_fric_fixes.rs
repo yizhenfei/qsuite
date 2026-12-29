@@ -48,6 +48,7 @@ fn rich_report(expr_hash: &str, end_date: &str, rank_ic_mean: f64, ir: f64) -> F
         win_rate: Some(0.65),
     };
     FactorEvalReport {
+        scope_coverage: None,
         research: Some(ResearchMetrics {
             corr_vol: Some(-0.18),
             corr_size: Some(0.11),

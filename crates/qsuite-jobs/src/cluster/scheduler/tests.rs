@@ -3126,6 +3126,7 @@ async fn ordered_gru_stream_runs_12_concurrent_trials_and_delivers_in_order_with
                 segment_start: "2024-01-01".parse().unwrap(),
                 segment_end: None,
                 universe: qsuite_eval::UniverseSpec::AllStock,
+                scope_universe: None,
                 benchmark: "000300.SH".parse().unwrap(),
                 min_list_days: index,
                 neutralize: qsuite_eval::NeutralizeMode::None,
@@ -3334,6 +3335,7 @@ async fn ordered_gru_stream_uses_effective_threads_for_multi_thread_workers() {
                 segment_start: "2024-01-01".parse().unwrap(),
                 segment_end: None,
                 universe: qsuite_eval::UniverseSpec::AllStock,
+                scope_universe: None,
                 benchmark: "000300.SH".parse().unwrap(),
                 min_list_days: index,
                 neutralize: qsuite_eval::NeutralizeMode::None,
@@ -4726,6 +4728,7 @@ fn linear_combine_routes_without_lightgbm_and_uses_separate_cost_bucket() {
     assert!(with_lgbm.supports(&req_lgbm));
 
     let eval_linear = ComputeRequest::EvalCombine(EvalCombineRequest {
+        scope_parent: None,
         segment_start: day,
         segment_end: Some(day),
         eval_template: EvalConfig::new(day),
@@ -5046,6 +5049,7 @@ async fn saturated_worker_projects_worker_wait_and_preserves_backoff_precedence(
         )
         .unwrap();
         let report = qsuite_eval::FactorEvalReport {
+            scope_coverage: None,
             research: None,
             expr_hash: checked_close.expr_hash,
             eval_config_hash,

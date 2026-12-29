@@ -611,6 +611,7 @@ fn execute_cn_a(
         segment_start: start_date,
         segment_end: Some(end_date),
         universe: arena.universe.parse().map_err(invalid)?,
+        scope_universe: None,
         benchmark: arena.benchmark.parse().map_err(invalid)?,
         min_list_days: arena
             .min_list_days

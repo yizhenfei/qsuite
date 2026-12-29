@@ -170,6 +170,8 @@ pub struct GruTrainConfig {
     pub label_mode: LabelMode,
     pub preprocess: FeaturePreprocess,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope_universe: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub sample_filter: Option<Box<crate::combine::SampleFilter>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rank_within_filtered: Option<bool>,
@@ -193,6 +195,7 @@ impl Default for GruTrainConfig {
             label_horizon: common.label_horizon,
             label_mode: common.label_mode,
             preprocess: common.preprocess,
+            scope_universe: None,
             sample_filter: None,
             rank_within_filtered: None,
             predict_scope: None,
@@ -215,6 +218,7 @@ impl GruTrainConfig {
             label_horizon: self.label_horizon,
             label_mode: self.label_mode,
             preprocess: self.preprocess,
+            scope_universe: self.scope_universe.clone(),
             sample_filter: self.sample_filter.clone(),
             rank_within_filtered: self.rank_within_filtered,
             predict_scope: self.predict_scope,
@@ -292,6 +296,10 @@ impl GruTrainConfig {
         let manifest_id = manifest_id.to_ascii_lowercase();
         let mut canonical = self.clone();
         canonical.embargo_days = Some(self.resolved_embargo());
+        if canonical.scope_universe.is_some() {
+            canonical.predict_scope = Some(canonical.predict_scope.unwrap_or_default());
+            canonical.rank_within_filtered = Some(canonical.rank_within_filtered.unwrap_or(true));
+        }
         canonical.min_valid_steps_ratio = canonical.min_valid_steps_ratio.abs();
         canonical.gru.dropout = canonical.gru.dropout.abs();
         canonical.gru.weight_decay = canonical.gru.weight_decay.abs();
@@ -809,6 +817,7 @@ impl GruMineEvalConfig {
             start,
             end: Some(end),
             universe,
+            scope_universe: None,
             benchmark,
             min_list_days: self.min_list_days,
             neutralize: self.neutralize,
@@ -829,6 +838,10 @@ impl GruMineEvalConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GruWalkForwardConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_universe: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub predict_scope: Option<crate::combine::PredictScope>,
     pub window_mode: WindowMode,
     pub train_window: usize,
     pub valid_window: usize,
@@ -933,6 +946,9 @@ impl GruMineConfig {
     pub fn config_hash(&self) -> Result<String, GruTypeError> {
         self.validate()?;
         let mut canonical = self.clone();
+        if canonical.walk_forward.scope_universe.is_some() {
+            canonical.walk_forward.predict_scope.get_or_insert_default();
+        }
         canonical.search.device = DevicePreference::Auto;
         canonical.search.max_trials = 1;
         canonical.search.max_accepted = 1;
@@ -980,7 +996,8 @@ impl GruMineConfig {
             preprocess: w.preprocess,
             sample_filter: None,
             rank_within_filtered: None,
-            predict_scope: None,
+            scope_universe: w.scope_universe.clone(),
+            predict_scope: w.predict_scope,
             feature_set: s.feature_sets[feature],
             seq_len: s.seq_lens[seq],
             min_valid_steps_ratio: s.min_valid_steps_ratio,
@@ -1032,6 +1049,7 @@ fn validate_fields(fields: &[(bool, &str)]) -> Result<(), GruTypeError> {
 
 #[cfg(test)]
 mod tests {
+    mod scope_tests;
     use super::*;
 
     const CONFIG: &str = r#"

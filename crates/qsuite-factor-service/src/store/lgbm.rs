@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 mod active_folds;
 mod input_proof;
 pub(super) use input_proof::{archived_issue, require_editable};
-mod plan;
+pub(super) mod plan;
 pub(super) use plan::{check_continuation, check_direct_snapshot};
 mod runs;
 pub use runs::SegmentEvalTaskRecord;
@@ -177,6 +177,19 @@ impl FactorService {
                 .map(|s| s.id)
                 .collect::<Option<Vec<_>>>();
             let source = plan::submission_source(tx, &study, input.factor_set_id)?;
+            let resolved_scope = Self::resolve_model_scope_in(
+                tx,
+                &study,
+                input.factor_set_id,
+                input.report.combine_config.scope_universe.as_deref(),
+            )?;
+            if resolved_scope != input.report.combine_config.scope_universe
+                || resolved_scope.is_some() && ids.is_none()
+            {
+                return Err(FactorServiceError::InvalidInput(
+                    "scope_universe requires a matching configuration and frozen input IDs".into(),
+                ));
+            }
             let bound = matches!(&source, plan::Source::Rolling(p) if p.parent_snapshot.is_some());
             if bound && ids.is_none() {
                 return Err(FactorServiceError::InvalidInput(
@@ -199,9 +212,11 @@ impl FactorService {
                 .transpose()?;
             // Offline archives may lack a calendar revision. Keep the worker
             // identity as evidence and still bind the frozen continuation.
-            let revision = snapshot
-                .as_deref()
-                .or(bound.then_some(input.report.combo_hash.as_str()));
+            let revision =
+                snapshot
+                    .as_deref()
+                    .or((bound || resolved_scope.is_some())
+                        .then_some(input.report.combo_hash.as_str()));
             let hash = plan
                 .as_ref()
                 .zip(revision)
@@ -383,7 +398,11 @@ fn register(
              ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
             params![
                 id,
-                config.universe,
+                report
+                    .combine_config
+                    .scope_universe
+                    .as_ref()
+                    .unwrap_or(&config.universe),
                 config.benchmark,
                 input.train_min_list_days,
                 config.start_date.to_string(),
@@ -498,7 +517,18 @@ pub(super) fn load_spec(conn: &Connection, study_id: i64, id: i64) -> Result<Lgb
         FactorServiceError::Storage(format!("missing LightGBM specification for factor #{id}"))
     })?;
     let base_factor_id = row.get("base_factor_id")?;
-    let combine_config = serde_json::from_str(&row.get::<_, String>("combine_config_json")?)?;
+    let combine_config: CombineConfig =
+        serde_json::from_str(&row.get::<_, String>("combine_config_json")?)?;
+    let train_universe: String = row.get("train_universe")?;
+    if combine_config
+        .scope_universe
+        .as_ref()
+        .is_some_and(|s| s != &train_universe)
+    {
+        return Err(FactorServiceError::Conflict(format!(
+            "scope_universe disagrees with train_universe for factor #{id}"
+        )));
+    }
     let input_factors: Vec<_> = serde_json::from_str(&row.get::<_, String>("input_factors_json")?)?;
     let extra_factors: Vec<_> = serde_json::from_str(&row.get::<_, String>("extra_factors_json")?)?;
     let combine_diff = if let Some(base) = base_factor_id {
@@ -506,14 +536,28 @@ pub(super) fn load_spec(conn: &Connection, study_id: i64, id: i64) -> Result<Lgb
     } else {
         None
     };
+    let train_benchmark: String = row.get("train_benchmark")?;
+    let train_min_list_days = row.get("train_min_list_days")?;
+    let selection_universe = if combine_config.scope_universe.is_some() {
+        let frozen: Option<String> = row.get("training_plan_json")?;
+        Some(plan::model_selection(
+            frozen.as_deref(),
+            &combine_config,
+            &train_benchmark,
+            train_min_list_days,
+        )?)
+    } else {
+        None
+    };
     Ok(LgbmFactorSpec {
+        selection_universe,
         factor_set_id: row.get("study_set_id")?,
         factor_set_name: row.get("factor_set_name")?,
         base_factor_id,
         combine_diff,
-        train_universe: row.get("train_universe")?,
-        train_benchmark: row.get("train_benchmark")?,
-        train_min_list_days: row.get("train_min_list_days")?,
+        train_universe,
+        train_benchmark,
+        train_min_list_days,
         train_start_date: row.get("train_start_date")?,
         train_end_date: row.get("train_end_date")?,
         combine_config,
@@ -584,6 +628,33 @@ fn param_changes(base: &CombineConfig, current: &CombineConfig) -> Vec<CombinePa
     change!(label_neutralize, "标签中性化");
     change!(sample_weight_mode, "样本权重");
     change!(preprocess, "特征预处理");
+    if base.scope_universe.is_some() || current.scope_universe.is_some() {
+        compare(
+            "scope_universe",
+            "训练股票池",
+            base.scope_universe
+                .as_deref()
+                .unwrap_or("课题股票池")
+                .into(),
+            current
+                .scope_universe
+                .as_deref()
+                .unwrap_or("课题股票池")
+                .into(),
+        );
+        let label = |cfg: &CombineConfig| match cfg.sampling() {
+            Some(p) if p.predict_scope == qsuite_factor_types::combine::PredictScope::Filtered => {
+                "训练池内合格股票"
+            }
+            _ => "课题股票池",
+        };
+        compare(
+            "predict_scope",
+            "预测范围",
+            label(base).into(),
+            label(current).into(),
+        );
+    }
     compare(
         "ensemble_seeds",
         "集成随机种子",
@@ -1182,6 +1253,7 @@ mod tests {
         let ctx_a = make_snap(2, "ca", "[steps]\noutput = 'ts_std(close, 5)'", 10);
 
         let mut spec = LgbmFactorSpec {
+            selection_universe: None,
             factor_set_id: None,
             factor_set_name: None,
             base_factor_id: None,

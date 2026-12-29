@@ -73,6 +73,8 @@ fn gru_mine_config(ic_horizon: usize, min_ic_periods: usize) -> RunConfig {
             quantiles: Some(true),
         },
         walk_forward: GruWalkForwardConfig {
+            scope_universe: None,
+            predict_scope: None,
             window_mode: qsuite_factor_types::combine::WindowMode::Rolling,
             train_window: 5,
             valid_window: 2,

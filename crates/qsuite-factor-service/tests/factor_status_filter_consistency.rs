@@ -172,6 +172,7 @@ fn make_eval_report(
     end: &str,
 ) -> FactorEvalReport {
     FactorEvalReport {
+        scope_coverage: None,
         expr_hash: factor.expr_hash.clone(),
         eval_config_hash: hash.to_owned(),
         param_overrides_json: "{}".to_owned(),

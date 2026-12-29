@@ -54,12 +54,22 @@ fn meets(x: Option<Ratio>, limit: Option<Ratio>) -> bool {
 pub struct SamplePool {
     pub policy: Sampling,
     pub members: Vec<bool>,
+    scope_members: Option<Vec<bool>>,
     // 只有训练调用构造入场状态。预测没有可读的次日标签。
     entry: Option<Vec<bool>>,
     counts: Vec<(usize, usize)>,
     width: usize,
 }
 impl SamplePool {
+    /// Relaxing scalar filters never relaxes the index constraint.
+    pub fn reference(&self) -> Option<&[bool]> {
+        if self.policy.rank_within_filtered {
+            Some(&self.members)
+        } else {
+            self.scope_members.as_deref()
+        }
+    }
+
     pub fn predicts(&self, k: usize) -> bool {
         self.policy.predict_scope == PredictScope::All || self.members[k]
     }
@@ -100,6 +110,22 @@ impl DataView {
         policy: Option<Sampling>,
         training: bool,
     ) -> Result<Option<SamplePool>, DataEngineError> {
+        let start = if training {
+            0
+        } else {
+            self.panel.eval_start_idx
+        };
+        self.sample_pool_from(policy, training, start)
+    }
+
+    /// Only model inputs need index history. Raw expression warmup may predate
+    /// the index, and settlement bars after the last observation do not use it.
+    pub fn sample_pool_from(
+        &self,
+        policy: Option<Sampling>,
+        training: bool,
+        first_model_row: usize,
+    ) -> Result<Option<SamplePool>, DataEngineError> {
         let Some(policy) = policy else {
             return Ok(None);
         };
@@ -111,6 +137,26 @@ impl DataView {
             DataEngineError::DataError("sample_filter needs a market snapshot".into())
         })?;
         let snap = source.snapshot_for(Some(self.manifest_id.as_str()))?;
+        let scope_members = policy
+            .scope_universe
+            .as_deref()
+            .map(|scope| {
+                let id = scope.parse().map_err(|_| {
+                    DataEngineError::InvalidConfig(format!("invalid scope_universe {scope}"))
+                })?;
+                let end = if self.sim_context.is_some() {
+                    self.panel.eval_start_idx + self.obs_dates().len()
+                } else {
+                    self.panel.rows()
+                };
+                if first_model_row > end || end > self.panel.rows() {
+                    return Err(DataEngineError::InvalidConfig(
+                        "invalid scope_universe observation range".into(),
+                    ));
+                }
+                self.index_members(&snap, id, first_model_row..end)
+            })
+            .transpose()?;
         let ownership_mask = f.ownership_types.as_deref().map_or(0u8, |kinds| {
             kinds
                 .iter()
@@ -251,7 +297,7 @@ impl DataView {
                     if amount && trading {
                         windows[col].add(turnover);
                     }
-                    if !base_row[col] {
+                    if !base_row[col] || scope_members.as_ref().is_some_and(|m| !m[k]) {
                         continue;
                     }
                     before += 1;
@@ -316,6 +362,11 @@ impl DataView {
             start = end;
         }
         Ok(Some(SamplePool {
+            scope_members: if policy.rank_within_filtered {
+                None
+            } else {
+                scope_members
+            },
             policy,
             members,
             entry,

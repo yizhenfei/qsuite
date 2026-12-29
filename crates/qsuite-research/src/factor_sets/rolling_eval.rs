@@ -418,6 +418,7 @@ impl WindowEvaluation<'_> {
                 {
                     return Err(invalid("rolling eval batch mismatch"));
                 }
+                check_window_scope(prep, &out.items)?;
                 let mut reports = Vec::with_capacity(out.items.len());
                 for (item, c) in out.items.iter().zip(&pending[range.clone()]) {
                     let report = item

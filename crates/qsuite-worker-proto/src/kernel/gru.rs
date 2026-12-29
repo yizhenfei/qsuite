@@ -120,6 +120,44 @@ pub(crate) fn resolve_gru_slices(
     Ok(out)
 }
 
+/// The host provides observation dates, while the archived model owns the
+/// feature population. Remove a factor-set evaluation mask before projection.
+fn scoped_projection(eval: &EvalConfig, source: &WireFactorSource) -> Option<EvalConfig> {
+    let (train, benchmark, min_list_days, scope) = match source {
+        WireFactorSource::Gru {
+            train_universe,
+            train_benchmark,
+            train_min_list_days,
+            gru_config,
+            ..
+        } => (
+            train_universe,
+            train_benchmark,
+            train_min_list_days,
+            gru_config.scope_universe.as_deref()?,
+        ),
+        WireFactorSource::Combine {
+            train_universe,
+            train_benchmark,
+            train_min_list_days,
+            sampling,
+            ..
+        } => (
+            train_universe,
+            train_benchmark,
+            train_min_list_days,
+            sampling.as_ref()?.scope_universe.as_deref()?,
+        ),
+        WireFactorSource::Expr { .. } => return None,
+    };
+    let mut model = eval.clone();
+    model.scope_universe = None;
+    model.universe = qsuite_factor_types::combine::projection_universe(train, Some(scope));
+    model.benchmark = Some(*benchmark);
+    model.min_list_days = *min_list_days;
+    Some(model)
+}
+
 fn gru_signals<'a>(
     data: &'a mut DataEngine,
     eval: &EvalConfig,
@@ -138,6 +176,7 @@ fn gru_signals<'a>(
         return Err(ProtoError::Invalid("expected GRU source"));
     };
     check_stop(stop)?;
+    source.validate_combine_projection()?;
     let inputs = parse_inputs(extra_factors)?;
     let extras = inputs
         .iter()
@@ -264,6 +303,8 @@ fn project_source<T>(
     project: impl FnOnce(&[f64]) -> Result<T, qsuite_eval::EvalError>,
 ) -> Result<T, ProtoError> {
     check_stop(stop)?;
+    let projection = scoped_projection(eval, source);
+    let eval = projection.as_ref().unwrap_or(eval);
     let view;
     let (ctx, values) = match source {
         WireFactorSource::Expr { expr_toml } => {
@@ -401,8 +442,9 @@ fn project_source<T>(
                     pred_eval.start = earliest;
                     let pred_ctx =
                         EvalContext::prepare(&mut pred_engine, &pred_eval, warmup, fields)?;
-                    qsuite_combine::predict_on_view_with_progress(
+                    qsuite_combine::predict_on_view_for_window(
                         pred_ctx.0,
+                        eval.start,
                         projection,
                         &unified_checked,
                         &fold_models,
@@ -872,13 +914,41 @@ impl KernelSession<'_> {
             }
             GruEvalTask::Evaluate(source) => {
                 let _lease = self.lease_external(1, stop)?;
-                let WireFactorSource::Gru { spec_hash, .. } = source.as_ref() else {
+                let WireFactorSource::Gru {
+                    spec_hash,
+                    gru_config,
+                    ..
+                } = source.as_ref()
+                else {
                     return Err(ProtoError::Invalid("expected GRU source"));
                 };
-                let (ctx, values, warmup) = gru_signals(self.data, &eval, &source, &blobs, stop)?;
-                EvalGruResponse::Evaluated(Box::new(
-                    ctx.evaluate_signal_matrix(&values, spec_hash, warmup, &eval)?,
-                ))
+                let projection = scoped_projection(&eval, &source);
+                let (ctx, values, warmup) = gru_signals(
+                    self.data,
+                    projection.as_ref().unwrap_or(&eval),
+                    &source,
+                    &blobs,
+                    stop,
+                )?;
+                let mut report = if projection.is_some_and(|p| {
+                    p.universe != eval.universe
+                        || p.min_list_days != eval.min_list_days
+                        || p.benchmark != eval.benchmark
+                        || eval.scope_universe.is_some()
+                }) {
+                    let mut host = sessions.open();
+                    let target = EvalContext::load(&mut host, &eval, warmup)?;
+                    let aligned = qsuite_eval::aligned_signals(ctx.0, target.0, &values)?;
+                    target.evaluate_signal_matrix(&aligned, spec_hash, warmup, &eval)?
+                } else {
+                    ctx.evaluate_signal_matrix(&values, spec_hash, warmup, &eval)?
+                };
+                ctx.record_scope_coverage(
+                    &mut report,
+                    &values,
+                    gru_config.walk_forward().sampling(),
+                )?;
+                EvalGruResponse::Evaluated(Box::new(report))
             }
             GruEvalTask::Fingerprints { sources } => {
                 check_stop(stop)?;

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { ModelScopeSummary } from './ScopeFields';
 import type { ReactNode } from 'react';
 import { api } from '../api/client';
 import type { GruMiningRunRecord, StudyCombineRunRecord as Run } from '../api/types';
@@ -75,6 +76,7 @@ function CombineJobDrawer({ run, action, onClose, busy, error }: {
       <ErrorText message={error} />
       <ErrorText message={current.error_message ?? undefined} />
       {current.combine_diff && <CombineDiffCard diff={current.combine_diff} />}
+      <ModelScopeSummary selectionUniverse={current.selection_universe} config={c} />
       <dl className="factor-grid">
         <div className="surface factor-card"><dt className="muted">输入特征</dt>
           <dd>{current.input_factor_ids.length} 项</dd><dd>{preprocessing[c.preprocess]}</dd></div>
@@ -89,7 +91,7 @@ function CombineJobDrawer({ run, action, onClose, busy, error }: {
           (c.linear.method ?? 'regularized') === 'equal_rank' ? <>
             <dt className="muted">等权截面秩</dt>
             <dd>零参数全段合成</dd>
-            <dd>缺失填 0</dd>
+            <dd>{c.scope_universe && c.predict_scope !== 'all' ? '子池外无信号' : '缺失填 0'}</dd>
           </> : c.linear.method === 'winsor_zscore' ? <>
             <dt className="muted">去极值 Z-score 等权</dt>
             <dd>截断 {c.linear.clip_sigma ?? 3}σ</dd>

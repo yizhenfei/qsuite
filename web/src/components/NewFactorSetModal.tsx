@@ -6,6 +6,8 @@ import { Dialog, ErrorText, errorMessage, useQuery } from './ui';
 import { metric, percent } from './FactorDrawer';
 import { priorities, summarizeCycleMix, toggleId } from './combine';
 import { MemberTable, SetTable } from './FactorSetTables';
+import { ScopeSelect } from './ScopeFields';
+import { presetSpec, screeningError, screeningMode, setScreeningMode, supportsScope, type ScreeningMode } from './scopeUniverse';
 
 const presets: [string, Spec][] = [
   ['全频正交基底 (秩相关≤0.60)', { min_ir: 0.6, min_fitness: 0.8, min_positive_year_ratio: 0.6, max_abs_rank_corr: 0.6, sort_by: 'fitness' }],
@@ -88,13 +90,20 @@ export default function NewFactorSetModal({ study, sets, existingNames, evaluate
   initialSpec?: Spec; parentSetId?: number;
   canCombine: boolean; onClose: () => void; onSaved: (detail: StudyFactorSetDetail, startCombine: boolean) => void;
 }) {
-  const [spec, setSpec] = useState<Spec>(() => ({ parent_set_id: parentSetId, ...initialSpec, exclude_ids: undefined }));
+  const [spec, setSpec] = useState<Spec>(() => ({
+    parent_set_id: parentSetId, ...initialSpec, exclude_ids: undefined, parent_snapshot_version: undefined,
+  }));
+  const [mode, setMode] = useState(() => screeningMode(initialSpec));
+  const segment = study.segments.find(s => s.seq === study.current_segment_seq)!;
+  const universes = useQuery(api.miningUniverses, { enabled: supportsScope(study) });
   const [excluded, setExcluded] = useState(() => new Set(initialSpec?.exclude_ids?.filter(id => !initialSpec.include_ids?.includes(id))));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
-  const { parent_set_id, combine_op, secondary_set_id, max_abs_rank_corr } = spec;
-  const isAsyncBuild = max_abs_rank_corr != null;
-  const ready = (!combine_op || secondary_set_id != null)
+  const { parent_set_id, combine_op, secondary_set_id, max_abs_rank_corr, rolling } = spec;
+  const reeval = mode !== 'static';
+  const isAsyncBuild = reeval || max_abs_rank_corr != null;
+  const windowError = screeningError(spec, mode, segment);
+  const ready = !windowError && (!combine_op || secondary_set_id != null)
     && (max_abs_rank_corr == null || (max_abs_rank_corr > 0 && max_abs_rank_corr <= 1));
   const query = useQuery(useCallback(async (signal: AbortSignal) => {
     await new Promise<void>(resolve => {
@@ -103,8 +112,8 @@ export default function NewFactorSetModal({ study, sets, existingNames, evaluate
     });
     signal.throwIfAborted();
     return api.previewStudyFactorSet(study.id, spec, signal);
-  }, [study.id, spec]), { enabled: ready });
-  const preview = query.data;
+  }, [study.id, spec]), { enabled: ready && !reeval });
+  const preview = reeval ? undefined : query.data;
   const selectedItems = preview?.items.filter(f => !excluded.has(f.factor_id)) ?? [];
   const excludedVisibleCount = preview ? preview.items.length - selectedItems.length : 0;
   const count = !preview ? 0
@@ -122,13 +131,20 @@ export default function NewFactorSetModal({ study, sets, existingNames, evaluate
     : max_abs_rank_corr != null
       ? `正交基底${corrSuffix}`
       : '筛选派生';
-  const defaultName = uniqueSetName(!isAsyncBuild && preview ? `${hint}_候选${count}项` : hint, takenNames);
+  const defaultName = uniqueSetName(spec.scope_universe ? `${spec.scope_universe}_${hint}`
+    : !isAsyncBuild && preview ? `${hint}_候选${count}项` : hint, takenNames);
   const canStartCombine = canCombine && count >= 2 && (spec.max_factors == null || spec.max_factors >= 2);
   const patch = (changes: Spec) => setSpec({ ...spec, ...changes });
+  const canSubmit = !busy && ready && (reeval || count > 0);
+
+  function changeMode(next: ScreeningMode, updated = spec) {
+    setMode(next);
+    setSpec(setScreeningMode(updated, next));
+  }
 
   async function save(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
-    if (busy || !count) return;
+    if (!canSubmit) return;
     const form = new FormData(e.currentTarget);
     const name = String(form.get('name')).trim() || defaultName;
     const start = !isAsyncBuild && (e.nativeEvent as SubmitEvent).submitter?.getAttribute('value') === 'combine';
@@ -156,18 +172,55 @@ export default function NewFactorSetModal({ study, sets, existingNames, evaluate
         <div className="field-grid two">
           <SetChoice sets={sets} evaluatedCount={evaluatedExprCount} acceptedCount={acceptedExprCount}
             value={parent_set_id} acceptedOnly={spec.accepted_only}
-            change={(id, acceptedOnly) => patch({ parent_set_id: id, accepted_only: Boolean(acceptedOnly) })} />
-          <label>集合组合（选填）<select value={combine_op ?? ''} onChange={e => patch({
+            change={(id, acceptedOnly) => patch({
+              parent_set_id: id, accepted_only: Boolean(acceptedOnly),
+              rolling: id && spec.rolling ? { ...spec.rolling, auto_import_global: false } : spec.rolling,
+            })} />
+          {!spec.rolling && <label>集合组合（选填）<select value={combine_op ?? ''} onChange={e => patch({
             combine_op: (e.target.value || null) as Spec['combine_op'], secondary_set_id: e.target.value ? secondary_set_id : null,
           })}>
             <option value="">不叠加其他集合</option><option value="union">并入另一因子集</option>
             <option value="intersect">与另一因子集取交集</option><option value="subtract">排除另一因子集</option>
-          </select></label>
+          </select></label>}
           {combine_op && <SetChoice sets={sets} value={secondary_set_id} change={id => patch({ secondary_set_id: id })} />}
+          {supportsScope(study) && <ScopeSelect label="选因子股票池" universes={universes} value={spec.scope_universe}
+            change={value => {
+              const updated = { ...spec, scope_universe: value || undefined };
+              if (value && mode === 'static') changeMode(combine_op ? 'window' : 'rolling', updated);
+              else setSpec(updated);
+            }} />}
+          {(supportsScope(study) || reeval) && <label>筛选方式
+            <select value={mode} onChange={e => changeMode(e.target.value as ScreeningMode)}>
+              <option value="static" disabled={!!spec.scope_universe}>直接使用课题指标</option>
+              <option value="rolling" disabled={!!combine_op}>滚动筛选</option>
+              <option value="window">指定日期区间评测</option>
+            </select>
+          </label>}
         </div>
+        {mode === 'window' && <div className="field-grid two">
+          <label>评测开始日期（默认 {segment.start_date}）
+            <input type="date" value={spec.eval_start ?? ''} min={study.segments[0].start_date} max={segment.end_date ?? undefined}
+              onChange={e => patch({ eval_start: e.target.value || undefined })} />
+          </label>
+          <label>评测结束日期（默认 {segment.end_date ?? '最新'}）
+            <input type="date" value={spec.eval_end ?? ''} min={study.segments[0].start_date} max={segment.end_date ?? undefined}
+              onChange={e => patch({ eval_end: e.target.value || undefined })} />
+          </label>
+        </div>}
+        {rolling && <div className="field-grid four">
+          {([['window_bars', '回看窗口', 20], ['step_bars', '切片间隔', 1], ['eval_horizon', '收益周期', 1]] as const)
+            .map(([key, title, min]) => <label key={key}>{title}（交易日）
+              <input type="number" required min={min} max={key === 'eval_horizon' ? rolling.window_bars - 1 : undefined}
+                value={rolling[key] || ''} onChange={e => patch({ rolling: { ...rolling, [key]: Number(e.target.value) } })} />
+            </label>)}
+          {rolling.auto_import_global !== false && <span className="muted">沿用全局因子库自动导入规则</span>}
+        </div>}
+        {reeval && <p className="muted" aria-live="polite">
+          评测与正交去重使用 {spec.scope_universe || study.universe}。提交后在后台评测，创建时不预览指标。
+        </p>}
         <div className="toolbar-actions">{presets.map(([label, rules]) =>
           <button type="button" className="button" key={label} onClick={() => {
-            setSpec({ parent_set_id, accepted_only: spec.accepted_only, secondary_set_id, combine_op, ...rules });
+            setSpec(presetSpec(spec, rules));
             setExcluded(new Set());
           }}>{label}</button>)}</div>
         <div className="field-grid four">
@@ -182,17 +235,21 @@ export default function NewFactorSetModal({ study, sets, existingNames, evaluate
               }} /></label>;
           })}
           {spec.min_two_sided_turnover != null && <span className="muted">原规则双边换手下限 {percent(spec.min_two_sided_turnover)}</span>}
+          {(reeval || spec.max_factors != null) && <label>{rolling ? '单片因子上限' : '因子数上限'}
+            <input type="number" min="1" placeholder="不限" value={spec.max_factors ?? ''}
+              onChange={e => patch({ max_factors: e.target.value ? e.target.valueAsNumber : undefined })} />
+          </label>}
           {isAsyncBuild && (
-            <label>簇代表保留优先级<select value={spec.sort_by ?? 'fitness'}
+            <label>{max_abs_rank_corr != null ? '簇代表保留优先级' : '入选优先级'}<select value={spec.sort_by ?? 'fitness'}
               onChange={e => patch({ sort_by: e.target.value as Spec['sort_by'] })}>
               {Object.entries(priorities).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
             </select></label>
           )}
         </div>
-        <ErrorText message={query.error} retry={query.retry} />
+        {!reeval && <ErrorText message={query.error} retry={query.retry} />}
         {!ready
-          ? <span className="muted">{combine_op && secondary_set_id == null ? '请选择目标因子集' : '请输入有效的最大截面秩相关 (0 ~ 1)'}</span>
-          : query.loading && <span className="muted">正在预览…</span>}
+          ? <span className="muted">{windowError ?? (combine_op && secondary_set_id == null ? '请选择目标因子集' : '请输入有效的最大截面秩相关 (0 ~ 1)')}</span>
+          : !reeval && query.loading && <span className="muted">正在预览…</span>}
         {preview && <>
           <dl className="combine-contract" aria-live="polite">
             <div><dt className="muted">基底因子</dt><dd>{preview.source_count} 项</dd></div>
@@ -220,11 +277,11 @@ export default function NewFactorSetModal({ study, sets, existingNames, evaluate
         <ErrorText message={error} />
         <button type="button" className="button muted" disabled={busy} onClick={onClose}>取消</button>
         {isAsyncBuild ? (
-          <button type="submit" className="button primary" disabled={busy || !count}>
-            提交正交建集（候选 {count} 项）
+          <button type="submit" className="button primary" disabled={!canSubmit}>
+            {reeval ? '提交后台建集' : `提交正交建集（候选 ${count} 项）`}
           </button>
         ) : <>
-          <button className={canStartCombine ? 'button' : 'button primary'} disabled={busy || !count}>
+          <button className={canStartCombine ? 'button' : 'button primary'} disabled={!canSubmit}>
             保存因子集（候选 {count} 项）
           </button>
           {canStartCombine && (

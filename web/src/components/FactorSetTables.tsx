@@ -51,7 +51,7 @@ export function SetTable({ sets, selected, highlightTaskId, onOpen, actions }: {
 }) {
   const picking = !actions;
   const { visible, input, pagination } = useRows(sets, picking ? 5 : 20,
-    s => `#${s.id} ${s.name} ${s.description ?? ''}`, '搜索因子集 ID、名称或说明', sets.findIndex(s => s.id === selected));
+    s => `#${s.id} ${s.name} ${s.description ?? ''} ${s.spec.scope_universe ?? ''}`, '搜索编号、名称、说明或子池', sets.findIndex(s => s.id === selected));
   const hiddenChoice = picking && selected != null && !visible.some(s => s.id === selected)
     ? sets.find(s => s.id === selected) : undefined;
   return <>
@@ -81,7 +81,9 @@ export function SetTable({ sets, selected, highlightTaskId, onOpen, actions }: {
                 const sub = s.description || formatFactorSetRules(s.spec).join('，');
                 return <div className="muted truncate" title={sub}>{sub}</div>;
               })()}</>}</td>
-            <td>{formatFactorSetLineage(s)}</td>
+            <td>{formatFactorSetLineage(s)}
+              {s.spec.scope_universe && <div className="mono blue">选片 {s.spec.scope_universe}</div>}
+            </td>
             {isReady ? <>
               <td className="numeric mono strong">
                 {isRollingFactorSet(s) && (s.slice_count ?? 0) > 0 ? (

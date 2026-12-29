@@ -88,6 +88,7 @@ fn build_eval_config(
         start,
         end: Some(end),
         universe,
+        scope_universe: None,
         benchmark: Some(benchmark),
         min_list_days: range.min_list_days,
         neutralize: Some(neutralize),

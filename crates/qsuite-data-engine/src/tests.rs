@@ -1822,6 +1822,7 @@ fn projection_skips_quotes_reuses_partition_bases_and_upgrades_to_full_simulatio
     ));
     let mut req = request(&f, [BuiltinField::AdjClose]);
     req.sim_context = Some(super::SimContextRequest {
+        scope_universe: None,
         neutralize: super::NeutralizeMode::Market,
         exec_price: super::ExecPriceMode::Open,
         decay: 0,
@@ -1874,6 +1875,7 @@ fn simulation_can_be_added_reused_and_removed_on_a_resident_grid() {
         .row(0)
         .as_ptr();
     req.sim_context = Some(super::SimContextRequest {
+        scope_universe: None,
         neutralize: super::NeutralizeMode::Market,
         exec_price: super::ExecPriceMode::Open,
         decay: 0,
@@ -1926,6 +1928,7 @@ fn execution_history_matches_raw_panel_quotes_bit_for_bit() {
     let mut engine = DataEngine::new(f.store.clone());
     for mode in [ExecPriceMode::Open, ExecPriceMode::Vwap] {
         req.sim_context = Some(SimContextRequest {
+            scope_universe: None,
             neutralize: NeutralizeMode::Market,
             exec_price: mode,
             decay: 1,
@@ -2050,6 +2053,7 @@ fn open_context_and_close_feature_do_not_read_vwap_inputs() {
     let mut engine = DataEngine::new(f.store.clone());
     let mut req = request(&f, [BuiltinField::AdjClose]);
     req.sim_context = Some(SimContextRequest {
+        scope_universe: None,
         neutralize: NeutralizeMode::Market,
         exec_price: ExecPriceMode::Open,
         decay: 1,
@@ -2070,6 +2074,7 @@ fn prepare_stats_track_cold_and_incremental_loads() {
     let mut engine = super::DataEngine::new(f.store.clone());
     let mut req = request(&f, [AdjClose, AdjHigh]);
     req.sim_context = Some(super::SimContextRequest {
+        scope_universe: None,
         neutralize: super::NeutralizeMode::Market,
         exec_price: super::ExecPriceMode::Open,
         decay: 0,
@@ -2824,6 +2829,7 @@ fn build_sim_uses_shared_cache_accounts_raw_sim_admission_and_hides_sim_fields()
         ));
         let mut req = request(&f, [AdjClose]);
         req.sim_context = Some(SimContextRequest {
+            scope_universe: None,
             neutralize: NeutralizeMode::Market,
             exec_price,
             decay: 0,
@@ -3048,6 +3054,7 @@ fn sample_pool_ownership_types_pit_missing_and_absent_table() {
 
     let req = request(&fixture, [BuiltinField::AdjVolume]);
     let mk_sampling = |types: Option<Vec<OwnershipType>>, pct: Option<&str>| Sampling {
+        scope_universe: None,
         filter: Box::new(SampleFilter {
             exclude_suspended: false,
             exclude_st: false,

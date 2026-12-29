@@ -1023,7 +1023,7 @@ impl EvalContext<'_> {
             self.latest.to_string(),
             config.start.to_string(),
             config.end.unwrap_or(self.latest).to_string(),
-            config.universe.to_string(),
+            config.sample_universe(),
             config.min_list_days,
             self.mode(),
             config.decay,
@@ -1039,6 +1039,9 @@ impl EvalContext<'_> {
         config: &EvalConfig,
         fp_config: &FingerprintConfig,
     ) -> String {
+        if config.scope_universe.is_some() {
+            return fp_config.scoped_window_hash(&self.base_eval_config_hash(config));
+        }
         let bytes = serde_json::to_vec(&(
             "fp_v2",
             self.manifest_id.as_str(),
@@ -1333,7 +1336,7 @@ impl EvalContext<'_> {
             data_latest_date: self.latest,
             start_date: config.start,
             end_date: config.end.unwrap_or(self.latest),
-            universe: config.universe.to_string(),
+            universe: config.sample_universe(),
             neutralize: self.mode(),
             sample_days,
             security_count: width,

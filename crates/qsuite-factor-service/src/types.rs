@@ -721,6 +721,8 @@ impl Default for ListFactorsQuery {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoredEvalDetail {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_coverage: Option<qsuite_factor_types::eval::ScopeCoverage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub research: Option<ResearchMetrics>,
     pub yearly_breakdown: Vec<qsuite_factor_types::eval::YearlyMetrics>,
     pub quantiles: Option<qsuite_factor_types::eval::QuantileSummary>,
@@ -793,6 +795,8 @@ pub struct CombineInputIssue {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LgbmFactorSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection_universe: Option<String>,
     pub factor_set_id: Option<i64>,
     pub factor_set_name: Option<String>,
 
@@ -1423,6 +1427,8 @@ pub struct CombineExecution {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StudyCombineRunRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection_universe: Option<String>,
     pub factor_set_id: Option<i64>,
     pub factor_set_name: Option<String>,
     pub id: i64,
@@ -1789,6 +1795,9 @@ pub struct FactorSetFilterSpec {
     pub parent_snapshot_version: Option<i64>,
     pub secondary_set_id: Option<i64>,
     pub combine_op: Option<FactorSetCombineOp>,
+    /// Restricts evaluation and orthogonal selection, never the candidate ID list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_universe: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eval_start: Option<TradeDate>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1844,6 +1853,7 @@ const FACTOR_SET_SPEC_OWN_FIELDS: &[&str] = &[
     "parent_snapshot_version",
     "secondary_set_id",
     "combine_op",
+    "scope_universe",
     "eval_start",
     "eval_end",
     "neutralize",
@@ -1912,6 +1922,7 @@ impl<'de> Deserialize<'de> for FactorSetFilterSpec {
                         }
                         "secondary_set_id" => spec.secondary_set_id = map.next_value()?,
                         "combine_op" => spec.combine_op = map.next_value()?,
+                        "scope_universe" => spec.scope_universe = map.next_value()?,
                         "eval_start" => spec.eval_start = map.next_value()?,
                         "eval_end" => spec.eval_end = map.next_value()?,
                         "neutralize" => spec.neutralize = map.next_value()?,
@@ -2223,6 +2234,8 @@ pub struct StudyFactorSetPage {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FactorSetSliceDetail {
     pub slice: FactorSetSliceRecord,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_universe: Option<String>,
     pub items: Vec<FactorSetItemSummary>,
     #[serde(default)]
     pub prev_slice_seq: Option<usize>,
@@ -2366,9 +2379,9 @@ use qsuite_factor_types::{
 macro_rules! mining_record {
     (@column $field:ident) => { stringify!($field) };
     (@column $field:ident => $column:literal) => { $column };
-    ($name:ident, $label:ident: $enum:ty, $($field:ident: $ty:ty $(=> $column:literal)?),+ $(,)?) => {
+    ($name:ident, $label:ident: $enum:ty, $($(#[$attr:meta])* $field:ident: $ty:ty $(=> $column:literal)?),+ $(,)?) => {
         #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-        pub struct $name { pub $label: $enum, $(pub $field: $ty),+ }
+        pub struct $name { pub $label: $enum, $($(#[$attr])* pub $field: $ty),+ }
         impl $name {
             pub(crate) fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
                 let index = row.as_ref().column_index(stringify!($label))?;
@@ -2384,6 +2397,8 @@ pub type GruExtraFactorSnapshot = LgbmInputFactorSnapshot;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FactorGruSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection_universe: Option<String>,
     pub train_universe: String,
     pub train_benchmark: String,
     pub train_min_list_days: i32,
@@ -2420,6 +2435,8 @@ controlled_enum!(GruMiningOutcome, "snake_case", HashDup => "hash_dup", TrainFai
 
 mining_record! {
     GruMiningRunRecord, status: GruMiningRunStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    selection_universe: Option<String>,
     id: i64 => "task_id", task_id: i64 => "task_id", mining_arena_id: Option<i64>, study_id: Option<i64>, segment_seq: Option<i32>, trials_total: usize,
     error_message: Option<String>, finished_at: Option<String>, config_hash: String,
     config_toml: String, trials_completed: usize,
