@@ -8,8 +8,7 @@ mod inner {
     use crate::grammar::GpGrammar;
     use crate::operators::{Individual, crossover, hoist_mutate, point_mutate, subtree_mutate};
     use crate::selection::{
-        HallOfFame, ScoredIndividual, cmp_scored, compute_evo_fitness_with_sign,
-        double_tournament_select,
+        HallOfFame, ScoredIndividual, cmp_scored, double_tournament_select, score_fitness,
     };
     use qsuite_core::MarketDomain;
     use qsuite_factor_types::gp::{GpFastMetrics, GpGenerationSummary, GpMineConfig};
@@ -29,6 +28,7 @@ mod inner {
     #[derive(Debug, Clone)]
     pub struct GenerationStepOutput {
         pub summary: GpGenerationSummary,
+        pub penalized: usize,
         pub next_population: Option<Vec<Individual>>,
         pub finished: bool,
     }
@@ -190,6 +190,7 @@ mod inner {
 
             let mut scored = Vec::with_capacity(pop_len);
             let mut viable_icirs = Vec::new();
+            let mut penalized = 0;
             let mut best_fitness: Option<f64> = None;
             let mut best_train_icir: Option<f64> = None;
             let mut nodes_sum = 0usize;
@@ -205,13 +206,17 @@ mod inner {
                 let (fitness, train_icir, autocorr, max_corr) = match by_idx.get(&idx) {
                     Some(entry) => match &entry.metrics {
                         Some(m) => {
-                            let fit = compute_evo_fitness_with_sign(
+                            let fit = score_fitness(
                                 m,
                                 ind.ast_nodes,
                                 entry.max_range_corr,
                                 &self.config.fitness,
                                 auto_flip,
-                            );
+                            )
+                            .map(|score| {
+                                penalized += usize::from(score.correlation_penalized);
+                                score.fitness
+                            });
                             let ic_ir = m.rank_ic_ann_ir.filter(|v| v.is_finite());
                             if fit.is_some()
                                 && let Some(ir) = ic_ir
@@ -295,6 +300,7 @@ mod inner {
                 self.pending_dedup_skipped = 0;
                 return Ok(GenerationStepOutput {
                     summary,
+                    penalized,
                     next_population: None,
                     finished: true,
                 });
@@ -307,6 +313,7 @@ mod inner {
 
             Ok(GenerationStepOutput {
                 summary,
+                penalized,
                 next_population: Some(next_pop),
                 finished: false,
             })

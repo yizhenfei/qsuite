@@ -1,5 +1,8 @@
+mod correlation;
+mod screen;
 use super::*;
 use chrono::{Duration, NaiveDate};
+use correlation::{TrainingHistory, save_stats};
 use qsuite_core::MarketDomain;
 use qsuite_factor::{FactorSpec, check_factor_for_market};
 use qsuite_factor_service::{GpMiningRunRecord, InsertGpEliteInput};
@@ -615,66 +618,9 @@ fn screen_candidates_chunked(
     Ok(())
 }
 
-pub(crate) fn screen_evolution_corrs(
-    ctx: &mut ScreenBatchCtx<'_>,
-    viable_fps: Vec<(usize, WireFingerprint)>,
-    cand_blobs: &[u8],
-    range_fp_rows: &[qsuite_factor_types::FingerprintRecord],
-) -> Result<BTreeMap<usize, f64>> {
-    let mut max_corr_by_key: BTreeMap<usize, f64> = BTreeMap::new();
-    if viable_fps.is_empty() || range_fp_rows.is_empty() {
-        return Ok(max_corr_by_key);
-    }
-    let mut candidates = Vec::with_capacity(viable_fps.len());
-    let mut cand_keys = Vec::with_capacity(viable_fps.len());
-    for (key_id, fp) in viable_fps {
-        // Negative candidate IDs avoid colliding with positive DB factor IDs in `CurateScreen`.
-        let factor_id = -(1 + key_id as i64);
-        candidates.push(ScreenCandidate::new(factor_id, fp, cand_blobs)?);
-        cand_keys.push(key_id);
-    }
-    // Evolution coarse correlation is advisory; only screen against historical fingerprints whose
-    // `(security_count, sample_days)` match this batch to prevent index-universe cross-warmup
-    // dimension errors in `CurateScreen`.
-    let cand_dims = (
-        candidates[0].fp.security_count,
-        candidates[0].fp.sample_days,
-    );
-    let matching_rows: Vec<qsuite_factor_types::FingerprintRecord> = range_fp_rows
-        .iter()
-        .filter(|rec| (rec.security_count, rec.sample_days) == cand_dims)
-        .cloned()
-        .collect();
-    if matching_rows.is_empty() {
-        return Ok(max_corr_by_key);
-    }
-    screen_candidates_chunked(
-        ctx,
-        &candidates,
-        &matching_rows,
-        None,
-        &mut |cand_range, matches| {
-            for (local_idx, row_matches) in matches.into_iter().enumerate() {
-                if let Some(max_c) = row_matches
-                    .into_iter()
-                    .map(|m| m.approx_abs_corr)
-                    .reduce(f64::max)
-                {
-                    let key_id = cand_keys[cand_range.start + local_idx];
-                    max_corr_by_key
-                        .entry(key_id)
-                        .and_modify(|prev| *prev = prev.max(max_c))
-                        .or_insert(max_c);
-                }
-            }
-            Ok(())
-        },
-    )?;
-    Ok(max_corr_by_key)
-}
-
 #[derive(Debug, Default)]
 pub(crate) struct Gate2ScreenSuspects {
+    screened: BTreeSet<usize>,
     pub(crate) hist_by_pos: BTreeMap<usize, Vec<i64>>,
     pub(crate) hist_ids: BTreeSet<i64>,
     pub(crate) intra_pairs: Vec<(usize, usize)>,
@@ -787,6 +733,7 @@ pub(crate) fn screen_gate2_suspects_with_pool(
                 &mut |cand_range, matches| {
                     for (local_idx, row_matches) in matches.into_iter().enumerate() {
                         let c_pos = bucket_pos_map[cand_range.start + local_idx];
+                        out.screened.insert(c_pos);
                         for m in row_matches {
                             if m.id < 0 {
                                 let Some(&o_pos) = bucket_local_by_factor_id.get(&m.id) else {
@@ -1057,6 +1004,7 @@ struct GpExactDedupResult {
     historical_conflicts: BTreeMap<usize, Vec<(i64, f64)>>,
     intra_conflicts: BTreeMap<usize, Vec<(usize, f64)>>,
     failed_candidates: BTreeMap<usize, String>,
+    compared: BTreeSet<usize>,
 }
 
 fn record_intra_corrs(
@@ -1087,6 +1035,7 @@ fn is_isolatable_candidate_proto_error(err: &ProtoError) -> bool {
         },
         ProtoError::UpgradeRequired { .. }
         | ProtoError::Unauthorized
+        | ProtoError::UnreadableFingerprint(_)
         | ProtoError::Io(_)
         | ProtoError::Json(_)
         | ProtoError::TooLarge
@@ -1179,6 +1128,8 @@ fn run_gp_exact_dedup(
     };
     match backend.execute_request(ComputeRequest::ExactDedup(exact_req), stop) {
         Ok(ComputeResponse::DedupCompleted(exact_out)) => {
+            out.compared
+                .extend(valid_candidates.iter().map(|c| c.candidate_pos));
             out.historical_conflicts = exact_out.historical_conflicts_by_pos;
             record_intra_corrs(&mut out.intra_conflicts, exact_out.intra_round_corrs);
             return Ok(out);
@@ -1228,6 +1179,7 @@ fn run_gp_exact_dedup(
                 if let Some(hits) = single_out.historical_conflicts_by_pos.get(&pos) {
                     out.historical_conflicts.insert(pos, hits.clone());
                 }
+                out.compared.insert(pos);
                 surviving_positions.insert(pos);
                 surviving.push(DedupCandidateSpec {
                     historical_suspect_ids: Vec::new(),
@@ -1412,13 +1364,31 @@ pub fn execute_gp_run(
         eng
     };
 
-    // Historical fingerprint orthogonal pressure requires the exact `fp_config_hash`
-    // returned by the worker for `evo_train` (populated lazily from `output.meta.fp_config_hash`
-    // after the first generation batch).
-    let mut range_fp_hash: Option<String> = None;
-    let mut range_fp_rows: Vec<qsuite_factor_types::FingerprintRecord> = Vec::new();
-    let accepted_ids =
-        store.accepted_factor_ids_in_arena_for_horizon(range.id, Some(range.ic_horizon))?;
+    let history = TrainingHistory {
+        store,
+        eval: &train_eval,
+        fp: &fp_cfg,
+        stop,
+        arena_id: range.id,
+    };
+    let mut inventory: Option<correlation::TrainingInventory<'_>> = None;
+    let mut correlation = store.gp_correlation_stats(run_id)?.unwrap_or_default();
+    correlation.final_review = Default::default();
+    let accepted_ids = if engine.is_finished() {
+        Vec::new()
+    } else {
+        let stats = &mut correlation.evolution;
+        *stats = qsuite_factor_types::gp::GpEvolutionCorrelationStats {
+            compared: stats.compared,
+            penalized: stats.penalized,
+            ..Default::default()
+        };
+        let ids = history.accepted_ids(stats);
+        if ids.is_err() {
+            save_stats(store, run_id, &correlation)?;
+        }
+        ids?
+    };
 
     // 1. Evolution loop strictly on evo_train.
     let mut best_train_icir: Option<f64> = run.best_train_icir;
@@ -1476,47 +1446,74 @@ pub fn execute_gp_run(
             )?
         };
 
-        let mut scores_by_key: BTreeMap<usize, GpFastMetrics> = BTreeMap::new();
-        let mut viable_fps: Vec<(usize, WireFingerprint)> = Vec::new();
-        for item in output.items {
-            if let Ok(m) = item.metrics {
-                if m.viable
-                    && let Some(fp) = item.fingerprint
+        if !accepted_ids.is_empty() {
+            if let Some(prepared) = &inventory {
+                if prepared.screen.hash != output.meta.fp_config_hash
+                    || prepared.screen.dims != output.meta.expected_dims
                 {
-                    viable_fps.push((item.key_id, fp));
+                    return Err(invalid(format!(
+                        "GP training fingerprint context changed (affected={})",
+                        accepted_ids.len()
+                    )));
                 }
-                scores_by_key.insert(item.key_id, m);
-            }
-        }
-
-        // Lazily load historical arena fingerprints matching the worker's exact `fp_config_hash`.
-        if range_fp_hash.is_none() && !accepted_ids.is_empty() {
-            let hash = output.meta.fp_config_hash.clone();
-            if let Ok(rows) = store.list_fingerprints(&hash, &accepted_ids) {
-                range_fp_rows = rows;
-            }
-            range_fp_hash = Some(hash);
-        }
-
-        // Compute coarse max absolute correlation against accepted arena factors when available.
-        let max_corr_by_key: BTreeMap<usize, f64> =
-            if !viable_fps.is_empty() && !range_fp_rows.is_empty() {
-                let fp_hash = output.meta.fp_config_hash.clone();
-                let blobs_dir = store.blobs_dir();
-                let mut ctx = ScreenBatchCtx {
-                    backend,
-                    blobs_dir: &blobs_dir,
-                    fp_hash: &fp_hash,
-                    threshold: config.fitness.corr_threshold,
-                    fp_cfg: &fp_cfg,
-                    include_intra_candidates: false,
-                    limits: ScreenFrameLimits::default(),
-                    stop,
-                };
-                screen_evolution_corrs(&mut ctx, viable_fps, &output.blobs, &range_fp_rows)?
             } else {
-                BTreeMap::new()
-            };
+                let prepared = history.prepare(
+                    backend,
+                    &output.meta,
+                    &accepted_ids,
+                    &mut correlation.evolution,
+                );
+                if !matches!(prepared, Err(FactorServiceError::Interrupted(_))) {
+                    save_stats(store, run_id, &correlation)?;
+                }
+                inventory = Some(prepared?);
+            }
+        }
+        let mut scores_by_key = BTreeMap::new();
+        let mut candidates = Vec::new();
+        let mut missing = 0usize;
+        for item in output.items {
+            if item.key_id >= pop.len() {
+                return Err(invalid("invalid GP training candidate key"));
+            }
+            if let Ok(m) = item.metrics {
+                if m.viable && inventory.is_some() {
+                    match item.fingerprint {
+                        Some(fp) if history.matches_context(&fp, &output.meta) => {
+                            candidates.push(WireCurationRep {
+                                factor_id: -1 - item.key_id as i64,
+                                fingerprint: fp,
+                            });
+                        }
+                        _ => missing += 1,
+                    }
+                }
+                if scores_by_key.insert(item.key_id, m).is_some() {
+                    return Err(invalid("invalid GP training candidate key"));
+                }
+            }
+        }
+        if missing > 0 {
+            return Err(invalid(format!(
+                "GP training candidate fingerprint missing or incompatible (affected={missing})"
+            )));
+        }
+        let max_corr_by_key = if let Some(prepared) = &mut inventory {
+            let result = history.compare(
+                backend,
+                prepared,
+                &output.meta,
+                (candidates, output.blobs),
+                config.fitness.corr_threshold,
+                &mut correlation.evolution,
+            );
+            if result.is_err() && !stop.load(Ordering::Acquire) {
+                save_stats(store, run_id, &correlation)?;
+            }
+            result?
+        } else {
+            BTreeMap::new()
+        };
 
         let scores: Vec<EvalScoreInput> = (0..pop.len())
             .map(|i| EvalScoreInput {
@@ -1540,6 +1537,8 @@ pub fn execute_gp_run(
         {
             best_train_icir = Some(ir);
         }
+        correlation.evolution.compared += max_corr_by_key.len();
+        correlation.evolution.penalized += step.penalized;
         let summary = step.summary;
         let total_evaluated = engine.total_evaluated();
         let total_dedup_skipped = engine.total_dedup_skipped();
@@ -1553,7 +1552,8 @@ pub fn execute_gp_run(
                 total_dedup_skipped,
                 hof_len,
                 best_train_icir,
-            )
+            )?;
+            FactorService::record_gp_correlation_stats_in(tx, run_id, &correlation)
         })?;
         on_checkpoint(&engine.snapshot_checkpoint())?;
     }
@@ -2282,6 +2282,7 @@ pub fn execute_gp_run(
     }
 
     // Gate 2: refresh live accepted arena snapshot before coarse screening & exact rank correlation dedup.
+    let mut review = correlation::FinalReview::default();
     let mut historical_conflicts: BTreeMap<usize, Vec<(i64, f64)>> = BTreeMap::new();
     let mut intra_conflicts: BTreeMap<usize, Vec<(usize, f64)>> = BTreeMap::new();
     let mut exact_failed_candidates: BTreeMap<usize, String> = BTreeMap::new();
@@ -2338,6 +2339,9 @@ pub fn execute_gp_run(
             &gate2_fp_rows,
             &live_accepted_ids,
         )?;
+        review.ids.extend(live_accepted_ids);
+        review.screened.extend(suspects.screened);
+        review.save(store, run_id, &mut correlation)?;
         let mut suspect_hist_by_pos = suspects.hist_by_pos;
         let suspect_hist_ids = suspects.hist_ids;
         let suspect_intra_pairs = suspects.intra_pairs;
@@ -2392,6 +2396,8 @@ pub fn execute_gp_run(
                     Err(FactorServiceError::Interrupted(_)) => return Ok(GpRunOutcome::Cancelled),
                     Err(e) => return Err(e),
                 };
+                review.exact.extend(exact_res.compared);
+                review.save(store, run_id, &mut correlation)?;
                 historical_conflicts = exact_res.historical_conflicts;
                 intra_conflicts = exact_res.intra_conflicts;
                 exact_failed_candidates = exact_res.failed_candidates;
@@ -2743,11 +2749,14 @@ pub fn execute_gp_run(
                             &delta_fp_rows,
                             &delta_ids,
                         )?;
+                        review.screened.extend(delta_suspects.screened);
                         delta_suspects.hist_ids.into_iter().collect()
                     } else {
                         delta_ids.clone()
                     };
 
+                    review.ids.extend(delta_ids.iter().copied());
+                    review.save(store, run_id, &mut correlation)?;
                     let mut delta_worst: Option<(i64, f64)> = None;
                     let mut delta_failed_err: Option<String> = None;
                     if !suspect_ids.is_empty() {
@@ -2782,6 +2791,8 @@ pub fn execute_gp_run(
                             }
                             Err(e) => return Err(e),
                         };
+                        review.exact.extend(exact_res.compared);
+                        review.save(store, run_id, &mut correlation)?;
                         if let Some(err_msg) = exact_res.failed_candidates.get(&pos) {
                             delta_failed_err = Some(err_msg.clone());
                         } else if let Some(hits) = exact_res.historical_conflicts.get(&pos) {

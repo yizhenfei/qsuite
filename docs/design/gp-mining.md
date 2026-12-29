@@ -55,7 +55,7 @@ flowchart TB
     Mgr --> Pool
     Mgr --> CAS
     Mgr --> Sched
-    Sched -->|"PROTOCOL_VERSION=53 + blobs 附件"| Fast
+    Sched -->|"批量求值与指纹附件"| Fast
     Sched -->|"分片修订 + 增量"| Screen
     Sched -->|"精英 Hall-of-Fame Top-K"| Full
     Fast -->|"RankIC / 子期稳健 / rho_1d / 指纹"| Mgr
@@ -68,7 +68,7 @@ flowchart TB
 
 | 维度 | 与既有设计保持一致 | 本次 GP 挖掘新增 / 差异 |
 | --- | --- | --- |
-| **靶场与时间防火墙** | 严格绑定启用中 `MiningRange` 闭合 `[start_date, end_date]`；入库打标 `discovery_end_date = range.end_date`（跨靶场 `MIN` 收紧）；下游 `Study` 留出段物理不可见 | 在靶场内进一步按交易日切分为 `evo_train`（演化可见）与 `evo_val`（演化期盲化、精英提拔前一次性熔断） |
+| **靶场与时间防火墙** | 严格绑定启用中 `MiningRange` 闭合 `[start_date, end_date]`；入库打标 `discovery_end_date = range.end_date`（跨靶场 `MIN` 收紧）；下游 `Study` 留出段物理不可见 | 在靶场内按日历跨度切分为 `evo_train`（演化可见）与 `evo_val`（演化期盲化、精英提拔前一次性熔断） |
 | **AST 与静态类型** | 复用 `qsuite-factor` 的 `(Shape, ValueType)`、`MarketMask`、`check_factor_for_market` 及三重哈希（`canonical_hash` / `rank_equiv_hash` / `skeleton_hash`） | 新增独立纯算法 crate `qsuite-gp`，以类型规则为唯一真源构建产生式表，保证 100% 生成/交叉/变异合法 |
 | **批量求值与去重** | 复用 `EvalBatch::with_shared_expressions`（CSE）、`ForwardLease`、`CurateScreen` 分片粗筛、`EvalCandidates`、`ExactDedup` 与 `auto_flip_sign` | 新增轻量快筛原语 `ComputeKind::EvalGpBatch`（仅跑 IC、子期稳健性、1 日秩自相关与指纹，不跑重型组合模拟） |
 | **任务与持久化** | 共享 `tasks` 主表、单池 `SqlitePool`、`*_in(tx, ...)` 原子事务、`task_checkpoints` 断点续跑、`SupplyForecast` 与 `add_task_core_secs_in` | `tasks` 新增 `TaskKind::Gp ("gp")`；`factor` Schema 升至 `v26`（`gp_mining_runs` 共享 `task_id` 主键且不冗余父表状态列；过程种群不入 `factors`） |
@@ -82,7 +82,7 @@ flowchart TB
 | `crates/qsuite-gp` | **新建纯库 crate**（`unsafe_code = "forbid"`，仅依赖 `qsuite-core`、`qsuite-factor`、`qsuite-factor-types`、`rand`、`rand_chacha`）：类型安全产生式表、Ramped Half-and-Half / 种子 / Building-Block 生成器、代数化简、类型安全交叉/变异/提升算子、谱系追踪、锦标赛与双层锦标赛选择、可序列化演化状态（支持 `task_checkpoints` 断点续跑）。 |
 | `crates/qsuite-storage` | `TaskKind` 新增 `Gp`（SQLite 文本 `"gp"`）；`tasks.kind` 无表级 `CHECK`，无需重建 `tasks` 表。 |
 | `crates/qsuite-factor-store` | Migration `v26: gp_mining`（`disable_foreign_keys: true`）：放宽 `factors.source` 与 `mining_range_factors.origin` 纳入 `'gp'`；新增 `gp_mining_runs`（`PK = FK tasks.task_id`）、`gp_generation_stats`、`gp_mining_elites`；新增 `store/gp.rs` 暴露 `*_in(tx, ...)` 原子原语。 |
-| `crates/qsuite-worker-proto` | 协议 v53 支持 `ComputeKind::EvalGpBatch`、`ComputeRequest::EvalGpBatch` / `ComputeResponse::GpBatchEvaluated` 及对应结构体（压缩指纹走 `#[serde(skip)]` 帧尾 `blobs` 附件）。 |
+| `crates/qsuite-worker-proto` | `EvalGpBatch` 返回候选指标和训练指纹。表达式与归档模型的存量指纹均由算力节点计算，压缩指纹和模型走 `#[serde(skip)]` 帧尾 `blobs` 附件。 |
 | `bins/qworker` | 实现 `EvalGpBatch` 执行器：复用 `JobDataSession`、`EvalBatch::with_shared_expressions` 与 `ForwardLease`，仅输出快筛指标与达标个体指纹，保持纯无状态定位（不依赖 `qsuite-gp`、不链接 SQLite、不打包出网客户端）。 |
 | `crates/qsuite-research/src/gp.rs` | 编排 GP 演化主循环、按代次 `CurateScreen` 排斥圈粗筛、Hall-of-Fame `evo_val` 一次性熔断、可选 `WindowProbe`、`EvalCandidates` + `ExactDedup` 精筛与短事务原子入库；零拓扑感知，全部计算经 `ComputeBackend` 流式派发。 |
 | `crates/qsuite-jobs` | `WorkloadId::GpRun(i64)`；新增 `manager/gp.rs` 负责提交校验、暂停/恢复/取消、断点持久化、`SupplyForecast`、`add_task_core_secs_in` 与 `wait_reason` 幂等登记/清零。 |
@@ -176,8 +176,8 @@ flowchart TB
 
 GP 在单次运行内可能评估 $10^3 \sim 10^4$ 棵候选树，多重检验风险远高于 LLM。因此在闭合靶场 `[start_date, end_date]` 内部强制执行**双段物理隔离**：
 
-1. **演化训练段（`evo_train`）**：取靶场开市交易日序列的前 `evo_train_ratio`（默认 `0.70`，合法范围 `0.50..=0.85`）；**演化循环 $g = 1 \dots G$ 的适应度打分、选择、交叉、变异与排斥圈更新 100% 仅可见 `evo_train`**，严禁接触 `evo_val` 任何指标。
-2. **内部留出检验段（`evo_val`）**：取靶场剩余后 `1 - evo_train_ratio`（默认 `0.30`，须至少包含 `60` 个有效交易日）；**演化期间完全盲化**，仅在全部代次结束、从 Hall-of-Fame 精英档案提拔至最终门控前执行**一次性过拟合熔断校验**：
+1. **演化训练段（`evo_train`）** 从靶场起始日开始，截止日为起始日加上 `round((end_date - start_date) × evo_train_ratio)` 个日历日，包含截止日。比例默认 `0.70`，合法范围为 `0.50..=0.85`。候选求值、存量指纹补算、适应度打分和选择均限于训练段。
+2. **内部留出检验段（`evo_val`）** 从训练截止日的次日到靶场结束日，至少保留 45 个日历日。仅在全部代次结束、从 Hall-of-Fame 精英档案提拔至最终门控前执行一次过拟合熔断校验。
    - 方向一致：$\operatorname{sign}(\overline{\text{RankIC}}_{\text{train}}) = \operatorname{sign}(\overline{\text{RankIC}}_{\text{val}})$；
    - 衰减底线：$|\text{ICIR}_{\text{val}}| \ge \rho_{\text{min}} \cdot |\text{ICIR}_{\text{train}}|$（默认 `min_val_icir_ratio = 0.40`）且 $|\text{ICIR}_{\text{val}}| \ge \text{min\_val\_icir}$（默认 `0.50`）。
 3. **与全局/课题防火墙叠加**：`evo_train + evo_val` 仍严格闭合于 `MiningRange [start_date, end_date]`。通过准入的因子照常写入 `discovery_end_date = range.end_date`，下游 `Study` 的 `holdout_audit` 留出段保持 100% 物理不可见。
@@ -205,9 +205,20 @@ GP 在单次运行内可能评估 $10^3 \sim 10^4$ 棵候选树，多重检验�
      $$P_{\text{stab}}(x) = \operatorname{clamp}\!\left(\frac{p_{\text{pos}}}{0.65},\ 0.5,\ 1.0\right)$$
    - **低换手代理因子**：以 `evo_train` 上相邻交易日截面秩相关均值 $\rho_{1d}(x) \in [-1, 1]$ 代理持仓稳定性（$\tau_0 = 0.75$，$\lambda_{\text{turn}} = 0.50$）：
      $$P_{\text{turn}}(x) = 1 - \lambda_{\text{turn}} \cdot \max(0,\, \tau_0 - \rho_{1d}(x))$$
-   - **靶场排斥圈正交惩罚**：对每代中 `|ICIR_train|` 排名前列的存活个体（或通过初步门槛的候选），经 `CurateScreen` 与本靶场既有 `accepted` 排斥圈及本任务当前 Hall-of-Fame 指纹计算最大绝对粗相关 $r_{\max}(x)$（阈值 $r_0 = 0.50$，惩罚强度 $\lambda_{\text{corr}} = 0.85$）：
+   - **存量相关性惩罚**。每代通过初筛的候选经 `CurateScreen` 与同靶场、同预测周期的已准入因子比较。取跨分片最大绝对粗相关 $r_{\max}(x)$ 计算乘数（阈值 $r_0 = 0.50$，惩罚强度 $\lambda_{\text{corr}} = 0.85$）。候选之间的相关性不进入此项。
      $$P_{\text{corr}}(x) = 1 - \lambda_{\text{corr}} \cdot \max\!\left(0,\ \frac{r_{\max}(x) - r_0}{1 - r_0}\right)$$
    - **简洁性惩罚**：$\lambda_{\text{size}} = 0.03$（每超额节点扣分），免费节点阈值 $N_0 = 10$。
+
+#### 3.2.1 训练指纹准备与异常处理
+
+演化开始时读取当前靶场同 `ic_horizon` 的全部 `accepted` 因子 ID，独立于种子选择。库存为空时直接评分，跳过存量指纹计算和比较。库存非空时，首个 `EvalGpBatch` 返回后、首代适应度计算前完成以下步骤。
+
+1. 使用任务所绑定的行情快照和训练配置，由 `qworker` 返回 `fp_config_hash` 和 `expected_dims`。按因子 ID 与该键查询，核对训练起止日期、证券数、抽样日数与压缩块可读性。截止日或快照变化会产生新键。后续代复用同一上下文的分片，恢复执行时重新校验。
+2. 只补算缺失、不可读和维度不符的条目。表达式通过 `ComputeFingerprints` 批量求值，预热覆盖存量表达式自身的回看窗口。归档模型通过算力节点的因子源投影路径在训练段生成指纹，协议扩展支持返回压缩指纹。两条路径都使用候选的训练配置与抽样规则，禁止借用全段指纹或读取验证段指标。
+3. 分批核对回包的因子 ID、训练键、起止日期和维度。压缩块先写 CAS，再用短事务按 `(factor_id, fp_config_hash)` 更新元数据。仅保留分片所需的元数据，以内容摘要确定修订号。`qworker` 执行解码与粗筛，禁用演化期批内比较。全部分片成功后，即使没有超阈值命中也计入已比较。
+4. 查询失败时有界重试。损坏条目优先补算，失败批次隔离故障项并保留成功结果。仍有不可用存量、候选缺少应有指纹或比较不完整时，记录原因和受影响数量，终止任务且不提交该代评分。取消和暂停沿用原任务语义。
+
+终审重新读取实时准入清单，用完整区间的指纹独立执行 Gate 2。保留缺失指纹转精确比较、批内去重和并发新增因子复核规则。
 
 ### 3.3 两段式评测与最终准入闭环
 
@@ -216,7 +227,9 @@ flowchart TD
     Seed["1. 初始化种群 (random / hybrid / seed_only)"] --> Loop{"当前代次 g <= G\n且未取消/未暂停?"}
     Loop -->|"是"| Filter["2. 控制面代数化简 + 三重哈希/骨架配额去重"]
     Filter --> FastEval["3. qworker EvalGpBatch (evo_train 快筛 + CSE + 达标指纹)"]
-    FastEval --> Screen["4. qworker CurateScreen (对比靶场排斥圈 + HoF 算 r_max)"]
+    FastEval --> Prepare["校验训练键与维度，按需补齐存量训练指纹"]
+    Prepare -->|"库存非空"| Screen["4. qworker CurateScreen (按存量分片汇总 r_max)"]
+    Prepare -->|"空库存"| Select
     Screen --> Select["5. 计算 F_evo · 更新 Hall-of-Fame · 记录 gp_generation_stats"]
     Select --> Ckpt["6. 短事务保存 task_checkpoints + 推进代次"]
     Ckpt --> Evolve["7. 双层锦标赛 + 类型安全交叉/变异/提升生成下代"]
@@ -487,9 +500,11 @@ CREATE INDEX idx_gp_mining_elites_run ON gp_mining_elites(run_id, outcome, elite
 
 ## 5. `qworker` 算力协议与控制面调度/计费
 
-### 5.1 协议扩展（现行 `PROTOCOL_VERSION = 53`）
+### 5.1 协议扩展（现行 `PROTOCOL_VERSION = 54`）
 
 - 新增枚举变体：`ComputeKind::EvalGpBatch`、`ComputeRequest::EvalGpBatch(EvalGpBatchRequest)`、`ComputeResponse::GpBatchEvaluated(EvalGpBatchOutput)`、`WorkloadId::GpRun(i64)`。
+- 归档模型通过 `GruEvalTask::Fingerprints` 传入因子源，`EvalGruResponse::Fingerprints(ComputeFingerprintsOutput)` 返回与表达式相同的指纹结果。模型权重和压缩指纹都走帧尾附件。
+- `CurateScreen` 解压存量失败时用 `ErrorKind::UnreadableFingerprint(factor_id)` 定位条目。首次粗筛遇到这类错误时，只重算对应缓存条目，更新分片修订号并重新比较。每项最多修复一次，修复后仍不可读则终止任务。
 - 核心线缆契约（`#[serde(skip)] blobs` 严格承载压缩指纹二进制附件，严禁 JSON 编码整数数组）：
 
 ```rust
@@ -564,7 +579,7 @@ pub struct EvalGpBatchOutput {
 - 为支持**断点续跑**，每代结束时保存 `gp_generation_stats`、`gp_mining_runs` 汇总和 `task_checkpoints.cursor_json`。游标保留已完成代次、随机数种子和位置、待求值种群及祖先、精英与去重集合。首次求值前暂停或排空也可保存已生成的初始种群，此时 `generation=0`。检查点提交序号 `commit_seq` 从 1 开始，游标更新时递增，沿用已绑定的行情快照。
 - **恢复检查**先校验快照与产物引用，再核对 GP 状态、种子和已提交进度。旧库的零序号仅接受尚无求值及代际结果的合法 GP 初始种群，按原游标继续。仅完成首次行情绑定的输入游标须有正序号且与该任务配置相符。损坏、过期或任务类型不符的记录按恢复失败处理。
 - **零代种群与去重集合**在首次派发求值前核对。两个集合各自严格递增且不超过 50,000 项。`seen_rank_equiv_hashes` 必须与按种群接纳顺序取最先 50,000 个不同排名等价哈希后再排序的结果一致。`seen_canonical_hashes` 未满时须包含每个个体的规范哈希，已满时允许缺少后到的值。该检查不重建历史预载内容，也不推断随机数位置。后续代的集合还包含此前各代的值。
-- **`SupplyForecast` 算力需求预测**：演化阶段经 `SupplyGuard` 按 `(task_id, run_epoch, ComputeKind::EvalGpBatch)` 实时上报剩余 `(generations_total - generations_completed) * expected_evals_per_gen` 工作量及并行上限；进入准入阶段后切换为 `EvalCandidates` / `CurateScreen` / `ExactDedup`；任务结束、取消或 `Drop` 自动归零。
+- **`SupplyForecast` 算力需求预测**。演化阶段经 `SupplyGuard` 上报剩余 `(generations_total - generations_completed) * expected_evals_per_gen` 工作量及并行上限，按实际缺项和比较工作量单独上报指纹补算与粗筛需求。准入阶段使用 `EvalCandidates`、`CurateScreen` 和 `ExactDedup`。任务结束、取消或 `Drop` 自动归零。
 - **真实核秒记账**：所有计算请求（含快筛、粗筛、`evo_val` 检验、窗口探测与 Gate 1/2）均仅在调度器返回有效回执后调用 `add_task_core_secs_in` 累加，预测值绝不入账。
 - **任务阶段与等待原因**：
   - `tasks.stage` 枚举：`gp_seeding`（初始化种群） / `gp_evolving`（种群演化） / `gp_screening`（留出校验与探针） / `gp_finalizing`（全量模拟与去重入库）。
@@ -598,6 +613,14 @@ pub struct EvalGpBatchOutput {
 `qsuite gp start` 默认提交一次后立即返回运行记录。需要等待完成时加 `--wait`，CLI 用提交返回的 `task_id` 轮询靶场内的 GP 详情，核对 `run.task_id` 并读取 `run.status`。成功时输出最终的 `run` 记录，两种模式都可直接读取顶层 `task_id` 和 `status`。用 `gp show` 查看包含代次和精英列表的完整详情。
 
 `--wait-timeout-secs` 限制等待时间。超时后任务继续执行，可用 `qsuite tasks wait <TASK_ID>` 重新等待。CLI 只重试轮询 GET。使用 `--json` 时，标准输出只有一个结果或错误对象，进度和重试提示写入标准错误。任务失败、取消、暂停或超时均退出 1，错误对象包含 `task_id` 和已知的 `task_status`。
+
+通过 `qsuite tasks show <TASK_ID> --json` 查看 `biz_counters.gp_correlation`。该对象保存在 `task_stats.biz_counters_json`，与调度器的 `compute` 计数并存。历史任务缺少该对象时保留未知状态。
+
+| 分组 | 统计口径 |
+| --- | --- |
+| `evolution` 库存 | `total` 为准入总数，`cache_hits` 为可直接复用数，`missing`、`unreadable`、`dimension_mismatch` 分别记录缺失、不可读（含日期错误）和维度不符。`backfilled` 为成功补算并缓存数，`available` 为最终可用数，`failed` 为仍不可用数。查询失败单独记录 `query_failures`。 |
+| `evolution` 评分 | `compared` 按每代已完整比较的候选数累加，同一候选跨分片只计一次。`penalized` 只计实际得到有效适应度且相关性乘数小于 1 的候选。两项随代次结果提交，断点恢复不重复计数。 |
+| `final_review` | `total` 为终审涉及的存量因子数，`screened` 和 `exact` 分别为全段粗筛和精确比较的候选数，跨分片和并发复核去重。每个阶段完成后保存计数，后续精确比较失败时保留已完成的粗筛记录。终审结果不回填演化计数。 |
 
 ```text
 qsuite gp start --arena <TARGET> [--config <FILE>] [--name <NAME>] [--seed-mode random|hybrid|seed_only] [--field-groups ohlcv,fundamental] [--generations <N>] [--population <N>] [--wait]
@@ -721,7 +744,7 @@ max_corr_vol = 0.30
 - `crates/qsuite-storage`：`TaskKind::Gp` 序列化/反序列化与 `tasks` 过滤测试；
 - `crates/qsuite-factor-types`：`src/gp.rs` 契约校验、`MiningRangeFactorOrigin::Gp`、`FactorSource::Gp`；
 - `crates/qsuite-factor-store`：`schema_v26.sql` 无损迁移（保留 `v22/v23/v24/v25` 全部列、索引、`sqlite_sequence` 与触发器）、`store/gp.rs`、`mining_ranges.rs` 统计查询；
-- `crates/qsuite-worker-proto`：`PROTOCOL_VERSION = 53`、`ComputeKind::EvalGpBatch`、`blobs` 帧尾校验；
+- `crates/qsuite-worker-proto`：`PROTOCOL_VERSION = 54`、`ComputeKind::EvalGpBatch`、`blobs` 帧尾校验；
 - `bins/qworker`：`EvalGpBatch` 执行器、零 `qsuite-gp` / 零 SQLite 依赖；
 - `crates/qsuite-gp`：零浮点账本违规（`unsafe_code = "forbid"`），仅依赖 `qsuite-core` / `qsuite-factor` / `qsuite-factor-types` / `rand` / `rand_chacha`；
 - `crates/qsuite-research` / `crates/qsuite-jobs`：`WorkloadId::GpRun`、断点恢复、`SupplyForecast`、`add_task_core_secs_in`、`wait_reason` 清零、RBAC `can_read_task_kind` / `can_cancel_task` 放行 `TaskKind::Gp` 给 `research` 与 `admin`；
@@ -744,6 +767,7 @@ max_corr_vol = 0.30
 **离线验收基线**：
 - **100% 类型合法率压测**：随机/混合/纯种子三模式下连续生成与演化 `10,000` 棵 AST，静态校验 `check_factor_for_market(..., MarketDomain::CnA)` 通过率达 `100%`（零 `to_raw_number`、零越界窗口）。
 - **确定性复现**：相同 `rng_seed`、快照与排斥圈连续运行两次，代次统计与最终精英表达式集合逐位一致。
+- **训练指纹与扣分**。固定候选、快照和初始准入清单，对照全段单独命中、训练部分命中和训练全部命中三种库存。比较首代评分输入和乘数，阈值 `0.50`、强度 `0.85` 时，绝对粗相关 `0.80` 对应 `0.49`，不超过 `0.50` 时为 `1`。覆盖空库存、查询失败、损坏、错维、补算失败、训练截止日及快照变化。演化与终审的请求及评分结果见[训练指纹离线对照](../reports/gp-training-fingerprints.md)。
 - **CSE 与零重复传输**：验证同代高重叠种群下 `SharedExpressions` 命中率与跨代 `CurateScreen` 热轮零重复发送历史指纹块。
 - **防过拟合与时间防火墙**：单测断言演化循环零读取 `evo_val`；断言 `val_failed` 熔断阻断方向翻转与过度衰减；断言入库因子 `discovery_end_date = range.end_date` 且被下游截止日更早的 `Study` 时间防火墙拦截。
 - **暂停/恢复与崩溃幂等**：模拟第 `k` 代暂停/重启后恢复，产出与连续运行一致且零重复写入 `factors` / `gp_generation_stats` / 核秒账本。

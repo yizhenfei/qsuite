@@ -911,61 +911,78 @@ impl FactorService {
         fp_config_hash: &str,
         factor_ids: &[i64],
     ) -> Result<Vec<qsuite_factor_types::FingerprintRecord>> {
-        use qsuite_factor_types::{BlobSha256, FingerprintConfigHash, FingerprintRecord};
+        self.fingerprint_entries(fp_config_hash, factor_ids)?
+            .into_iter()
+            .map(|(_, record)| record)
+            .collect()
+    }
+
+    /// Separate a failed lookup from individual malformed entries that can be recomputed.
+    pub fn fingerprint_entries(
+        &self,
+        fp_config_hash: &str,
+        factor_ids: &[i64],
+    ) -> Result<Vec<(i64, Result<qsuite_factor_types::FingerprintRecord>)>> {
         if factor_ids.is_empty() {
             return Ok(Vec::new());
         }
-        let metadata = self.fingerprint_metadata(|db| {
-            let mut output = Vec::new();
-            for ids in factor_ids.chunks(500) {
-                let params = vec!["?"; ids.len()].join(",");
-                let mut stmt = db.prepare_cached(&format!(
+        let Some(mut conn) = self.open_ro_if_exists()? else {
+            return Ok(Vec::new());
+        };
+        let db = conn.transaction()?;
+        let mut output = Vec::new();
+        for ids in factor_ids.chunks(500) {
+            let params = vec!["?"; ids.len()].join(",");
+            let mut stmt = db.prepare_cached(&format!(
                     "SELECT factor_id, fp_config_hash, data_latest_date, start_date, end_date,
                             universe, neutralize, sample_days, security_count, coverage_ratio, blob_sha256
                      FROM factor_fingerprints WHERE fp_config_hash=?1 AND factor_id IN ({params})
                      ORDER BY factor_id ASC"
                 ))?;
-                stmt.raw_bind_parameter(1, fp_config_hash)?;
-                for (index, id) in ids.iter().enumerate() {
-                    stmt.raw_bind_parameter(index + 2, id)?;
-                }
-                let mut rows = stmt.raw_query();
-                while let Some(row) = rows.next()? {
-                    output.push(FingerprintMetadata::read(row)?);
-                }
+            stmt.raw_bind_parameter(1, fp_config_hash)?;
+            for (index, id) in ids.iter().enumerate() {
+                stmt.raw_bind_parameter(index + 2, id)?;
             }
-            Ok(output)
-        })?;
-        metadata
-            .into_iter()
-            .map(|m| {
-                Ok(FingerprintRecord {
-                    factor_id: m.factor_id,
-                    fp_config_hash: FingerprintConfigHash::new(m.fp_config_hash)
-                        .map_err(FactorServiceError::Storage)?,
-                    data_latest_date: m.data_latest_date.parse().map_err(|e| {
-                        FactorServiceError::Storage(format!(
-                            "factor_fingerprints.data_latest_date: {e}"
-                        ))
-                    })?,
-                    start_date: m.start_date.parse().map_err(|e| {
-                        FactorServiceError::Storage(format!("factor_fingerprints.start_date: {e}"))
-                    })?,
-                    end_date: m.end_date.parse().map_err(|e| {
-                        FactorServiceError::Storage(format!("factor_fingerprints.end_date: {e}"))
-                    })?,
-                    universe: m.universe,
-                    neutralize: m.neutralize.parse().map_err(|e| {
-                        FactorServiceError::Storage(format!("factor_fingerprints.neutralize: {e}"))
-                    })?,
-                    sample_days: m.sample_days,
-                    security_count: m.security_count,
-                    coverage_ratio: m.coverage_ratio,
-                    blob_sha256: BlobSha256::new(m.blob_sha256.to_ascii_lowercase())
-                        .map_err(FactorServiceError::Storage)?,
-                })
-            })
-            .collect()
+            let mut rows = stmt.raw_query();
+            while let Some(row) = rows.next()? {
+                output.push((
+                    row.get(0)?,
+                    FingerprintMetadata::read(row)
+                        .map_err(FactorServiceError::from)
+                        .and_then(FingerprintMetadata::into_record),
+                ));
+            }
+        }
+        Ok(output)
+    }
+}
+
+impl FingerprintMetadata {
+    fn into_record(self) -> Result<qsuite_factor_types::FingerprintRecord> {
+        use qsuite_factor_types::{BlobSha256, FingerprintConfigHash, FingerprintRecord};
+        Ok(FingerprintRecord {
+            factor_id: self.factor_id,
+            fp_config_hash: FingerprintConfigHash::new(self.fp_config_hash)
+                .map_err(FactorServiceError::Storage)?,
+            data_latest_date: self.data_latest_date.parse().map_err(|e| {
+                FactorServiceError::Storage(format!("factor_fingerprints.data_latest_date: {e}"))
+            })?,
+            start_date: self.start_date.parse().map_err(|e| {
+                FactorServiceError::Storage(format!("factor_fingerprints.start_date: {e}"))
+            })?,
+            end_date: self.end_date.parse().map_err(|e| {
+                FactorServiceError::Storage(format!("factor_fingerprints.end_date: {e}"))
+            })?,
+            universe: self.universe,
+            neutralize: self.neutralize.parse().map_err(|e| {
+                FactorServiceError::Storage(format!("factor_fingerprints.neutralize: {e}"))
+            })?,
+            sample_days: self.sample_days,
+            security_count: self.security_count,
+            coverage_ratio: self.coverage_ratio,
+            blob_sha256: BlobSha256::new(self.blob_sha256.to_ascii_lowercase())
+                .map_err(FactorServiceError::Storage)?,
+        })
     }
 }
 

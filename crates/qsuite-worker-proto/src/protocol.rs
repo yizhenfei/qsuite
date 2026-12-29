@@ -232,6 +232,7 @@ impl From<ProtoError> for ComputeErrorWire {
             ProtoError::ResourceLimitExceeded(_) => ErrorKind::ResourceLimitExceeded,
             ProtoError::InsufficientTemporaryDisk(_) => ErrorKind::InsufficientTemporaryDisk,
             ProtoError::ManifestMismatch(_) => ErrorKind::ManifestMismatch,
+            ProtoError::UnreadableFingerprint(id) => ErrorKind::UnreadableFingerprint(*id),
             ProtoError::Storage(_)
             | ProtoError::Io(_)
             | ProtoError::Eval(qsuite_eval::EvalError::DataError(_)) => ErrorKind::Transient,
@@ -270,6 +271,7 @@ pub enum ErrorKind {
     ResourceLimitExceeded,
     InsufficientTemporaryDisk,
     ManifestMismatch,
+    UnreadableFingerprint(i64),
     CapabilityUnavailable,
     AbiMismatch,
     PluginCacheMiss,
@@ -523,7 +525,8 @@ impl ComputeRequest {
                 GruEvalTask::Screen { history, .. } => history.iter().any(
                     |(_, item)| matches!(item, GruReference::Source(s) if s.requires_lightgbm()),
                 ),
-                GruEvalTask::Exact { history, .. } => {
+                GruEvalTask::Fingerprints { sources: history }
+                | GruEvalTask::Exact { history, .. } => {
                     history.iter().any(|(_, s)| s.requires_lightgbm())
                 }
                 GruEvalTask::CorrMatrix { queries, targets } => queries
@@ -611,6 +614,7 @@ impl ComputeRequest {
                 GruEvalTask::Prepare | GruEvalTask::CorrPairSpill { .. } => 1,
                 GruEvalTask::Evaluate(_) => 1,
                 GruEvalTask::Screen { history, .. } => history.len().max(1),
+                GruEvalTask::Fingerprints { sources } => sources.len().max(1),
                 GruEvalTask::Exact { history, .. } => history.len().max(1),
                 GruEvalTask::CorrMatrix { queries, targets } => {
                     if targets.is_empty() {
@@ -1114,6 +1118,10 @@ pub struct SignedCorrPair {
 pub enum GruEvalTask {
     Prepare,
     Evaluate(Box<WireFactorSource>),
+    /// Project archived sources on the requested evaluation grid in input order.
+    Fingerprints {
+        sources: Vec<(i64, WireFactorSource)>,
+    },
     Screen {
         candidate: WireFingerprint,
         threshold: f64,
@@ -1131,6 +1139,23 @@ pub enum GruEvalTask {
         queries: Vec<(i64, WireFactorSource)>,
         targets: Vec<(i64, WireFactorSource)>,
     },
+}
+
+impl GruEvalTask {
+    /// The GRU phase leases one core and completes before any pooled projections start.
+    pub fn parallelism_limit(&self) -> Option<usize> {
+        match self {
+            Self::Prepare | Self::Evaluate(_) => Some(1),
+            Self::Fingerprints { sources } => Some(
+                sources
+                    .iter()
+                    .filter(|(_, source)| !source.has_gru())
+                    .count()
+                    .max(1),
+            ),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1152,6 +1177,7 @@ pub enum EvalGruResponse {
         manifest_id: String,
     },
     Evaluated(Box<FactorEvalReport>),
+    Fingerprints(ComputeFingerprintsOutput),
     Screened(Vec<i64>),
     Exact(Vec<(i64, f64)>),
     CorrPairs(Vec<SignedCorrPair>),
@@ -1509,6 +1535,10 @@ impl WorkerToMaster {
                 ComputeResponse::MarketStatsComputed(out) => Some(&mut out.payload),
                 ComputeResponse::FingerprintsComputed(o)
                 | ComputeResponse::FingerprintsRefreshed(o) => Some(&mut o.blobs),
+                ComputeResponse::EvalGru(o) => match o.as_mut() {
+                    EvalGruResponse::Fingerprints(out) => Some(&mut out.blobs),
+                    _ => None,
+                },
                 ComputeResponse::SeedsEvaluated(o) => Some(&mut o.blobs),
                 ComputeResponse::CurationInspected(o) => Some(&mut o.blobs),
                 ComputeResponse::CandidatesEvaluated(o) => Some(&mut o.blobs),

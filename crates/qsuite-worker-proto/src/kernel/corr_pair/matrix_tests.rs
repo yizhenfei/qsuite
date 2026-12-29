@@ -1,4 +1,5 @@
 use super::*;
+mod model_fingerprints;
 use qsuite_eval::{NeutralizeMode, UniverseSpec};
 use qsuite_factor_types::combine::{
     CombineModelKind, FeaturePreprocess, FoldModelSnapshot, LinearFoldModel,
