@@ -22,14 +22,15 @@
    - `LlmConfig.batch_size` 维持默认 `8`，不因小预算牺牲单轮批量去重效率与前缀缓存摊薄；
    - `BudgetConfig` 新增可选 `max_candidates: Option<usize>`。`MineOrchestrator::run_with_hooks` 在恢复路径上先完成已持久化待评候选的评测，并以 `mining_attempts` 实际持久化计数为权威真源核算预算；当 `max_candidates` 与 `max_rounds` 同轮触发时优先记录 `"max_candidates_reached"`，且绝不丢弃当轮已评估的合规因子；
    - `jobs` 表新增可空列 `max_waves`（`>= 1`）。`JobManager::run_job_inner` 在每次 `complete_wave` 后校验 `waves_completed >= max_waves`，到达上限后直接以该波次的 `stop_reason`（缺省 `"max_waves_reached"`）正常结束任务，彻底杜绝自动接力跑批；所有经审批创建的定向挖掘任务强制锁定 `max_waves = 1`。
-3. **软偏好引导 + 可选硬护栏（零协议变更、`PROTOCOL_VERSION` 保持 `50`）**：
+3. **软偏好与可选硬约束**
    - `preferred_field_groups` 保留软偏好语义：基本面（`fundamental`）与事件（`event`）因子常需与 `close` / `cap` / `amount` 做比值或标准化，因此未选中的族系不默认封禁，而是经 `Targeted Research Brief` 注入 opening prompt；
    - `excluded_field_groups` 提供可选的**规范族系硬排除**：校验与 `preferred_field_groups` 互斥（交集返回 `400`），CLI 严格区分省略与显式空值（显式传入 `--exclude-groups " "` / `",,"` / `""` 或含空白项直接本地报错非零退出且零写入，`--prefer-groups` 同口径；HTTP 对含空白项返回 `400`）；同步写入控制面 `[llm].exclude_field_groups`（默认空省略，保持历史 `config_hash` 零漂移），一方面从系统提示词 `Allowed fields` / `Allowed functions`（排除 `industry` 时同步剔除 3 个 `cs_ind_neutralize_*` 算子）、`Typing rules`、数据陷阱说明、TOML 示例、Opening prompt 机制建议、Targeted Research Brief 基线允许说明及 `LibraryCoverageStats` 中按最终生效配置动态过滤，确保被禁族系零残留，另一方面在 `MineOrchestrator::precheck` 紧跟 `check_factor_for_market` 检查 `CheckedFactor.field_groups`，命中即走 `Precheck::Rejected` → `audit_rejection`（仅落 `mining_attempts`，不入 `EvalCandidatesBatch`、不落 `factors`、不触发全局发现水印收紧，向 LLM 反馈清晰 `disallowed field group(s)`）；
    - `auto_flip_sign = false`（CLI `--no-auto-flip`）直接复用现有 `QualityGateConfig.auto_flip_sign`（单调语义 `base && requested.unwrap_or(true)`，0 协议变更），同步约束 `should_trigger_window_probe` 不再对负 IC 触发无谓探测，并调整系统提示词明确关闭自动翻号；
-   - `min_corr_vol` / `min_corr_size`（范围 `[-1.0, 1.0]` 有限值，提示词中按真实精确小数输出不做四舍五入）作为控制面专属 `[style_gate]` 在 `MiningSession::evaluate` 收到 `EvalCandidatesBatch` 报告后（`FactorEvalReport.research` 已由 `qworker` 无条件产出 `corr_vol` / `corr_size`）统一执行 `evaluate_style_gate`（天然覆盖主评、窗口探测与等价表达式重评三路径；缺失/非有限/`< floor` 均判失败，置 `verdict.passed = false` 且清零 `fingerprint = None`、保留 worker stash 清理键，绝不落 `Accepted`、不写 `factors` reserve、不触发全局水印收紧），并通过 `SanitizedOutcome::QualityFailed.style_failures`（`low_corr_vol` / `low_corr_size`）反馈给 LLM，**0 `PROTOCOL_VERSION` 变更、0 `qsuite-worker-proto` 改动**；跨市场防呆与站点默认值继承限制：`crypto` 拒绝 `min_corr_vol`/`min_corr_size`（`400`），`all-etf` 拒绝 `min_corr_size`（`400`，允许 `min_corr_vol`）；站点 `MiningDefaults` 中若配置了 `[style_gate]` 门槛，所有提案均按单调只严不松原则继承该默认值且不可放宽，且**人工审批提案与免审提案在写入 `llm_mining_proposals` 表之前均统一执行 `synthesize_targeted_mine_config` 完整校验**——若站点默认值携带对 `crypto` 或 `all-etf` 不适用的风格门槛，建单接口立即返回 `400 Bad Request` 且零落盘（建议站点默认值保持跨市场中性，风格门槛按单条提案显式配置）；
+   - [风格准入](mining-style-exposure.md#单因子准入)对 `corr_vol`、`corr_size` 分别支持下限、上限和绝对值上限。普通挖掘与定向提案都取站点、靶场和任务限制的交集。上下限须在 [-1, 1] 内，绝对值上限须在 [0, 1] 内。人工审批与免审批提案在写入前执行相同的合成校验。空交集、非有限阈值、`crypto` 的任意风格限制、`all-etf` 的市值限制均返回 `400`。提示词展示生效阈值，保留原始精度。
+   - 主评、窗口探测与等价表达式重评都读取最终方向对应的 `FactorEvalReport.research`。越界、指标缺失或非有限时，`MiningSession::evaluate` 清除候选指纹，保留 worker 暂存清理键。违规候选不进入候补库，也不收紧全局水印。反馈字段 `style_failures` 使用 `low_corr_*`、`high_corr_*` 和 `high_abs_corr_*` 区分触发的限制。
    - `preferred_field_groups` 与 `excluded_field_groups` 校验统一采用全仓规范的 13 个 `snake_case` 族系名（`ohlcv`, `benchmark`, `industry`, `cap_valuation`, `fundamental`, `flow_margin`, `intraday`, `ownership`, `event`, `etf`, `crypto_orderflow`, `crypto_perp`, `crypto_sentiment`），并通过 `GET /api/capabilities` 的 `llm_mining.canonical_field_groups` 只读暴露。
 4. **单调收紧换手/复杂度、单事务读配置与多币种/多市场契约**：
-   - 审批合成 `MineConfig` 在同一 `IMMEDIATE` 写事务内读取最新 `MiningDefaults` 与 `usd_to_cny`（杜绝 TOCTOU 竞态）；先继承所选模型默认参数再按 `MiningDefaults::fill_missing` 补齐站点默认项；申请单中的 `max_two_sided_turnover`、`max_ast_nodes`、`max_ast_depth` 仅按 `min(default_limit, requested)` 单调收紧；其他 Gate 1/2 质量与去重门槛绝不允许放宽；
+   - 审批合成 `MineConfig` 在同一 `IMMEDIATE` 写事务内读取最新 `MiningDefaults` 与 `usd_to_cny`（杜绝 TOCTOU 竞态）；先继承所选模型默认参数再按 `MiningDefaults::fill_for_arena` 补齐站点默认项；申请单中的 `max_two_sided_turnover`、`max_ast_nodes`、`max_ast_depth` 仅按 `min(default_limit, requested)` 单调收紧；其他 Gate 1/2 质量与去重门槛绝不允许放宽；
    - 申请单 `max_total_cost` 统一按 USD 十进制字符串透传并存储；若审批绑定 `CNY` 计价模型，则按事务内最新 `usd_to_cny` 汇率折算写入 `jobs.max_total_cost`；
    - `eval` 契约在提交层、执行层与入库层三重锁死，并兼容 `cn_a` 与 `crypto`（如 `BTCUSDT.BINANCE`）靶场；入库层 `archive_arena_eval` 对起止日期执行真实交易日窗口包含校验（`start_date >= arena.start_date && end_date <= arena.end_date && start_date <= end_date`，兼容节假日/周末边界）并对 `universe`、`benchmark`、`min_list_days`、`neutralize`、`exec_price`（以及 `market`、加密 `bar_interval`/`fee_bps`/`instruments`）执行逐项全等拦截；新产出因子自动标注 `source = 'llm'` 并继承 `discovery_end_date = arena.end_date`。
 
@@ -64,25 +65,11 @@ stateDiagram-v2
 
 ---
 
-## 3. SQLite 逻辑 DDL（`jobs` 命名空间 Migration v22 + v23 + v24 + v25 + v26）
+## 3. SQLite 提案存储
 
-Migration v22 建立 `llm_mining_proposals` 主表与 `jobs.max_waves` 列；Migration v23（`llm_provider_requires_approval`）为 `llm_providers` 幂等追加 `requires_approval` 列并将存量 `codex_cli` 初始化为 `0`；Migration v24（`llm_proposal_model_params`）向后兼容幂等追加 4 列（历史行平滑默认 `NULL` / `model_explicit = 0`）；Migration v25（`llm_proposal_guards`）向后兼容幂等追加 4 列硬护栏配置（历史行默认 `NULL`）：
+在 `jobs` 命名空间中，v22 建立提案表，v23 增加供应商审批配置，v24 记录模型参数，v25 增加字段排除、方向和风格下限，v26 增加任务索引。v28 增加四个可空风格上限列。升级后历史提案保留下限，新列均为 `NULL`。表中只保存提案自身的限制，实际生效值由审批配置决定。
 
 ```sql
--- v24: llm_proposal_model_params
-ALTER TABLE llm_mining_proposals ADD COLUMN reasoning_effort TEXT;
-ALTER TABLE llm_mining_proposals ADD COLUMN temperature REAL CHECK (temperature IS NULL OR (temperature >= 0.0 AND temperature <= 2.0));
-ALTER TABLE llm_mining_proposals ADD COLUMN batch_size INTEGER CHECK (batch_size IS NULL OR (batch_size >= 1 AND batch_size <= 128));
-ALTER TABLE llm_mining_proposals ADD COLUMN model_explicit INTEGER NOT NULL DEFAULT 0 CHECK (model_explicit IN (0, 1));
-
--- v25: llm_proposal_guards
-ALTER TABLE llm_mining_proposals ADD COLUMN excluded_field_groups_json TEXT;
-ALTER TABLE llm_mining_proposals ADD COLUMN auto_flip_sign INTEGER CHECK (auto_flip_sign IS NULL OR auto_flip_sign IN (0, 1));
-ALTER TABLE llm_mining_proposals ADD COLUMN min_corr_vol REAL CHECK (min_corr_vol IS NULL OR (min_corr_vol >= -1.0 AND min_corr_vol <= 1.0));
-ALTER TABLE llm_mining_proposals ADD COLUMN min_corr_size REAL CHECK (min_corr_size IS NULL OR (min_corr_size >= -1.0 AND min_corr_size <= 1.0));
-```
-
-完整表结构：
 ALTER TABLE jobs ADD COLUMN max_waves INTEGER CHECK (max_waves IS NULL OR max_waves >= 1);
 
 CREATE TABLE llm_mining_proposals (
@@ -95,7 +82,19 @@ CREATE TABLE llm_mining_proposals (
     title                       TEXT,
     topic                       TEXT NOT NULL,
     preferred_field_groups_json TEXT,
+    excluded_field_groups_json  TEXT,
     guidance_notes              TEXT,
+    auto_flip_sign              INTEGER CHECK (auto_flip_sign IN (0, 1)),
+    min_corr_vol                REAL CHECK (min_corr_vol BETWEEN -1.0 AND 1.0),
+    min_corr_size               REAL CHECK (min_corr_size BETWEEN -1.0 AND 1.0),
+    max_corr_vol                REAL CHECK (max_corr_vol BETWEEN -1.0 AND 1.0 AND min_corr_vol <= max_corr_vol),
+    max_abs_corr_vol            REAL CHECK (max_abs_corr_vol BETWEEN 0.0 AND 1.0 AND min_corr_vol <= max_abs_corr_vol AND max_corr_vol >= -max_abs_corr_vol),
+    max_corr_size               REAL CHECK (max_corr_size BETWEEN -1.0 AND 1.0 AND min_corr_size <= max_corr_size),
+    max_abs_corr_size           REAL CHECK (max_abs_corr_size BETWEEN 0.0 AND 1.0 AND min_corr_size <= max_abs_corr_size AND max_corr_size >= -max_abs_corr_size),
+    reasoning_effort            TEXT,
+    temperature                 REAL CHECK (temperature BETWEEN 0.0 AND 2.0),
+    batch_size                  INTEGER CHECK (batch_size BETWEEN 1 AND 128),
+    model_explicit              INTEGER NOT NULL DEFAULT 0 CHECK (model_explicit IN (0, 1)),
     max_two_sided_turnover      REAL CHECK (max_two_sided_turnover IS NULL OR (max_two_sided_turnover > 0.0 AND max_two_sided_turnover <= 2.0)),
     max_ast_nodes               INTEGER CHECK (max_ast_nodes IS NULL OR max_ast_nodes >= 4),
     max_ast_depth               INTEGER CHECK (max_ast_depth IS NULL OR max_ast_depth >= 2),
@@ -151,7 +150,7 @@ UPDATE llm_providers SET requires_approval = 0 WHERE protocol = 'codex_cli';
 1. 获取写锁后，在同一事务内重新读取供应商凭据就绪态、站点 `MiningDefaults`、`usd_to_cny` 与申请单记录，校验 `status == 'pending'` 与关联靶场 `mining_arenas.status == 'active'`（否则返回 `409 Conflict`）；
 2. **先校验锁定模型、凭据与最终执行配置（400 优先于 409）**：读取 `proposal.requested_model_id` 并确认模型存在、所属 `llm_providers` 凭据有效且 `synthesize_targeted_mine_config` 合成合法（若写锁等待期间模型被删、Key 被清空或模型参数不再兼容，即使同时携带了旧 `expected_config_hash`，仍严格优先返回 `400 Bad Request`，绝不静默切换模型或建单）；仅对升级前已存在且 `requested_model_id IS NULL AND model_explicit = 0` 的历史遗留 `pending` 提案平滑回落至默认可用模型；
 3. **再比对基于最终执行配置生成的 `effective_config_hash`（409 防漂移）**：基于第 2 步产出的完整最终执行配置（含靶场截止日与约束、模型 `max_tokens`、空/非空 `reasoning_effort`、实际收紧后的 `max_ast_nodes`/`max_ast_depth`/`max_two_sided_turnover`、`temperature`、`batch_size`、预算与币种折算等）计算规范化 SHA-256 摘要；若请求携带 `expected_config_hash` 且不一致，立即返回 `409 Conflict`（零建单、保持 `pending`）；Web 审批弹窗保留原已审快照与「载入最新配置并重新确认」按钮不静默覆盖（防止双击误批），仅在用户显式点击重新确认后更新快照；若同时检测到 `!model_available` 则优先保留并展示凭据/模型失效原因，绝不被 409 提示覆盖；
-4. 列表/详情返回的展示字段（`effective_reasoning_effort`、`effective_temperature`、`effective_batch_size`、`effective_max_rounds`、`effective_max_ast_nodes`、`effective_max_ast_depth`、`effective_max_two_sided_turnover`）与 `effective_config_hash` 100% 同源于 `synthesize_targeted_mine_config`（已批提案直读已落盘 `jobs.config_toml`），确保所见即执行、历史回显零漂移；
+4. 列表/详情返回的展示字段（`effective_reasoning_effort`、`effective_temperature`、`effective_batch_size`、`effective_max_rounds`、`effective_max_ast_nodes`、`effective_max_ast_depth`、`effective_max_two_sided_turnover` 及六项 `effective_*corr_*` 风格限制）与 `effective_config_hash` 100% 同源于 `synthesize_targeted_mine_config`（已批提案直读已落盘 `jobs.config_toml`），确保所见即执行、历史回显零漂移；
 5. 写入 `tasks(kind='mining', submitted_by=proposal.submitted_by)` 与 `jobs(..., max_waves=1)`，更新申请单为 `approved` 并落库 `approved_model_id`、`job_id`、`task_id`、`reviewer_subject`、`review_note`、`reviewed_at`；
 6. 事务提交后唤醒调度器与弹性扩缩容循环。
 
@@ -161,7 +160,7 @@ UPDATE llm_providers SET requires_approval = 0 WHERE protocol = 'codex_cli';
 
 ### 5.1 远程 CLI（`qsuite llm-mine`）
 - `qsuite llm-mine models [--json]`（读取 `GET /api/capabilities` 脱敏模型表，展示 `requires_approval` 审批策略列 `auto`/`required`）
-- `qsuite llm-mine propose --arena <target> --topic <text> --model-id <id> [--title <text>] [--prefer-groups <g1,g2>] [--exclude-groups <g1,g2>] [--no-auto-flip] [--min-corr-vol <f>] [--min-corr-size <f>] [--guidance <text>] [--reasoning-effort <level>] [--temperature <f>] [--batch-size <1..=128>] [--max-candidates <n>] [--max-rounds <n>] [--max-turnover <f>] [--max-ast-nodes <n>] [--max-ast-depth <n>] [--max-total-cost <usd>] [--max-output-tokens <n>]`
+- `qsuite llm-mine propose --arena <target> --topic <text> --model-id <id> [--title <text>] [--prefer-groups <g1,g2>] [--exclude-groups <g1,g2>] [--no-auto-flip] [--min-corr-vol <f>] [--max-corr-vol <f>] [--max-abs-corr-vol <f>] [--min-corr-size <f>] [--max-corr-size <f>] [--max-abs-corr-size <f>] [--guidance <text>] [--reasoning-effort <level>] [--temperature <f>] [--batch-size <1..=128>] [--max-candidates <n>] [--max-rounds <n>] [--max-turnover <f>] [--max-ast-nodes <n>] [--max-ast-depth <n>] [--max-total-cost <usd>] [--max-output-tokens <n>]`
 - `qsuite llm-mine list [--status <status>] [--arena <target>] [--limit <n>]`
 - `qsuite llm-mine show <proposal_id>`
 - `qsuite llm-mine wait <proposal_id> [--interval <secs>]`

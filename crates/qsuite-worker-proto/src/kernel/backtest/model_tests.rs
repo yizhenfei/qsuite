@@ -27,6 +27,10 @@ pub(super) struct Fixture {
 
 impl Fixture {
     pub(super) fn new() -> Self {
+        Self::with_width(6)
+    }
+
+    pub(super) fn with_width(width: usize) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let store = DataStore::new(dir.path());
         let dates: Vec<_> = (0..60)
@@ -40,8 +44,15 @@ impl Fixture {
         let bench = "000300.SH".parse().unwrap();
         let mut securities = vec![SecurityInfo::index(bench, "Index", dates[0], None).unwrap()];
         let mut bars = BTreeMap::<_, Vec<_>>::new();
-        for col in 0..6 {
-            let id = format!("60000{col}.SH").parse().unwrap();
+        let mut caps = Vec::new();
+        for col in 0..width {
+            let id = format!("600{col:03}.SH").parse().unwrap();
+            caps.push(qsuite_core::ShareCapital {
+                security_id: id,
+                change_date: dates[0],
+                total_shares: 1_000_000_000,
+                circulating_shares: 300_000_000 + col as i64 * 10_000_000,
+            });
             securities.push(SecurityInfo::stock(id, Board::Main, "Stock", dates[0], None).unwrap());
             for (row, &date) in dates.iter().enumerate() {
                 let px = Decimal::from(20 + (row * (col + 1) + col * 2) % 11);
@@ -84,6 +95,7 @@ impl Fixture {
         securities.sort_by_key(|s| s.security_id);
         store.publish_security_info(&securities).unwrap();
         store.publish_index_tables(&index_bars, &[]).unwrap();
+        store.publish_share_capital(&caps).unwrap();
         store.publish_market_tables(&[], &bars, true).unwrap();
         let manifest = MarketSnapshotBase::resolve_window(&store, dates[10], dates[40], 5)
             .unwrap()

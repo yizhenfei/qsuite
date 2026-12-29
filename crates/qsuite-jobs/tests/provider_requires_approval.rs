@@ -88,6 +88,10 @@ fn proposal_input(topic: &str, requested_model_id: Option<i64>) -> CreateLlmMini
         auto_flip_sign: None,
         min_corr_vol: None,
         min_corr_size: None,
+        max_corr_vol: None,
+        max_abs_corr_vol: None,
+        max_corr_size: None,
+        max_abs_corr_size: None,
     }
 }
 

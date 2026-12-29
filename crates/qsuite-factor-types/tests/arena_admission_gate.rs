@@ -25,6 +25,7 @@ fn arena_admission_gate_validate_rejects_invalid_rank_ic_and_ann_ir() {
         min_rank_autocorr_1d: Some(0.8),
         min_rank_ic: Some(0.009),
         min_rank_ic_ann_ir: Some(1.531),
+        ..Default::default()
     };
     assert_eq!(valid.validate(), Ok(()));
 }
@@ -38,6 +39,7 @@ fn arena_admission_gate_tighten_and_floor_enforcement_cover_all_fields() {
         min_rank_autocorr_1d: Some(0.70),
         min_rank_ic: Some(0.009),
         min_rank_ic_ann_ir: Some(1.2),
+        ..Default::default()
     });
     assert_eq!(base.min_rank_ic, Some(0.009));
     assert_eq!(base.min_rank_ic_ann_ir, Some(1.2));
@@ -48,6 +50,7 @@ fn arena_admission_gate_tighten_and_floor_enforcement_cover_all_fields() {
         min_rank_autocorr_1d: Some(0.80),
         min_rank_ic: Some(0.020),
         min_rank_ic_ann_ir: Some(1.531),
+        ..Default::default()
     });
     assert_eq!(base.max_two_sided_turnover, Some(0.25));
     assert_eq!(base.min_margin_bps, Some(15.0));
@@ -93,6 +96,7 @@ fn arena_admission_gate_tighten_and_floor_enforcement_cover_all_fields() {
         min_rank_autocorr_1d: Some(0.80),
         min_rank_ic: Some(0.009),
         min_rank_ic_ann_ir: Some(1.531),
+        ..Default::default()
     };
     let mut default_gate = QualityGateConfig::default();
     arena_5d_baseline.tighten_quality_gate(&mut default_gate);

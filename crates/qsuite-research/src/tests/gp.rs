@@ -1,3 +1,4 @@
+mod style_gate;
 use super::*;
 use crate::gp::{
     GpCheckpointState, GpRunOutcome, ScreenBatchCtx, ScreenCandidate, ScreenFrameLimits,

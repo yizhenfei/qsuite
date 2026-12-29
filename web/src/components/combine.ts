@@ -1,5 +1,5 @@
 import { api } from '../api/client';
-import type { FactorSetFilterSpec, FactorSetItemSummary, StudyFactorSetRecord, CombineConfig, FactorListItem, LinearMethod, StudyRecord } from '../api/types';
+import type { FactorSetFilterSpec, FactorSetItemSummary, CombineConfig, FactorListItem, LinearMethod, StudyRecord } from '../api/types';
 import { neutralizeLabel } from '../neutralize';
 import { formatWatermarkAndSourceTags } from './rollingFactorSet';
 import type { Notify } from './ui';
@@ -12,6 +12,7 @@ import {
   targets,
   windows,
 } from './combineMeta';
+export { formatFactorSetLineage } from './combineMeta';
 export {
   canRefillCombineRun,
   formatCombineRowSchedule,
@@ -106,34 +107,6 @@ export const priorities = {
   abs_rank_ic_ir: '按 |RankIC IR| 优先', low_turnover: '按低双边换手优先',
   net_top5_excess_5d: '按 5 日多头扣费净超额优先', net_top5_excess_10d: '按 10 日多头扣费净超额优先',
 };
-
-export function formatFactorSetLineage(set: StudyFactorSetRecord): string {
-  switch (set.source_kind) {
-    case 'seed_import': return set.source_seed_run_id ? `历史导入 #${set.source_seed_run_id}` : '历史导入';
-    case 'model_prune': return set.source_model_id ? `模型 #${set.source_model_id} 剪枝` : '模型特征剪枝';
-    case 'manual': return '手动挑选';
-    case 'derived': {
-      if (set.spec.rolling) {
-        if (set.parent_set_id) {
-          return `因子集 ${set.parent_set_name ?? '#' + set.parent_set_id}${set.spec.accepted_only ? '（仅已采纳）' : ''} · 滚动筛选`;
-        }
-        if (set.spec.rolling.auto_import_global !== false) {
-          return set.spec.accepted_only
-            ? '全局因子库（仅已采纳） · 滚动筛选'
-            : '全局因子库 · 滚动筛选';
-        }
-        return `${set.spec.accepted_only ? '仅已采纳' : '全部已评测'} · 滚动筛选`;
-      }
-      const base = set.parent_set_id
-        ? `因子集 ${set.parent_set_name ?? '#' + set.parent_set_id}${set.spec.accepted_only ? '（仅已采纳）' : ''}`
-        : set.spec.accepted_only ? '仅已采纳' : '全部已评测';
-      const op = set.spec.combine_op;
-      const verb = { union: '并入', intersect: '交集', subtract: '排除' };
-      const extra = op && set.secondary_set_id ? ` ${verb[op]} ${set.secondary_set_name ?? '#' + set.secondary_set_id}` : '';
-      return base + extra + ' 派生';
-    }
-  }
-}
 
 export function formatFactorSetRules(s: FactorSetFilterSpec): string[] {
   const tags: string[] = [];

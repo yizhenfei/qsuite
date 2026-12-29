@@ -66,7 +66,7 @@ fn pack_wire_factor_source_depth(
                     .any(|v| v.is_some_and(|x| !x.is_finite() || x <= 0.0))
                 || post_neutralize
                     .as_ref()
-                    .is_some_and(|p| p.validate().is_err())
+                    .is_some_and(|p| p.validate_for_universe(&train_universe).is_err())
             {
                 return Err(ProtoError::Invalid("invalid combine projection"));
             }

@@ -91,6 +91,15 @@ impl EvalContext<'_> {
         primary_rank_ic: Option<&IcSummary>,
     ) -> Result<SignalHealthSummary, EvalError> {
         let sample = self.build_sample_from_factor_signal(signal, warmup_days)?;
+        Ok(self.inspect_sample_health(&sample, config, primary_rank_ic))
+    }
+
+    pub(crate) fn inspect_sample_health(
+        &self,
+        sample: &crate::universe::Sample<'_>,
+        config: &EvalConfig,
+        primary_rank_ic: Option<&IcSummary>,
+    ) -> SignalHealthSummary {
         let days = &sample.observations[sample.first..];
         let pool =
             days.iter().map(|o| o.members.len()).sum::<usize>() as f64 / days.len().max(1) as f64;
@@ -124,11 +133,11 @@ impl EvalContext<'_> {
                     quantiles: false,
                     ..config.clone()
                 };
-                let (prepared, _) = crate::sim::prepare_ic(&sample, &cfg, self.mode(), None);
+                let (prepared, _) = crate::sim::prepare_ic(sample, &cfg, self.mode(), None);
                 result.record_ic(&prepared.summary(h), 3);
             }
         }
-        Ok(result)
+        result
     }
 
     /// Computes pure-X signal health metrics and minimum input-field coverage
@@ -233,6 +242,7 @@ impl EvalContext<'_> {
 
 #[cfg(test)]
 mod tests {
+    mod gp_style_gate;
     use super::*;
     use crate::{NeutralizeMode, UniverseSpec};
     use qsuite_factor::{ColumnBuffer, UniverseMask};

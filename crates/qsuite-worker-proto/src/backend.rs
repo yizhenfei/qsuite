@@ -117,6 +117,8 @@ pub fn slice_request_range(req: &ComputeRequest, range: Range<usize>) -> Compute
             max_tie_ratio: b.max_tie_ratio,
             min_ic_periods: b.min_ic_periods,
             min_rank_autocorr: b.min_rank_autocorr,
+            style_gate: b.style_gate,
+            auto_flip_sign: b.auto_flip_sign,
             items: b.items[range].to_vec(),
         }),
         other => other.clone(),

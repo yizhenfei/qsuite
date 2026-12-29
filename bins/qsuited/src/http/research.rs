@@ -60,6 +60,10 @@ pub(super) async fn capabilities(
             .error
             .map(|e| qsuite_jobs::sanitize_public_text(&e));
         let llm_models = manager.list_available_llm_models()?;
+        let style_fields = match market {
+            Some(MarketDomain::Crypto) => &[][..],
+            _ => &qsuite_factor_types::gate::StyleGateConfig::FIELDS[..],
+        };
         Ok::<_, ApiError>(Json(json!({
             "server_version": env!("CARGO_PKG_VERSION"),
             "build_id": qsuite_worker_proto::QSUITE_BUILD_ID,
@@ -71,20 +75,17 @@ pub(super) async fn capabilities(
             "combine": build_combine_capabilities_for_market(market),
             "llm_mining": {
                 "models": llm_models,
-                "canonical_field_groups": qsuite_mining::canonical_field_groups()
+                "canonical_field_groups": qsuite_mining::canonical_field_groups(),
+                "style_gate_fields": style_fields
             },
             "gp_mining": build_gp_mining_capabilities(),
             "mining_arenas": {
                 "supported_ic_horizons": [1, 5],
                 "default_ic_horizon": 1,
-                "admission_gate_fields": [
-                    "max_two_sided_turnover",
-                    "min_margin_bps",
-                    "min_rank_autocorr_1d",
-                    "ic_horizon",
-                    "min_rank_ic",
-                    "min_rank_ic_ann_ir"
-                ],
+                "admission_gate_fields": ([
+                    "max_two_sided_turnover", "min_margin_bps", "min_rank_autocorr_1d",
+                    "ic_horizon", "min_rank_ic", "min_rank_ic_ann_ir"
+                ].into_iter().chain(style_fields.iter().copied()).collect::<Vec<_>>()),
                 "rank_ic_ir_definition": "annualized (per_period_icir * sqrt(242 / ic_horizon) for cn_a)"
             },
             "strategy_sdk": {

@@ -1759,12 +1759,21 @@ pub fn net_top5_excess(
     )
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArenaSnapshotMember {
+    pub factor_id: i64,
+    pub discovery_end_date: String,
+    pub expr_hash: String,
+}
+
 /// Immutable selection inputs. Parent and exclusion set IDs have been
 /// resolved to members, so evaluation never needs a deleted dependency.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CombineRollingPlan {
     pub spec: FactorSetFilterSpec,
     pub parent_ids: Option<Vec<i64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_snapshot: Option<Vec<ArenaSnapshotMember>>,
     pub slices: Vec<FactorSetSliceRecord>,
 }
 
@@ -1775,6 +1784,9 @@ pub struct FactorSetFilterSpec {
     #[serde(default)]
     pub accepted_only: bool,
     pub parent_set_id: Option<i64>,
+    /// Assigned by the store when the rolling build is submitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_snapshot_version: Option<i64>,
     pub secondary_set_id: Option<i64>,
     pub combine_op: Option<FactorSetCombineOp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1829,6 +1841,7 @@ pub struct FactorSetFilterSpec {
 const FACTOR_SET_SPEC_OWN_FIELDS: &[&str] = &[
     "accepted_only",
     "parent_set_id",
+    "parent_snapshot_version",
     "secondary_set_id",
     "combine_op",
     "eval_start",
@@ -1894,6 +1907,9 @@ impl<'de> Deserialize<'de> for FactorSetFilterSpec {
                     match key.as_str() {
                         "accepted_only" => spec.accepted_only = next_or_default(&mut map)?,
                         "parent_set_id" => spec.parent_set_id = map.next_value()?,
+                        "parent_snapshot_version" => {
+                            spec.parent_snapshot_version = map.next_value()?
+                        }
                         "secondary_set_id" => spec.secondary_set_id = map.next_value()?,
                         "combine_op" => spec.combine_op = map.next_value()?,
                         "eval_start" => spec.eval_start = map.next_value()?,
@@ -2155,6 +2171,10 @@ factor_set_records! {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         archived_at: Option<String>,
         source_kind: FactorSetSourceKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        snapshot_version: Option<i64>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        source_arena_ids: Vec<i64>,
         source_model_id: Option<i64>,
         spec: FactorSetFilterSpec,
         parent_set_id: Option<i64>,
@@ -2181,6 +2201,8 @@ factor_set_records! {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         task_id: Option<i64>,
         factor_ids: Vec<i64>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        unattached_ids: Vec<i64>,
         #[serde(default)]
         field_group_counts: BTreeMap<FieldGroup, usize>,
         #[serde(default)]
@@ -2471,12 +2493,35 @@ pub struct MiningArenaRecord {
     pub min_rank_ic: Option<f64>,
     #[serde(default)]
     pub min_rank_ic_ann_ir: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_corr_vol: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_corr_size: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_corr_vol: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_abs_corr_vol: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_corr_size: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_abs_corr_size: Option<f64>,
     pub status: MiningArenaStatus,
     pub created_at: String,
     pub updated_at: String,
 }
 
 impl MiningArenaRecord {
+    pub fn style_gate(&self) -> qsuite_factor_types::gate::StyleGateConfig {
+        qsuite_factor_types::gate::StyleGateConfig {
+            min_corr_vol: self.min_corr_vol,
+            min_corr_size: self.min_corr_size,
+            max_corr_vol: self.max_corr_vol,
+            max_abs_corr_vol: self.max_abs_corr_vol,
+            max_corr_size: self.max_corr_size,
+            max_abs_corr_size: self.max_abs_corr_size,
+        }
+    }
+
     /// Returns this arena's configured cross-sectional admission gates, if any are set.
     pub fn admission_gate(&self) -> Option<qsuite_factor_types::gate::ArenaAdmissionGate> {
         let gate = qsuite_factor_types::gate::ArenaAdmissionGate {
@@ -2485,6 +2530,12 @@ impl MiningArenaRecord {
             min_rank_autocorr_1d: self.min_rank_autocorr_1d,
             min_rank_ic: self.min_rank_ic,
             min_rank_ic_ann_ir: self.min_rank_ic_ann_ir,
+            min_corr_vol: self.min_corr_vol,
+            min_corr_size: self.min_corr_size,
+            max_corr_vol: self.max_corr_vol,
+            max_abs_corr_vol: self.max_abs_corr_vol,
+            max_corr_size: self.max_corr_size,
+            max_abs_corr_size: self.max_abs_corr_size,
         };
         (!gate.is_empty()).then_some(gate)
     }
@@ -2504,6 +2555,7 @@ impl MiningArenaRecord {
     /// Execution-time monotonic floor enforcement for GP runs (never down-scales
     /// explicit `min_ic_periods` or overwrites resolved RankIC thresholds).
     pub fn enforce_gp_floors(&self, cfg: &mut qsuite_factor_types::gp::GpMineConfig) {
+        cfg.style_gate.tighten(self.style_gate());
         self.enforce_quality_gate_floors(&mut cfg.quality_gate);
         if let Some(floor) = self.min_rank_autocorr_1d {
             cfg.fitness.min_rank_autocorr = cfg.fitness.min_rank_autocorr.max(floor);
@@ -2557,6 +2609,7 @@ impl MiningArenaRecord {
         explicit_fitness_min_ic_periods: bool,
     ) {
         self.tighten_quality_gate_with_explicit(&mut cfg.quality_gate, explicit_qg);
+        cfg.style_gate.tighten(self.style_gate());
         if let Some(floor) = self.min_rank_autocorr_1d {
             cfg.fitness.min_rank_autocorr = cfg.fitness.min_rank_autocorr.max(floor);
         }
@@ -2588,6 +2641,12 @@ pub struct CreateMiningArenaInput<'a> {
     pub min_rank_autocorr_1d: Option<f64>,
     pub min_rank_ic: Option<f64>,
     pub min_rank_ic_ann_ir: Option<f64>,
+    pub min_corr_vol: Option<f64>,
+    pub min_corr_size: Option<f64>,
+    pub max_corr_vol: Option<f64>,
+    pub max_abs_corr_vol: Option<f64>,
+    pub max_corr_size: Option<f64>,
+    pub max_abs_corr_size: Option<f64>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -2609,6 +2668,12 @@ pub struct UpdateMiningArenaInput<'a> {
     pub min_rank_autocorr_1d: Option<Option<f64>>,
     pub min_rank_ic: Option<Option<f64>>,
     pub min_rank_ic_ann_ir: Option<Option<f64>>,
+    pub min_corr_vol: Option<Option<f64>>,
+    pub min_corr_size: Option<Option<f64>>,
+    pub max_corr_vol: Option<Option<f64>>,
+    pub max_abs_corr_vol: Option<Option<f64>>,
+    pub max_corr_size: Option<Option<f64>>,
+    pub max_abs_corr_size: Option<Option<f64>>,
     pub status: Option<MiningArenaStatus>,
 }
 

@@ -47,6 +47,7 @@ pub enum QualityFailure {
     LowRankAutocorr,
     UnstablePeriods,
     SinglePeriodConcentration,
+    StyleExposure,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -177,8 +178,7 @@ pub fn evaluate_quality_gate(
 }
 
 /// Evaluates only the mining arena's configured cross-sectional admission gates
-/// (`min_margin_bps`, `max_two_sided_turnover`, `min_rank_autocorr_1d`,
-/// `min_rank_ic`, `min_rank_ic_ann_ir`).
+/// including its optional style constraints.
 /// Used by single-run GRU `train` inside a gated arena so it can never bypass arena gates
 /// without spuriously applying multi-trial `mine` defaults on ungated arenas.
 pub fn evaluate_arena_admission_gate(
@@ -224,6 +224,9 @@ pub fn evaluate_arena_admission_gate(
     {
         failures.push(QualityFailure::LowRankAutocorr);
     }
+    if !gate.style_gate().evaluate(report).is_empty() {
+        failures.push(QualityFailure::StyleExposure);
+    }
     QualityVerdict {
         passed: failures.is_empty(),
         coverage_ratio,
@@ -231,6 +234,18 @@ pub fn evaluate_arena_admission_gate(
         max_single_period_share,
         failures,
     }
+}
+
+/// A style failure is private only when the candidate passes every shared
+/// arena threshold. The task's own quality verdict can include stricter limits.
+pub fn is_task_only_style_rejection(
+    failures: &[StyleFailure],
+    report: &FactorEvalReport,
+    universe_avg: f64,
+    arena: Option<&ArenaAdmissionGate>,
+) -> bool {
+    !failures.is_empty()
+        && arena.is_none_or(|gate| evaluate_arena_admission_gate(report, universe_avg, gate).passed)
 }
 
 pub fn should_flip_sign(report: &FactorEvalReport, cfg: &QualityGateConfig) -> bool {

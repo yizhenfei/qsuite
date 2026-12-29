@@ -160,6 +160,8 @@ FACTOR_SERVICE_OWNED_TABLES: frozenset[str] = frozenset(
         "study_segment_evals",
         "study_factor_sets",
         "study_factor_set_items",
+        "study_factor_set_arena_versions",
+        "study_factor_set_arena_members",
         "study_factor_set_slices",
         "gp_generation_stats",
         "gp_mining_elites",

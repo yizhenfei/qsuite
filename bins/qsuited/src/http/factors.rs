@@ -1,10 +1,17 @@
 use super::*;
+use qsuite_factor_service::{
+    ArenaAttachReport, ArenaAttachRequest, ArenaSnapshotReport, ArenaSnapshotRequest,
+};
 
 pub(super) fn routes() -> Router<JobManager> {
     Router::new()
         .route("/factors", get(list_factors).post(research::create))
         .route("/factors/{target}", get(get_factor).put(update_factor))
         .route("/studies/{target}/factors", post(research::attach_to_study))
+        .route(
+            "/studies/{target}/factors/attach-from-arenas",
+            post(attach_from_arenas),
+        )
         .route(
             "/studies/{target}/factor-sets",
             get(list_factor_sets).post(create_factor_set),
@@ -16,6 +23,10 @@ pub(super) fn routes() -> Router<JobManager> {
         .route(
             "/studies/{target}/factor-sets/preview",
             post(preview_factor_set),
+        )
+        .route(
+            "/studies/{target}/factor-sets/import",
+            post(import_arena_snapshot),
         )
         .route(
             "/studies/{target}/factor-sets/{set_id}/cancel",
@@ -39,6 +50,41 @@ pub(super) fn routes() -> Router<JobManager> {
                 .put(update_factor_set)
                 .delete(delete_factor_set),
         )
+}
+
+async fn attach_from_arenas(
+    State(manager): State<JobManager>,
+    ApiPath(target): ApiPath<String>,
+    ApiJson(input): ApiJson<ArenaAttachRequest>,
+) -> Result<Json<ArenaAttachReport>, ApiError> {
+    let report =
+        blocking(move || factor_service(&manager).attach_from_arenas(&target, &input)).await?;
+    Ok(Json(report))
+}
+
+async fn import_arena_snapshot(
+    State(manager): State<JobManager>,
+    Extension(principal): Extension<AuthPrincipal>,
+    ApiPath(target): ApiPath<String>,
+    ApiQuery(query): ApiQuery<WaitQuery>,
+    ApiJson(input): ApiJson<ArenaSnapshotRequest>,
+) -> Result<(StatusCode, Json<ArenaSnapshotReport>), ApiError> {
+    reject_wait(query.wait)?;
+    let creating = input.set_id.is_none() && !input.dry_run;
+    let mut report = manager
+        .import_arena_snapshot_for_actor(&principal.task_actor(), target, input)
+        .await?;
+    for detail in &mut report.rebuilds {
+        sanitize_error_opt(&principal, &mut detail.set.error_message);
+    }
+    let status = if !report.rebuilds.is_empty() {
+        StatusCode::ACCEPTED
+    } else if creating {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    Ok((status, Json(report)))
 }
 
 #[derive(Deserialize)]

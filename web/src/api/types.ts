@@ -362,8 +362,8 @@ export interface LinearTrainParams {
   tol: number;
 }
 
-export type PostNeutralizeStyle = 'vol';
-export type PostNeutralizeControls = 'sector_size' | 'none';
+export type PostNeutralizeStyle = 'vol' | 'size' | 'vol_size';
+export type PostNeutralizeControls = 'sector_size' | 'sector' | 'none';
 export interface PostNeutralizeConfig {
   style: PostNeutralizeStyle;
   lookback_days?: number;
@@ -460,6 +460,7 @@ export interface FactorSetSliceRecord {
 export interface FactorSetFilterSpec {
   accepted_only?: boolean;
   parent_set_id?: number | null;
+  parent_snapshot_version?: number;
   secondary_set_id?: number | null;
   combine_op?: FactorSetCombineOp | null;
   eval_start?: string | null;
@@ -543,6 +544,8 @@ export interface StudyFactorSetRecord {
   name: string;
   description: string | null;
   source_kind: FactorSetSourceKind;
+  snapshot_version?: number;
+  source_arena_ids?: number[];
   status: FactorSetStatus;
   build_task_id: number | null;
   build_stage: string | null;
@@ -579,6 +582,7 @@ export interface StudyFactorSetPage {
 
 export interface StudyFactorSetDetail extends StudyFactorSetRecord {
   factor_ids: number[];
+  unattached_ids?: number[];
   field_group_counts?: Partial<Record<FieldGroup, number>>;
   quota_shortfalls?: FieldGroupQuotaShortfall[];
   items: FactorSetItemSummary[];
@@ -2436,7 +2440,16 @@ export interface LlmProposalJobProgress {
   finished_at: string | null;
 }
 
-export interface LlmMiningProposalRecord {
+export interface StyleGateConfig {
+  min_corr_vol?: number | null;
+  min_corr_size?: number | null;
+  max_corr_vol?: number | null;
+  max_abs_corr_vol?: number | null;
+  max_corr_size?: number | null;
+  max_abs_corr_size?: number | null;
+}
+
+export interface LlmMiningProposalRecord extends StyleGateConfig {
   id: number;
   mining_arena_id: number;
   mining_arena_name: string;
@@ -2476,6 +2489,10 @@ export interface LlmMiningProposalRecord {
   effective_auto_flip_sign: boolean;
   effective_min_corr_vol: number | null;
   effective_min_corr_size: number | null;
+  effective_max_corr_vol?: number | null;
+  effective_max_abs_corr_vol?: number | null;
+  effective_max_corr_size?: number | null;
+  effective_max_abs_corr_size?: number | null;
   model_available: boolean;
   model_unavailable_reason: string | null;
   effective_config_hash: string;
@@ -2499,7 +2516,7 @@ export interface RejectLlmMiningProposalInput {
 }
 export type MiningArenaFactorOrigin = 'llm' | 'gru' | 'gp' | 'import';
 
-export interface MiningArenaRecord {
+export interface MiningArenaRecord extends StyleGateConfig {
   id: number;
   market: MarketDomain;
   bar_interval: string;
@@ -2524,7 +2541,7 @@ export interface MiningArenaRecord {
   updated_at: string;
 }
 
-export interface CreateMiningArenaInput {
+export interface CreateMiningArenaInput extends StyleGateConfig {
   market: MarketDomain;
   bar_interval: string;
   fee_bps: number;
@@ -2545,7 +2562,7 @@ export interface CreateMiningArenaInput {
   min_rank_ic_ann_ir?: number | null;
 }
 
-export interface UpdateMiningArenaInput {
+export interface UpdateMiningArenaInput extends StyleGateConfig {
   bar_interval?: string;
   fee_bps?: number;
   name?: string;
@@ -2801,7 +2818,8 @@ export type QualityFailure =
   | 'high_turnover'
   | 'low_rank_autocorr'
   | 'unstable_periods'
-  | 'single_period_concentration';
+  | 'single_period_concentration'
+  | 'style_exposure';
 
 export interface QualityGateConfig {
   auto_flip_sign: boolean;
@@ -2832,6 +2850,7 @@ export interface DedupGateConfig {
 }
 
 export interface GpMineConfig {
+  style_gate?: StyleGateConfig;
   name: string;
   seed: GpSeedConfig;
   space: GpSpaceConfig;

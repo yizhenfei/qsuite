@@ -58,6 +58,14 @@ struct CreateProposalHttpBody {
     min_corr_vol: Option<f64>,
     #[serde(default)]
     min_corr_size: Option<f64>,
+    #[serde(default)]
+    max_corr_vol: Option<f64>,
+    #[serde(default)]
+    max_abs_corr_vol: Option<f64>,
+    #[serde(default)]
+    max_corr_size: Option<f64>,
+    #[serde(default)]
+    max_abs_corr_size: Option<f64>,
     #[serde(default = "default_max_candidates")]
     max_candidates: usize,
     #[serde(default)]
@@ -175,6 +183,10 @@ async fn create_proposal(
         auto_flip_sign: raw.auto_flip_sign,
         min_corr_vol: raw.min_corr_vol,
         min_corr_size: raw.min_corr_size,
+        max_corr_vol: raw.max_corr_vol,
+        max_abs_corr_vol: raw.max_abs_corr_vol,
+        max_corr_size: raw.max_corr_size,
+        max_abs_corr_size: raw.max_abs_corr_size,
         max_candidates: raw.max_candidates,
         max_rounds: raw.max_rounds,
         max_total_cost,

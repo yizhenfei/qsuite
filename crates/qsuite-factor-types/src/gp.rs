@@ -1,4 +1,4 @@
-use crate::gate::{DedupGateConfig, QualityGateConfig, WindowProbeConfig};
+use crate::gate::{DedupGateConfig, QualityGateConfig, StyleGateConfig, WindowProbeConfig};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fmt;
@@ -615,6 +615,8 @@ pub struct GpMineConfig {
     #[serde(default = "WindowProbeConfig::default_gp")]
     pub window_probe: WindowProbeConfig,
     pub quality_gate: QualityGateConfig,
+    #[serde(default, skip_serializing_if = "StyleGateConfig::is_empty")]
+    pub style_gate: StyleGateConfig,
     pub dedup_gate: DedupGateConfig,
 }
 
@@ -629,6 +631,7 @@ impl Default for GpMineConfig {
             fitness: GpFitnessConfig::default(),
             window_probe: WindowProbeConfig::default_gp(),
             quality_gate: QualityGateConfig::default(),
+            style_gate: StyleGateConfig::default(),
             dedup_gate: DedupGateConfig::default(),
         }
     }
@@ -645,6 +648,7 @@ impl GpMineConfig {
         self.quality_gate
             .validate()
             .map_err(|field| format!("invalid {field}"))?;
+        self.style_gate.validate()?;
         self.dedup_gate
             .validate()
             .map_err(|field| format!("invalid {field}"))?;

@@ -1,4 +1,6 @@
 use crate::*;
+mod arena_intake;
+use arena_intake::{ArenaSelection, ImportSnapshot};
 #[derive(Subcommand)]
 pub enum Factor {
     Check {
@@ -24,9 +26,18 @@ pub enum Factor {
         #[arg(long)]
         watermark: Option<String>,
     },
-    /// Attach an existing global factor to the active study.
+    /// Attach one global factor or import accepted arena factors as study drafts.
     Attach {
-        target: String,
+        #[arg(
+            required_unless_present = "from_arena",
+            conflicts_with = "arena_selection"
+        )]
+        target: Option<String>,
+        #[command(flatten)]
+        selection: ArenaSelection,
+        /// Preview batch additions and skipped factors without attaching them.
+        #[arg(long, requires = "from_arena", conflicts_with = "target")]
+        dry_run: bool,
     },
     Eval {
         target: String,
@@ -237,10 +248,14 @@ impl Factor {
                     "study": c.cfg.study,
                 })),
             ),
-            Self::Attach { target } => c.post(
-                &format!("{}/factors", c.cfg.study_path(None)?),
-                json!({ "factor": target }),
-            ),
+            Self::Attach { target, selection, dry_run } => {
+                let path = format!("{}/factors", c.cfg.study_path(None)?);
+                if let Some(target) = target {
+                    c.post(&path, json!({ "factor": target }))
+                } else {
+                    c.post(&format!("{path}/attach-from-arenas"), selection.body(dry_run))
+                }
+            }
             Self::Eval {
                 target,
                 arena,
@@ -1057,6 +1072,8 @@ pub enum MiningArena {
         /// Minimum primary-horizon annualized RankIC IR (> 0.0; = per_period_icir * sqrt(242 / ic_horizon) for cn_a, e.g. 5d per-period 0.22 ≈ 1.531).
         #[arg(long)]
         min_rank_ic_ann_ir: Option<serde_json::Number>,
+        #[command(flatten)]
+        style: ops::StyleGateArgs,
     },
     /// Update an existing mining arena, including admission gates or status (admin-only).
     ///
@@ -1115,8 +1132,22 @@ pub enum MiningArena {
         /// Minimum primary-horizon annualized RankIC IR (> 0.0; = per_period_icir * sqrt(242 / ic_horizon) for cn_a, e.g. 5d per-period 0.22 ≈ 1.531).
         #[arg(long, conflicts_with = "clear_min_rank_ic_ann_ir")]
         min_rank_ic_ann_ir: Option<serde_json::Number>,
+        #[command(flatten)]
+        style: ops::StyleGateArgs,
         #[arg(long)]
         clear_min_rank_ic_ann_ir: bool,
+        #[arg(long, conflicts_with = "min_corr_vol")]
+        clear_min_corr_vol: bool,
+        #[arg(long, conflicts_with = "min_corr_size")]
+        clear_min_corr_size: bool,
+        #[arg(long, conflicts_with = "max_corr_vol")]
+        clear_max_corr_vol: bool,
+        #[arg(long, conflicts_with = "max_abs_corr_vol")]
+        clear_max_abs_corr_vol: bool,
+        #[arg(long, conflicts_with = "max_corr_size")]
+        clear_max_corr_size: bool,
+        #[arg(long, conflicts_with = "max_abs_corr_size")]
+        clear_max_abs_corr_size: bool,
     },
     /// Archive an existing mining arena (admin-only).
     ///
@@ -1254,9 +1285,10 @@ impl MiningArena {
                 min_rank_autocorr,
                 min_rank_ic,
                 min_rank_ic_ann_ir,
+                style,
             } => c.post(
                 "mining-arenas",
-                compact(json!({
+                style.apply(compact(json!({
                     "name": name,
                     "description": description,
                     "market": market.map(|m| m.as_str()),
@@ -1275,7 +1307,7 @@ impl MiningArena {
                     "min_rank_autocorr_1d": min_rank_autocorr,
                     "min_rank_ic": min_rank_ic,
                     "min_rank_ic_ann_ir": min_rank_ic_ann_ir,
-                })),
+                }))),
             ),
             Self::Update {
                 target,
@@ -1301,7 +1333,14 @@ impl MiningArena {
                 min_rank_ic,
                 clear_min_rank_ic,
                 min_rank_ic_ann_ir,
+                style,
                 clear_min_rank_ic_ann_ir,
+                clear_min_corr_vol,
+                clear_min_corr_size,
+                clear_max_corr_vol,
+                clear_max_abs_corr_vol,
+                clear_max_corr_size,
+                clear_max_abs_corr_size,
             } => {
                 let mut body = compact(json!({
                     "name": name,
@@ -1324,6 +1363,18 @@ impl MiningArena {
                     "min_rank_ic_ann_ir": min_rank_ic_ann_ir,
                 }));
                 if let Some(obj) = body.as_object_mut() {
+                    for (name, clear) in [
+                        ("min_corr_vol", clear_min_corr_vol),
+                        ("min_corr_size", clear_min_corr_size),
+                        ("max_corr_vol", clear_max_corr_vol),
+                        ("max_abs_corr_vol", clear_max_abs_corr_vol),
+                        ("max_corr_size", clear_max_corr_size),
+                        ("max_abs_corr_size", clear_max_abs_corr_size),
+                    ] {
+                        if clear {
+                            obj.insert(name.into(), Value::Null);
+                        }
+                    }
                     if clear_max_turnover {
                         obj.insert("max_two_sided_turnover".into(), Value::Null);
                     }
@@ -1340,7 +1391,10 @@ impl MiningArena {
                         obj.insert("min_rank_ic_ann_ir".into(), Value::Null);
                     }
                 }
-                c.put(&format!("mining-arenas/{}", encode(&target)), body)
+                c.put(
+                    &format!("mining-arenas/{}", encode(&target)),
+                    style.apply(body),
+                )
             }
             Self::Archive { target } => c.put(
                 &format!("mining-arenas/{}", encode(&target)),
@@ -1476,6 +1530,8 @@ impl MiningArena {
 }
 #[derive(Subcommand)]
 pub enum FactorSet {
+    /// Import a fixed snapshot of accepted arena expressions, or replace one after preview.
+    Import(ImportSnapshot),
     List {
         #[arg(long)]
         tag: Vec<String>,
@@ -1553,6 +1609,7 @@ impl FactorSet {
     pub fn run(self, c: &Client) -> Result<Value> {
         let path = format!("{}/factor-sets", c.cfg.study_path(None)?);
         match self {
+            Self::Import(input) => input.run(c, &path),
             Self::List {
                 tag,
                 include_archived,

@@ -383,6 +383,8 @@ impl EvalBatch {
         max_tie_ratio: f64,
         min_ic_periods: usize,
         min_rank_autocorr: f64,
+        style_gate: &qsuite_factor_types::gate::StyleGateConfig,
+        auto_flip_sign: bool,
     ) -> Result<(qsuite_factor_types::gp::GpFastMetrics, Vec<f64>, usize), EvalError> {
         let ctx = self.context();
         ctx.check_config(&self.config)?;
@@ -393,9 +395,7 @@ impl EvalBatch {
             crate::sim::prepare_ic(&sample, &self.config, ctx.mode(), self.forward());
         let daily_ics = prepared.daily_rank_ics();
         let rank_ic = crate::metrics::ic_summary(daily_ics.clone(), self.config.ic_horizon);
-        drop(sample);
-        let health =
-            ctx.inspect_signal_health(&values, checked.warmup_days, &self.config, Some(&rank_ic))?;
+        let health = ctx.inspect_sample_health(&sample, &self.config, Some(&rank_ic));
         let finite_ics: Vec<f64> = daily_ics.into_iter().filter(|v| v.is_finite()).collect();
         let ic_mean = rank_ic.mean.filter(|v| v.is_finite());
         let ic_std = rank_ic.std.filter(|v| v.is_finite());
@@ -439,7 +439,14 @@ impl EvalBatch {
             && rank_autocorr_1d.is_some_and(|v| v >= min_rank_autocorr)
             && ic_std.is_some_and(|v| v > 1e-12)
             && ic_ann_ir.is_some()
-            && pos_subperiod_finite;
+            && pos_subperiod_finite
+            && research::passes_gp_style_gate(
+                &ctx,
+                &sample,
+                style_gate,
+                auto_flip_sign && ic_ann_ir.is_some_and(|ir| ir < 0.0),
+            );
+        drop(sample);
         let metrics = qsuite_factor_types::gp::GpFastMetrics {
             coverage_ratio: if coverage_ratio_finite {
                 health.coverage_ratio
@@ -855,7 +862,9 @@ mod tests {
         let spec = FactorSpec::parse_toml("[steps]\noutput='cs_rank(close)'").unwrap();
         let pool = ComputePool::new(2);
         let batch = EvalBatch::new(&pool, view.clone(), config.clone(), 2);
-        let (fast, values, warmup) = batch.evaluate_gp_fast(&spec, 2, 0.0, 1.0, 1, -1.0).unwrap();
+        let (fast, values, warmup) = batch
+            .evaluate_gp_fast(&spec, 2, 0.0, 1.0, 1, -1.0, &Default::default(), true)
+            .unwrap();
         assert!(!values.is_empty());
         assert_eq!(warmup, 0);
         let full = EvalContext(&view).evaluate(&spec, &config).unwrap();
@@ -872,14 +881,23 @@ mod tests {
         }
         // Impossible min_ic_periods forces viable=false without error.
         let (strict, _, _) = batch
-            .evaluate_gp_fast(&spec, 2, 0.0, 1.0, usize::MAX, -1.0)
+            .evaluate_gp_fast(
+                &spec,
+                2,
+                0.0,
+                1.0,
+                usize::MAX,
+                -1.0,
+                &Default::default(),
+                true,
+            )
             .unwrap();
         assert!(!strict.viable);
 
         // Constant signal produces missing/degenerate IC stats without leaking NaN into GpFastMetrics.
         let const_spec = FactorSpec::parse_toml("[steps]\noutput='close - close'").unwrap();
         let (degenerate, _, _) = batch
-            .evaluate_gp_fast(&const_spec, 2, 0.0, 1.0, 1, -1.0)
+            .evaluate_gp_fast(&const_spec, 2, 0.0, 1.0, 1, -1.0, &Default::default(), true)
             .unwrap();
         assert!(!degenerate.viable);
         assert!(degenerate.rank_ic_ann_ir.is_none() || degenerate.rank_autocorr_1d.is_none());

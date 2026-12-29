@@ -7,7 +7,7 @@ mod active_folds;
 mod input_proof;
 pub(super) use input_proof::{archived_issue, require_editable};
 mod plan;
-pub(super) use plan::check_continuation;
+pub(super) use plan::{check_continuation, check_direct_snapshot};
 mod runs;
 pub use runs::SegmentEvalTaskRecord;
 pub(super) use runs::cancel_runs;
@@ -176,6 +176,13 @@ impl FactorService {
                 .iter()
                 .map(|s| s.id)
                 .collect::<Option<Vec<_>>>();
+            let source = plan::submission_source(tx, &study, input.factor_set_id)?;
+            let bound = matches!(&source, plan::Source::Rolling(p) if p.parent_snapshot.is_some());
+            if bound && ids.is_none() {
+                return Err(FactorServiceError::InvalidInput(
+                    "rolling snapshot models require all input factor IDs".into(),
+                ));
+            }
             let plan = ids
                 .as_deref()
                 .map(|ids| {
@@ -185,15 +192,19 @@ impl FactorService {
                         config: &input.report.combine_config,
                         dates: dates.as_deref(),
                     };
-                    let source = plan::submission_source(tx, &study, input.factor_set_id)?;
                     let plan = inputs.resolve(source, FactorServiceError::InvalidInput)?;
                     plan.check_report(&input.report.folds)?;
                     Ok::<_, FactorServiceError>(plan)
                 })
                 .transpose()?;
+            // Offline archives may lack a calendar revision. Keep the worker
+            // identity as evidence and still bind the frozen continuation.
+            let revision = snapshot
+                .as_deref()
+                .or(bound.then_some(input.report.combo_hash.as_str()));
             let hash = plan
                 .as_ref()
-                .zip(snapshot.as_deref())
+                .zip(revision)
                 .map(|(plan, id)| plan.model_hash(id))
                 .transpose()?;
             register(tx, study_id, input, plan.as_ref(), hash.as_deref())
@@ -891,7 +902,7 @@ impl LgbmFactorSpec {
                 self.combine_config
                     .post_neutralize
                     .as_ref()
-                    .map_or(0, |p| p.lookback_days),
+                    .map_or(0, |p| p.warmup_days()),
             )
     }
     pub fn checked_inputs(&self) -> Result<Vec<qsuite_factor::CheckedFactor>> {

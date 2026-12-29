@@ -463,16 +463,17 @@ mod inner {
             };
 
             let eligible_parents: Vec<ScoredIndividual>;
-            let parent_pool: &[ScoredIndividual] = if self.config.quality_gate.auto_flip_sign {
-                scored
-            } else {
-                eligible_parents = scored
-                    .iter()
-                    .filter(|s| s.fitness.is_some())
-                    .cloned()
-                    .collect();
-                &eligible_parents
-            };
+            let parent_pool: &[ScoredIndividual] =
+                if self.config.quality_gate.auto_flip_sign && self.config.style_gate.is_empty() {
+                    scored
+                } else {
+                    eligible_parents = scored
+                        .iter()
+                        .filter(|s| s.fitness.is_some())
+                        .cloned()
+                        .collect();
+                    &eligible_parents
+                };
 
             let generation = self.generation;
             let mut attempts = 0usize;

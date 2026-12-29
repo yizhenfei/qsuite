@@ -1,18 +1,12 @@
 # 强类型遗传编程（STGP）全局因子挖掘全栈设计
 
-本文档定义 QSuite 在全局「因子库」工作区中引入**强类型遗传编程（Strongly Typed Genetic Programming, STGP）**作为第三条全局自动因子挖掘产线的全栈架构方案，涵盖分层拓扑与既有设计对照、STGP 搜索空间与遗传算子、防过拟合切分与两段式准入闭环、`db/qsuite.db` Schema `v26` 逻辑 DDL 与存量无损迁移、`qworker` 算力协议（当前 `v50`）与控制面调度/计费、HTTP REST API / RBAC / 远程 `qsuite` CLI 规范、Web 控制台信息架构与共享词典契约、跨层收口清单及分期验收基线。
+强类型遗传编程（STGP）在挖掘靶场中搜索可解释的因子表达式。
 
 相关既有设计参见：[全局因子库与挖掘靶场架构设计](global-factor-mining.md)、[因子表达与计算设计](factor-compute.md)、[因子评测设计](factor-eval.md)、[LLM 自动因子挖掘](llm-gen.md)、[GRU 时序神经网络因子挖掘](gru-mining.md)、[挖掘指纹筛选与任务记账](mining-worker-screen.md)、[任务与算力调度架构](task-compute-model.md)、[外部策略研究仓库与 `qsuite` CLI](external-repo-cli.md)。
 
-## 设计状态与变更约定
-
-本文档为「强类型遗传编程（STGP）全局因子挖掘」的待评审设计基线。经用户审阅确认本文档与配套交互原型后锁定实施；后续如调整类型语法规则、防过拟合切分契约、适应度函数、数据库 Schema、算力协议版本或阶段枚举，须先更新本文档再修改代码。
-
----
-
 ## 1. 定位、分层架构与既有设计一致性对照
 
-### 1.1 业务定位与已拍板边界
+### 1.1 业务定位与边界
 
 GP 挖掘作为全局「因子库」（`研究 → 因子库`）下的第三条自动因子生产产线，与 **LLM 公式挖掘（`llm`）** 和 **纯行情 GRU 挖掘（`gru`）** 平级，统一绑定启用中的闭合**挖掘靶场（`MiningRange`）**：
 
@@ -61,7 +55,7 @@ flowchart TB
     Mgr --> Pool
     Mgr --> CAS
     Mgr --> Sched
-    Sched -->|"PROTOCOL_VERSION=50 + blobs 附件"| Fast
+    Sched -->|"PROTOCOL_VERSION=53 + blobs 附件"| Fast
     Sched -->|"分片修订 + 增量"| Screen
     Sched -->|"精英 Hall-of-Fame Top-K"| Full
     Fast -->|"RankIC / 子期稳健 / rho_1d / 指纹"| Mgr
@@ -88,7 +82,7 @@ flowchart TB
 | `crates/qsuite-gp` | **新建纯库 crate**（`unsafe_code = "forbid"`，仅依赖 `qsuite-core`、`qsuite-factor`、`qsuite-factor-types`、`rand`、`rand_chacha`）：类型安全产生式表、Ramped Half-and-Half / 种子 / Building-Block 生成器、代数化简、类型安全交叉/变异/提升算子、谱系追踪、锦标赛与双层锦标赛选择、可序列化演化状态（支持 `task_checkpoints` 断点续跑）。 |
 | `crates/qsuite-storage` | `TaskKind` 新增 `Gp`（SQLite 文本 `"gp"`）；`tasks.kind` 无表级 `CHECK`，无需重建 `tasks` 表。 |
 | `crates/qsuite-factor-store` | Migration `v26: gp_mining`（`disable_foreign_keys: true`）：放宽 `factors.source` 与 `mining_range_factors.origin` 纳入 `'gp'`；新增 `gp_mining_runs`（`PK = FK tasks.task_id`）、`gp_generation_stats`、`gp_mining_elites`；新增 `store/gp.rs` 暴露 `*_in(tx, ...)` 原子原语。 |
-| `crates/qsuite-worker-proto` | 现行 `PROTOCOL_VERSION` 为 **`50`**；包含 `ComputeKind::EvalGpBatch`、`ComputeRequest::EvalGpBatch` / `ComputeResponse::EvalGpBatch` 及对应结构体（压缩指纹走 `#[serde(skip)]` 帧尾 `blobs` 附件）。 |
+| `crates/qsuite-worker-proto` | 协议 v53 支持 `ComputeKind::EvalGpBatch`、`ComputeRequest::EvalGpBatch` / `ComputeResponse::GpBatchEvaluated` 及对应结构体（压缩指纹走 `#[serde(skip)]` 帧尾 `blobs` 附件）。 |
 | `bins/qworker` | 实现 `EvalGpBatch` 执行器：复用 `JobDataSession`、`EvalBatch::with_shared_expressions` 与 `ForwardLease`，仅输出快筛指标与达标个体指纹，保持纯无状态定位（不依赖 `qsuite-gp`、不链接 SQLite、不打包出网客户端）。 |
 | `crates/qsuite-research/src/gp.rs` | 编排 GP 演化主循环、按代次 `CurateScreen` 排斥圈粗筛、Hall-of-Fame `evo_val` 一次性熔断、可选 `WindowProbe`、`EvalCandidates` + `ExactDedup` 精筛与短事务原子入库；零拓扑感知，全部计算经 `ComputeBackend` 流式派发。 |
 | `crates/qsuite-jobs` | `WorkloadId::GpRun(i64)`；新增 `manager/gp.rs` 负责提交校验、暂停/恢复/取消、断点持久化、`SupplyForecast`、`add_task_core_secs_in` 与 `wait_reason` 幂等登记/清零。 |
@@ -197,6 +191,7 @@ GP 在单次运行内可能评估 $10^3 \sim 10^4$ 棵候选树，多重检验�
    - 最大并列值占比 `max_tie_ratio <= 0.30`；
    - 有效 IC 交易日数 `train_ic_periods >= 120`；
    - 1 日截面秩自相关 `rank_autocorr_1d >= min_rank_autocorr`（默认 `0.35`，拦截极端高频噪音翻转）。
+   - 配置[风格限制](mining-style-exposure.md)后，`qworker` 对满足其他条件的候选在 `evo_train` 上计算指定风格的逐日秩相关均值。启用自动翻向且训练段 ICIR 为负时，对风格相关系数取反后判定。违规或相关系数缺失的候选标记为 `viable = false`，跳过指纹提取，排除在父本池和精英档案之外。验证段保留原有 IC 检验。
 
 2. **复合演化适应度**（受 `quality_gate.auto_flip_sign` 方向契约约束）：
    - 当 `quality_gate.auto_flip_sign = true`（默认）时，演化期、锦标赛父本选拔、精英保留、Hall-of-Fame 准入排序及 `evo_val` 切分门禁保持符号无关（取 $\bigl|\text{ICIR}_{\text{train}}(x)\bigr|$ / $\bigl|\text{ICIR}_{\text{val}}(x)\bigr|$），最终入库时由既有 `auto_flip_sign` 统一正向定向；
@@ -243,7 +238,8 @@ flowchart TD
 - 过程种群（第 `1..7` 步）**绝不写入 `factors` 表**，避免单次运行产生数千条垃圾中间公式污染全局字典和离线 `Factor Curation`。
 - Hall-of-Fame 按**骨架去重**（同 `skeleton_hash` 仅保留 `F_evo` 最高者）维护上限 `K = min(max_accepted * 4, 60)`。
 - **首关（Gate-1）与 `window_probe` 职责边界**：首关（Gate-1）通过的候选**直接进入 Gate-2 精确去重**（不额外执行 `window_probe`）；仅当候选未通过 Gate-1 且属于可补救的近似达标失败（无覆盖率不足 / 期数不足 / 高执行摩擦等硬失败；`auto_flip_sign = false` 时还须满足有符号正向 `rank_ic_mean > 0` 且年化 `rank_ic.annualized_ir > 0`）时，才按 `WindowProbeConfig` 触发 `window_probe` 探测（改写时自动跳过静态类型非法窗口变体），硬失败个体保持**零探测**直接短路落库。
-- 最终入库阶段（第 `9..12` 步）100% 复用现有 LLM 挖掘的全靶场 `[start_date, end_date]` 评测口径、Gate 1 四维质量门控与 Gate 2 精确去重原语，确保 GP 产出因子与 LLM 产出因子在同一 `MiningArena` 下**严格同口径可比**。
+- 最终入库阶段（第 `9..12` 步）与 LLM 挖掘共用靶场的完整评测区间 `[start_date, end_date]`。候选通过 Gate 1 的质量和风格检查后，进入 Gate 2 精确去重。
+- 主评、探窗候选和库内等价表达式重评均按最终方向检查 `style_gate`。精英诊断以 `style_failures` 记录违反的阈值。仅触及任务附加风格限制时保留任务诊断，跳过靶场共享拒绝记录。
 
 ---
 
@@ -489,11 +485,11 @@ CREATE INDEX idx_gp_mining_elites_run ON gp_mining_elites(run_id, outcome, elite
 
 ---
 
-## 5. `qworker` 算力协议（当前 `v50`）与控制面调度/计费
+## 5. `qworker` 算力协议与控制面调度/计费
 
-### 5.1 协议扩展（现行 `PROTOCOL_VERSION = 50`）
+### 5.1 协议扩展（现行 `PROTOCOL_VERSION = 53`）
 
-- 新增枚举变体：`ComputeKind::EvalGpBatch`、`ComputeRequest::EvalGpBatch(EvalGpBatchRequest)`、`ComputeResponse::EvalGpBatch(EvalGpBatchOutput)`、`WorkloadId::GpRun(i64)`。
+- 新增枚举变体：`ComputeKind::EvalGpBatch`、`ComputeRequest::EvalGpBatch(EvalGpBatchRequest)`、`ComputeResponse::GpBatchEvaluated(EvalGpBatchOutput)`、`WorkloadId::GpRun(i64)`。
 - 核心线缆契约（`#[serde(skip)] blobs` 严格承载压缩指纹二进制附件，严禁 JSON 编码整数数组）：
 
 ```rust
@@ -513,6 +509,9 @@ pub struct EvalGpBatchRequest {
     pub max_tie_ratio: f64,
     pub min_ic_periods: usize,
     pub min_rank_autocorr: f64,
+    #[serde(default, skip_serializing_if = "StyleGateConfig::is_empty")]
+    pub style_gate: StyleGateConfig,
+    pub auto_flip_sign: bool,
     pub items: Vec<EvalGpBatchItem>,
 }
 
@@ -673,6 +672,12 @@ require_neighbor_support = true
 [quality_gate]
 # 复用既有 QualityGateConfig 字段，默认与 LLM 挖掘一致
 
+[style_gate]
+# 可选，任务与靶场阈值取交集
+max_abs_corr_size = 0.20
+min_corr_vol = -0.15
+max_corr_vol = 0.30
+
 [dedup_gate]
 # 复用既有 DedupGateConfig 字段，默认与 LLM 挖掘一致
 ```
@@ -716,7 +721,7 @@ require_neighbor_support = true
 - `crates/qsuite-storage`：`TaskKind::Gp` 序列化/反序列化与 `tasks` 过滤测试；
 - `crates/qsuite-factor-types`：`src/gp.rs` 契约校验、`MiningRangeFactorOrigin::Gp`、`FactorSource::Gp`；
 - `crates/qsuite-factor-store`：`schema_v26.sql` 无损迁移（保留 `v22/v23/v24/v25` 全部列、索引、`sqlite_sequence` 与触发器）、`store/gp.rs`、`mining_ranges.rs` 统计查询；
-- `crates/qsuite-worker-proto`：`PROTOCOL_VERSION = 50`、`ComputeKind::EvalGpBatch`、`blobs` 帧尾校验；
+- `crates/qsuite-worker-proto`：`PROTOCOL_VERSION = 53`、`ComputeKind::EvalGpBatch`、`blobs` 帧尾校验；
 - `bins/qworker`：`EvalGpBatch` 执行器、零 `qsuite-gp` / 零 SQLite 依赖；
 - `crates/qsuite-gp`：零浮点账本违规（`unsafe_code = "forbid"`），仅依赖 `qsuite-core` / `qsuite-factor` / `qsuite-factor-types` / `rand` / `rand_chacha`；
 - `crates/qsuite-research` / `crates/qsuite-jobs`：`WorkloadId::GpRun`、断点恢复、`SupplyForecast`、`add_task_core_secs_in`、`wait_reason` 清零、RBAC `can_read_task_kind` / `can_cancel_task` 放行 `TaskKind::Gp` 给 `research` 与 `admin`；
@@ -732,7 +737,7 @@ require_neighbor_support = true
 按 4 个可独立编译与离线回归的原子阶段推进：
 
 1. **Stage 1（纯数据契约与 STGP 核心引擎）**：落地 `qsuite-factor-types::gp` 与新建 `crates/qsuite-gp`（产生式表、三种种子模式、代数化简、类型安全算子、双层锦标赛、谱系追踪、状态序列化与确定性单测）。
-2. **Stage 2（存储迁移与算力协议）**：落地 `TaskKind::Gp`、`qsuite-factor-store` Migration `v26` 与 `store/gp.rs`、`qsuite-worker-proto`（现行 `v50`）与 `qworker` `EvalGpBatch`（含 CSE 共享与二进制指纹附件），更新 `scripts/check-invariants.py`。
+2. **Stage 2（存储迁移与算力协议）**：落地 `TaskKind::Gp`、`qsuite-factor-store` Migration `v26` 与 `store/gp.rs`、`qsuite-worker-proto`与 `qworker` `EvalGpBatch`（含 CSE 共享与二进制指纹附件），更新 `scripts/check-invariants.py`。
 3. **Stage 3（编排调度、HTTP API 与远程 CLI）**：落地 `qsuite-research::gp`、`qsuite-jobs/src/manager/gp.rs`（含断点续跑、`SupplyForecast`、核秒记账）、`qsuited` 路由与 RBAC、`bins/qsuite` 的 `qsuite gp` 子命令族。
 4. **Stage 4（Web 控制台与全量验收）**：按确认后的 [gp-ui-prototype.html](file:///data/home/yizhenfei/.gemini/antigravity/brain/aad64ecb-b58d-4540-8673-25297e708014/gp-ui-prototype.html) 完成 `web/` 组件与接口联调，运行 `./scripts/qa-check.sh all`（含 `static`、web build、`clippy --all-targets -- -D warnings`、`qworker` 构建及 `cargo nextest run`）。
 

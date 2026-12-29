@@ -9,6 +9,7 @@ use crate::{
 };
 use qsuite_factor::BuiltinField::{AdjClose, Amount, CircCap};
 use qsuite_factor_types::eval::ResearchMetrics;
+use qsuite_factor_types::gate::StyleGateConfig;
 
 pub(crate) const HORIZONS: [usize; 4] = [1, 5, 10, 20];
 
@@ -257,14 +258,23 @@ impl Exposure {
         )
     }
 
-    fn observe(&mut self, ctx: &EvalContext<'_>, obs: &Observation<'_>, first: usize, day: usize) {
+    fn observe(
+        &mut self,
+        ctx: &EvalContext<'_>,
+        obs: &Observation<'_>,
+        first: usize,
+        day: usize,
+        gate: Option<&StyleGateConfig>,
+    ) {
         if obs.members.len() < 30 {
             return;
         }
         // Keep the window independent of other expressions' warmup in a shared panel.
         let t = ctx.panel.eval_start_idx + first + day;
         let columns = &ctx.panel.loaded.numeric;
-        if let Some(cap) = columns.get(&CircCap)
+        if gate.is_none_or(|g| {
+            g.min_corr_size.is_some() || g.max_corr_size.is_some() || g.max_abs_corr_size.is_some()
+        }) && let Some(cap) = columns.get(&CircCap)
             && let Some(r) = self.correlation(obs, |i| {
                 let v = cap.row(t)[i];
                 (v >= 0.).then(|| v.ln_1p())
@@ -272,7 +282,8 @@ impl Exposure {
         {
             self.size.push(r);
         }
-        if day >= 19
+        if gate.is_none()
+            && day >= 19
             && let Some(amount) = columns.get(&Amount)
             && let Some(r) = self.correlation(obs, |i| {
                 Some((t - 19..=t).map(|d| amount.row(d)[i]).sum::<f64>() / 20.)
@@ -281,6 +292,9 @@ impl Exposure {
             self.liquidity.push(r);
         }
         if day >= 20
+            && gate.is_none_or(|g| {
+                g.min_corr_vol.is_some() || g.max_corr_vol.is_some() || g.max_abs_corr_vol.is_some()
+            })
             && let Some(close) = columns.get(&AdjClose)
             && let Some(r) = self.correlation(obs, |i| {
                 let (mut mean, mut m2) = (0., 0.);
@@ -296,6 +310,30 @@ impl Exposure {
             self.volatility.push(r);
         }
     }
+}
+
+/// Use exactly the report's daily rank correlations on the training sample.
+/// GP fitness uses |ICIR| when sign flips are enabled, so the gate sees that
+/// direction too. Keep the raw signal and signed IC for validation unchanged.
+pub(crate) fn passes_gp_style_gate(
+    ctx: &EvalContext<'_>,
+    sample: &Sample<'_>,
+    gate: &StyleGateConfig,
+    flip: bool,
+) -> bool {
+    if gate.is_empty() {
+        return true;
+    }
+    let mut exposure = Exposure::default();
+    for (day, obs) in sample.observations[sample.first..].iter().enumerate() {
+        exposure.observe(ctx, obs, sample.first, day, Some(gate));
+    }
+    let orient = |v: f64| if flip { -v } else { v };
+    gate.failures(
+        exposure.volatility.mean().map(orient),
+        exposure.size.mean().map(orient),
+    )
+    .is_empty()
 }
 
 pub(crate) fn summarize(
@@ -333,7 +371,7 @@ pub(crate) fn summarize(
     let mut pool = Average::default();
     for (t, obs) in days.iter().enumerate() {
         pool.push(obs.members.len() as f64);
-        exposure.observe(ctx, obs, sample.first, t);
+        exposure.observe(ctx, obs, sample.first, t, None);
         workspace.rank(obs, ctx.mode(), obs.members.len());
         for (h, [top5, top10]) in HORIZONS.into_iter().zip(&mut heads) {
             if is_rebalance(sample, t, h) {

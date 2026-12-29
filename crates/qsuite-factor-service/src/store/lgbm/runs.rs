@@ -364,7 +364,7 @@ fn validated_inputs(
     let accepted = db
         .prepare(
             "SELECT f.id FROM study_factors sf JOIN factors f ON f.id=sf.factor_id
- WHERE sf.study_id=?1 AND (sf.status='accepted' OR (?3 AND sf.status='evaluated')) AND f.kind='expr' AND (?2 IS NULL OR f.id IN (SELECT factor_id FROM study_factor_set_items WHERE set_id=?2)) ORDER BY f.id",
+ WHERE sf.study_id=?1 AND (sf.status='accepted' OR (?3 AND sf.status='evaluated')) AND f.kind='expr' AND (?2 IS NULL OR f.id IN (SELECT factor_id FROM study_factor_set_current_items WHERE set_id=?2)) ORDER BY f.id",
         )?
         .query_map(
             params![study.id, set_id.filter(|_| requested.is_none()), requested.is_some() || set_id.is_some()],
@@ -557,10 +557,14 @@ fn admit<'a>(
         ));
     }
     require_phase(study, PhaseKind::FactorCombine)?;
-    input
-        .combine_config
-        .validate()
-        .map_err(|e| InvalidInput(e.to_string()))?;
+    if study.universe == "all-etf" {
+        input
+            .combine_config
+            .validate_for_universe(&qsuite_factor_types::eval::UniverseSpec::AllEtf)
+    } else {
+        input.combine_config.validate()
+    }
+    .map_err(|e| InvalidInput(e.to_string()))?;
     let name = input
         .target_name
         .as_deref()

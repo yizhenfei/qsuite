@@ -1,13 +1,10 @@
 # 挖掘靶场批量评测与准入导入（Mining Arena Batch Eval & Import）设计
 
-## 设计状态、基线与姊妹设计对照
+## 设计依据
 
-- **状态**：待评审（设计对齐阶段；确认后实施，基于最新 `origin/dev` 独立 worktree 开发，经 PR 合入 `--base dev`）
-- **基线提交**：`origin/dev`（`c827f36e`；已包含 PR #337 `239ebaed` 成分股规范化指纹列投影 `FingerprintColumns`）
-- **协议与 Schema 版本**：
-  - `PROTOCOL_VERSION`：维持 **`51`**（**零协议变更**，无需升级 `qworker`）
-  - `qsuite-factor-service` Schema：`v40` → **`v41`**（`CURRENT_DB_VERSION = 41`，`disable_foreign_keys: true`）
-- **前置姊妹设计**：
+- 导入通过 `EvalSeeds` 获取表达式评测和风格指标。
+- `qsuite-factor-service` 的 `v41` 迁移引入导入表，`v42` 迁移增加靶场风格限制。
+- 相关设计
   - [global-factor-mining.md](global-factor-mining.md)（挖掘靶场契约、`discovery_end_date` 水印防火墙、热表 `tasks` 不增 `mining_arena_id` 列）
   - [mining-arena-admission-and-cli.md](mining-arena-admission-and-cli.md)（`v36/v38/v39` 主周期 `ic_horizon`、`ArenaAdmissionGate`、`tighten_quality_gate`、血缘 RBAC）
   - [mining-worker-screen.md](mining-worker-screen.md)（控制面零全量 Blob 驻留、`CurateScreen` + `ExactDedup` 分片流式筛选、`accepted_expr_generation` 并发校验、`SupplyForecast`、`add_task_core_secs_in`）
@@ -19,8 +16,8 @@
 | --- | --- | --- | --- |
 | **任务主表与归属投影** | 复用 `tasks` 主表（不加 `mining_arena_id` 列），`control.rs` 通过 `LEFT JOIN` 投影 `scope_kind = "mining_arena"`、`detail_route`、`ui_route` 与 `mining_arena_id` 筛选 | 新增 `TaskKind::ArenaImport`（`"arena_import"`）、`WorkloadId::ArenaImport(i64)` 及 `mining_arena_import_runs(task_id PK = FK)` | — |
 | **防穿越水印防火墙** | 沿用 `discovery_end_date` 单调收紧语义（`tighten_non_null_watermark_in`），严禁放宽水印 | 靶场导入对无水印因子（`discovery_end_date IS NULL`）默认硬拦截，且筛选与入库 `write_tx` 双层校验 | — |
-| **Gate 1 质量门禁** | 复用 `evaluate_quality_gate`（`cn_a`）与 `evaluate_time_series_quality_gate`（`crypto`）及 `arena.tighten_quality_gate` | `auto_flip_sign = false`（不自动翻号造新因子） | **A1 已确认**：`cn_a` 100% 对齐 LLM/GP 默认 14 项 + 靶场门槛收紧（5d 自动折算 `min_ic_periods = 40`） |
-| **支持因子类型** | `FactorKind` 与 `kinds` 数组接口预留扩展性 | 一期仅开放 `kinds: ["expr"]`，传入 `"gru"` 等暂不支持类型直接返回 `400 InvalidInput` | **A2 已确认**：一期仅 `expr`，零 `PROTOCOL_VERSION` 变更（维持 `51`） |
+| **Gate 1 质量门禁** | 复用 `evaluate_quality_gate`（`cn_a`）与 `evaluate_time_series_quality_gate`（`crypto`）及 `arena.tighten_quality_gate` | `auto_flip_sign = false`（不自动翻号造新因子） | `cn_a` 使用 LLM / GP 默认质量门槛并继承靶场的质量及风格限制（5d 自动折算 `min_ic_periods = 40`） |
+| **支持因子类型** | `FactorKind` 与 `kinds` 数组接口预留扩展性 | 一期仅开放 `kinds: ["expr"]`，传入 `"gru"` 等暂不支持类型直接返回 `400 InvalidInput` | 仅导入 `expr`，沿用既有评测和指纹请求 |
 | **拒绝沉淀与幂等跳过** | 复用 `mining_arena_rejections` 与 `ic_horizon` 隔离 | 扩展 `MiningArenaFactorOrigin` 与 `ArenaRejectionOrigin` 增加独立值 `Import => "import"` | **A3 已确认**：`record_rejections = true`、`recheck_rejected = false` 为默认，跳过已入池与已拒绝（同 `ic_horizon`） |
 | **成分股指纹稳定性** | 复用 `origin/dev` PR #337（`239ebaed`）的 `FingerprintColumns`（`[eval_start - 1, eval_end]` 规范列轴） | 导入写入与在途挖掘共享完全相同的 `(fp_config_hash, security_count, sample_days)` 与 CAS 落盘时序 | — |
 | **统计与血缘隔离** | `model-stats` 仅聚合 `jobs` 与 `gp_mining_runs` | `origin = 'import'` 且 `job_id = NULL`，即使通过 `recheck_rejected` 覆盖旧拒绝记录也不继承旧 LLM/GP `job_id` | — |
@@ -63,7 +60,7 @@ flowchart TB
     Mgr --> Exec["ArenaImportExecutor (crates/qsuite-research/src/arena_import.rs)"]
     Exec -->|"SQLite RO/write_tx"| Store
     Exec -->|"CAS put_blob (Outside write_tx)"| Cas["Blobs CAS"]
-    Exec -->|"ClusterComputeBackend (SupplyForecast + core_secs)"| Worker["qworker (PROTOCOL_VERSION = 51)"]
+    Exec -->|"ClusterComputeBackend (SupplyForecast + core_secs)"| Worker["qworker"]
     Worker -->|"PrepareSeedEval / GruEvalTask::Prepare / EvalSeeds / CurateScreen / ExactDedup / EvalCryptoFactor"| Exec
 ```
 
@@ -111,6 +108,7 @@ stateDiagram-v2
      - 靶场若配置 `min_rank_ic` / `min_rank_ic_ann_ir` 则替换默认基线；
      - 靶场若配置 `max_two_sided_turnover` / `min_margin_bps` / `min_rank_autocorr_1d` 则单调收紧；
      - 通过 `evaluate_quality_gate(report, universe_avg, &gate)` 执行全部 14 项检查。
+     - 对已配置的[风格限制](mining-style-exposure.md)逐项检查 `research.corr_size` 和 `research.corr_vol`。缺失、非有限或越界时在导入项的 `detail_json.style_failures` 中记录失败方向。
    - `crypto`：构建 `TimeSeriesQualityGateConfig { auto_flip_sign: false, ..TimeSeriesQualityGateConfig::default() }`，调用 `evaluate_time_series_quality_gate(ts_report, &ts_gate)`；若请求携带 `max_abs_rank_corr`，**先于锁与冲突检查**直接返回 `400 InvalidInput` 并点名不支持字段。
 
 3. **Gate 2 确定性排序、同批增量排斥与并发代次安全**
@@ -140,9 +138,9 @@ stateDiagram-v2
 
 ## 3. 关键架构取舍（Design Rationale）
 
-1. **为何 `cn_a` Gate 1 复用完整 `QualityGateConfig`（14 项）而非仅校验 `ArenaAdmissionGate`（5 项）？**
-   - 若只检靶场显式配置的 5 项列，未配置门槛的存量靶场几乎会放行任意低覆盖、低单调性或年度高度集中的因子，导致排斥圈和 GP 种子池被低质量因子污染。与 LLM/GP 共用同一套 `QualityGateConfig`（仅关闭 `auto_flip_sign`）才能确保「导入因子与靶场自产因子质量等价」。
-2. **为何一期仅支持 `kinds = ["expr"]` 并保持 `PROTOCOL_VERSION = 51`？**
+1. **为何 `cn_a` Gate 1 复用完整 `QualityGateConfig`（14 项）？**
+   - 若只检查靶场显式配置的门槛，未配置门槛的存量靶场几乎会放行任意低覆盖、低单调性或年度高度集中的因子，导致排斥圈和 GP 种子池被低质量因子污染。与 LLM/GP 共用同一套 `QualityGateConfig`（仅关闭 `auto_flip_sign`）才能确保「导入因子与靶场自产因子质量等价」。
+2. **为何只导入 `kinds = ["expr"]`？**
    - 当前 `EvalGruRequest::Evaluate` 不回传 `WireFingerprint`，且 `gru` 跨靶场迁移涉及训练窗重叠判定（样本内拟合过拟合风险）。先行落地零协议变更的 `expr` 闭环可覆盖当前 5d 成分股靶场冷启动的核心痛点（含 GP 种子复用），API 保留 `kinds` 数组为二期无痛扩展 `gru` 留口。
 3. **为何 `record_rejections = true` 且 `recheck_rejected = false` 为默认值？**
    - 将导入未通过项记入 `mining_arena_rejections(origin='import', ic_horizon=arena.ic_horizon)` 后，一方面重复执行同一批导入时无需再跑 Gate 1/2 即可达到 `skipped_existing = N`、`evaluated = 0` 的严格幂等；另一方面 LLM 挖掘的候选避坑检查可立即跳过这些已证伪的表达式，避免重复浪费 token 与算力。
@@ -430,7 +428,7 @@ CREATE INDEX idx_mining_arena_import_items_ordinal
      - 查 `factor_evals` 缓存（按 `eval_config_hash` 精确命中 `ts_metrics_json`），未命中部分经 `EvalCryptoFactor` 派发 `qworker` 执行并归档至 `factor_evals`。
 3. **Stage `screening`（Gate 1 + Gate 2 + 并发代次复核 + 原子准入）**：
    - **Gate 1 判定**：
-     - `cn_a`：对缓存命中者从 `factor_evals` + `detail_json`（`StoredEvalDetail`）重建 `FactorEvalReport`（包含 `rank_ic`、`portfolio`、`constraints`、`quantiles`、`yearly_breakdown`、`research.rank_autocorr_1d`）；对新评测者直接复用内存中的 `FactorEvalReport`。按 **A1** 规则执行 `evaluate_quality_gate(report, universe_avg, &gate)`；未通过者记为 `quality_failed`（若 `record_rejections = true`，通过 `save_rejected_candidate_for_horizon_in` 写入 `origin='import'` 与 `ic_horizon=arena.ic_horizon`）。
+     - `cn_a`：对缓存命中者从 `factor_evals` + `detail_json`（`StoredEvalDetail`）重建 `FactorEvalReport`（包含 `rank_ic`、`portfolio`、`constraints`、`quantiles`、`yearly_breakdown`、`research.rank_autocorr_1d`）；对新评测者直接复用内存中的 `FactorEvalReport`。两类报告共用质量与风格准入检查，未通过者记为 `quality_failed`（若 `record_rejections = true`，通过 `save_rejected_candidate_for_horizon_in` 写入 `origin='import'` 与 `ic_horizon=arena.ic_horizon`）。
      - `crypto`：执行 `evaluate_time_series_quality_gate(ts_report, &ts_gate)`；未通过者记为 `quality_failed`。
    - **确定性排序**：
      - `cn_a`：`(rank_ic_ann_ir DESC NULLS LAST, factor_id ASC)`；

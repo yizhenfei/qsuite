@@ -1,4 +1,6 @@
+mod arena_intake;
 mod rolling_last_window;
+mod style_admission;
 
 use super::*;
 use std::path::Path;
@@ -163,7 +165,7 @@ fn status(
         description: None,
     })
 }
-fn report(factor: &FactorRecord, universe: &str) -> FactorEvalReport {
+pub(crate) fn report(factor: &FactorRecord, universe: &str) -> FactorEvalReport {
     let date = "2025-01-02".parse().unwrap();
     let ic = IcSummary {
         periods: 1,

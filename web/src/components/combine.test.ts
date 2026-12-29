@@ -2,10 +2,11 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 
-import type { CombineConfig } from '../api/types.ts';
+import type { CombineConfig, StudyFactorSetRecord } from '../api/types.ts';
 import {
   canRefillCombineRun,
   formatCombineRowSchedule,
+  formatFactorSetLineage,
   isFixedWeightsCombine,
   isZeroParamCombine,
 } from './combineMeta.ts';
@@ -85,4 +86,14 @@ test('regularized linear and lgbm runs keep refill enabled and training window v
   assert.ok(schedule.primary.includes('5 日'));
   assert.ok(schedule.secondary.includes('240 日'));
   assert.ok(schedule.secondary.includes('20 日'));
+});
+
+test('factor set lineage distinguishes current arena snapshots from pinned rolling inputs', () => {
+  const fixed = { source_kind: 'manual', snapshot_version: 2, source_arena_ids: [6, 7] } as StudyFactorSetRecord;
+  const rolling = { source_kind: 'derived', parent_set_id: 42, spec: {
+    rolling: { auto_import_global: false }, parent_snapshot_version: 1, accepted_only: true,
+  } } as StudyFactorSetRecord;
+  assert.equal(formatFactorSetLineage(fixed), '靶场 #6、#7 · 快照 v2');
+  assert.equal(formatFactorSetLineage(rolling), '因子集 #42 · 快照 v1（仅已采纳） · 滚动筛选');
+  assert.equal(formatFactorSetLineage({ ...fixed, snapshot_version: undefined }), '手动挑选');
 });

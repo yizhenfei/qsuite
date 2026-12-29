@@ -285,8 +285,17 @@ struct Run<'a> {
 
 struct Trial {
     candidate: GruMineCandidate,
+    worker_hash: String,
     hash: String,
     duplicate: bool,
+}
+
+fn model_identity(worker_hash: &str, parent: Option<&str>) -> Result<String> {
+    let Some(parent) = parent else {
+        return Ok(worker_hash.to_owned());
+    };
+    let bytes = serde_json::to_vec(&("gru_arena_model_v1", worker_hash, parent))?;
+    Ok(format!("{:x}", Sha256::digest(bytes)))
 }
 
 pub(crate) const MIN_GRU_SHARD_FOLDS: usize = 8;
@@ -504,16 +513,20 @@ fn run_trials(
                 mine.eval.ic_horizon = cfg.eval.ic_horizon;
                 mine.quality_gate.validate().map_err(invalid)?;
                 range.enforce_quality_gate_floors(&mut mine.quality_gate);
-            } else {
-                if let Some(existing) = &cfg.arena_admission_gate {
-                    existing.validate().map_err(invalid)?;
+            }
+            if let Some(existing) = &cfg.arena_admission_gate {
+                existing.validate().map_err(invalid)?;
+            }
+            if let Some(arena_gate) = range.admission_gate() {
+                match &mut cfg.arena_admission_gate {
+                    Some(existing) => existing.tighten(arena_gate),
+                    None => cfg.arena_admission_gate = Some(arena_gate),
                 }
-                if let Some(arena_gate) = range.admission_gate() {
-                    match &mut cfg.arena_admission_gate {
-                        Some(existing) => existing.tighten(arena_gate),
-                        None => cfg.arena_admission_gate = Some(arena_gate),
-                    }
-                }
+            }
+            if let Some(gate) = cfg.arena_admission_gate {
+                gate.style_gate()
+                    .validate_for_market(qsuite_core::MarketDomain::CnA, &range.universe)
+                    .map_err(invalid)?;
             }
             (GruScope::Arena(range.id), enforce_arena_ic_horizon)
         }
@@ -589,17 +602,14 @@ fn run_trials(
     else {
         return Err(invalid("expected GRU evaluation context"));
     };
-    let (wire_slices, gru_slices): (
-        Vec<WireFactorSetSlice>,
-        Vec<qsuite_factor_types::gru::GruSlice>,
-    ) = if let GruScope::Study { .. } = scope
+    let (records, parent) = if let GruScope::Study { study_id, .. } = scope
         && let Some(set_id) = cfg.factor_set_id
     {
-        let records = store.load_factor_set_slices(set_id)?;
-        resolve_study_gru_slices(records, &cfg.extra_factors)?
+        store.gru_training_publication(study_id, set_id)?
     } else {
-        (Vec::new(), Vec::new())
+        (Vec::new(), None)
     };
+    let (wire_slices, gru_slices) = resolve_study_gru_slices(records, &cfg.extra_factors)?;
     let extra_hashes = cfg
         .extra_factors
         .iter()
@@ -612,7 +622,7 @@ fn run_trials(
             continue;
         }
         candidate.train_config.gru.device = cfg.device;
-        let hash = candidate
+        let worker_hash = candidate
             .train_config
             .spec_hash_with_slices(
                 &extra_hashes,
@@ -623,9 +633,11 @@ fn run_trials(
                 &manifest_id,
             )
             .map_err(invalid)?;
+        let hash = model_identity(&worker_hash, parent.as_deref())?;
         let duplicate = !seen.insert(hash.clone());
         trials.push(Trial {
             candidate,
+            worker_hash,
             hash,
             duplicate,
         });
@@ -1285,7 +1297,7 @@ impl Run<'_> {
         backend: &mut dyn KernelBackend,
         trial: &Trial,
         started: Instant,
-        output: RunGruTrainResponse,
+        mut output: RunGruTrainResponse,
     ) -> Result<bool> {
         let model_scope = observe::Scope {
             model: Some(trial.candidate.trial_index),
@@ -1298,7 +1310,7 @@ impl Run<'_> {
             .fingerprint
             .as_ref()
             .ok_or_else(|| invalid("missing GRU fingerprint"))?;
-        if report.expr_hash != trial.hash
+        if report.expr_hash != trial.worker_hash
             || c.end_date != self.resolved_end
             || c.data_latest_date != self.latest
             || c.start_date < eval.start
@@ -1322,20 +1334,36 @@ impl Run<'_> {
         {
             return Err(invalid("GRU result does not match the trial context"));
         }
+        // The worker verifies the actual training columns. The publication
+        // additionally identifies the frozen candidates for continuation.
+        output.report.expr_hash.clone_from(&trial.hash);
+        let report = &output.report;
         let fingerprint = fp
             .clone()
             .to_compressed(&output.blobs)
             .map_err(proto_error)?;
         let mut diagnostic = json!({"oos_predicted_cells": output.oos_predicted_cells, "rank_ic": report.rank_ic, "portfolio": report.portfolio});
-        if let Some(mine) = &self.cfg.mine {
-            let verdict = evaluate_quality_gate(report, self.universe_avg, &mine.quality_gate);
-            diagnostic["quality_gate"] = json!(verdict);
-            if !verdict.passed {
-                self.record(trial, started, Outcome::QualityFailed, diagnostic)?;
-                return Ok(false);
+        let style_failures = self
+            .cfg
+            .arena_admission_gate
+            .map(|g| g.style_gate().evaluate(report))
+            .unwrap_or_default();
+        if !style_failures.is_empty() {
+            diagnostic["style_failures"] = json!(style_failures);
+        }
+        let verdict = if let Some(mine) = &self.cfg.mine {
+            let mut verdict = evaluate_quality_gate(report, self.universe_avg, &mine.quality_gate);
+            if !style_failures.is_empty() {
+                verdict.passed = false;
+                verdict.failures.push(QualityFailure::StyleExposure);
             }
-        } else if let Some(gate) = self.cfg.arena_admission_gate {
-            let verdict = evaluate_arena_admission_gate(report, self.universe_avg, &gate);
+            Some(verdict)
+        } else {
+            self.cfg
+                .arena_admission_gate
+                .map(|gate| evaluate_arena_admission_gate(report, self.universe_avg, &gate))
+        };
+        if let Some(verdict) = verdict {
             diagnostic["quality_gate"] = json!(verdict);
             if !verdict.passed {
                 self.record(trial, started, Outcome::QualityFailed, diagnostic)?;
@@ -2049,6 +2077,8 @@ fn validate_models(trial: &Trial, out: &RunGruTrainResponse, bytes: &[u8]) -> Re
     Ok(())
 }
 
+#[cfg(test)]
+mod arena_identity_tests;
 #[cfg(test)]
 mod market_lock_tests;
 #[cfg(test)]

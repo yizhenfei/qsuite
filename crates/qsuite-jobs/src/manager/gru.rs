@@ -253,7 +253,7 @@ impl StartGruRun {
                     ));
                 }
             };
-            let arena_admission_gate = if mine.is_none() {
+            let arena_admission_gate = if mine.is_none() || !range.style_gate().is_empty() {
                 range.admission_gate()
             } else {
                 None
