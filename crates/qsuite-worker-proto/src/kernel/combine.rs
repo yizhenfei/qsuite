@@ -3,7 +3,7 @@ use qsuite_combine::{
     CombineInputFactor, CombineRuntimeOptions, CombineShardFinalInput, CombineSlice,
     combine_fields_for_projection, combine_inference_warmup_for_projection,
     compute_factor_signals_cancellable, decode_signals_blob, encode_signals_blob,
-    finalize_combine_shards_with_extra, predict_on_view_with_progress,
+    finalize_combine_shards_with_extra, predict_on_view_for_window, predict_on_view_with_progress,
     predict_precomputed_legs_on_view, prepare_combine_schedule_with_extra,
     run_combine_shard_with_extra_options, run_combine_with_extra_options,
     run_precomputed_fixed_weights, signal_matrix,
@@ -243,8 +243,9 @@ pub(super) fn compute_wire_source_signals_on_eval(
                     fields,
                     sim_context: None,
                 })?;
-                predict_on_view_with_progress(
+                predict_on_view_for_window(
                     view,
+                    eval.start,
                     projection,
                     &checked,
                     &fold_models,
@@ -985,8 +986,9 @@ impl KernelSession<'_> {
             }
             let pred_ctx =
                 EvalContext::prepare(&mut pred_engine, &pred_eval, warmup, fields.clone())?;
-            predict_on_view_with_progress(
+            predict_on_view_for_window(
                 pred_ctx.0,
+                eval.start,
                 projection,
                 &checked,
                 &fold_models,

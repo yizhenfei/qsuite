@@ -13,7 +13,10 @@ use qsuite_factor_types::{
 )]
 fn coverage(daily: Vec<ScopeCoverageDay>) -> ScopeCoverage {
     let finite = daily.iter().map(|d| d.signal_count).sum::<usize>();
-    let ratio = |count: usize| (count > 0).then(|| finite as f64 / count as f64);
+    let ratio = |count: usize| match count {
+        0 => None,
+        _ => Some(finite as f64 / count as f64),
+    };
     ScopeCoverage {
         prediction_ratio: ratio(daily.iter().map(|d| d.prediction_count).sum()),
         universe_ratio: ratio(daily.iter().map(|d| d.universe_count).sum()),

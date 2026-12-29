@@ -27,6 +27,11 @@ fn scoped_windows_do_not_alias_parent_native_index_or_other_constituent_revision
         let fp = ctx.fingerprint_config_hash(config, &fingerprint);
         if config.scope_universe.is_some() {
             assert_eq!(fp, fingerprint.scoped_window_hash(&eval));
+            let longer = FingerprintConfig {
+                sample_days: fingerprint.sample_days + 1,
+                ..fingerprint
+            };
+            assert_ne!(fp, longer.scoped_window_hash(&eval));
         }
         [eval, fp, ctx.panel_cache_scope(config)]
     };

@@ -66,6 +66,17 @@ fn setup() -> (
     qsuite_data_engine::DataEngine,
     Vec<TradeDate>,
 ) {
+    setup_with_policy(HoldoutCombinePolicy::RollingContinuation)
+}
+
+fn setup_with_policy(
+    policy: HoldoutCombinePolicy,
+) -> (
+    Fixture,
+    StudyRecord,
+    qsuite_data_engine::DataEngine,
+    Vec<TradeDate>,
+) {
     let f = Fixture::empty();
     let epoch = TradeDate::from_ymd(2020, 1, 2).unwrap().days_since_epoch();
     let dates = (0..300)
@@ -86,7 +97,7 @@ fn setup() -> (
     input.min_list_days = 0;
     input.neutralize = "none";
     input.ignore_discovery_watermark = true;
-    input.holdout_policy = HoldoutCombinePolicy::RollingContinuation;
+    input.holdout_policy = policy;
     let study = f.store.create_study(input).unwrap();
     let db = Connection::open(f.store.path()).unwrap();
     for (name, expr) in [
@@ -142,12 +153,12 @@ fn build(
     built
 }
 
-fn model(set_id: i64, name: &str) -> CreateStudyCombineRunInput {
+fn model(set_id: Option<i64>, name: &str) -> CreateStudyCombineRunInput {
     CreateStudyCombineRunInput {
         target_name: Some(name.into()),
         description: None,
         base_factor_id: None,
-        factor_set_id: Some(set_id),
+        factor_set_id: set_id,
         input_factor_ids: None,
         combine_config: CombineConfig {
             linear: Some(LinearTrainParams {
@@ -175,14 +186,16 @@ fn inherited_and_explicit_scopes_freeze_distinct_models_under_one_holdout_lock()
         sets[0].slices[0].eval_config_hash,
         sets[1].slices[0].eval_config_hash
     );
-    let mut models = Vec::new();
+    let mut models: Vec<(i64, String)> = Vec::new();
     for (idx, set) in sets.iter().enumerate() {
-        let mut input = model(set.set.id, &format!("scope_{idx}"));
-        if idx == 1 {
+        let mut input = model(Some(set.set.id), &format!("scope_{idx}"));
+        if idx == 0 {
             input.combine_config.linear = None;
             input.combine_config.lgbm.num_boost_round = 4;
             input.combine_config.lgbm.early_stopping_rounds = 2;
             input.combine_config.lgbm.num_leaves = 4;
+        } else {
+            input.base_factor_id = Some(models[0].0);
             input.combine_config.predict_scope = Some(PredictScope::All);
         }
         let preview = f
@@ -235,6 +248,20 @@ fn inherited_and_explicit_scopes_freeze_distinct_models_under_one_holdout_lock()
             .unwrap();
         assert_eq!(spec.train_universe, INDICES[idx]);
         assert_eq!(spec.selection_universe.as_deref(), Some(INDICES[idx]));
+        if idx == 1 {
+            let diff = spec.combine_diff.as_ref().unwrap();
+            assert_eq!(diff.base_factor_id, models[0].0);
+            let change = |field: &str| {
+                let item = diff
+                    .param_changes
+                    .iter()
+                    .find(|c| c.field == field)
+                    .unwrap();
+                (item.before.as_str(), item.after.as_str())
+            };
+            assert_eq!(change("scope_universe"), (INDICES[0], INDICES[1]));
+            assert_eq!(change("predict_scope"), ("训练池内合格股票", "课题股票池"));
+        }
         let raw: String = db
             .query_row(
                 "SELECT training_plan_json FROM factor_combine_specs WHERE factor_id=?",
@@ -339,9 +366,8 @@ fn pit_selection_and_training_scope_remain_distinct_after_deletion_and_replay_ch
     .unwrap();
     assert!(built.factor_ids.len() >= 2);
 
-    let scoped = model(set.set.id, "pit_model");
-    let mut explicit = model(set.set.id, "direct_model");
-    explicit.factor_set_id = None;
+    let scoped = model(Some(set.set.id), "pit_model");
+    let mut explicit = model(None, "direct_model");
     explicit.input_factor_ids = Some(built.factor_ids);
     explicit.combine_config.scope_universe = Some(INDICES[1].into());
     let mut models = Vec::new();
@@ -387,6 +413,90 @@ fn pit_selection_and_training_scope_remain_distinct_after_deletion_and_replay_ch
 }
 
 #[test]
+fn scoped_ema_replay_starts_on_first_constituent_date_of_zero_parameter_model() {
+    let (f, study, engine, dates) = setup_with_policy(HoldoutCombinePolicy::FrozenLastFold);
+    let target = study.id.to_string();
+    let blobs = f.dir.join("blobs");
+    let db = Connection::open(f.store.path()).unwrap();
+    // Seg1 starts at dates[100]. Its first observed signal is dates[99].
+    // Expressions can warm up on the parent before the index exists.
+    let first = dates[99];
+    let name = "000016.SH";
+    let index = name.parse().unwrap();
+    let members = (0..64)
+        .map(|col| {
+            let stock = format!("600{col:03}.SH").parse().unwrap();
+            IndexConstituent::new(index, stock, first, None).unwrap()
+        })
+        .collect::<Vec<_>>();
+    engine
+        .store()
+        .publish_index_snapshot(
+            None,
+            &[SecurityInfo::index(index, name, first, None).unwrap()],
+            &[],
+            &members,
+        )
+        .unwrap();
+    let mut data = qsuite_data_engine::DataEngine::new(engine.store().clone());
+    let ids = db
+        .prepare("SELECT factor_id FROM study_factors WHERE study_id=? ORDER BY factor_id")
+        .unwrap()
+        .query_map([study.id], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    let mut input = model(None, "first_ema");
+    input.input_factor_ids = Some(ids);
+    input.combine_config.scope_universe = Some(name.into());
+    input.combine_config.signal_ema_halflife = Some(3.0);
+    assert_eq!(input.combine_config.required_history_days(), 0);
+    let run = f
+        .store
+        .create_study_combine_run(Some(&target), &input)
+        .unwrap();
+    let done = f
+        .store
+        .execute_study_combine_run(run.id, &mut data, &blobs, None, Some(2), None)
+        .unwrap();
+    let id = done.result_factor_id.unwrap();
+    let spec = f
+        .store
+        .get_factor_detail_in_study(Some(study.id), &id.to_string())
+        .unwrap()
+        .lgbm_spec
+        .unwrap();
+    assert_eq!(spec.folds.len(), 1);
+    assert_eq!(spec.folds[0].pred_start, first);
+    assert!(spec.oos_predicted_cells > 0);
+    db.execute(
+        "UPDATE study_factors SET status='accepted' WHERE study_id=? AND factor_id=?",
+        [study.id, id],
+    )
+    .unwrap();
+    f.store.advance_study(&target).unwrap();
+    assert_eq!(
+        f.store
+            .evaluate_accepted_lgbm_on_segment(study.id, 2, &mut data, &blobs, None, None)
+            .unwrap(),
+        1
+    );
+    let detail = f
+        .store
+        .get_factor_full_detail_in_study(Some(study.id), &id.to_string())
+        .unwrap();
+    let holdout = detail
+        .evals
+        .iter()
+        .find(|e| e.summary.start_date == dates[220].to_string())
+        .unwrap();
+    let daily = &holdout.detail.scope_coverage.as_ref().unwrap().daily;
+    assert_eq!(daily.first().unwrap().date, dates[219]);
+    assert_eq!(daily.last().unwrap().date, dates[297]);
+    assert!(daily.iter().all(|day| day.signal_count == 64));
+}
+
+#[test]
 fn frozen_last_fold_keeps_parent_eligibility_and_coverage_when_mounted_on_a_native_index() {
     let (f, study, mut data, dates) = setup();
     let target = study.id.to_string();
@@ -394,7 +504,7 @@ fn frozen_last_fold_keeps_parent_eligibility_and_coverage_when_mounted_on_a_nati
     let set = build(&f, &target, &mut data, INDICES[1]);
     let run = f
         .store
-        .create_study_combine_run(Some(&target), &model(set.set.id, "mounted"))
+        .create_study_combine_run(Some(&target), &model(Some(set.set.id), "mounted"))
         .unwrap();
     let done = f
         .store

@@ -3395,14 +3395,16 @@ fn predict_combo_signals_impl(
     } else {
         None
     };
-    let mut signals = predict_on_view_with_runtime(
+    let mut signals = predict_on_view_for_window(
         view,
+        start,
         projection,
         &checked,
         fold_models,
         library_path,
         compute_threads,
         || stop.load(Ordering::Acquire),
+        None,
     )?;
     if let Some(first_date) = target_first {
         signals.retain(|&date, _| date >= first_date);
@@ -3456,6 +3458,36 @@ pub fn predict_on_view_with_progress(
     library_path: Option<&Path>,
     compute_threads: Option<usize>,
     stopped: impl Fn() -> bool + Sync,
+    on_progress: Option<&mut dyn FnMut(usize, usize)>,
+) -> Result<Signals, CombineError> {
+    predict_on_view_for_window(
+        view,
+        view.start,
+        preprocess,
+        checked,
+        fold_models,
+        library_path,
+        compute_threads,
+        stopped,
+        on_progress,
+    )
+}
+
+/// `requested_start` is the original evaluation start, before extending the
+/// view to replay the EMA from the first prediction fold.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "replay needs the requested window as well as the model and runtime options"
+)]
+pub fn predict_on_view_for_window(
+    view: &DataView,
+    requested_start: TradeDate,
+    preprocess: impl Into<crate::Projection>,
+    checked: &[CheckedFactor],
+    fold_models: &[FoldModelSnapshot],
+    library_path: Option<&Path>,
+    compute_threads: Option<usize>,
+    stopped: impl Fn() -> bool + Sync,
     mut on_progress: Option<&mut dyn FnMut(usize, usize)>,
 ) -> Result<Signals, CombineError> {
     check_stop(&stopped)?;
@@ -3503,7 +3535,17 @@ pub fn predict_on_view_with_progress(
     let threads = compute_threads
         .unwrap_or_else(qsuite_eval::default_compute_threads)
         .max(1);
-    let pool = view.sample_pool(projection.sampling, false)?;
+    // Extending the view to T also loads T-1 (or more for decay). These
+    // extra rows warm up expressions but cannot contribute to the EMA.
+    let first_model_row = if projection.signal_ema_halflife.is_some()
+        && view.start == models[0].pred_start
+        && view.start < requested_start
+    {
+        first + dates.partition_point(|&date| date < view.start)
+    } else {
+        first
+    };
+    let pool = view.sample_pool_from(projection.sampling, false, first_model_row)?;
     let mut features = Features::new_with_ts_cols(
         panel,
         mask,

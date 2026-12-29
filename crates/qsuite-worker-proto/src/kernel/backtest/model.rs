@@ -275,7 +275,16 @@ impl ModelContext<'_> {
                                 !matches!(train_universe, UniverseSpec::Index(_)),
                             );
                         }
-                        Ok((folds, held, start, key.start_date))
+                        let eval_start = key.start_date;
+                        if sampling
+                            .as_ref()
+                            .is_some_and(|s| s.scope_universe.is_some())
+                        {
+                            // The EMA seed window does not validate the preceding
+                            // observation. Only cache the requested coverage.
+                            key.start_date = start;
+                        }
+                        Ok((folds, held, start, eval_start))
                     },
                     |(folds, _held, start, eval_start)| {
                         let _history = if eval_start < start {
@@ -328,8 +337,9 @@ impl ModelContext<'_> {
                             || session.pool.num_threads(),
                             ExternalThreadLease::threads,
                         );
-                        let rows = qsuite_combine::predict_on_view_with_progress(
+                        let rows = qsuite_combine::predict_on_view_for_window(
                             view,
+                            start,
                             qsuite_combine::Projection {
                                 preprocess: *preprocess,
                                 sampling: sampling.clone(),

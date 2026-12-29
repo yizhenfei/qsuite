@@ -442,8 +442,9 @@ fn project_source<T>(
                     pred_eval.start = earliest;
                     let pred_ctx =
                         EvalContext::prepare(&mut pred_engine, &pred_eval, warmup, fields)?;
-                    qsuite_combine::predict_on_view_with_progress(
+                    qsuite_combine::predict_on_view_for_window(
                         pred_ctx.0,
+                        eval.start,
                         projection,
                         &unified_checked,
                         &fold_models,

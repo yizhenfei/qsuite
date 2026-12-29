@@ -491,8 +491,7 @@ impl FingerprintConfig {
     /// without a second persisted hash or a scan of overlapping date ranges.
     pub fn scoped_window_hash(&self, eval_config_hash: &str) -> String {
         use sha2::{Digest, Sha256};
-        let key = serde_json::to_vec(&("fp_scoped_v1", eval_config_hash, self.sample_days))
-            .expect("serializable window identity");
+        let key = format!("fp_scoped_v1:{}:{eval_config_hash}", self.sample_days);
         format!("{:x}", Sha256::digest(key))
     }
 }

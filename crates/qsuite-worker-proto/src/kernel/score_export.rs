@@ -510,8 +510,9 @@ impl KernelSession<'_> {
                         let threads = lease
                             .as_ref()
                             .map_or_else(|| self.pool.num_threads(), ExternalThreadLease::threads);
-                        let mut rows = qsuite_combine::predict_on_view_with_progress(
+                        let mut rows = qsuite_combine::predict_on_view_for_window(
                             view,
+                            start,
                             qsuite_combine::Projection {
                                 preprocess,
                                 sampling,
