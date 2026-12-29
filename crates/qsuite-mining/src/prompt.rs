@@ -5,7 +5,7 @@ use qsuite_factor::{FieldGroup, dsl_typing_rules};
 
 use crate::{
     ComplexityGateConfig, LibraryCoverageStats, LlmConfig, RoundFeedbackItem, SanitizedAvoidEntry,
-    SanitizedCrowdedEntry, WindowProbeConfig,
+    SanitizedCrowdedEntry, StyleGateConfig, WindowProbeConfig,
     firewall::{
         allowed_fields_for_market_filtered, allowed_ops_for_market_filtered,
         parse_excluded_field_groups,
@@ -63,8 +63,7 @@ pub struct TargetedResearchBrief<'a> {
     pub max_ast_nodes: Option<usize>,
     pub max_ast_depth: Option<usize>,
     pub auto_flip_sign: Option<bool>,
-    pub min_corr_vol: Option<f64>,
-    pub min_corr_size: Option<f64>,
+    pub style_gate: StyleGateConfig,
 }
 
 pub fn format_targeted_research_brief(
@@ -105,14 +104,42 @@ pub fn format_targeted_research_brief_for_market(
         max_ast_nodes,
         max_ast_depth,
         auto_flip_sign: None,
-        min_corr_vol: None,
-        min_corr_size: None,
+        style_gate: StyleGateConfig::default(),
     })
 }
 
 fn format_exact_f64(value: f64) -> String {
     let normalized = if value == 0.0 { 0.0 } else { value };
     format!("{normalized}")
+}
+
+pub(crate) fn style_constraints(style: &StyleGateConfig) -> String {
+    let mut limits = Vec::new();
+    for (metric, min, max, max_abs) in [
+        (
+            "corr_vol",
+            style.min_corr_vol,
+            style.max_corr_vol,
+            style.max_abs_corr_vol,
+        ),
+        (
+            "corr_size",
+            style.min_corr_size,
+            style.max_corr_size,
+            style.max_abs_corr_size,
+        ),
+    ] {
+        if let Some(v) = min {
+            limits.push(format!("{metric} >= {}", format_exact_f64(v)));
+        }
+        if let Some(v) = max {
+            limits.push(format!("{metric} <= {}", format_exact_f64(v)));
+        }
+        if let Some(v) = max_abs {
+            limits.push(format!("|{metric}| <= {}", format_exact_f64(v)));
+        }
+    }
+    limits.join(", ")
 }
 
 fn format_baseline_clause(
@@ -205,11 +232,8 @@ pub fn format_targeted_research_brief_full(input: &TargetedResearchBrief<'_>) ->
         constraints
             .push("auto_flip_sign = false (positive direction required; no auto-negation)".into());
     }
-    if let Some(min_vol) = input.min_corr_vol {
-        constraints.push(format!("corr_vol >= {}", format_exact_f64(min_vol)));
-    }
-    if let Some(min_size) = input.min_corr_size {
-        constraints.push(format!("corr_size >= {}", format_exact_f64(min_size)));
+    if !input.style_gate.is_empty() {
+        constraints.push(style_constraints(&input.style_gate));
     }
     if !constraints.is_empty() {
         write!(brief, "\n- Constraint targets: {}", constraints.join(", "))

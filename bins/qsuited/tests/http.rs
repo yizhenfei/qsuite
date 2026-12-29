@@ -3906,7 +3906,7 @@ async fn cn_a_factor_eval_inherits_study_fee_bps_and_rejects_fee_override() {
         .unwrap();
     let parsed: serde_json::Value = serde_json::from_str(&req_json).unwrap();
     assert_eq!(parsed["eval_config"]["fee_bps"], 15.0);
-    assert_eq!(qsuite_worker_proto::PROTOCOL_VERSION, 52);
+    assert_eq!(qsuite_worker_proto::PROTOCOL_VERSION, 53);
 }
 
 #[tokio::test]
@@ -5383,10 +5383,13 @@ async fn capabilities_use_index_metadata_and_report_all_extensions() {
             .any(|v| v == "post_neutralize")
     );
     assert_eq!(combine["post_neutralize"]["markets"], json!(["cn_a"]));
-    assert_eq!(combine["post_neutralize"]["styles"], json!(["vol"]));
+    assert_eq!(
+        combine["post_neutralize"]["styles"],
+        json!(["vol", "size", "vol_size"])
+    );
     assert_eq!(
         combine["post_neutralize"]["controls"],
-        json!(["sector_size", "none"])
+        json!(["sector_size", "sector", "none"])
     );
     assert_eq!(combine["post_neutralize"]["default_lookback_days"], 20);
     assert_eq!(
@@ -5425,6 +5428,9 @@ async fn capabilities_use_index_metadata_and_report_all_extensions() {
         assert_eq!(data["tables"][table], false, "{table}");
     }
 }
+
+#[path = "http/post_neutralize.rs"]
+mod post_neutralize;
 
 #[tokio::test]
 async fn combine_post_neutralize_http_validation_and_crypto_rejection() {

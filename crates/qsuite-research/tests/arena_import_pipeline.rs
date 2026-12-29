@@ -3,6 +3,9 @@
     reason = "synthetic RankIC, Sharpe, and correlation test fixtures use floating-point arithmetic"
 )]
 
+#[path = "arena_import_pipeline/style_gate.rs"]
+mod style_gate;
+
 use qsuite_core::{MarketDomain, TradeDate};
 use qsuite_eval::{
     ConstraintStats, EvalConfig, EvalSummaryConfig, ExecPriceMode, FactorEvalReport,
@@ -623,6 +626,7 @@ fn cn_a_pipeline_gates_dedup_cache_idempotency_and_gp_seeds() {
             min_margin_bps: Some(5.0),
             max_two_sided_turnover: Some(0.8),
             min_rank_autocorr_1d: Some(0.5),
+            ..Default::default()
         })
         .unwrap();
 
@@ -1014,6 +1018,7 @@ fn concurrent_generation_drift_triggers_delta_recheck() {
             min_margin_bps: Some(5.0),
             max_two_sided_turnover: Some(0.8),
             min_rank_autocorr_1d: Some(0.5),
+            ..Default::default()
         })
         .unwrap();
 
@@ -1147,6 +1152,7 @@ fn drain_vs_cancel_and_crypto_pipeline() {
             min_margin_bps: None,
             max_two_sided_turnover: None,
             min_rank_autocorr_1d: None,
+            ..Default::default()
         })
         .unwrap();
 
@@ -1296,6 +1302,7 @@ fn empty_eligible_record_rejections_false_and_crypto_eval_failed_paths() {
             min_margin_bps: Some(5.0),
             max_two_sided_turnover: Some(0.8),
             min_rank_autocorr_1d: Some(0.5),
+            ..Default::default()
         })
         .unwrap();
     let mut backend = MockBackend::new("2020-01-02", "2023-12-31");
@@ -1381,6 +1388,7 @@ fn empty_eligible_record_rejections_false_and_crypto_eval_failed_paths() {
             min_margin_bps: None,
             max_two_sided_turnover: None,
             min_rank_autocorr_1d: None,
+            ..Default::default()
         })
         .unwrap();
     let (c_bad_expr, _) = create_factor(
@@ -1469,6 +1477,7 @@ fn empty_eligible_record_rejections_false_and_crypto_eval_failed_paths() {
             min_margin_bps: Some(5.0),
             max_two_sided_turnover: Some(0.8),
             min_rank_autocorr_1d: Some(0.5),
+            ..Default::default()
         })
         .unwrap();
     let (e_hist, he_hist) = create_factor(

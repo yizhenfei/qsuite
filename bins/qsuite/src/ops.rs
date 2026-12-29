@@ -108,6 +108,8 @@ pub enum Gp {
         generations: Option<usize>,
         #[arg(long)]
         population: Option<usize>,
+        #[command(flatten)]
+        style: Box<StyleGateArgs>,
         /// Wait for completion and return the final run record. Use gp show for generations and elites
         #[arg(long)]
         wait: bool,
@@ -175,6 +177,7 @@ impl Gp {
                 field_groups,
                 generations,
                 population,
+                style,
                 wait,
             } => {
                 let mut cfg: Value = if let Some(path) = config {
@@ -183,6 +186,16 @@ impl Gp {
                         serde_json::from_str(&raw)?
                     } else {
                         let tbl: toml::Value = toml::from_str(&raw)?;
+                        if let Some(gate) = tbl.get("style_gate").and_then(toml::Value::as_table) {
+                            for (key, value) in gate {
+                                if value.as_float().is_some_and(|v| !v.is_finite()) {
+                                    return Err(CliError::invalid_argument(format!(
+                                        "style_gate.{key} must be finite"
+                                    ))
+                                    .into());
+                                }
+                            }
+                        }
                         serde_json::to_value(tbl)?
                     }
                 } else {
@@ -191,6 +204,16 @@ impl Gp {
                 let obj = cfg.as_object_mut().ok_or_else(|| {
                     CliError::invalid_argument("--config must contain a TOML or JSON object")
                 })?;
+                let overrides = style.apply(json!({}));
+                if let Value::Object(fields) = overrides
+                    && (!fields.is_empty() || obj.contains_key("style_gate"))
+                {
+                    obj.entry("style_gate")
+                        .or_insert_with(|| json!({}))
+                        .as_object_mut()
+                        .ok_or_else(|| CliError::invalid_argument("style_gate must be an object"))?
+                        .extend(fields);
+                }
                 if let Some(m) = seed_mode {
                     let seed = obj.entry("seed").or_insert_with(|| json!({}));
                     if let Some(s) = seed.as_object_mut() {
@@ -309,6 +332,46 @@ fn parse_explicit_field_groups(
     Ok(Some(parsed))
 }
 
+#[derive(clap::Args)]
+pub(crate) struct StyleGateArgs {
+    /// Optional lower bound on volatility style correlation (corr_vol) in [-1.0, 1.0].
+    #[arg(long, allow_hyphen_values = true, value_parser = parse_finite_json_number)]
+    min_corr_vol: Option<serde_json::Number>,
+    /// Optional lower bound on size style correlation (corr_size) in [-1.0, 1.0].
+    #[arg(long, allow_hyphen_values = true, value_parser = parse_finite_json_number)]
+    min_corr_size: Option<serde_json::Number>,
+    /// Optional upper bound on volatility style correlation in [-1, 1].
+    #[arg(long, allow_hyphen_values = true, value_parser = parse_finite_json_number)]
+    max_corr_vol: Option<serde_json::Number>,
+    /// Optional upper bound on absolute volatility style correlation in [0, 1].
+    #[arg(long, allow_hyphen_values = true, value_parser = parse_finite_json_number)]
+    max_abs_corr_vol: Option<serde_json::Number>,
+    /// Optional upper bound on size style correlation in [-1, 1].
+    #[arg(long, allow_hyphen_values = true, value_parser = parse_finite_json_number)]
+    max_corr_size: Option<serde_json::Number>,
+    /// Optional upper bound on absolute size style correlation in [0, 1].
+    #[arg(long, allow_hyphen_values = true, value_parser = parse_finite_json_number)]
+    max_abs_corr_size: Option<serde_json::Number>,
+}
+
+impl StyleGateArgs {
+    pub(crate) fn apply(self, mut body: Value) -> Value {
+        for (key, value) in [
+            ("min_corr_vol", self.min_corr_vol),
+            ("min_corr_size", self.min_corr_size),
+            ("max_corr_vol", self.max_corr_vol),
+            ("max_abs_corr_vol", self.max_abs_corr_vol),
+            ("max_corr_size", self.max_corr_size),
+            ("max_abs_corr_size", self.max_abs_corr_size),
+        ] {
+            if let Some(n) = value {
+                body[key] = Value::Number(n);
+            }
+        }
+        body
+    }
+}
+
 /// Arguments for submitting a new targeted LLM mining proposal.
 #[derive(clap::Args)]
 pub struct LlmMineProposeArgs {
@@ -333,12 +396,8 @@ pub struct LlmMineProposeArgs {
     /// Disable automatic sign flipping of negative-IC candidates.
     #[arg(long)]
     no_auto_flip: bool,
-    /// Optional lower bound on volatility style correlation (corr_vol) in [-1.0, 1.0].
-    #[arg(long, allow_hyphen_values = true, value_parser = parse_finite_json_number)]
-    min_corr_vol: Option<serde_json::Number>,
-    /// Optional lower bound on size style correlation (corr_size) in [-1.0, 1.0].
-    #[arg(long, allow_hyphen_values = true, value_parser = parse_finite_json_number)]
-    min_corr_size: Option<serde_json::Number>,
+    #[command(flatten)]
+    style: StyleGateArgs,
     /// Optional additional research guidance notes.
     #[arg(long)]
     guidance: Option<String>,
@@ -451,8 +510,7 @@ impl LlmMine {
                     prefer_groups,
                     exclude_groups,
                     no_auto_flip,
-                    min_corr_vol,
-                    min_corr_size,
+                    style,
                     guidance,
                     reasoning_effort,
                     temperature,
@@ -473,8 +531,6 @@ impl LlmMine {
                     "preferred_field_groups": groups,
                     "excluded_field_groups": excluded,
                     "auto_flip_sign": if no_auto_flip { json!(false) } else { Value::Null },
-                    "min_corr_vol": min_corr_vol,
-                    "min_corr_size": min_corr_size,
                     "guidance_notes": guidance,
                     "requested_model_id": model_id,
                     "reasoning_effort": reasoning_effort,
@@ -490,7 +546,7 @@ impl LlmMine {
                 }));
                 c.post(
                     &format!("mining-arenas/{}/llm-proposals", encode(&arena)),
-                    body,
+                    style.apply(body),
                 )
             }
             Self::List {

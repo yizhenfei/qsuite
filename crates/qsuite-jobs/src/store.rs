@@ -248,6 +248,13 @@ UPDATE llm_providers SET max_concurrent_requests=1 WHERE protocol='codex_cli';"}
                  llm_output_tokens=llm_output_tokens+NEW.output_tokens,updated_at=NEW.recorded_at WHERE task_id=NEW.job_id;
          END;",
     },
+    Migration {
+        disable_foreign_keys: false,
+        namespace: NAMESPACE,
+        version: 28,
+        name: "llm_proposal_style_limits",
+        sql: "",
+    },
 ];
 
 const JOB_SELECT: &str = "SELECT
@@ -1715,8 +1722,8 @@ fn apply_jobs_post_convergence_hook(
             "ALTER TABLE llm_providers ADD COLUMN requires_approval INTEGER NOT NULL DEFAULT 1 CHECK(requires_approval IN (0, 1));\nUPDATE llm_providers SET requires_approval = 0 WHERE protocol = 'codex_cli';",
         )?;
     }
-    if migration.name == "llm_proposal_model_params" {
-        for (col, ddl) in [
+    let proposal_columns: &[(&str, &str)] = match migration.name {
+        "llm_proposal_model_params" => &[
             (
                 "reasoning_effort",
                 "ALTER TABLE llm_mining_proposals ADD COLUMN reasoning_effort TEXT;",
@@ -1733,17 +1740,8 @@ fn apply_jobs_post_convergence_hook(
                 "model_explicit",
                 "ALTER TABLE llm_mining_proposals ADD COLUMN model_explicit INTEGER NOT NULL DEFAULT 0 CHECK (model_explicit IN (0, 1));",
             ),
-        ] {
-            if !tx
-                .prepare("SELECT 1 FROM pragma_table_info('llm_mining_proposals') WHERE name = ?1")?
-                .exists([col])?
-            {
-                tx.execute_batch(ddl)?;
-            }
-        }
-    }
-    if migration.name == "llm_proposal_guards" {
-        for (col, ddl) in [
+        ],
+        "llm_proposal_guards" => &[
             (
                 "excluded_field_groups_json",
                 "ALTER TABLE llm_mining_proposals ADD COLUMN excluded_field_groups_json TEXT;",
@@ -1760,13 +1758,37 @@ fn apply_jobs_post_convergence_hook(
                 "min_corr_size",
                 "ALTER TABLE llm_mining_proposals ADD COLUMN min_corr_size REAL CHECK (min_corr_size IS NULL OR (min_corr_size >= -1.0 AND min_corr_size <= 1.0));",
             ),
-        ] {
-            if !tx
-                .prepare("SELECT 1 FROM pragma_table_info('llm_mining_proposals') WHERE name = ?1")?
-                .exists([col])?
-            {
-                tx.execute_batch(ddl)?;
-            }
+        ],
+        "llm_proposal_style_limits" => &[
+            (
+                "max_corr_vol",
+                "ALTER TABLE llm_mining_proposals ADD COLUMN max_corr_vol REAL
+                    CHECK (max_corr_vol BETWEEN -1.0 AND 1.0 AND min_corr_vol <= max_corr_vol);",
+            ),
+            (
+                "max_abs_corr_vol",
+                "ALTER TABLE llm_mining_proposals ADD COLUMN max_abs_corr_vol REAL
+                    CHECK (max_abs_corr_vol BETWEEN 0.0 AND 1.0 AND min_corr_vol <= max_abs_corr_vol AND max_corr_vol >= -max_abs_corr_vol);",
+            ),
+            (
+                "max_corr_size",
+                "ALTER TABLE llm_mining_proposals ADD COLUMN max_corr_size REAL
+                    CHECK (max_corr_size BETWEEN -1.0 AND 1.0 AND min_corr_size <= max_corr_size);",
+            ),
+            (
+                "max_abs_corr_size",
+                "ALTER TABLE llm_mining_proposals ADD COLUMN max_abs_corr_size REAL
+                    CHECK (max_abs_corr_size BETWEEN 0.0 AND 1.0 AND min_corr_size <= max_abs_corr_size AND max_corr_size >= -max_abs_corr_size);",
+            ),
+        ],
+        _ => &[],
+    };
+    for &(column, ddl) in proposal_columns {
+        if !tx
+            .prepare("SELECT 1 FROM pragma_table_info('llm_mining_proposals') WHERE name = ?1")?
+            .exists([column])?
+        {
+            tx.execute_batch(ddl)?;
         }
     }
     Ok(())
@@ -2454,34 +2476,21 @@ impl Store {
         req: &SubmitMiningJobRequest,
         snapshot: &str,
         reasoning_effort: Option<&str>,
+        defaults: &crate::MiningDefaults,
+        arena: &qsuite_factor_service::MiningArenaRecord,
     ) -> Result<Job> {
-        let title = req.title.clone();
-        let policy = req.cost_policy.clone();
-        let mining_arena_id = req.mining_arena_id;
-        let model_id = req.model_id;
-        let snapshot = snapshot.to_owned();
-        let reasoning_effort = reasoning_effort
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        let owned_req = SubmitMiningJobRequest {
-            mining_arena_id,
-            model_id,
-            title,
-            config_toml: None,
-            config_path: None,
-            extra_prompt: None,
-            cost_policy: policy,
-        };
-        self.pool.write_tx(move |tx| {
-            Self::submit_in(
-                tx,
-                &owned_req,
-                &snapshot,
-                reasoning_effort.as_deref(),
-                None,
-                None,
-            )
+        self.pool.write_tx(|tx| {
+            // Snapshot assembly and market data checks run before taking the write lock.
+            // Prevent a concurrent edit from bypassing a newly tightened limit.
+            let current = qsuite_factor_service::FactorService::resolve_mining_arena_in(
+                tx, &req.mining_arena_id.to_string(),
+            )?;
+            if current != *arena || Self::mining_defaults_in(tx)? != *defaults {
+                return Err(JobsError::Conflict(
+                    "mining arena or site defaults changed during submission, retry with the latest limits".into(),
+                ));
+            }
+            Self::submit_in(tx, req, snapshot, reasoning_effort, None, None)
         })
     }
 
@@ -4235,6 +4244,8 @@ fn fill_gate_totals(db: &Connection, job: &mut Job) -> Result<()> {
 
 #[cfg(test)]
 mod mining_cursor_tests;
+#[cfg(test)]
+mod style_submission_tests;
 
 #[cfg(test)]
 mod tests {

@@ -369,7 +369,7 @@ impl KernelSession<'_> {
                             )?);
                         }
                         let leg_refs: Vec<&_> = leg_outputs.iter().collect();
-                        let warmup = post_neutralize.as_ref().map_or(0, |p| p.lookback_days);
+                        let warmup = post_neutralize.as_ref().map_or(0, |p| p.warmup_days());
                         let fields = qsuite_combine::combine_fields_for_projection(
                             &[],
                             post_neutralize.as_ref(),
@@ -1142,8 +1142,14 @@ mod tests {
         assert_eq!(seen, direct_map.len());
     }
 
+    mod post_neutralize;
+
     #[test]
     fn eval_combine_rejects_invalid_post_neutralize_and_export_matches_replay() {
+        assert_post_neutralize_export(qsuite_combine::PostNeutralizeStyle::Vol);
+    }
+
+    fn assert_post_neutralize_export(style: qsuite_combine::PostNeutralizeStyle) {
         use qsuite_core::{
             Board, DailyBar, Decimal, IndexConstituent, IndexDailyBar, RiskStatus, SecurityInfo,
             TradeDate, TradeStatus, TradingCalendar,
@@ -1176,20 +1182,30 @@ mod tests {
             .collect();
         let mut bars = BTreeMap::<_, Vec<_>>::new();
         let mut members = Vec::new();
+        let mut caps = Vec::new();
         for col in 0..35u32 {
             let id = format!("6000{col:02}.SH").parse().unwrap();
             securities.push(SecurityInfo::stock(id, Board::Main, "Stock", dates[0], None).unwrap());
             members.push(IndexConstituent::new(index, id, dates[0], None).unwrap());
-            let mut px = 20.0_f64 + f64::from(col % 5);
+            caps.push(qsuite_core::ShareCapital {
+                security_id: id,
+                change_date: dates[0],
+                total_shares: 1_000_000_000,
+                circulating_shares: 300_000_000 + i64::from(col) * 15_000_000,
+            });
+            // Retain six sub-cent digits across days, rounding the published bars to cents.
+            const CENT: i64 = 1_000_000;
+            let mut px = (20 + i64::from(col % 5)) * 100 * CENT;
             for (row, &date) in dates.iter().enumerate() {
                 let sign = if (row + col as usize).is_multiple_of(2) {
-                    1.0
+                    1
                 } else {
-                    -1.0
+                    -1
                 };
-                px = (px * (1.0 + sign * (0.008 + 0.001 * f64::from(col)))).max(1.0);
-                let close = Decimal::new((px * 100.0).round() as i64, 2);
-                let open = Decimal::new(((px * 0.999) * 100.0).round() as i64, 2);
+                let per_mille = 1000 + sign * (8 + i64::from(col));
+                px = ((px * per_mille + 500) / 1000).max(100 * CENT);
+                let close = Decimal::new((px + CENT / 2) / CENT, 2);
+                let open = Decimal::new((px * 999 + 500 * CENT) / (1000 * CENT), 2);
                 let vol = 10_000_i64 + i64::from(35 - col) * 400 + (row as i64 * 13 % 100);
                 bars.entry(date.year()).or_default().push(DailyBar {
                     security_id: id,
@@ -1215,6 +1231,7 @@ mod tests {
         securities.sort_by_key(|s| s.security_id);
         store.publish_security_info(&securities).unwrap();
         store.publish_index_tables(&index_bars, &members).unwrap();
+        store.publish_share_capital(&caps).unwrap();
         store.publish_market_tables(&[], &bars, true).unwrap();
 
         let eval = EvalConfig {
@@ -1228,7 +1245,7 @@ mod tests {
             ..EvalConfig::new(dates[35])
         };
         let pn = PostNeutralizeConfig {
-            style: PostNeutralizeStyle::Vol,
+            style,
             lookback_days: 20,
             strength: 0.5,
             controls: PostNeutralizeControls::None,
@@ -1417,7 +1434,7 @@ mod tests {
             None,
             cfg.post_neutralize.as_ref(),
         );
-        assert!(warmup >= 20);
+        assert_eq!(warmup, pn.warmup_days());
         let fields = qsuite_combine::combine_fields_for_projection(
             &unified_checked,
             cfg.post_neutralize.as_ref(),
@@ -1445,6 +1462,12 @@ mod tests {
             None,
         )
         .unwrap();
+        let mut raw = cfg.projection();
+        raw.post_neutralize = None;
+        let before =
+            qsuite_combine::predict_on_view(view, raw, &unified_checked, &fold_models, None)
+                .unwrap();
+        assert_ne!(direct, before, "expected {style} to adjust scores");
         let direct_map: BTreeMap<(String, String), u64> = direct
             .into_iter()
             .filter(|(td, _)| *td >= eval.start && *td <= eval.end.unwrap())

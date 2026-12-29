@@ -1763,8 +1763,15 @@ impl KernelSession<'_> {
             max_tie_ratio,
             min_ic_periods,
             min_rank_autocorr,
+            style_gate,
+            auto_flip_sign,
             items,
         } = req;
+        if !style_gate.is_empty() {
+            style_gate
+                .validate_for_market(qsuite_core::MarketDomain::CnA, &eval.universe.to_string())
+                .map_err(ProtoError::Config)?;
+        }
         let jobs = items
             .into_iter()
             .map(|item| {
@@ -1818,6 +1825,8 @@ impl KernelSession<'_> {
                         max_tie_ratio,
                         min_ic_periods,
                         min_rank_autocorr,
+                        &style_gate,
+                        auto_flip_sign,
                     )?;
                     check_stop(stop)?;
                     let fingerprint = if metrics.viable
@@ -4060,6 +4069,8 @@ mod broker_tests {
                 max_tie_ratio: 0.5,
                 min_ic_periods: 10,
                 min_rank_autocorr: 0.0,
+                style_gate: Default::default(),
+                auto_flip_sign: true,
                 items: (0..items)
                     .map(|key_id| EvalGpBatchItem {
                         key_id,

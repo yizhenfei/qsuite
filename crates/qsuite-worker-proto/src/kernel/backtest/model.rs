@@ -199,7 +199,7 @@ impl ModelContext<'_> {
                                 fold_cb(i + 1, leg_sources.len());
                             }
                             let leg_refs: Vec<&_> = leg_outputs.iter().collect();
-                            let warmup = post_neutralize.as_ref().map_or(0, |p| p.lookback_days);
+                            let warmup = post_neutralize.as_ref().map_or(0, |p| p.warmup_days());
                             let view = data.prepare(&DataRequest {
                                 eval_start,
                                 eval_end: Some(sig_end),

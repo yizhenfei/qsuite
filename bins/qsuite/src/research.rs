@@ -1057,6 +1057,8 @@ pub enum MiningArena {
         /// Minimum primary-horizon annualized RankIC IR (> 0.0; = per_period_icir * sqrt(242 / ic_horizon) for cn_a, e.g. 5d per-period 0.22 ≈ 1.531).
         #[arg(long)]
         min_rank_ic_ann_ir: Option<serde_json::Number>,
+        #[command(flatten)]
+        style: ops::StyleGateArgs,
     },
     /// Update an existing mining arena, including admission gates or status (admin-only).
     ///
@@ -1115,8 +1117,22 @@ pub enum MiningArena {
         /// Minimum primary-horizon annualized RankIC IR (> 0.0; = per_period_icir * sqrt(242 / ic_horizon) for cn_a, e.g. 5d per-period 0.22 ≈ 1.531).
         #[arg(long, conflicts_with = "clear_min_rank_ic_ann_ir")]
         min_rank_ic_ann_ir: Option<serde_json::Number>,
+        #[command(flatten)]
+        style: ops::StyleGateArgs,
         #[arg(long)]
         clear_min_rank_ic_ann_ir: bool,
+        #[arg(long, conflicts_with = "min_corr_vol")]
+        clear_min_corr_vol: bool,
+        #[arg(long, conflicts_with = "min_corr_size")]
+        clear_min_corr_size: bool,
+        #[arg(long, conflicts_with = "max_corr_vol")]
+        clear_max_corr_vol: bool,
+        #[arg(long, conflicts_with = "max_abs_corr_vol")]
+        clear_max_abs_corr_vol: bool,
+        #[arg(long, conflicts_with = "max_corr_size")]
+        clear_max_corr_size: bool,
+        #[arg(long, conflicts_with = "max_abs_corr_size")]
+        clear_max_abs_corr_size: bool,
     },
     /// Archive an existing mining arena (admin-only).
     ///
@@ -1254,9 +1270,10 @@ impl MiningArena {
                 min_rank_autocorr,
                 min_rank_ic,
                 min_rank_ic_ann_ir,
+                style,
             } => c.post(
                 "mining-arenas",
-                compact(json!({
+                style.apply(compact(json!({
                     "name": name,
                     "description": description,
                     "market": market.map(|m| m.as_str()),
@@ -1275,7 +1292,7 @@ impl MiningArena {
                     "min_rank_autocorr_1d": min_rank_autocorr,
                     "min_rank_ic": min_rank_ic,
                     "min_rank_ic_ann_ir": min_rank_ic_ann_ir,
-                })),
+                }))),
             ),
             Self::Update {
                 target,
@@ -1301,7 +1318,14 @@ impl MiningArena {
                 min_rank_ic,
                 clear_min_rank_ic,
                 min_rank_ic_ann_ir,
+                style,
                 clear_min_rank_ic_ann_ir,
+                clear_min_corr_vol,
+                clear_min_corr_size,
+                clear_max_corr_vol,
+                clear_max_abs_corr_vol,
+                clear_max_corr_size,
+                clear_max_abs_corr_size,
             } => {
                 let mut body = compact(json!({
                     "name": name,
@@ -1324,6 +1348,18 @@ impl MiningArena {
                     "min_rank_ic_ann_ir": min_rank_ic_ann_ir,
                 }));
                 if let Some(obj) = body.as_object_mut() {
+                    for (name, clear) in [
+                        ("min_corr_vol", clear_min_corr_vol),
+                        ("min_corr_size", clear_min_corr_size),
+                        ("max_corr_vol", clear_max_corr_vol),
+                        ("max_abs_corr_vol", clear_max_abs_corr_vol),
+                        ("max_corr_size", clear_max_corr_size),
+                        ("max_abs_corr_size", clear_max_abs_corr_size),
+                    ] {
+                        if clear {
+                            obj.insert(name.into(), Value::Null);
+                        }
+                    }
                     if clear_max_turnover {
                         obj.insert("max_two_sided_turnover".into(), Value::Null);
                     }
@@ -1340,7 +1376,10 @@ impl MiningArena {
                         obj.insert("min_rank_ic_ann_ir".into(), Value::Null);
                     }
                 }
-                c.put(&format!("mining-arenas/{}", encode(&target)), body)
+                c.put(
+                    &format!("mining-arenas/{}", encode(&target)),
+                    style.apply(body),
+                )
             }
             Self::Archive { target } => c.put(
                 &format!("mining-arenas/{}", encode(&target)),

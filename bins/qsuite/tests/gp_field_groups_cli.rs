@@ -1,5 +1,7 @@
 //! CLI regression tests for `qsuite gp start --field-groups` blank-entry validation and
 //! canonical/legacy alias forwarding.
+#[path = "gp_field_groups_cli/style_gate.rs"]
+mod style_gate;
 
 use serde_json::{Value, json};
 use std::{

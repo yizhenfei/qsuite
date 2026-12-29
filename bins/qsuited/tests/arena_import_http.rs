@@ -185,6 +185,7 @@ async fn arena_import_http_lifecycle_rbac_validation_and_model_stats_isolation()
             min_margin_bps: Some(5.0),
             max_two_sided_turnover: Some(0.8),
             min_rank_autocorr_1d: Some(0.5),
+            ..Default::default()
         })
         .unwrap();
     let crypto_arena = fs_svc
@@ -207,6 +208,7 @@ async fn arena_import_http_lifecycle_rbac_validation_and_model_stats_isolation()
             min_margin_bps: None,
             max_two_sided_turnover: None,
             min_rank_autocorr_1d: None,
+            ..Default::default()
         })
         .unwrap();
 
@@ -584,6 +586,7 @@ async fn arena_import_executor_dispatches_and_completes_empty_run_and_task_api()
             min_margin_bps: Some(5.0),
             max_two_sided_turnover: Some(0.8),
             min_rank_autocorr_1d: Some(0.5),
+            ..Default::default()
         })
         .unwrap();
 

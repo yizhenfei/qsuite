@@ -343,6 +343,13 @@ pub const FACTOR_MIGRATIONS: &[Migration] = &[
         name: "mining_arena_batch_eval_import",
         sql: include_str!("schema_v41.sql"),
     },
+    Migration {
+        disable_foreign_keys: false,
+        namespace: NAMESPACE,
+        version: 42,
+        name: "mining_arena_style_gates",
+        sql: include_str!("schema_v42.sql"),
+    },
 ];
 
 fn needs_backfill(conn: &Connection) -> Result<bool> {

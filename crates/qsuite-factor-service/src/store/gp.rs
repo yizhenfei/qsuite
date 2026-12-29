@@ -228,15 +228,21 @@ impl FactorService {
     ) -> Result<GpMiningRunRecord> {
         input.config.validate().map_err(InvalidInput)?;
         let range = mining_arenas::load_mining_arena(tx, input.mining_arena_id)?;
-        mining_arenas::require_active_arena(&range)?;
         if range.market != MarketDomain::CnA.as_str() {
             return Err(InvalidInput(
                 "GP mining currently supports cn_a mining ranges only".into(),
             ));
         }
+        let mut config = input.config.clone();
+        config.style_gate.tighten(range.style_gate());
+        config
+            .style_gate
+            .validate_for_market(MarketDomain::CnA, &range.universe)
+            .map_err(InvalidInput)?;
+        mining_arenas::require_active_arena(&range)?;
         let stamp = now();
         let name = if input.name.trim().is_empty() {
-            input.config.name.trim()
+            config.name.trim()
         } else {
             input.name.trim()
         };
@@ -255,17 +261,17 @@ impl FactorService {
             input.submitted_by,
             &stamp,
         )?;
-        let generations_total = i64::try_from(input.config.evolution.generations)
+        let generations_total = i64::try_from(config.evolution.generations)
             .map_err(|_| InvalidInput("generations overflows i64".into()))?;
-        let pop_size = i64::try_from(input.config.evolution.population_size)
+        let pop_size = i64::try_from(config.evolution.population_size)
             .map_err(|_| InvalidInput("population_size overflows i64".into()))?;
         tx.execute(
             "UPDATE tasks SET stage=?2, progress_done=0, progress_total=?3, progress_unit='generations', updated_at=?4 WHERE task_id=?1",
             params![task_id, GpStage::GpSeeding.as_str(), generations_total, stamp],
         )?;
-        let config_json = serde_json::to_string(input.config)
+        let config_json = serde_json::to_string(&config)
             .map_err(|e| InvalidInput(format!("serialize GpMineConfig: {e}")))?;
-        let config_hash = input.config.config_hash();
+        let config_hash = config.config_hash();
         tx.execute(
             "INSERT INTO gp_mining_runs(
                 task_id, mining_arena_id, name, config_hash, config_json,
@@ -278,8 +284,8 @@ impl FactorService {
                 name,
                 config_hash,
                 config_json,
-                input.config.seed.mode.as_str(),
-                input.config.evolution.rng_seed as i64,
+                config.seed.mode.as_str(),
+                config.evolution.rng_seed as i64,
                 generations_total,
                 pop_size,
                 stamp,

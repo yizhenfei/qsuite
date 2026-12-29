@@ -59,7 +59,7 @@ fn wire_source_warmup_days_depth(
                 for leg in leg_sources {
                     leg_max = leg_max.max(wire_source_warmup_days_depth(leg, depth + 1)?);
                 }
-                Ok(leg_max.max(post_neutralize.as_ref().map_or(0, |p| p.lookback_days)))
+                Ok(leg_max.max(post_neutralize.as_ref().map_or(0, |p| p.warmup_days())))
             } else {
                 let checked = input_exprs
                     .iter()
@@ -85,7 +85,7 @@ pub(super) fn wire_legs_warmup_days(
     for leg in legs {
         leg_max = leg_max.max(wire_source_warmup_days_depth(leg, 1)?);
     }
-    Ok(leg_max.max(post_neutralize.map_or(0, |p| p.lookback_days)))
+    Ok(leg_max.max(post_neutralize.map_or(0, |p| p.warmup_days())))
 }
 
 #[expect(
@@ -273,7 +273,7 @@ pub(super) fn compute_wire_source_signals_on_eval(
                     )?);
                 }
                 let leg_refs: Vec<&DailySignals> = leg_outputs.iter().collect();
-                let warmup = post_neutralize.as_ref().map_or(0, |p| p.lookback_days);
+                let warmup = post_neutralize.as_ref().map_or(0, |p| p.warmup_days());
                 let fields = combine_fields_for_projection(&[], post_neutralize.as_ref());
                 let mut child = data.fork_admitted_session();
                 let view = child.prepare(&DataRequest {
@@ -429,6 +429,9 @@ impl KernelSession<'_> {
             req.eval_template,
         )?;
         if !req.leg_sources.is_empty() {
+            req.combine_config
+                .validate_for_universe(&eval.universe)
+                .map_err(qsuite_combine::CombineError::from)?;
             if !req.combine_config.is_fixed_weights() {
                 return Err(ProtoError::Invalid(
                     "multi-leg leg_sources is only supported for linear.method=fixed_weights",
@@ -462,7 +465,7 @@ impl KernelSession<'_> {
                 req.combine_config
                     .post_neutralize
                     .as_ref()
-                    .map_or(0, |p| p.lookback_days),
+                    .map_or(0, |p| p.warmup_days()),
             );
             let fields =
                 combine_fields_for_projection(&[], req.combine_config.post_neutralize.as_ref());

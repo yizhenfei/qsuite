@@ -31,9 +31,8 @@ use crate::post_neutralize::PostNeutralizer;
 use crate::{
     CombineConfig, CombineError, CombineFactorMeta, CombineInputFactor, CombineReport,
     FeatureImportanceRow, FeaturePreprocess, FoldMemberModel, FoldModelSnapshot, FoldSummary,
-    LabelMode, LabelNeutralize, LinearMethod, PostNeutralizeConfig, PostNeutralizeControls,
-    SampleWeightMode, TsCombineReport, TsFoldModelSnapshot, TsFoldSummary, preprocess,
-    validate_fold_models,
+    LabelMode, LabelNeutralize, LinearMethod, PostNeutralizeConfig, SampleWeightMode,
+    TsCombineReport, TsFoldModelSnapshot, TsFoldSummary, preprocess, validate_fold_models,
 };
 
 #[derive(Debug, Clone)]
@@ -62,8 +61,10 @@ pub fn combine_fields_for_projection(
 ) -> FieldSet {
     let mut fields = combine_fields(checked);
     if let Some(cfg) = post_neutralize {
-        fields.insert(BuiltinField::AdjClose);
-        if cfg.controls == PostNeutralizeControls::SectorSize {
+        if cfg.style.has_vol() {
+            fields.insert(BuiltinField::AdjClose);
+        }
+        if cfg.needs_circ_cap() {
             fields.insert(BuiltinField::CircCap);
         }
     }
@@ -106,7 +107,7 @@ pub fn combine_inference_warmup_for_projection(
     post_neutralize: Option<&PostNeutralizeConfig>,
 ) -> usize {
     let input_warmup = checked.iter().map(|f| f.warmup_days).max().unwrap_or(0);
-    let post_warmup = post_neutralize.map_or(0, |p| p.lookback_days);
+    let post_warmup = post_neutralize.map_or(0, |p| p.warmup_days());
     let base_warmup = input_warmup.max(post_warmup);
     if ts_zscore_col_indices.is_empty() {
         return base_warmup;
@@ -129,11 +130,11 @@ struct CombineWarmupPlan {
     /// Walk-forward training/validation history days required before `eval_start`.
     history_days: usize,
     /// Hard minimum prior rows required before `eval_start`: `factor_warmup + history_days`.
-    /// Excludes `post_neutralize.lookback_days`, since early days with fewer than
+    /// Excludes `post_neutralize.warmup_days()`, since early days with fewer than
     /// `lookback_days` prior rows gracefully skip `post_neutralize`.
     required_history: usize,
-    /// Inference/report warmup including `post_neutralize.lookback_days`:
-    /// `max(factor_warmup, post_neutralize.lookback_days)`.
+    /// Inference/report warmup including `post_neutralize.warmup_days()`:
+    /// `max(factor_warmup, post_neutralize.warmup_days())`.
     inference_warmup: usize,
     /// Best-effort `DataRequest.warmup_days` to prefetch before `eval_start`:
     /// `max(required_history, inference_warmup)`.
@@ -1417,7 +1418,7 @@ pub fn prepare_combine_schedule_with_extra(
     eval_config: &EvalConfig,
     combine_config: &CombineConfig,
 ) -> Result<CombinePrepareInfo, CombineError> {
-    combine_config.validate()?;
+    combine_config.validate_for_universe(&eval_config.universe)?;
     if combine_config.preprocess == FeaturePreprocess::TsZscore
         || combine_config.label_mode == LabelMode::VolScaledReturn
     {
@@ -1526,7 +1527,7 @@ pub fn run_combine_shard_with_extra_options<L: CombineThreadLease>(
 ) -> Result<CombineShardResult, CombineError> {
     let check_stop = || check_stop(&stopped);
     check_stop()?;
-    combine_config.validate()?;
+    combine_config.validate_for_universe(&eval_config.universe)?;
     if combine_config.preprocess == FeaturePreprocess::TsZscore
         || combine_config.label_mode == LabelMode::VolScaledReturn
     {
@@ -1640,7 +1641,7 @@ pub fn finalize_combine_shards_with_extra(
 ) -> Result<(String, CombineReport), CombineError> {
     let check_stop = || check_stop(&stopped);
     check_stop()?;
-    combine_config.validate()?;
+    combine_config.validate_for_universe(&eval_config.universe)?;
     if inputs.len() < 2 || factors.len() != inputs.len() {
         return Err(CombineError::InvalidConfig(
             "invalid combination factors metadata".into(),
@@ -2994,7 +2995,7 @@ fn run_inner<L: CombineThreadLease>(
 ) -> Result<(String, CombineReport, Vec<f64>), CombineError> {
     let check_stop = || check_stop(&stopped);
     check_stop()?;
-    combine_config.validate()?;
+    combine_config.validate_for_universe(&eval_config.universe)?;
     if combine_config.preprocess == FeaturePreprocess::TsZscore
         || combine_config.label_mode == LabelMode::VolScaledReturn
     {
@@ -3134,6 +3135,21 @@ fn check_cancelled(stop: &AtomicBool) -> Result<(), CombineError> {
 }
 type Signals = BTreeMap<TradeDate, Vec<(SecurityId, f64)>>;
 
+fn validate_replay_projection(
+    projection: &crate::Projection,
+    universe: &UniverseSpec,
+) -> Result<(), CombineError> {
+    if projection.preprocess == FeaturePreprocess::TsZscore {
+        return Err(CombineError::InvalidConfig(
+            "ts_zscore is not supported for cross-sectional combine replay".into(),
+        ));
+    }
+    if let Some(pn) = &projection.post_neutralize {
+        pn.validate_for_universe(universe)?;
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn predict_combo_signals(
     store: &mut DataEngine,
@@ -3253,9 +3269,7 @@ fn predict_combo_signals_impl(
         .map(check_factor)
         .collect::<Result<Vec<_>, _>>()?;
     let projection: crate::Projection = preprocess.into();
-    if let Some(pn) = &projection.post_neutralize {
-        pn.validate()?;
-    }
+    validate_replay_projection(&projection, universe)?;
     let warmup = combine_inference_warmup_for_projection(
         &checked,
         &projection.ts_zscore_col_indices,
@@ -3350,9 +3364,7 @@ pub fn predict_on_view_with_progress(
 ) -> Result<Signals, CombineError> {
     check_stop(&stopped)?;
     let projection = preprocess.into();
-    if let Some(pn) = &projection.post_neutralize {
-        pn.validate()?;
-    }
+    validate_replay_projection(&projection, &view.universe)?;
     if checked.len() < 2 || fold_models.is_empty() {
         return Err(CombineError::InvalidConfig(
             "prediction requires two inputs and a fold model".into(),
@@ -3593,9 +3605,7 @@ pub fn predict_precomputed_legs_on_view(
 ) -> Result<Signals, CombineError> {
     check_stop(&stopped)?;
     let projection = preprocess.into();
-    if let Some(pn) = &projection.post_neutralize {
-        pn.validate()?;
-    }
+    validate_replay_projection(&projection, &view.universe)?;
     let leg_count = leg_signals.len();
     if leg_count < 2 || fold_models.is_empty() {
         return Err(CombineError::InvalidConfig(
@@ -3779,7 +3789,7 @@ pub fn run_precomputed_fixed_weights(
     stopped: impl Fn() -> bool + Sync,
 ) -> Result<(String, CombineReport), CombineError> {
     check_stop(&stopped)?;
-    combine_config.validate()?;
+    combine_config.validate_for_universe(&eval_config.universe)?;
     if !combine_config.is_fixed_weights() {
         return Err(CombineError::InvalidConfig(
             "run_precomputed_fixed_weights requires linear.method=fixed_weights".into(),
@@ -3838,7 +3848,7 @@ pub fn run_precomputed_fixed_weights(
             combine_config
                 .post_neutralize
                 .as_ref()
-                .map_or(0, |p| p.lookback_days),
+                .map_or(0, |p| p.warmup_days()),
         );
     let eval = ctx.evaluate_signal_matrix(&oos_values, &combo_hash, warmup, eval_config)?;
     let mut feature_importance: Vec<FeatureImportanceRow> = factors

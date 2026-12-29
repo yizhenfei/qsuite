@@ -98,6 +98,55 @@ fn realized_vol_at(
     (std.is_finite() && std > VOL_EPSILON).then_some(std)
 }
 
+fn dot(a: &[f64], b: &[f64]) -> f64 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+
+/// Return the squared length after controlling for sector (or a single intercept).
+/// Zero denotes an absent or numerically unidentifiable direction.
+fn prepare_direction(
+    raw: &[f64],
+    groups: &[u16],
+    scratch: &mut Vec<f64>,
+    sums: &mut HashMap<u16, f64>,
+    counts: &mut HashMap<u16, usize>,
+    out: &mut Vec<f64>,
+) -> f64 {
+    if winsorize_mad_into(raw, scratch, out) {
+        return 0.0;
+    }
+    let (scale, mean, std) = standardize_moments(out.iter().copied());
+    if scale * std <= STAT_EPSILON {
+        return 0.0;
+    }
+    for x in out.iter_mut() {
+        *x = apply_standardize(*x, scale, mean, std);
+    }
+    let before = dot(out, out);
+    if groups.is_empty() {
+        let center = out.iter().sum::<f64>() / out.len() as f64;
+        for x in out.iter_mut() {
+            *x -= center;
+        }
+    } else {
+        sums.clear();
+        counts.clear();
+        for (&g, &x) in groups.iter().zip(out.iter()) {
+            *sums.entry(g).or_default() += x;
+            *counts.entry(g).or_default() += 1;
+        }
+        for (&g, x) in groups.iter().zip(out.iter_mut()) {
+            *x -= sums[&g] / counts[&g] as f64;
+        }
+    }
+    let norm = dot(out, out);
+    if norm > STAT_EPSILON * before {
+        norm
+    } else {
+        0.0
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct PostNeutralizer {
     valid_cols: Vec<usize>,
@@ -148,14 +197,8 @@ impl PostNeutralizer {
         }
     }
 
-    /// Applies strictly causal cross-sectional partial volatility orthogonalization
-    /// in place to `fused_row` for observation day `abs_row` (`<= T-1`).
-    ///
-    /// Stocks lacking valid realized volatility (or `sector_group`/`circ_cap` when
-    /// `controls == SectorSize`) are excluded from regression estimation and retain
-    /// their original finite scores without being turned into `NaN`. If fewer than
-    /// `MIN_VALID_SAMPLES` (30) stocks qualify or variance collapses, the day is
-    /// skipped cleanly.
+    /// Fit on the intersection of the day's finite scores and requested exposures.
+    /// Excluded names retain their original scores. Size alone requires no price history.
     pub(crate) fn apply_day(
         &mut self,
         panel: &MarketPanel,
@@ -163,60 +206,114 @@ impl PostNeutralizer {
         cfg: &PostNeutralizeConfig,
         fused_row: &mut [f64],
     ) {
-        let PostNeutralizeStyle::Vol = cfg.style;
-        if abs_row < cfg.lookback_days || abs_row >= panel.rows() {
+        if abs_row < cfg.warmup_days() || abs_row >= panel.rows() {
             return;
         }
-        let Some(close) = panel.loaded.numeric.get(&BuiltinField::AdjClose) else {
-            return;
-        };
-        let use_sector_size = cfg.controls == PostNeutralizeControls::SectorSize;
-        let circ_cap = if use_sector_size {
-            let Some(cap) = panel.loaded.numeric.get(&BuiltinField::CircCap) else {
+        let columns = &panel.loaded.numeric;
+        let close = if cfg.style.has_vol() {
+            let Some(close) = columns.get(&BuiltinField::AdjClose) else {
                 return;
             };
-            Some(cap)
+            Some(close)
         } else {
             None
         };
-        let cap_row = circ_cap.map(|c| c.row(abs_row));
-        let sector_row = use_sector_size.then(|| panel.sector_group.row(abs_row));
+        let cap_row = if cfg.needs_circ_cap() {
+            let Some(cap) = columns.get(&BuiltinField::CircCap) else {
+                return;
+            };
+            Some(cap.row(abs_row))
+        } else {
+            None
+        };
+        let sector_row =
+            (cfg.controls != PostNeutralizeControls::None).then(|| panel.sector_group.row(abs_row));
 
         self.valid_cols.clear();
         self.raw_sig.clear();
         self.log_vol.clear();
         self.log_cap.clear();
         self.raw_groups.clear();
-
         for (col, &sig) in fused_row.iter().enumerate() {
-            if !sig.is_finite() {
+            if !sig.is_finite()
+                || sector_row.is_some_and(|row| row[col] == MISSING_GROUP)
+                || cap_row.is_some_and(|row| !row[col].is_finite() || row[col] <= 0.0)
+            {
                 continue;
             }
-            let Some(vol) = realized_vol_at(close, abs_row, col, cfg.lookback_days) else {
-                continue;
-            };
-            if let (Some(caps), Some(sectors)) = (cap_row, sector_row) {
-                let sector = sectors[col];
-                if sector == MISSING_GROUP {
+            if let Some(close) = close {
+                let Some(vol) = realized_vol_at(close, abs_row, col, cfg.lookback_days) else {
                     continue;
-                }
-                let cap = caps[col];
-                if !cap.is_finite() || cap <= 0.0 {
-                    continue;
-                }
-                self.raw_groups.push(sector);
-                self.log_cap.push(cap.ln_1p());
+                };
+                self.log_vol.push(vol.ln());
+            }
+            if let Some(caps) = cap_row {
+                self.log_cap.push(caps[col].ln_1p());
+            }
+            if let Some(sectors) = sector_row {
+                self.raw_groups.push(sectors[col]);
             }
             self.valid_cols.push(col);
             self.raw_sig.push(sig);
-            self.log_vol.push(vol.ln());
         }
 
-        let total = self.valid_cols.len();
-        if total < MIN_VALID_SAMPLES {
+        if self.valid_cols.len() < MIN_VALID_SAMPLES {
             return;
         }
+        if cfg.style == PostNeutralizeStyle::Vol && cfg.controls != PostNeutralizeControls::Sector {
+            self.apply_robust_vol(cfg, fused_row);
+        } else {
+            self.apply_orthogonal_targets(cfg.strength, fused_row);
+        }
+    }
 
+    fn apply_orthogonal_targets(&mut self, strength: f64, fused_row: &mut [f64]) {
+        let cap_norm = prepare_direction(
+            &self.log_cap,
+            &self.raw_groups,
+            &mut self.scratch,
+            &mut self.group_v_sum,
+            &mut self.group_n,
+            &mut self.z_cap,
+        );
+        let mut vol_norm = prepare_direction(
+            &self.log_vol,
+            &self.raw_groups,
+            &mut self.scratch,
+            &mut self.group_v_sum,
+            &mut self.group_n,
+            &mut self.z_vol,
+        );
+        if cap_norm > 0.0 && vol_norm > 0.0 {
+            // A second pass keeps the joint projection orthogonal even for correlated targets.
+            for _ in 0..2 {
+                let slope = dot(&self.z_vol, &self.z_cap) / cap_norm;
+                for (v, &c) in self.z_vol.iter_mut().zip(&self.z_cap) {
+                    *v -= slope * c;
+                }
+            }
+            let residual = dot(&self.z_vol, &self.z_vol);
+            vol_norm = if residual > STAT_EPSILON * vol_norm {
+                residual
+            } else {
+                0.0
+            };
+        }
+        for (direction, norm) in [(&self.z_cap, cap_norm), (&self.z_vol, vol_norm)] {
+            if norm > 0.0 {
+                let factor = strength * (dot(&self.raw_sig, direction) / norm);
+                for (&col, &x) in self.valid_cols.iter().zip(direction) {
+                    fused_row[col] -= factor * x;
+                }
+            }
+        }
+    }
+
+    // Keep the original robust slope, small-sector pooling and arithmetic order for
+    // previously serialized vol configurations. Their hashes and scores are stable.
+    fn apply_robust_vol(&mut self, cfg: &PostNeutralizeConfig, fused_row: &mut [f64]) {
+        let total = self.valid_cols.len();
+        let use_sector_size = cfg.controls == PostNeutralizeControls::SectorSize;
         if winsorize_mad_into(&self.log_vol, &mut self.scratch, &mut self.win_vol) {
             return;
         }
@@ -316,6 +413,7 @@ impl PostNeutralizer {
 
 #[cfg(test)]
 mod tests {
+    mod styles;
     use super::*;
     use qsuite_core::{BarInterval, BarTime, MarketDomain, TradeDate};
     use qsuite_factor::LoadedColumns;

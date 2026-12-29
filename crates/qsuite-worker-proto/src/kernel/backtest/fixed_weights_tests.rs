@@ -10,9 +10,14 @@ use qsuite_gru::{
     encode_gru_models_blob,
 };
 
+mod post_neutralize;
+
 #[test]
 fn fixed_weights_three_leg_linear_gru_expr_backtest_and_export_parity() {
-    let fixture = Fixture::new();
+    assert_meta_export(Fixture::new(), false);
+}
+
+fn assert_meta_export(fixture: Fixture, check_styles: bool) {
     let (mut linear_leg, linear_bytes) = fixture.linear(None);
 
     let mut gru_cfg = GruTrainConfig {
@@ -120,6 +125,10 @@ fn fixed_weights_three_leg_linear_gru_expr_backtest_and_export_parity() {
     assert_eq!(calls, 3);
     assert!(!cold.is_empty());
     fixture.check_hot(&cache, &meta_source, &blobs, (25, 40));
+    if check_styles {
+        post_neutralize::assert_style_replay(&fixture, &cache, &meta_source, &blobs, &cold);
+        return;
+    }
 
     // Corrupting the first byte of the child linear leg's blob (while leaving the parent
     // meta-combine blob intact) MUST fail even when the hot BacktestSignalCache is populated!

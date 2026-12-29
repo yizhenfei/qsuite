@@ -57,20 +57,36 @@ impl StartGpRun {
         }
         // Decode the original tokens first. Value can fold duplicate fields and
         // reinterpret a literal object as a number under arbitrary_precision.
-        let wire: Wire =
-            serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_slice(bytes))?;
-        // Only inspect presence after validation. Even explicit defaults must
-        // survive the arena's horizon adjustment.
-        let fields: serde_json::Value = serde_json::from_slice(bytes).map_err(|error| {
+        let mut input = serde_json::Deserializer::from_slice(bytes);
+        let wire: Wire = serde_path_to_error::deserialize(&mut input)?;
+        input.end().map_err(|error| {
             serde_path_to_error::Error::new(serde_path_to_error::Track::new().path(), error)
         })?;
-        let cfg_obj = fields.get("config").and_then(|v| v.as_object());
+        // Only inspect presence after validation. Even explicit defaults must
+        // survive the arena's horizon adjustment.
+        #[derive(Deserialize)]
+        struct Fields {
+            config: ConfigFields,
+        }
+        #[derive(Deserialize)]
+        struct ConfigFields {
+            // Serde also accepts positional arrays for derived structs. Require
+            // a map so [null] cannot silently become an empty style gate.
+            #[serde(default, rename = "style_gate")]
+            _style_gate: serde_json::Map<String, serde_json::Value>,
+            quality_gate: Option<serde_json::Value>,
+            fitness: Option<serde_json::Value>,
+        }
+        let fields: Fields =
+            serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_slice(bytes))?;
         let explicit_quality_gate =
-            quality_gate_explicit_from_json(cfg_obj.and_then(|c| c.get("quality_gate")));
-        let explicit_fitness_min_ic_periods = cfg_obj
-            .and_then(|c| c.get("fitness"))
-            .and_then(|v| v.as_object())
-            .is_some_and(|f| f.get("min_ic_periods").is_some_and(|v| !v.is_null()));
+            quality_gate_explicit_from_json(fields.config.quality_gate.as_ref());
+        let explicit_fitness_min_ic_periods = fields
+            .config
+            .fitness
+            .as_ref()
+            .and_then(|f| f.get("min_ic_periods"))
+            .is_some_and(|v| !v.is_null());
         Ok(Self {
             name: wire.name,
             config: wire.config,
@@ -180,12 +196,6 @@ impl TaskManager {
             .blocking(move |m| {
                 m.db_pool().write_tx(|tx| {
                     let range = FactorService::resolve_mining_arena_in(tx, &arena_target)?;
-                    if range.status != MiningArenaStatus::Active {
-                        return Err(JobsError::Conflict(format!(
-                            "mining range {:?} is archived and read-only",
-                            range.name
-                        )));
-                    }
                     if range.market != "cn_a" {
                         return Err(JobsError::Invalid(
                             "GP mining currently supports cn_a mining ranges only".into(),
@@ -198,6 +208,16 @@ impl TaskManager {
                         body.explicit_fitness_min_ic_periods,
                     );
                     gp_config.validate().map_err(JobsError::Invalid)?;
+                    gp_config
+                        .style_gate
+                        .validate_for_market(qsuite_core::MarketDomain::CnA, &range.universe)
+                        .map_err(JobsError::Invalid)?;
+                    if range.status != MiningArenaStatus::Active {
+                        return Err(JobsError::Conflict(format!(
+                            "mining range {:?} is archived and read-only",
+                            range.name
+                        )));
+                    }
                     let name = body
                         .name
                         .as_deref()

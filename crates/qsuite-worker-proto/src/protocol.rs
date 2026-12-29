@@ -957,10 +957,10 @@ impl EvalCombineRequest {
             || [self.signal_ema_halflife, self.winsor_clip_sigma]
                 .into_iter()
                 .any(|v| v.is_some_and(|x| !x.is_finite() || x <= 0.0))
-            || self
-                .post_neutralize
-                .as_ref()
-                .is_some_and(|p| p.validate().is_err())
+            || self.post_neutralize.as_ref().is_some_and(|p| {
+                p.validate_for_universe(&self.eval_template.universe)
+                    .is_err()
+            })
         {
             return Err(ProtoError::Invalid("invalid combine projection"));
         }
@@ -1352,6 +1352,9 @@ pub struct EvalGpBatchRequest {
     pub max_tie_ratio: f64,
     pub min_ic_periods: usize,
     pub min_rank_autocorr: f64,
+    #[serde(default, skip_serializing_if = "StyleGateConfig::is_empty")]
+    pub style_gate: StyleGateConfig,
+    pub auto_flip_sign: bool,
     pub items: Vec<EvalGpBatchItem>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2071,6 +2074,7 @@ impl WireFactorSource {
             signal_ema_halflife,
             post_neutralize,
             winsor_clip_sigma,
+            train_universe,
             leg_sources,
             ..
         } = self
@@ -2081,7 +2085,7 @@ impl WireFactorSource {
                     .any(|v| v.is_some_and(|x| !x.is_finite() || x <= 0.0))
                 || post_neutralize
                     .as_ref()
-                    .is_some_and(|p| p.validate().is_err())
+                    .is_some_and(|p| p.validate_for_universe(train_universe).is_err())
             {
                 return Err(ProtoError::Invalid("invalid combine projection"));
             }
@@ -3823,6 +3827,8 @@ fn eval_gp_batch_uses_binary_attachment_and_protocol_v28() {
             max_tie_ratio: 0.4,
             min_ic_periods: 60,
             min_rank_autocorr: 0.5,
+            style_gate: Default::default(),
+            auto_flip_sign: true,
             items: vec![EvalGpBatchItem {
                 key_id: 11,
                 expr_toml: "[steps]\noutput='cs_rank(close)'".into(),

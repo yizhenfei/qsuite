@@ -2,6 +2,7 @@ use super::*;
 use FactorServiceError::{Conflict, InvalidInput, NotFound};
 use qsuite_core::{CryptoInstrumentId, SecurityId, TradeDate};
 use qsuite_factor_types::eval::{ExecPriceMode, NeutralizeMode, UniverseSpec};
+use qsuite_factor_types::gate::StyleGateConfig;
 use std::collections::BTreeMap;
 
 pub(crate) fn has_table(db: &Connection, name: &str) -> Result<bool> {
@@ -39,6 +40,15 @@ fn validate_arena_name(db: &Connection, name: &str, skip_id: i64) -> Result<Stri
         return Err(Conflict(format!("duplicate mining range name {name:?}")));
     }
     Ok(name.to_owned())
+}
+
+fn validate_arena_style(style: &StyleGateConfig, market: &str, universe: &str) -> Result<()> {
+    let domain = market
+        .parse()
+        .map_err(|_| InvalidInput(format!("invalid market {market:?}")))?;
+    style
+        .validate_for_market(domain, universe)
+        .map_err(InvalidInput)
 }
 
 fn validate_crypto_no_cross_sectional_gates(
@@ -242,6 +252,12 @@ fn read_range(r: &rusqlite::Row<'_>) -> Result<MiningArenaRecord> {
         min_rank_autocorr_1d: r.get("min_rank_autocorr_1d")?,
         min_rank_ic: r.get("min_rank_ic")?,
         min_rank_ic_ann_ir: r.get("min_rank_ic_ann_ir")?,
+        min_corr_vol: r.get("min_corr_vol")?,
+        min_corr_size: r.get("min_corr_size")?,
+        max_corr_vol: r.get("max_corr_vol")?,
+        max_abs_corr_vol: r.get("max_abs_corr_vol")?,
+        max_corr_size: r.get("max_corr_size")?,
+        max_abs_corr_size: r.get("max_abs_corr_size")?,
         status: parse_stored(r.get("status")?)?,
         created_at: r.get("created_at")?,
         updated_at: r.get("updated_at")?,
@@ -494,6 +510,45 @@ pub(crate) fn build_lineage_sql(
     }
 }
 
+/// Final check against the exact evaluation being admitted, including manual
+/// promotion. A rejected evaluation can still be archived or demoted.
+fn check_accepted_style(
+    tx: &Transaction<'_>,
+    arena: &MiningArenaRecord,
+    factor_id: i64,
+    eval_id: Option<i64>,
+) -> Result<()> {
+    let style = arena.style_gate();
+    if style.is_empty() {
+        return Ok(());
+    }
+    let (vol, size) = tx
+        .query_row(
+            "SELECT json_extract(detail_json, '$.research.corr_vol'),
+                json_extract(detail_json, '$.research.corr_size')
+         FROM factor_evals WHERE factor_id=?1 AND id=COALESCE(?2, (
+            SELECT eval_id FROM mining_arena_factors WHERE arena_id=?3 AND factor_id=?1
+         ))",
+            params![factor_id, eval_id, arena.id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?
+        .ok_or_else(|| {
+            NotFound(format!(
+                "missing evaluation of factor #{factor_id} in arena #{}",
+                arena.id
+            ))
+        })?;
+    let failures = style.failures(vol, size);
+    if !failures.is_empty() {
+        return Err(InvalidInput(format!(
+            "factor #{factor_id} failed arena style_gate: {}",
+            serde_json::to_string(&failures)?
+        )));
+    }
+    Ok(())
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "internal helper mirrors mining_arena_factors row columns"
@@ -508,7 +563,10 @@ pub(crate) fn upsert_mining_arena_factor_in(
     origin: MiningArenaFactorOrigin,
     job_id: Option<i64>,
 ) -> Result<bool> {
-    let _range = load_mining_arena(tx, arena_id)?;
+    let range = load_mining_arena(tx, arena_id)?;
+    if status == MiningArenaFactorStatus::Accepted {
+        check_accepted_style(tx, &range, factor_id, Some(eval_id))?;
+    }
     let stamp = now();
     let changed = tx.execute(
         "INSERT INTO mining_arena_factors(
@@ -783,6 +841,15 @@ impl FactorService {
         tx: &Transaction<'_>,
         input: CreateMiningArenaInput<'_>,
     ) -> Result<MiningArenaRecord> {
+        let style = StyleGateConfig {
+            min_corr_vol: input.min_corr_vol,
+            min_corr_size: input.min_corr_size,
+            max_corr_vol: input.max_corr_vol,
+            max_abs_corr_vol: input.max_abs_corr_vol,
+            max_corr_size: input.max_corr_size,
+            max_abs_corr_size: input.max_abs_corr_size,
+        };
+        validate_arena_style(&style, input.market, input.universe)?;
         let name = validate_arena_name(tx, input.name, 0)?;
         let ic_horizon = input.ic_horizon.unwrap_or(1);
         let (start, end) = validate_arena_contract(
@@ -811,8 +878,9 @@ impl FactorService {
                 start_date, end_date, ic_horizon,
                 max_two_sided_turnover, min_margin_bps, min_rank_autocorr_1d,
                 min_rank_ic, min_rank_ic_ann_ir,
+                min_corr_vol, min_corr_size, max_corr_vol, max_abs_corr_vol, max_corr_size, max_abs_corr_size,
                 status, created_at, updated_at
-            ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,'active',?19,?19)
+            ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,'active',?25,?25)
             RETURNING id",
             params![
                 input.market,
@@ -833,6 +901,12 @@ impl FactorService {
                 input.min_rank_autocorr_1d,
                 input.min_rank_ic,
                 input.min_rank_ic_ann_ir,
+                style.min_corr_vol,
+                style.min_corr_size,
+                style.max_corr_vol,
+                style.max_abs_corr_vol,
+                style.max_corr_size,
+                style.max_abs_corr_size,
                 stamp,
             ],
             |r| r.get::<_, i64>(0),
@@ -997,6 +1071,18 @@ impl FactorService {
     ) -> Result<(i64, Vec<i64>)> {
         let id = resolve_mining_arena_id(tx, target)?;
         let existing = load_mining_arena(tx, id)?;
+        let universe = input.universe.unwrap_or(&existing.universe);
+        let style = StyleGateConfig {
+            min_corr_vol: input.min_corr_vol.unwrap_or(existing.min_corr_vol),
+            min_corr_size: input.min_corr_size.unwrap_or(existing.min_corr_size),
+            max_corr_vol: input.max_corr_vol.unwrap_or(existing.max_corr_vol),
+            max_abs_corr_vol: input.max_abs_corr_vol.unwrap_or(existing.max_abs_corr_vol),
+            max_corr_size: input.max_corr_size.unwrap_or(existing.max_corr_size),
+            max_abs_corr_size: input
+                .max_abs_corr_size
+                .unwrap_or(existing.max_abs_corr_size),
+        };
+        validate_arena_style(&style, &existing.market, universe)?;
         if existing.market == "crypto" {
             validate_crypto_no_cross_sectional_gates(
                 input.ic_horizon,
@@ -1042,7 +1128,8 @@ impl FactorService {
             || opt_f64_changed(input.min_margin_bps, existing.min_margin_bps)
             || opt_f64_changed(input.min_rank_autocorr_1d, existing.min_rank_autocorr_1d)
             || opt_f64_changed(input.min_rank_ic, existing.min_rank_ic)
-            || opt_f64_changed(input.min_rank_ic_ann_ir, existing.min_rank_ic_ann_ir);
+            || opt_f64_changed(input.min_rank_ic_ann_ir, existing.min_rank_ic_ann_ir)
+            || style != existing.style_gate();
         if locked && contract_changed {
             return Err(Conflict(format!(
                 "mining range {:?} is locked after first task or factor and its contract/window cannot be modified",
@@ -1059,7 +1146,6 @@ impl FactorService {
             .unwrap_or_else(|| existing.description.clone());
         let bar_interval = input.bar_interval.unwrap_or(&existing.bar_interval);
         let fee_bps = input.fee_bps.unwrap_or(existing.fee_bps);
-        let universe = input.universe.unwrap_or(&existing.universe);
         let benchmark = input.benchmark.unwrap_or(&existing.benchmark);
         let min_list_days = input.min_list_days.unwrap_or(existing.min_list_days);
         let neutralize = input.neutralize.unwrap_or(&existing.neutralize);
@@ -1102,7 +1188,8 @@ impl FactorService {
                 start_date=?11, end_date=?12, ic_horizon=?13,
                 max_two_sided_turnover=?14, min_margin_bps=?15, min_rank_autocorr_1d=?16,
                 min_rank_ic=?17, min_rank_ic_ann_ir=?18,
-                status=?19, updated_at=?20
+                min_corr_vol=?19, min_corr_size=?20, max_corr_vol=?21, max_abs_corr_vol=?22,
+                max_corr_size=?23, max_abs_corr_size=?24, status=?25, updated_at=?26
              WHERE id=?1",
             params![
                 id,
@@ -1123,6 +1210,12 @@ impl FactorService {
                 min_rank_autocorr_1d,
                 min_rank_ic,
                 min_rank_ic_ann_ir,
+                style.min_corr_vol,
+                style.min_corr_size,
+                style.max_corr_vol,
+                style.max_abs_corr_vol,
+                style.max_corr_size,
+                style.max_abs_corr_size,
                 status.to_string(),
                 now(),
             ],
@@ -1336,6 +1429,9 @@ impl FactorService {
         name: Option<&str>,
     ) -> Result<FactorRecord> {
         let range = load_mining_arena(tx, arena_id)?;
+        if status == MiningArenaFactorStatus::Accepted {
+            check_accepted_style(tx, &range, factor_id, None)?;
+        }
         if let Some(name) = name {
             validate_factor_name(name)?;
             check_name(tx, &range.market, Some(name), factor_id)?;
@@ -1372,17 +1468,14 @@ impl FactorService {
             let arena_id = resolve_mining_arena_id(tx, arena_target)?;
             let range = load_mining_arena(tx, arena_id)?;
             let factor_id = resolve_in_market(tx, &range.market, factor_target)?;
-            let updated = tx.execute(
-                "UPDATE mining_arena_factors
-                 SET status=?3, status_note=COALESCE(?4, status_note), updated_at=?5
-                 WHERE arena_id=?1 AND factor_id=?2",
-                params![arena_id, factor_id, status.to_string(), status_note, now()],
+            Self::update_mining_arena_factor_status_in(
+                tx,
+                arena_id,
+                factor_id,
+                status,
+                status_note,
+                None,
             )?;
-            if updated == 0 {
-                return Err(NotFound(format!(
-                    "factor #{factor_id} is not registered in mining range #{arena_id}"
-                )));
-            }
             Ok(())
         })
     }

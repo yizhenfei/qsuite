@@ -382,6 +382,7 @@ struct MiningSession<'a> {
     eval: Option<EvalConfig>,
     ts_eval: Option<(Vec<String>, qsuite_eval::TimeSeriesEvalConfig)>,
     style_gate: StyleGateConfig,
+    arena_style_gate: StyleGateConfig,
     fp: FingerprintConfig,
     context: Option<ContextMeta>,
     round_accepted: HashMap<usize, (String, i64)>,
@@ -517,6 +518,8 @@ pub(crate) struct PendingCandidate {
     raw_rank_ic_mean: Option<f64>,
     probe_screened_out: bool,
     probe_audit: Option<WindowProbeAudit>,
+    probe_style_failures: BTreeMap<i64, Vec<StyleFailure>>,
+    task_restricted_probe: bool,
     evaluation: Option<Result<QualityEvaluation, LlmError>>,
     conflicts: Vec<(i64, f64)>,
     earlier: Vec<usize>,
@@ -861,12 +864,20 @@ impl<'a> MineOrchestrator<'a> {
         let Ok(mut raw) = self.raw_config_toml.parse::<toml::Table>() else {
             return self.raw_config_toml.clone();
         };
-        if raw
+        let mut changed = raw
             .get_mut("llm")
             .and_then(toml::Value::as_table_mut)
             .and_then(|llm| llm.remove("api_key"))
-            .is_some()
-        {
+            .is_some();
+        if !self.config.style_gate.is_empty() {
+            let style = toml::Value::try_from(self.config.style_gate)
+                .expect("validated style limits are serializable");
+            if raw.get("style_gate") != Some(&style) {
+                raw.insert("style_gate".into(), style);
+                changed = true;
+            }
+        }
+        if changed {
             return toml::to_string(&raw).expect("serializable TOML table");
         }
         self.raw_config_toml.clone()
@@ -908,6 +919,7 @@ impl<'a> MineOrchestrator<'a> {
         mining_arena_id: i64,
         market: qsuite_core::MarketDomain,
         universe: &str,
+        style: &StyleGateConfig,
     ) -> Result<String, LlmError> {
         let llm = &self.config.llm;
         let mut coverage = LibraryCoverageStats::empty_for_market_with_exclusions(
@@ -931,10 +943,23 @@ impl<'a> MineOrchestrator<'a> {
                 coverage.record_expr_toml(&expr_toml);
             }
         }
+        // Targeted proposals already include the effective limits in the stored brief.
+        let mut extra = llm.extra_prompt.clone().unwrap_or_default();
+        if !style.is_empty() {
+            let constraints = crate::prompt::style_constraints(style);
+            if !extra.trim_end().ends_with(&constraints) {
+                if !extra.is_empty() {
+                    extra.push('\n');
+                }
+                extra.push_str("Required style limits are ");
+                extra.push_str(&constraints);
+            }
+            extra.push_str("\nIn style_failures, low_corr_* means below the minimum, high_corr_* above the maximum, and high_abs_corr_* above the absolute limit. Missing metrics fail the configured checks.");
+        }
         Ok(build_opening_user_prompt_for_market_with_exclusions(
             market,
             llm.batch_size,
-            llm.extra_prompt.as_deref(),
+            (!extra.is_empty()).then_some(extra.as_str()),
             &coverage,
             &self.crowded_list(mining_arena_id)?,
             &self.avoid_list(mining_arena_id)?,
@@ -956,6 +981,14 @@ impl<'a> MineOrchestrator<'a> {
             .parse::<qsuite_core::MarketDomain>()
             .map_err(|e| LlmError::Config(e.to_string()))?;
         let bar_interval = range.bar_interval.parse::<qsuite_core::BarInterval>().ok();
+        let mut style = self.config.style_gate;
+        style
+            .validate_for_market(market, &range.universe)
+            .map_err(LlmError::Config)?;
+        style.tighten(range.style_gate());
+        style
+            .validate_for_market(market, &range.universe)
+            .map_err(LlmError::Config)?;
         Ok((
             crate::prompt::build_system_prompt_for_market_with_auto_flip(
                 &self.config.llm,
@@ -966,7 +999,7 @@ impl<'a> MineOrchestrator<'a> {
                 bar_interval,
                 self.config.quality_gate.auto_flip_sign,
             ),
-            self.opening_prompt(range.id, market, &range.universe)?,
+            self.opening_prompt(range.id, market, &range.universe, &style)?,
         ))
     }
 
@@ -1040,6 +1073,7 @@ impl<'a> MineOrchestrator<'a> {
             .map_err(|e| LlmError::Config(e.to_string()))?;
         self.config.validate_for_market(arena_market)?;
         range.enforce_quality_gate_floors(&mut self.config.quality_gate);
+        self.config.style_gate.tighten(range.style_gate());
         self.config.validate_for_market(arena_market)?;
         let mut backend = self.backend.borrow_mut();
         #[cfg(any(test, feature = "test-support"))]
@@ -1157,7 +1191,8 @@ impl<'a> MineOrchestrator<'a> {
                 invalidated: vec![],
                 eval: session_eval,
                 ts_eval: session_ts_eval,
-                style_gate: self.config.style_gate.clone(),
+                style_gate: self.config.style_gate,
+                arena_style_gate: range.style_gate(),
                 fp: FingerprintConfig {
                     sample_days: dedup_gate.sample_days,
                     coarse_margin: dedup_gate.coarse_margin,
@@ -1220,7 +1255,12 @@ impl<'a> MineOrchestrator<'a> {
             let mut save_opening = persisted_opening.is_none();
             let opening = match persisted_opening {
                 Some(opening) => opening,
-                None => self.opening_prompt(range.id, arena_market, &range.universe)?,
+                None => self.opening_prompt(
+                    range.id,
+                    arena_market,
+                    &range.universe,
+                    &self.config.style_gate,
+                )?,
             };
             let batch_size = llm.batch_size;
             let bar_interval = range.bar_interval.parse::<qsuite_core::BarInterval>().ok();
@@ -2222,6 +2262,8 @@ impl<'a> MineOrchestrator<'a> {
             checked,
             expr_toml,
             rebound_to_stored_expr,
+            probe_style_failures,
+            task_restricted_probe,
             evaluation,
             mut conflicts,
             earlier,
@@ -2257,7 +2299,11 @@ impl<'a> MineOrchestrator<'a> {
         let dedup_gate = &self.config.dedup_gate;
         let description =
             (!candidate.hypothesis.trim().is_empty()).then_some(candidate.hypothesis.as_str());
-        let reserve = if !style_failures.is_empty() {
+        // A stricter task must not blacklist the expression for other LLM or GP jobs.
+        let task_only_style_rejection = task_restricted_probe
+            || (!style_failures.is_empty()
+                && session.arena_style_gate.evaluate(&report).is_empty());
+        let reserve = if !style_failures.is_empty() || task_restricted_probe {
             false
         } else {
             match &conflict_preview(&conflicts) {
@@ -2758,7 +2804,12 @@ impl<'a> MineOrchestrator<'a> {
                     if let Some(probe) = &probe_audit {
                         diagnostic["window_probe"] = json!(probe);
                     }
-                    if factor_id.is_none()
+                    if !probe_style_failures.is_empty() {
+                        diagnostic["window_probe"] =
+                            json!({"style_failures": probe_style_failures});
+                    }
+                    if !task_only_style_rejection
+                        && factor_id.is_none()
                         && let Ok(market) = session.market.parse::<qsuite_core::MarketDomain>()
                         && let Ok(compiled) = qsuite_factor::compile_expr(market, &expr_toml)
                     {
@@ -2911,6 +2962,8 @@ impl PendingCandidate {
             raw_rank_ic_mean: None,
             probe_screened_out: false,
             probe_audit: None,
+            probe_style_failures: BTreeMap::new(),
+            task_restricted_probe: false,
             evaluation: None,
             conflicts: Vec::new(),
             earlier: vec![],
@@ -3028,6 +3081,19 @@ impl MineOrchestrator<'_> {
                 &self.config.quality_gate,
                 &self.config.window_probe,
             ) else {
+                // Reserving or blacklisting the original would also block every
+                // variant that a less restrictive task could have selected.
+                for (window, variant) in group.variants {
+                    if let Some(Ok(eval)) = variant.evaluation
+                        && !eval.style_failures.is_empty()
+                    {
+                        original.task_restricted_probe |=
+                            session.arena_style_gate.evaluate(&eval.report).is_empty();
+                        original
+                            .probe_style_failures
+                            .insert(window, eval.style_failures);
+                    }
+                }
                 continue;
             };
             let (_, winner) = group

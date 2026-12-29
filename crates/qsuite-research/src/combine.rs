@@ -188,7 +188,8 @@ pub fn evaluate_archived_lgbm_factor(
 ) -> Result<FactorEvalReport> {
     spec.require_verified_inputs()?;
     if let Some(pn) = &spec.combine_config.post_neutralize {
-        pn.validate().map_err(invalid)?;
+        pn.validate_for_universe(&config.universe)
+            .map_err(invalid)?;
     }
     let mut checked = spec.checked_inputs()?;
     let seen_ids: std::collections::BTreeSet<i64> =
@@ -951,7 +952,8 @@ pub fn lgbm_eval_request_for_model(
     blobs_dir: &Path,
 ) -> Result<ComputeRequest> {
     if let Some(pn) = &combine_config.post_neutralize {
-        pn.validate().map_err(invalid)?;
+        pn.validate_for_universe(&eval_template.universe)
+            .map_err(invalid)?;
     }
     let blobs = read_blob(blobs_dir, &model_blob_sha256)?;
     let model_sha256 = model_blob_sha256.to_ascii_lowercase();

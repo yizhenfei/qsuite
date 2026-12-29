@@ -891,7 +891,7 @@ impl LgbmFactorSpec {
                 self.combine_config
                     .post_neutralize
                     .as_ref()
-                    .map_or(0, |p| p.lookback_days),
+                    .map_or(0, |p| p.warmup_days()),
             )
     }
     pub fn checked_inputs(&self) -> Result<Vec<qsuite_factor::CheckedFactor>> {

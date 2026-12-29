@@ -1,8 +1,8 @@
-# 挖掘靶场入池门槛（成本/换手/自相关）与运维 CLI 设计
+# 挖掘靶场入池门槛与运维 CLI 设计
 
 ## 设计状态与变更约定
 
-- **状态**：已定稿（实施中）
+- 靶场入池按收益、交易摩擦、自相关和风格暴露筛选。风格约束的继承与执行见[挖掘风格准入与合成后中性化](mining-style-exposure.md)。
 - **关联需求**：岭渡平台能力需求 2A/5（关联 Study #22 `sector_size` 严格水印挖掘）
 - **前置姊妹设计**：
   - [global-factor-mining.md](global-factor-mining.md)（`v23` 全局挖掘靶场与 `discovery_end_date` 水印防火墙）
@@ -120,9 +120,11 @@ $$\text{gp.fitness.min\_rank\_autocorr}' = \max(\text{gp.fitness.min\_rank\_auto
 
 - `POST /api/mining-arenas`（**Research / Admin**，对齐 `POST /api/studies`；`readonly` 返回 `403 forbidden_role`）：
   - `CreateRangeBody` 新增可选 `max_two_sided_turnover`、`min_margin_bps`、`min_rank_autocorr_1d`；
+  - 市值与波动率门槛分别使用 `min_corr_size`、`max_corr_size`、`max_abs_corr_size` 和 `min_corr_vol`、`max_corr_vol`、`max_abs_corr_vol`。六项均可省略，`crypto` 禁用全部六项，`all-etf` 禁用市值三项。
   - 缺省值对齐：`default_neutralize() = "sector"`（HTTP 层默认值，与 Web 控制台一致；SQLite `mining_arenas.neutralize` 表列本身无 `DEFAULT`，仅约束 `NOT NULL CHECK(...)`）、`default_min_list_days() = 60`（与 SQLite DDL `DEFAULT 60` 及 Web 控制台一致）。
 - `PUT /api/mining-arenas/{target}`（**Admin-only**，`research` / `readonly` 返回 `403 forbidden_role`）：
   - `UpdateRangeBody` 使用三态反序列化 `Option<Option<f64>>` 支持修改或显式传 `null` 清空（仅未锁定时允许）；归档同样通过本 `PUT` 接口提交 `{"status":"archived"}` 执行且仅限 `admin`。
+  - 修改标的池时按更新后的所有门槛校验。例如切换到 `all-etf` 时须在同一请求中清空已配置的市值门槛。
 - **不支持删除靶场**：服务端不提供 `DELETE /api/mining-arenas/{target}` 接口，远程 CLI 亦不提供 `delete` 子命令（`admin` 仅可归档而非删除）。
 - `GET /api/tasks?mining_arena_id=<id>`：
   - 修复 `crates/qsuite-jobs/src/manager/control.rs` 过滤条件补齐 `gpr.mining_arena_id`，使 GP 任务纳入靶场维度筛选。
@@ -135,6 +137,7 @@ $$\text{gp.fitness.min\_rank\_autocorr}' = \max(\text{gp.fitness.min\_rank\_auto
 - `qsuite mining-arena create --name <NAME> --universe <U> --benchmark <B> --start-date <YYYY-MM-DD> --end-date <YYYY-MM-DD> [--market cn_a|crypto] [--neutralize <MODE>] [--exec-price open|vwap] [--bar-interval <IV>] [--min-list-days <N>] [--fee-bps <F>] [--description <D>] [--max-turnover <F>] [--min-margin-bps <F>] [--min-rank-autocorr <F>]`
 - `qsuite mining-arena update <TARGET> [--name ...] [--description ...] [--universe ...] [--benchmark ...] [--neutralize ...] [--exec-price ...] [--bar-interval ...] [--min-list-days ...] [--fee-bps ...] [--start-date ...] [--end-date ...] [--status active|archived] [--max-turnover <F> | --clear-max-turnover] [--min-margin-bps <F> | --clear-min-margin-bps] [--min-rank-autocorr <F> | --clear-min-rank-autocorr]`
 - `qsuite mining-arena archive <TARGET>`（发送 `PUT /api/mining-arenas/{target}` `{"status":"archived"}`）
+- `create` 和 `update` 均支持 `--min-corr-size`、`--max-corr-size`、`--max-abs-corr-size`、`--min-corr-vol`、`--max-corr-vol`、`--max-abs-corr-vol`。未锁定时可用 `qsuite mining-arena update "$ARENA" --max-abs-corr-size 0.20 --clear-min-corr-vol` 设置市值绝对值上限并清空波动率下限。同一项的赋值与清空互斥。
 - `qsuite mining-arena factors <TARGET> [--kind expr|lgbm|linear|gru] [--status accepted|rejected] [--origin llm|gp|gru] [--proposal <ID>] [--job <ID>] [--q <TEXT>] [--sort <SORT>] [--order asc|desc] [--limit <1..=200>] [--offset <N>]`
 - `qsuite mining-arena rejections <TARGET> [--origin llm|gp] [--reason <REASON>] [--proposal <ID>] [--job <ID>] [--limit <1..=200>] [--offset <N>]`
 - 血缘归因（factor v38 / jobs v26）：`mining_arena_factors` 与 `mining_arena_rejections` 持久化可空 `job_id`（LLM / GP / GRU 全引擎写入透传，冲突更新均使用 `COALESCE(<tbl>.job_id, excluded.job_id)` 实现空值安全补填与原始血缘保留；v38 历史回填严格按真实接纳/拒收 `outcome` 匹配且排除 `hash_dup`，多任务歧义或证据不足时一律保持 `NULL`）；`GET /api/factors`（含全局无筛选与 `--arena`/`--proposal`/`--job` 筛选）、`GET /api/mining-arenas/{target}/factors` 与 `GET /api/mining-arenas/{target}/rejections` 同构返回只读 `job_id` / `proposal_id`（经 `LEFT JOIN llm_mining_proposals` 派生）并支持 `proposal_id`（alias `proposal`）与 `job_id`（alias `job`）过滤；`Research` 角色权限不盲信 `origin`/`source`，而是直接核验目标 `job_id` 在 `jobs` / `llm_mining_proposals` / `tasks` 中的真实任务类型与提交归属（凡真实归属他人 LLM 提案或管理员直提 LLM 任务者一律双 ID 脱敏为 `null`），且展示脱敏谓词与筛选谓词 100% 同源，彻底消除存在性 Oracle。
@@ -142,7 +145,7 @@ $$\text{gp.fitness.min\_rank\_autocorr}' = \max(\text{gp.fitness.min\_rank\_auto
 ### 5.3 Web 控制台同步
 
 - `web/src/api/types.ts`：`MiningArenaRecord`、`CreateMiningArenaInput`、`UpdateMiningArenaInput`、`QualityGateConfig` 与 `QualityFailure` 联合类型同步对齐；
-- `web/src/components/MiningArenaModal.tsx`：`cn_a` 靶场创建/编辑弹窗提供 3 项可选入池门槛输入（锁定后仅只读展示）；
+- `web/src/components/MiningArenaModal.tsx` 按市场展示可选入池门槛，锁定后只读。市值和波动率各有下限、上限、绝对值上限三个输入框，与 GP 任务共用校验逻辑。
 - `web/src/components/MiningArenaDetailView.tsx`：概览页仅在靶场配置了任意门槛时展示对应约束卡片，未配置时保持界面极简；
 - `web/src/components/ConsoleUI.tsx`：补充共享 `qualityFailureLabels: Record<QualityFailure, string>`（含 `low_rank_autocorr: '1 日秩自相关过低'`）并入全局词典。
 

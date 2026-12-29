@@ -1538,8 +1538,15 @@ fn v2_rolling_slices_lookup_linear_split_monotone_and_predict_parity() {
     );
 }
 
+#[path = "walk_forward/post_neutralize.rs"]
+mod post_neutralize;
+
 #[test]
 fn post_neutralize_all_models_sharded_replay_warmup_and_hash_parity() {
+    assert_post_neutralize_model_parity(qsuite_combine::PostNeutralizeStyle::Vol);
+}
+
+fn assert_post_neutralize_model_parity(style: qsuite_combine::PostNeutralizeStyle) {
     use qsuite_combine::{
         CombineConfig, CombineInputFactor, CombineRuntimeOptions, CombineShardFinalInput,
         LinearLoss, LinearMethod, LinearTrainParams, PostNeutralizeConfig, PostNeutralizeControls,
@@ -1685,11 +1692,11 @@ fn post_neutralize_all_models_sharded_replay_warmup_and_hash_parity() {
     eval.min_list_days = 0;
     eval.decay = 0;
 
-    let pn_ss = PostNeutralizeConfig {
-        style: PostNeutralizeStyle::Vol,
+    let pn_default = PostNeutralizeConfig {
+        style,
         lookback_days: 20,
         strength: 0.75,
-        controls: PostNeutralizeControls::SectorSize,
+        controls: style.default_controls(),
     };
     let pn_none = PostNeutralizeConfig {
         style: PostNeutralizeStyle::Vol,
@@ -1796,7 +1803,7 @@ fn post_neutralize_all_models_sharded_replay_warmup_and_hash_parity() {
         label_horizon: 1,
         embargo_days: Some(2),
         signal_ema_halflife: ema,
-        post_neutralize: Some(pn_ss.clone()),
+        post_neutralize: Some(pn_default.clone()),
         lgbm: TrainParams {
             num_boost_round: 6,
             early_stopping_rounds: 3,
@@ -1949,7 +1956,7 @@ fn post_neutralize_all_models_sharded_replay_warmup_and_hash_parity() {
             None,
             cfg.post_neutralize.as_ref(),
         );
-        assert!(warmup >= 20);
+        assert_eq!(warmup, pn_default.warmup_days());
         let fields = combine_fields_for_projection(&checked, cfg.post_neutralize.as_ref());
         let mut eng = DataEngine::new(store.clone());
         let ctx = EvalContext::prepare(&mut eng, &eval, warmup, fields).unwrap();

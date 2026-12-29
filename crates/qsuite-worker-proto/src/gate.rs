@@ -47,6 +47,7 @@ pub enum QualityFailure {
     LowRankAutocorr,
     UnstablePeriods,
     SinglePeriodConcentration,
+    StyleExposure,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -177,8 +178,7 @@ pub fn evaluate_quality_gate(
 }
 
 /// Evaluates only the mining arena's configured cross-sectional admission gates
-/// (`min_margin_bps`, `max_two_sided_turnover`, `min_rank_autocorr_1d`,
-/// `min_rank_ic`, `min_rank_ic_ann_ir`).
+/// including its optional style constraints.
 /// Used by single-run GRU `train` inside a gated arena so it can never bypass arena gates
 /// without spuriously applying multi-trial `mine` defaults on ungated arenas.
 pub fn evaluate_arena_admission_gate(
@@ -223,6 +223,9 @@ pub fn evaluate_arena_admission_gate(
         && !at_least(rank_autocorr_1d, min_autocorr)
     {
         failures.push(QualityFailure::LowRankAutocorr);
+    }
+    if !gate.style_gate().evaluate(report).is_empty() {
+        failures.push(QualityFailure::StyleExposure);
     }
     QualityVerdict {
         passed: failures.is_empty(),

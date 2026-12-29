@@ -1,6 +1,7 @@
 use qsuite_combine::{
     COMBINE_CONFIG_FIELDS, DEFAULT_POST_NEUTRALIZE_LOOKBACK_DAYS,
-    MAX_POST_NEUTRALIZE_LOOKBACK_DAYS, MIN_POST_NEUTRALIZE_LOOKBACK_DAYS,
+    MAX_POST_NEUTRALIZE_LOOKBACK_DAYS, MIN_POST_NEUTRALIZE_LOOKBACK_DAYS, PostNeutralizeControls,
+    PostNeutralizeStyle,
 };
 use qsuite_core::MarketDomain;
 use qsuite_factor::{
@@ -294,8 +295,10 @@ pub struct FixedWeightsCapabilities {
 #[derive(Serialize)]
 pub struct PostNeutralizeCapabilities {
     pub markets: Vec<&'static str>,
-    pub styles: Vec<&'static str>,
+    pub styles: Vec<String>,
     pub controls: Vec<&'static str>,
+    pub default_controls_by_style: std::collections::BTreeMap<String, PostNeutralizeControls>,
+    pub controls_by_style: std::collections::BTreeMap<String, Vec<&'static str>>,
     pub default_lookback_days: usize,
     pub recommended_lookback_days: [usize; 2],
     pub lookback_days_range: [usize; 2],
@@ -313,14 +316,35 @@ pub fn build_combine_capabilities_for_market(market: Option<MarketDomain>) -> Co
             "fixed_weights",
         ],
     };
+    let styles = [
+        PostNeutralizeStyle::Vol,
+        PostNeutralizeStyle::Size,
+        PostNeutralizeStyle::VolSize,
+    ];
+    let controls = vec!["sector_size", "sector", "none"];
     CombineCapabilities {
         model_kinds: vec!["lgbm", "linear"],
         linear_methods,
         config_fields: COMBINE_CONFIG_FIELDS,
         post_neutralize: PostNeutralizeCapabilities {
             markets: vec!["cn_a"],
-            styles: vec!["vol"],
-            controls: vec!["sector_size", "none"],
+            styles: styles.iter().map(ToString::to_string).collect(),
+            default_controls_by_style: styles
+                .iter()
+                .map(|&s| (s.to_string(), s.default_controls()))
+                .collect(),
+            controls_by_style: styles
+                .iter()
+                .map(|&s| {
+                    let options = if s.has_size() {
+                        vec!["sector", "none"]
+                    } else {
+                        controls.clone()
+                    };
+                    (s.to_string(), options)
+                })
+                .collect(),
+            controls,
             default_lookback_days: DEFAULT_POST_NEUTRALIZE_LOOKBACK_DAYS,
             recommended_lookback_days: [20, 60],
             lookback_days_range: [
@@ -340,6 +364,7 @@ pub fn build_combine_capabilities_for_market(market: Option<MarketDomain>) -> Co
 
 #[derive(Serialize)]
 pub struct GpMiningCapabilities {
+    pub style_gate_fields: &'static [&'static str],
     pub markets: Vec<&'static str>,
     pub supported_field_groups: &'static [&'static str],
     pub legacy_field_group_aliases: &'static [&'static str],
@@ -348,6 +373,7 @@ pub struct GpMiningCapabilities {
 
 pub fn build_gp_mining_capabilities() -> GpMiningCapabilities {
     GpMiningCapabilities {
+        style_gate_fields: &qsuite_factor_types::gate::StyleGateConfig::FIELDS,
         markets: vec!["cn_a"],
         supported_field_groups: GP_SUPPORTED_CANONICAL_FIELD_GROUPS,
         legacy_field_group_aliases: GP_LEGACY_FIELD_GROUP_ALIASES,
@@ -539,10 +565,13 @@ mod tests {
         assert!(combine_all.linear_methods.contains(&"equal_rank"));
         assert!(combine_all.config_fields.contains(&"post_neutralize"));
         assert_eq!(combine_all.post_neutralize.markets, vec!["cn_a"]);
-        assert_eq!(combine_all.post_neutralize.styles, vec!["vol"]);
+        assert_eq!(
+            combine_all.post_neutralize.styles,
+            vec!["vol", "size", "vol_size"]
+        );
         assert_eq!(
             combine_all.post_neutralize.controls,
-            vec!["sector_size", "none"]
+            vec!["sector_size", "sector", "none"]
         );
         assert_eq!(combine_all.post_neutralize.default_lookback_days, 20);
         assert_eq!(
