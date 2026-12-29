@@ -9,6 +9,27 @@ use std::sync::atomic::{AtomicBool, Ordering};
 const RETRY_SECONDS: [u64; 4] = [3, 10, 20, 30];
 
 impl TaskManager {
+    pub async fn import_arena_snapshot_for_actor(
+        &self,
+        actor: &TaskActor,
+        target: String,
+        input: qsuite_factor_service::ArenaSnapshotRequest,
+    ) -> Result<qsuite_factor_service::ArenaSnapshotReport> {
+        let submitted_by = actor.submitted_by().map(str::to_owned);
+        self.blocking(move |m| {
+            let report = m.factor_service().import_arena_snapshot_with_submitter(
+                &target,
+                &input,
+                submitted_by.as_deref(),
+            )?;
+            if !report.rebuilds.is_empty() {
+                m.wake_tasks();
+            }
+            Ok(report)
+        })
+        .await
+    }
+
     pub async fn create_study_factor_set(
         &self,
         target: String,

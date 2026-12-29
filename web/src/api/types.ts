@@ -460,6 +460,7 @@ export interface FactorSetSliceRecord {
 export interface FactorSetFilterSpec {
   accepted_only?: boolean;
   parent_set_id?: number | null;
+  parent_snapshot_version?: number;
   secondary_set_id?: number | null;
   combine_op?: FactorSetCombineOp | null;
   eval_start?: string | null;
@@ -543,6 +544,8 @@ export interface StudyFactorSetRecord {
   name: string;
   description: string | null;
   source_kind: FactorSetSourceKind;
+  snapshot_version?: number;
+  source_arena_ids?: number[];
   status: FactorSetStatus;
   build_task_id: number | null;
   build_stage: string | null;
@@ -579,6 +582,7 @@ export interface StudyFactorSetPage {
 
 export interface StudyFactorSetDetail extends StudyFactorSetRecord {
   factor_ids: number[];
+  unattached_ids?: number[];
   field_group_counts?: Partial<Record<FieldGroup, number>>;
   quota_shortfalls?: FieldGroupQuotaShortfall[];
   items: FactorSetItemSummary[];

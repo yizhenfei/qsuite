@@ -1,3 +1,4 @@
+mod arena_snapshot;
 mod style_gate;
 use super::*;
 use crate::gru::{RunConfig, execute};

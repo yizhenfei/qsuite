@@ -350,6 +350,13 @@ pub const FACTOR_MIGRATIONS: &[Migration] = &[
         name: "mining_arena_style_gates",
         sql: include_str!("schema_v42.sql"),
     },
+    Migration {
+        disable_foreign_keys: false,
+        namespace: NAMESPACE,
+        version: 43,
+        name: "arena_factor_set_snapshots",
+        sql: include_str!("schema_v43.sql"),
+    },
 ];
 
 fn needs_backfill(conn: &Connection) -> Result<bool> {

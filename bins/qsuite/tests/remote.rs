@@ -1,3 +1,5 @@
+#[path = "remote/arena_intake.rs"]
+mod arena_intake;
 #[path = "remote/post_neutralize.rs"]
 mod post_neutralize;
 

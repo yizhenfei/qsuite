@@ -463,7 +463,8 @@ pub(crate) fn authorize(
             | ["studies", _, "data", "market-stats"]
             | ["studies", _, "data", "market-stats", _, "cancel"]
             | ["studies", _, "seed-runs", _, "cancel" | "retry"]
-            | ["studies", _, "factor-sets", "preview"]
+            | ["studies", _, "factors", "attach-from-arenas"]
+            | ["studies", _, "factor-sets", "preview" | "import"]
             | [
                 "studies",
                 _,
@@ -1730,6 +1731,11 @@ mod tests {
                 Uniform(RoleAccess::ResearchOnly),
             ),
             (
+                "POST",
+                "/studies/{target}/factors/attach-from-arenas",
+                Uniform(RoleAccess::ResearchOnly),
+            ),
+            (
                 "GET",
                 "/studies/{target}/factor-sets",
                 Uniform(RoleAccess::ReadAll),
@@ -1747,6 +1753,11 @@ mod tests {
             (
                 "POST",
                 "/studies/{target}/factor-sets/preview",
+                Uniform(RoleAccess::ResearchOnly),
+            ),
+            (
+                "POST",
+                "/studies/{target}/factor-sets/import",
                 Uniform(RoleAccess::ResearchOnly),
             ),
             (

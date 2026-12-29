@@ -1,4 +1,6 @@
 use crate::*;
+mod arena_intake;
+use arena_intake::{ArenaSelection, ImportSnapshot};
 #[derive(Subcommand)]
 pub enum Factor {
     Check {
@@ -24,9 +26,18 @@ pub enum Factor {
         #[arg(long)]
         watermark: Option<String>,
     },
-    /// Attach an existing global factor to the active study.
+    /// Attach one global factor or import accepted arena factors as study drafts.
     Attach {
-        target: String,
+        #[arg(
+            required_unless_present = "from_arena",
+            conflicts_with = "arena_selection"
+        )]
+        target: Option<String>,
+        #[command(flatten)]
+        selection: ArenaSelection,
+        /// Preview batch additions and skipped factors without attaching them.
+        #[arg(long, requires = "from_arena", conflicts_with = "target")]
+        dry_run: bool,
     },
     Eval {
         target: String,
@@ -237,10 +248,14 @@ impl Factor {
                     "study": c.cfg.study,
                 })),
             ),
-            Self::Attach { target } => c.post(
-                &format!("{}/factors", c.cfg.study_path(None)?),
-                json!({ "factor": target }),
-            ),
+            Self::Attach { target, selection, dry_run } => {
+                let path = format!("{}/factors", c.cfg.study_path(None)?);
+                if let Some(target) = target {
+                    c.post(&path, json!({ "factor": target }))
+                } else {
+                    c.post(&format!("{path}/attach-from-arenas"), selection.body(dry_run))
+                }
+            }
             Self::Eval {
                 target,
                 arena,
@@ -1515,6 +1530,8 @@ impl MiningArena {
 }
 #[derive(Subcommand)]
 pub enum FactorSet {
+    /// Import a fixed snapshot of accepted arena expressions, or replace one after preview.
+    Import(ImportSnapshot),
     List {
         #[arg(long)]
         tag: Vec<String>,
@@ -1592,6 +1609,7 @@ impl FactorSet {
     pub fn run(self, c: &Client) -> Result<Value> {
         let path = format!("{}/factor-sets", c.cfg.study_path(None)?);
         match self {
+            Self::Import(input) => input.run(c, &path),
             Self::List {
                 tag,
                 include_archived,
