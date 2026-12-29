@@ -382,7 +382,7 @@ struct MiningSession<'a> {
     eval: Option<EvalConfig>,
     ts_eval: Option<(Vec<String>, qsuite_eval::TimeSeriesEvalConfig)>,
     style_gate: StyleGateConfig,
-    arena_style_gate: StyleGateConfig,
+    arena_gate: Option<ArenaAdmissionGate>,
     fp: FingerprintConfig,
     context: Option<ContextMeta>,
     round_accepted: HashMap<usize, (String, i64)>,
@@ -860,9 +860,9 @@ impl<'a> MineOrchestrator<'a> {
 }
 
 impl<'a> MineOrchestrator<'a> {
-    fn audit_config_toml(&self) -> String {
+    fn audit_config_toml(&self) -> Result<String, LlmError> {
         let Ok(mut raw) = self.raw_config_toml.parse::<toml::Table>() else {
-            return self.raw_config_toml.clone();
+            return Ok(self.raw_config_toml.clone());
         };
         let mut changed = raw
             .get_mut("llm")
@@ -871,16 +871,16 @@ impl<'a> MineOrchestrator<'a> {
             .is_some();
         if !self.config.style_gate.is_empty() {
             let style = toml::Value::try_from(self.config.style_gate)
-                .expect("validated style limits are serializable");
+                .map_err(|e| LlmError::Config(e.to_string()))?;
             if raw.get("style_gate") != Some(&style) {
                 raw.insert("style_gate".into(), style);
                 changed = true;
             }
         }
         if changed {
-            return toml::to_string(&raw).expect("serializable TOML table");
+            return toml::to_string(&raw).map_err(|e| LlmError::Config(e.to_string()));
         }
-        self.raw_config_toml.clone()
+        Ok(self.raw_config_toml.clone())
     }
 
     fn crowded_list(&self, mining_arena_id: i64) -> Result<Vec<SanitizedCrowdedEntry>, LlmError> {
@@ -1088,7 +1088,7 @@ impl<'a> MineOrchestrator<'a> {
                     model: &self.config.llm.model,
                     endpoint: &self.config.llm.endpoint,
                     config_hash: &config_hash,
-                    config_toml: &self.audit_config_toml(),
+                    config_toml: &self.audit_config_toml()?,
                 };
                 match &self.job {
                     Some(job) => (job.create_run)(input)?,
@@ -1192,7 +1192,7 @@ impl<'a> MineOrchestrator<'a> {
                 eval: session_eval,
                 ts_eval: session_ts_eval,
                 style_gate: self.config.style_gate,
-                arena_style_gate: range.style_gate(),
+                arena_gate: range.admission_gate(),
                 fp: FingerprintConfig {
                     sample_days: dedup_gate.sample_days,
                     coarse_margin: dedup_gate.coarse_margin,
@@ -2301,8 +2301,12 @@ impl<'a> MineOrchestrator<'a> {
             (!candidate.hypothesis.trim().is_empty()).then_some(candidate.hypothesis.as_str());
         // A stricter task must not blacklist the expression for other LLM or GP jobs.
         let task_only_style_rejection = task_restricted_probe
-            || (!style_failures.is_empty()
-                && session.arena_style_gate.evaluate(&report).is_empty());
+            || is_task_only_style_rejection(
+                &style_failures,
+                &report,
+                universe_avg,
+                session.arena_gate.as_ref(),
+            );
         let reserve = if !style_failures.is_empty() || task_restricted_probe {
             false
         } else {
@@ -3087,8 +3091,12 @@ impl MineOrchestrator<'_> {
                     if let Some(Ok(eval)) = variant.evaluation
                         && !eval.style_failures.is_empty()
                     {
-                        original.task_restricted_probe |=
-                            session.arena_style_gate.evaluate(&eval.report).is_empty();
+                        original.task_restricted_probe |= is_task_only_style_rejection(
+                            &eval.style_failures,
+                            &eval.report,
+                            eval.universe_avg,
+                            session.arena_gate.as_ref(),
+                        );
                         original
                             .probe_style_failures
                             .insert(window, eval.style_failures);

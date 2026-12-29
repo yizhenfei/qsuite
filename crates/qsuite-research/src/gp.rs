@@ -1008,8 +1008,12 @@ impl GpStyleCheck {
         range: &MiningArenaRecord,
     ) -> Self {
         let failures = config.style_gate.evaluate(&eval.report);
-        let task_only =
-            !failures.is_empty() && range.style_gate().evaluate(&eval.report).is_empty();
+        let task_only = qsuite_worker_proto::gate::is_task_only_style_rejection(
+            &failures,
+            &eval.report,
+            eval.universe_avg,
+            range.admission_gate().as_ref(),
+        );
         if !failures.is_empty() {
             eval.verdict.passed = false;
         }

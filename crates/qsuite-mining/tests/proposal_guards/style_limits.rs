@@ -140,6 +140,60 @@ fn task_only_style_limit_allows_the_next_job_to_reevaluate_the_expression() {
 }
 
 #[test]
+fn task_style_failure_does_not_hide_an_arena_quality_rejection() {
+    let tmp = Temp::new();
+    let store = FactorService::open_pool_default(tmp.0.join("factors.db")).unwrap();
+    let arena_id = seed_arena(&store);
+    store
+        .update_mining_arena(
+            "guards_arena",
+            UpdateMiningArenaInput {
+                min_rank_ic_ann_ir: Some(Some(1_000_000.0)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let raw = format!("{BASE_TOML}\n[style_gate]\nmax_abs_corr_size = 0.2");
+    let mut miner = MineOrchestrator::with_local_engine(
+        qsuite_data_engine::DataEngine::new(fixture(&tmp.0.join("data"))),
+        &store,
+        MineConfig::parse_toml(&raw).unwrap(),
+        raw,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .with_mining_arena_id(arena_id);
+    let provider = MockProvider::new(vec![
+        json!({"candidates": [{
+            "name": "momentum",
+            "hypothesis": "price momentum",
+            "expr_toml": "[steps]\noutput = 'cs_rank(ts_ret(close, 1))'"
+        }]})
+        .to_string(),
+    ]);
+    let run = miner.run(&provider, None, None).unwrap();
+    let attempts = store.list_mining_attempts(run.run_id).unwrap();
+    assert_eq!(attempts.len(), 1);
+    let diag: Value = serde_json::from_str(&attempts[0].diagnostic_json).unwrap();
+    assert_eq!(
+        diag["detail"]["style_failures"],
+        json!(["high_abs_corr_size"])
+    );
+    assert!(
+        diag["detail"]["failures"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("low_rank_ic_ir"))
+    );
+    assert_eq!(
+        store
+            .list_arena_rejection_hashes(arena_id, None, 10)
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
 fn new_limits_preserve_empty_config_and_fail_for_unsupported_markets() {
     let base = MineConfig::parse_toml(BASE_TOML).unwrap();
     let empty = MineConfig::parse_toml(&format!("{BASE_TOML}\n[style_gate]\n")).unwrap();

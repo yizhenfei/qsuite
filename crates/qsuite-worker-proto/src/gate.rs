@@ -236,6 +236,18 @@ pub fn evaluate_arena_admission_gate(
     }
 }
 
+/// A style failure is private only when the candidate passes every shared
+/// arena threshold. The task's own quality verdict can include stricter limits.
+pub fn is_task_only_style_rejection(
+    failures: &[StyleFailure],
+    report: &FactorEvalReport,
+    universe_avg: f64,
+    arena: Option<&ArenaAdmissionGate>,
+) -> bool {
+    !failures.is_empty()
+        && arena.is_none_or(|gate| evaluate_arena_admission_gate(report, universe_avg, gate).passed)
+}
+
 pub fn should_flip_sign(report: &FactorEvalReport, cfg: &QualityGateConfig) -> bool {
     should_flip_mean(report.rank_ic.mean, cfg)
 }

@@ -15,7 +15,10 @@ impl KernelBackend for StyleBackend {
         req: ComputeRequest,
         stop: &AtomicBool,
     ) -> Result<ComputeResponse, ProtoError> {
-        let probe = matches!(&req, ComputeRequest::EvalCandidates(b) if b.probe);
+        let (probe, min_rank_autocorr_1d) = match &req {
+            ComputeRequest::EvalCandidates(b) => (b.probe, b.quality_gate.min_rank_autocorr_1d),
+            _ => (false, None),
+        };
         if let ComputeRequest::EvalGpBatch(batch) = &req {
             if batch.subperiod_count == 4 {
                 assert_eq!(batch.style_gate.max_abs_corr_size, Some(0.2));
@@ -32,12 +35,20 @@ impl KernelBackend for StyleBackend {
             self.probed |= probe;
             for item in &mut out.items {
                 let ev = item.evaluation.as_mut().unwrap().as_mut().unwrap();
-                ev.verdict.passed = true;
                 ev.report.research = Some(ResearchMetrics {
                     corr_size: Some(self.size),
                     corr_vol: Some(0.1),
                     ..Default::default()
                 });
+                // Both the original and every probe lack the required autocorrelation.
+                ev.verdict = evaluate_arena_admission_gate(
+                    &ev.report,
+                    ev.universe_avg,
+                    &ArenaAdmissionGate {
+                        min_rank_autocorr_1d,
+                        ..Default::default()
+                    },
+                );
             }
         }
         Ok(response)
@@ -46,25 +57,6 @@ impl KernelBackend for StyleBackend {
 
 #[test]
 fn gp_training_and_probes_respect_arena_and_job_without_cross_job_rejections() {
-    let f = Fixture::new();
-    let svc = &f.store;
-    let arena = svc
-        .create_mining_arena(CreateMiningArenaInput {
-            market: "cn_a",
-            bar_interval: "1d",
-            name: "gp_style",
-            universe: "all-stock",
-            benchmark: "000300.SH",
-            min_list_days: 60,
-            neutralize: "sector",
-            exec_price: "open",
-            start_date: "2020-01-01",
-            end_date: "2024-12-31",
-            min_corr_vol: Some(-0.15),
-            max_abs_corr_size: Some(0.4),
-            ..Default::default()
-        })
-        .unwrap();
     let mut cfg = GpMineConfig {
         seed: GpSeedConfig {
             mode: GpSeedMode::Random,
@@ -88,7 +80,31 @@ fn gp_training_and_probes_respect_arena_and_job_without_cross_job_rejections() {
     };
     cfg.space.window_grid = vec![5];
     cfg.window_probe.grid = vec![5, 10, 20];
-    for (name, size, task_only) in [("extra", 0.25, true), ("arena", 0.45, false)] {
+    for (name, size, min_rank_autocorr_1d, task_only) in [
+        ("extra", 0.25, None, true),
+        ("arena", 0.45, None, false),
+        ("mixed", 0.25, Some(0.1), false),
+    ] {
+        let f = Fixture::new();
+        let svc = &f.store;
+        let arena = svc
+            .create_mining_arena(CreateMiningArenaInput {
+                market: "cn_a",
+                bar_interval: "1d",
+                name: "gp_style",
+                universe: "all-stock",
+                benchmark: "000300.SH",
+                min_list_days: 60,
+                neutralize: "sector",
+                exec_price: "open",
+                start_date: "2020-01-01",
+                end_date: "2024-12-31",
+                min_rank_autocorr_1d,
+                min_corr_vol: Some(-0.15),
+                max_abs_corr_size: Some(0.4),
+                ..Default::default()
+            })
+            .unwrap();
         let run = svc
             .create_gp_mining_run(CreateGpMiningRunInput {
                 mining_arena_id: arena.id,
@@ -131,8 +147,17 @@ fn gp_training_and_probes_respect_arena_and_job_without_cross_job_rejections() {
             .unwrap();
         assert_eq!(detail.run.total_accepted, 0);
         assert!(!detail.elites.is_empty());
+        let hashes = svc
+            .list_arena_rejection_hashes(arena.id, None, 100)
+            .unwrap();
+        assert_eq!(hashes.is_empty(), task_only, "{name}");
         for e in &detail.elites {
             let diag: serde_json::Value = serde_json::from_str(&e.diagnostic_json).unwrap();
+            if min_rank_autocorr_1d.is_some() {
+                let gate = diag.get("gate1").unwrap_or(&diag);
+                assert_eq!(gate["failures"][0], "low_rank_autocorr");
+                assert!(hashes.iter().any(|h| h.expr_hash == e.expr_hash), "{diag}");
+            }
             match e.outcome {
                 GpEliteOutcome::Gate1Failed => {
                     assert_eq!(diag["style_failures"][0], "high_abs_corr_size");
@@ -151,10 +176,6 @@ fn gp_training_and_probes_respect_arena_and_job_without_cross_job_rejections() {
                 other => panic!("unexpected {other:?}: {diag}"),
             }
         }
-        let hashes = svc
-            .list_arena_rejection_hashes(arena.id, None, 100)
-            .unwrap();
-        assert_eq!(hashes.is_empty(), task_only);
     }
 }
 
