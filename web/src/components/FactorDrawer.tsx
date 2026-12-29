@@ -5,10 +5,11 @@ import type {
   CurationAssetScope, CurationOverride, CurationVerdict, FactorCurationRecord,
   FactorEvalWithDetail, FactorFullDetail, FactorKind, FactorArenaMembership, FactorRecord,
   FactorStatus, GruFactorSpec, LgbmFactorSpec, MarketDomain, MiningArenaFactorStatus, QuantileSummary,
-  RelatedFactorSummary, UpdateFactor,
+  RelatedFactorSummary, ScopeCoverage, UpdateFactor,
 } from '../api/types';
 import { miningArenaFactorOriginLabels, miningArenaFactorStatusLabels } from './ConsoleUI';
-import { Dialog, Empty, ErrorText, dateLabel, errorMessage, useQuery } from './ui';
+import { Dialog, Empty, ErrorText, Pagination, dateLabel, errorMessage, useQuery } from './ui';
+import { ModelScopeSummary } from './ScopeFields';
 import CombineDiffCard from './CombineDiffCard';
 import { features, losses } from './gru';
 import { preprocessing, targets, windows } from './combine';
@@ -445,6 +446,7 @@ function Evaluations({
           ['平均持仓 / 股票池', `${metric(selected.avg_long_count, 1)} / ${metric(selected.avg_pool_count, 1)}`],
         ].map(([label, value]) => <div key={label}><dt className="muted">{label}</dt><dd className="mono">{value}</dd></div>)}
       </dl>
+      {detail.scope_coverage && <CoverageTable key={selected.id} coverage={detail.scope_coverage} />}
       <Quantiles data={detail.quantiles} />
       <section className="surface">
         <div className="panel-heading bordered"><h3 className="strong">年度明细</h3></div>
@@ -466,11 +468,32 @@ function Evaluations({
   );
 }
 
+function CoverageTable({ coverage }: { coverage: ScopeCoverage }) {
+  const [page, setPage] = useState(0);
+  const size = 12;
+  const { daily, prediction_ratio, universe_ratio } = coverage;
+  return <details className="surface factor-card">
+    <summary>信号覆盖率 · 预测范围 {percent(prediction_ratio)} · 母池 {percent(universe_ratio)}</summary>
+    <div className="table-scroll">
+      <table className="data-table compact" aria-label="逐日信号覆盖">
+        <thead><tr><th>交易日</th><th className="numeric">母池股票</th>
+          <th className="numeric">预测范围</th><th className="numeric">有效信号</th></tr></thead>
+        <tbody>{daily.slice(page * size, (page + 1) * size).map(row => <tr className="mono" key={row.date}>
+          <td>{row.date}</td><td className="numeric">{row.universe_count}</td>
+          <td className="numeric">{row.prediction_count}</td><td className="numeric">{row.signal_count}</td>
+        </tr>)}</tbody>
+      </table>
+    </div>
+    <Pagination page={page} hasNext={(page + 1) * size < daily.length} onChange={setPage} />
+  </details>;
+}
+
 function GruModel({ spec }: { spec: GruFactorSpec }) {
   const c = spec.gru_config;
   const g = c.gru;
   const labels = useStudyLabels();
   return <>
+    <ModelScopeSummary config={c} selectionUniverse={spec.selection_universe} />
     <FactGrid items={[
       ['训练股票池 / 基准', labels.universe(spec.train_universe) + ' / ' + labels.benchmark(spec.train_benchmark)],
       ['训练区间', dateRange(spec.train_start_date, spec.train_end_date)],
@@ -518,6 +541,7 @@ function Combination({ spec, navigate, busy }: { spec: LgbmFactorSpec; navigate:
   return (
     <>
       {spec.combine_diff && <CombineDiffCard diff={spec.combine_diff} />}
+      <ModelScopeSummary config={config} selectionUniverse={spec.selection_universe} />
       <FactGrid items={[
         ...(spec.factor_set_id ? [['输入因子集', spec.factor_set_name ?? '#' + spec.factor_set_id] as [string, string]] : []),
         ['训练股票池 / 基准', <><span className="mono">{labels.universe(spec.train_universe)} / {labels.benchmark(spec.train_benchmark)}</span>

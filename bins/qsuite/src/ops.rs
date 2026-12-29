@@ -30,6 +30,7 @@ pub struct TaskEventsPage {
 #[derive(Subcommand)]
 pub enum Gru {
     Start {
+        /// JSON request file. Set scope_universe and predict_scope under gru_config for training or mine_config.walk_forward for search.
         #[arg(long)]
         config: PathBuf,
         #[arg(long)]

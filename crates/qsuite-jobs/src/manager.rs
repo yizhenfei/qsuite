@@ -80,6 +80,7 @@ mod arena_imports;
 mod curation;
 mod factor_sets;
 mod rolling_eta;
+mod scope;
 mod seed_runs;
 mod wave;
 

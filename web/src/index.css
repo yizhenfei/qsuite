@@ -778,12 +778,13 @@ select.work-select, input.work-select:not([type='checkbox']) { width: auto; max-
 .combine-view .factor-table .factor-name { max-width: 240px; }
 .combine-gain { display: grid; grid-template-columns: minmax(68px, 1fr) 8ch; gap: 10px; align-items: center; text-align: right; }
 @media (max-width: 600px) {
-  .combine-view .combine-filters, .combine-form .field-grid.two { grid-template-columns: minmax(0, 1fr); }
+  .combine-view .combine-filters, .combine-form .field-grid.two, .field-grid.two.scope-fields { grid-template-columns: minmax(0, 1fr); }
   .combine-form .field-grid.four { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .combine-form .field-grid label { display: flex; flex-direction: column; justify-content: end; min-width: 0; }
+  .combine-form .field-grid > label { display: flex; flex-direction: column; justify-content: end; min-width: 0; }
 }
 
-.dialog-body .factor-table input[type='radio'] { width: 14px; height: 14px; margin: 0; padding: 0; accent-color: var(--blue); }
+.dialog-body :is(.factor-table, .scope-fields) input[type='radio'] { width: 14px; height: 14px; margin: 0; padding: 0; accent-color: var(--blue); }
+.scope-fields .gru-choices label:has(:checked) { color: var(--blue); }
 .set-choice { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .combine-form .field-grid > label { min-width: 0; }
 .combine-form .dialog-footer { flex-wrap: wrap; }

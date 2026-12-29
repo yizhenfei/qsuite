@@ -82,6 +82,7 @@ fn sample_report(expr_hash: &str, eval_hash: &str, rank_ic: f64, ir: f64) -> Fac
         win_rate: Some(0.6),
     };
     FactorEvalReport {
+        scope_coverage: None,
         research: Some(ResearchMetrics {
             rank_ic_1d: Some(rank_ic),
             rank_ic_5d: Some(rank_ic),

@@ -16,6 +16,7 @@ use qsuite_store::DataStore;
 
 use crate::{train::section_loss, *};
 mod observation;
+mod scope_universe;
 
 fn fixture() -> (tempfile::TempDir, DataStore, Vec<TradeDate>) {
     sized_market(12, false)
@@ -1363,6 +1364,7 @@ fn base_investable_and_sample_filter_match_across_combine_and_gru() {
 
     // Even when sample_filter sets exclude_suspended=false and exclude_st=false, base investable is never relaxed
     let relaxed = qsuite_combine::Sampling {
+        scope_universe: None,
         filter: Box::new(qsuite_combine::SampleFilter {
             exclude_suspended: false,
             exclude_st: false,
@@ -1563,6 +1565,7 @@ fn p0_parallel_fold_and_seed_training_is_bit_exact_with_recursive_extra_and_filt
     eval.end = Some(dates[42]);
     let extra = [FactorSpec::parse_toml("[steps]\noutput = 'ts_sma(close, 3, 1)'").unwrap()];
     let cfg = GruTrainConfig {
+        scope_universe: None,
         window_mode: WindowMode::Rolling,
         train_window: 5,
         valid_window: 2,
@@ -2123,6 +2126,7 @@ fn p2_sharded_gru_train_and_finalize_is_bit_exact_with_recursive_extra_and_filte
     eval.end = Some(dates[42]);
     let extra = vec![FactorSpec::parse_toml("[steps]\noutput = 'ts_sma(close, 3, 1)'").unwrap()];
     let cfg = GruTrainConfig {
+        scope_universe: None,
         window_mode: WindowMode::Rolling,
         train_window: 5,
         valid_window: 2,

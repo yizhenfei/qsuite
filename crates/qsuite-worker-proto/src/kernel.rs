@@ -842,6 +842,12 @@ impl ComputeKernel {
                 }
                 _ => self.market_hint(data)?,
             },
+            ComputeRequest::FinalizeCombine(r) if r.combine_config.scope_universe.is_some() => {
+                self.market_hint(data)?
+            }
+            ComputeRequest::FinalizeGru(r) if r.gru_config.scope_universe.is_some() => {
+                self.market_hint(data)?
+            }
             ComputeRequest::RunCombine(_)
             | ComputeRequest::RunCombineShard(_)
             | ComputeRequest::EvalCombine(_)
@@ -870,7 +876,9 @@ impl ComputeKernel {
             }
             ComputeRequest::RunCryptoBacktest(r) => r.blobs.len() as u64,
             ComputeRequest::PrepareCombine(_) => 0,
-            ComputeRequest::FinalizeCombine(r) => (r.blobs.len() as u64).saturating_mul(4),
+            ComputeRequest::FinalizeCombine(r) => (r.blobs.len() as u64)
+                .saturating_mul(4)
+                .saturating_add(r.scope_pool_bytes(latest, sec)),
             ComputeRequest::RunCombine(r) => {
                 let days = trading_days(r.segment_start, r.segment_end);
                 r.estimate_resources(days, securities, safe_limit_bytes)
@@ -899,7 +907,9 @@ impl ComputeKernel {
                 estimate_eval_gp_batch_private_bytes(r, days, sec, self.pool.num_threads())
             }
             ComputeRequest::PrepareGru(_) => 0,
-            ComputeRequest::FinalizeGru(r) => (r.blobs.len() as u64).saturating_mul(4),
+            ComputeRequest::FinalizeGru(r) => (r.blobs.len() as u64)
+                .saturating_mul(4)
+                .saturating_add(r.scope_pool_bytes(latest, sec)),
             ComputeRequest::RunGruTrain(r) => {
                 let days = trading_days(r.eval.start, r.eval.end)
                     .saturating_add(r.gru_config.required_history_days() as u64);
@@ -920,7 +930,8 @@ impl ComputeKernel {
                 let cache_budget = fold_bytes.min(gru_cap);
                 grid.saturating_add(cache_budget)
                     .saturating_add(sample_bytes(
-                        r.gru_config.sample_filter.is_some(),
+                        r.gru_config.sample_filter.is_some()
+                            || r.gru_config.scope_universe.is_some(),
                         days,
                         sec,
                     ))
@@ -945,7 +956,8 @@ impl ComputeKernel {
                 let cache_budget = fold_bytes.min(gru_cap);
                 grid.saturating_add(cache_budget)
                     .saturating_add(sample_bytes(
-                        r.gru_config.sample_filter.is_some(),
+                        r.gru_config.sample_filter.is_some()
+                            || r.gru_config.scope_universe.is_some(),
                         days,
                         sec,
                     ))
@@ -2731,7 +2743,11 @@ fn estimate_combine_resources(
     let train = (config.train_window as u64)
         .saturating_mul(row_bytes)
         .min(cap);
-    let samples = sample_bytes(config.sample_filter.is_some(), days, securities as u64);
+    let samples = sample_bytes(
+        config.sample_filter.is_some() || config.scope_universe.is_some(),
+        days,
+        securities as u64,
+    );
     let window = config
         .train_window
         .saturating_add(config.valid_window)
@@ -2744,6 +2760,38 @@ fn estimate_combine_resources(
         scratch_bytes,
         combine_slots: 1,
     }
+}
+
+// Finalization reconstructs the prediction pool for the coverage denominators.
+impl FinalizeCombineRequest {
+    pub fn scope_pool_bytes(&self, latest: Option<qsuite_core::TradeDate>, sec: u64) -> u64 {
+        sample_bytes(
+            self.combine_config.scope_universe.is_some(),
+            estimate_trading_days(self.segment_start, self.segment_end, latest)
+                .saturating_add(self.combine_config.required_history_days() as u64),
+            sec,
+        )
+    }
+}
+
+impl FinalizeGruRequest {
+    pub fn scope_pool_bytes(&self, latest: Option<qsuite_core::TradeDate>, sec: u64) -> u64 {
+        gru_scope_pool_bytes(&self.gru_config, &self.eval, latest, sec)
+    }
+}
+
+pub fn gru_scope_pool_bytes(
+    config: &qsuite_factor_types::gru::GruTrainConfig,
+    eval: &EvalConfig,
+    latest: Option<qsuite_core::TradeDate>,
+    sec: u64,
+) -> u64 {
+    sample_bytes(
+        config.scope_universe.is_some(),
+        estimate_trading_days(eval.start, eval.end, latest)
+            .saturating_add(config.required_history_days() as u64),
+        sec,
+    )
 }
 
 fn sample_bytes(enabled: bool, days: u64, sec: u64) -> u64 {
@@ -2812,6 +2860,7 @@ fn estimate_source_recompute_bytes(
             input_exprs,
             extra_exprs,
             leg_sources,
+            sampling,
             ..
         } => {
             if !leg_sources.is_empty() {
@@ -2826,7 +2875,18 @@ fn estimate_source_recompute_bytes(
             let features = ((input_exprs.len() + extra_exprs.len()).max(1)) as u64;
             let raw_grid =
                 checked_mul(checked_mul(cells, features, "lgbm_cells")?, 4, "lgbm_grid")?;
-            checked_add(raw_grid.min(SPILL_CAP_BYTES), signal_f64, "lgbm_total")
+            let pool = sample_bytes(
+                sampling
+                    .as_ref()
+                    .is_some_and(|s| s.scope_universe.is_some()),
+                days,
+                securities,
+            );
+            checked_add(
+                raw_grid.min(SPILL_CAP_BYTES),
+                checked_add(signal_f64, pool, "lgbm_pool")?,
+                "lgbm_total",
+            )
         }
         WireFactorSource::Gru {
             gru_config,
@@ -2862,7 +2922,12 @@ fn estimate_source_recompute_bytes(
                 "gru_batch_bytes",
             )?;
             let with_batch = checked_add(feature_grid, seq_batch, "gru_grid_plus_batch")?;
-            checked_add(with_batch, signal_f64, "gru_total")
+            let pool = sample_bytes(gru_config.scope_universe.is_some(), total_days, securities);
+            checked_add(
+                with_batch,
+                checked_add(signal_f64, pool, "gru_pool")?,
+                "gru_total",
+            )
         }
     }
 }
@@ -3123,7 +3188,9 @@ fn factor_signal_memory_parts(source: &WireFactorSource, eval_days: u64, sec: u6
     };
     let filtered = match source {
         WireFactorSource::Combine { sampling, .. } => sampling.is_some(),
-        WireFactorSource::Gru { gru_config, .. } => gru_config.sample_filter.is_some(),
+        WireFactorSource::Gru { gru_config, .. } => {
+            gru_config.sample_filter.is_some() || gru_config.scope_universe.is_some()
+        }
         _ => false,
     };
     (

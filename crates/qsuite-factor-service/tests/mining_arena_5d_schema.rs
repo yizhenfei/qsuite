@@ -54,6 +54,7 @@ fn sample_report(
     let start_date: TradeDate = start.parse().unwrap();
     let end_date: TradeDate = end.parse().unwrap();
     FactorEvalReport {
+        scope_coverage: None,
         research: Some(ResearchMetrics {
             rank_ic_1d: Some(0.008),
             rank_ic_5d: Some(rank_ic_mean),

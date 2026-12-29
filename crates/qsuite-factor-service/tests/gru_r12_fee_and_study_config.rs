@@ -40,6 +40,7 @@ impl Drop for TempDir {
 
 fn sample_report(expr_hash: &str, ic_horizon: usize, fee_bps: f64) -> FactorEvalReport {
     FactorEvalReport {
+        scope_coverage: None,
         expr_hash: expr_hash.into(),
         eval_config_hash: format!("eval-{expr_hash}-h{ic_horizon}-f{}", fee_bps.to_bits()),
         param_overrides_json: "{}".into(),

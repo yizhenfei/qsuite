@@ -896,4 +896,8 @@ mod tests {
 #[cfg(test)]
 mod fixed_weights_tests;
 #[cfg(test)]
+mod gru_scope_tests;
+#[cfg(test)]
 mod model_tests;
+#[cfg(test)]
+mod scope_universe_tests;

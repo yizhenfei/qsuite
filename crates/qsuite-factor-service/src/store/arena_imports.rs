@@ -641,6 +641,7 @@ fn reconstruct_cn_a_report(r: &rusqlite::Row<'_>) -> Result<(i64, i64, FactorEva
     let expr_hash: String = r.get("expr_hash")?;
     let top_bottom_spread_ann: Option<f64> = r.get("top_bottom_spread_ann")?;
     let report = FactorEvalReport {
+        scope_coverage: detail.scope_coverage,
         research: detail.research,
         expr_hash,
         eval_config_hash: r.get("eval_config_hash")?,

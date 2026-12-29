@@ -67,6 +67,7 @@ fn setup() -> (tempfile::TempDir, JobManager, axum::Router) {
 
 fn make_eval_report(factor: &FactorRecord, hash: &str, fee_bps: f64) -> FactorEvalReport {
     FactorEvalReport {
+        scope_coverage: None,
         expr_hash: factor.expr_hash.clone(),
         eval_config_hash: hash.to_owned(),
         param_overrides_json: "{}".to_owned(),

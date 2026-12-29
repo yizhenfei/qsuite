@@ -58,6 +58,7 @@ fn mock_report(expr_hash: &str, end_date: &str) -> FactorEvalReport {
         win_rate: Some(0.65),
     };
     FactorEvalReport {
+        scope_coverage: None,
         research: None,
         expr_hash: expr_hash.to_owned(),
         eval_config_hash: "gp-mock-eval".into(),

@@ -27,6 +27,21 @@ qsuite factor-set show "$SET_ID" --json
 qsuite factor-set create --name "$SET_NAME" --factors "$FACTOR_IDS" --json
 ```
 
+## 在同一课题中按指数建模
+
+全市场 A 股课题可按指数成分筛选因子、训练模型。创建滚动集或指定评测日期的静态集时，在 `spec.scope_universe` 填写指数代码。每个观察日只纳入当日已生效、同时符合课题条件的股票。建集后，LightGBM、线性和课题 GRU 会继承该范围，显式指定不同的指数会被拒绝。
+
+对尚未指定子池的集合，可以保留选片结果，只在合成时指定训练范围。以下命令分别预检中证 800 内预测和全市场预测。去掉 `--dry-run` 即可提交。
+
+```bash
+qsuite combine run --factor-set "$SET_ID" --dry-run --json \
+  --overrides '{"scope_universe":"000906.SH"}'
+qsuite combine run --factor-set "$SET_ID" --dry-run --json \
+  --overrides '{"scope_universe":"000906.SH","predict_scope":"all"}'
+```
+
+预检结果中的 `selection_universe`、`train_universe` 和 `predict_universe` 分别表示选片、训练和预测的股票池。默认 `filtered` 仅输出子池内通过当日样本过滤的股票。`all` 复用子池拟合的变换参数，向母课题的可预测股票输出分数。模型报告可分别查看预测覆盖率和母池覆盖率。参见[分池建集、预测与盲测续滚](../design/factor-set-combine-scope.md)。
+
 ## 可选的合成后中性化
 
 对 A 股股票截面，可在每日信号合成后、EMA 平滑前削弱市值和波动率暴露。以下命令预检联合中性化，保留行业均值，移除两个方向各 80% 的行业内线性暴露。

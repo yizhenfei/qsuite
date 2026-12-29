@@ -40,6 +40,8 @@ pub struct FactorCorrNeighbor {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FactorCorrResult {
     pub mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_universe: Option<qsuite_core::SecurityId>,
     pub segment_seq: i32,
     pub date_range: [String; 2],
     pub factor_ids: Vec<i64>,
@@ -56,6 +58,8 @@ pub struct FactorCorrResult {
 #[derive(Debug, Clone, Serialize)]
 pub struct FactorCorrRecord {
     pub corr_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope_universe: Option<qsuite_core::SecurityId>,
     pub task_id: i64,
     pub study_id: i64,
     pub segment_seq: i32,
@@ -244,6 +248,7 @@ fn load_corr_row(
         .transpose()?;
     Ok(Some(FactorCorrRecord {
         corr_id: format!("fc_{task_id}"),
+        scope_universe: spec.eval_config.scope_universe,
         task_id,
         study_id,
         segment_seq,
@@ -652,6 +657,11 @@ impl JobManager {
                     "factor set #{set_id} has no members"
                 )));
             }
+            if let Some(scope) = set_detail.set.spec.scope_universe.as_deref() {
+                eval_config.scope_universe =
+                    FactorService::validate_scope_universe(&study, Some(scope))?;
+                self.validate_scope_index(Some(scope))?;
+            }
             set_detail.factor_ids
         } else {
             Vec::new()
@@ -770,6 +780,7 @@ impl JobManager {
         self.wake_tasks();
         Ok(FactorCorrRecord {
             corr_id: format!("fc_{task_id}"),
+            scope_universe: spec.eval_config.scope_universe,
             task_id,
             study_id: study.id,
             segment_seq,
@@ -919,6 +930,7 @@ impl JobManager {
                     }
                     FactorCorrResult {
                         mode: "matrix".into(),
+                        scope_universe: spec.eval_config.scope_universe,
                         segment_seq,
                         date_range: spec.date_range,
                         factor_ids: spec.factor_ids,
@@ -976,6 +988,7 @@ impl JobManager {
                     }
                     FactorCorrResult {
                         mode: "against_set".into(),
+                        scope_universe: spec.eval_config.scope_universe,
                         segment_seq,
                         date_range: spec.date_range,
                         factor_ids: spec.factor_ids,

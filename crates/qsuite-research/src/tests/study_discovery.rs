@@ -12,6 +12,7 @@ mod arena_snapshot;
 mod dimensions;
 mod elapsed;
 mod publication;
+mod scope_universe;
 mod seed_checkpoint;
 
 const STUDY: &str = "discovery";

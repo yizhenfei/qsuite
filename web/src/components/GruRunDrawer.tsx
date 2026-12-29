@@ -1,8 +1,10 @@
-import { useCallback, useState } from 'react';
+import { useCallback, useMemo, useState } from 'react';
 import { api } from '../api/client';
 import type { GruMiningAttemptRecord, GruMiningRunRecord, GruTrainConfig } from '../api/types';
 import FactorDrawer from './FactorDrawer';
 import { features, losses, runStates, runTab } from './gru';
+import { ModelScopeSummary } from './ScopeFields';
+import { gruRunScope } from './scopeUniverse';
 import { Dialog, Empty, ErrorText, errorMessage, useQuery } from './ui';
 import type { Notify } from './ui';
 
@@ -49,6 +51,8 @@ export default function GruRunDrawer({
     [isRange, arenaId, studyId, id],
   );
   const { data, error, retry, loading } = useQuery(read, { interval });
+  const config = data?.config_toml;
+  const scope = useMemo(() => !isRange && config && gruRunScope(config), [isRange, config]);
   const [selected, select] = useState<number>();
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState<string>();
@@ -82,6 +86,7 @@ export default function GruRunDrawer({
               </button>
             )}
           </div>
+          {scope && <ModelScopeSummary selectionUniverse={data.selection_universe} config={scope} />}
           {runTab(data) !== 'ended' && data.live_progress && (
             <div className="surface gru-contract">
               <span>{data.live_progress.stage}</span>

@@ -187,7 +187,7 @@ impl EvalContext<'_> {
         let mut non_missing = vec![0usize; field_list.len()];
         for o in first_obs..obs_count {
             let row = self.panel.eval_start_idx + o;
-            let mask = self.mask.row(row);
+            let mask = self.sample_mask().row(row);
             let risk = self.panel.risk_status.row(row);
             let groups = &self.obs_groups[o];
             let circ_cap = if mode.uses_size() {
@@ -564,6 +564,7 @@ mod tests {
             ColumnBuffer::contiguous(bool_data, cols),
         );
         view.sim_context = Some(qsuite_data_engine::SimContextRequest {
+            scope_universe: None,
             neutralize: NeutralizeMode::SectorSize,
             exec_price: crate::ExecPriceMode::Open,
             decay: 1,

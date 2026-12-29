@@ -647,6 +647,7 @@ fn window_probe_trigger_respects_auto_flip_sign() {
         failures: vec![QualityFailure::WeakRankIc],
     };
     let mut report = qsuite_eval::FactorEvalReport {
+        scope_coverage: None,
         research: None,
         expr_hash: "h".into(),
         eval_config_hash: "eh".into(),

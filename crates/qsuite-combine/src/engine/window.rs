@@ -427,8 +427,8 @@ impl<'a> Features<'a> {
         Ok(Self {
             layout: Samples::new(panel, mask, origin)?,
             reference: pool
-                .filter(|p| p.policy.rank_within_filtered)
-                .map(|p| &p.members[origin * panel.securities.len()..]),
+                .and_then(|p| p.reference())
+                .map(|members| &members[origin * panel.securities.len()..]),
             next: start_row,
             origin,
             oos_start,

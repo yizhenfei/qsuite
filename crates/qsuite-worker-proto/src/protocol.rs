@@ -924,6 +924,10 @@ pub struct RunCombineOutput {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EvalCombineRequest {
+    /// Scoped models are projected on their original all-stock grid before
+    /// aligning to the host study's evaluation grid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_parent: Option<(SecurityId, i32)>,
     pub segment_start: TradeDate,
     #[serde(default)]
     pub segment_end: Option<TradeDate>,
@@ -957,7 +961,14 @@ pub struct EvalCombineRequest {
 }
 impl EvalCombineRequest {
     pub fn validate_projection(&self) -> Result<(), ProtoError> {
-        if self.preprocess == qsuite_combine::FeaturePreprocess::TsZscore
+        if self
+            .sampling
+            .as_ref()
+            .and_then(|s| s.scope_universe.as_ref())
+            .is_some()
+            != self.scope_parent.is_some()
+            || self.scope_parent.is_some() && !self.leg_sources.is_empty()
+            || self.preprocess == qsuite_combine::FeaturePreprocess::TsZscore
             || [self.signal_ema_halflife, self.winsor_clip_sigma]
                 .into_iter()
                 .any(|v| v.is_some_and(|x| !x.is_finite() || x <= 0.0))
@@ -1773,6 +1784,8 @@ pub struct PrepareSeedEvalRequest {
     #[serde(default)]
     pub segment_end: Option<TradeDate>,
     pub universe: UniverseSpec,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_universe: Option<SecurityId>,
     pub benchmark: SecurityId,
     pub min_list_days: usize,
     pub neutralize: NeutralizeMode,
@@ -1916,6 +1929,16 @@ pub enum WireFactorSource {
         model_blob: BlobRef,
     },
 }
+fn check_archived_scope(scope: &str, train: &UniverseSpec) -> Result<(), ProtoError> {
+    if matches!(train, UniverseSpec::Index(id) if id.to_string() == scope) {
+        Ok(())
+    } else {
+        Err(ProtoError::Invalid(
+            "inconsistent scope_universe and train_universe",
+        ))
+    }
+}
+
 impl WireFactorSource {
     pub fn max_combine_depth(&self) -> usize {
         match self {
@@ -2098,6 +2121,27 @@ impl WireFactorSource {
             return Err(ProtoError::Invalid(
                 "meta-combine nesting depth exceeds MAX_COMBINE_DEPTH",
             ));
+        }
+        match self {
+            Self::Combine {
+                sampling,
+                train_universe,
+                ..
+            } => {
+                if let Some(scope) = sampling.as_ref().and_then(|s| s.scope_universe.as_deref()) {
+                    check_archived_scope(scope, train_universe)?;
+                }
+            }
+            Self::Gru {
+                gru_config,
+                train_universe,
+                ..
+            } => {
+                if let Some(scope) = gru_config.scope_universe.as_deref() {
+                    check_archived_scope(scope, train_universe)?;
+                }
+            }
+            Self::Expr { .. } => {}
         }
         if let Self::Combine {
             preprocess,
@@ -3621,6 +3665,7 @@ fn model_attachments_omit_inline_payloads_and_hash_content_not_offset() {
 
     // 1. EvalCombineRequest carries only BlobRef + digest in JSON header, never raw bytes.
     let mut eval_req = EvalCombineRequest {
+        scope_parent: None,
         segment_start: "2024-01-02".parse().unwrap(),
         segment_end: Some("2024-06-28".parse().unwrap()),
         eval_template: EvalConfig::new("2024-01-02".parse().unwrap()),

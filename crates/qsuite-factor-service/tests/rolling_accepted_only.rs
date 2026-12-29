@@ -58,6 +58,7 @@ fn eval_report(expr_hash: &str, start: &str, end: &str) -> FactorEvalReport {
         win_rate: Some(0.6),
     };
     FactorEvalReport {
+        scope_coverage: None,
         expr_hash: expr_hash.into(),
         eval_config_hash: format!("arena-eval-{start}-{end}"),
         param_overrides_json: "{}".into(),

@@ -69,6 +69,7 @@ fn cn_a_report(
         win_rate: Some(0.62),
     };
     FactorEvalReport {
+        scope_coverage: None,
         research: Some(ResearchMetrics {
             rank_ic_1d: Some(rank_ic_mean),
             rank_ic_5d: Some(rank_ic_mean),

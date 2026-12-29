@@ -1456,6 +1456,8 @@ fn build_factor_eval_request(
                 qsuite_worker_proto::pack_wire_factor_source(source_spec, blobs_dir, &mut builder)
                     .map_err(|e| JobsError::Invalid(e.to_string()))?;
             let qsuite_worker_proto::WireFactorSource::Combine {
+                train_benchmark,
+                train_min_list_days,
                 model_kind,
                 preprocess,
                 sampling,
@@ -1483,6 +1485,10 @@ fn build_factor_eval_request(
             };
             Ok(ComputeRequest::EvalCombine(
                 qsuite_worker_proto::EvalCombineRequest {
+                    scope_parent: sampling
+                        .as_ref()
+                        .and_then(|s| s.scope_universe.as_ref())
+                        .map(|_| (train_benchmark, train_min_list_days)),
                     segment_start: eval_config.start,
                     segment_end: eval_config.end,
                     eval_template: eval_config,

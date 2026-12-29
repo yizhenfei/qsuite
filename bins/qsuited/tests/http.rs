@@ -3906,7 +3906,7 @@ async fn cn_a_factor_eval_inherits_study_fee_bps_and_rejects_fee_override() {
         .unwrap();
     let parsed: serde_json::Value = serde_json::from_str(&req_json).unwrap();
     assert_eq!(parsed["eval_config"]["fee_bps"], 15.0);
-    assert_eq!(qsuite_worker_proto::PROTOCOL_VERSION, 54);
+    assert_eq!(qsuite_worker_proto::PROTOCOL_VERSION, 55);
 }
 
 #[tokio::test]
@@ -4630,7 +4630,7 @@ async fn gru_runs_are_study_scoped_and_lock_evaluation_settings() {
  tx.execute("INSERT INTO factors(kind,expr_toml,expr_hash,source,created_at,updated_at) VALUES('gru',NULL,'gru-http','gru','2024-01-01','2024-01-01')",[])?;
  let id=tx.last_insert_rowid();
  tx.execute("INSERT INTO study_factors(study_id,factor_id,status,origin,added_at,updated_at) VALUES(?,?,'accepted','mined','2024-01-01','2024-01-01')",[study,id])?;
- tx.execute("INSERT INTO factor_gru_specs VALUES(?,'000905.SH','000905.SH',60,'2020-01-02','2025-01-02','{}','[]',?,'[]',123,NULL)",params![id,"a".repeat(64)])?;
+ tx.execute("INSERT INTO factor_gru_specs(factor_id,train_universe,train_benchmark,train_min_list_days,train_start_date,train_end_date,gru_config_json,extra_factors_json,model_blob_sha256,folds_json,oos_predicted_cells,factor_set_id) VALUES(?,'000905.SH','000905.SH',60,'2020-01-02','2025-01-02','{}','[]',?,'[]',123,NULL)",params![id,"a".repeat(64)])?;
  Ok(id)
  }).unwrap();
     for suffix in ["", "&kind=gru"] {

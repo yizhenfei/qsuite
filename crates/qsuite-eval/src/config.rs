@@ -48,6 +48,7 @@ impl EvalConfigExt for EvalConfig {
             benchmark: self.benchmark,
             min_list_days: self.min_list_days,
             sim_context: Some(SimContextRequest {
+                scope_universe: self.scope_universe,
                 neutralize,
                 exec_price: self.exec_price,
                 decay: self.decay,

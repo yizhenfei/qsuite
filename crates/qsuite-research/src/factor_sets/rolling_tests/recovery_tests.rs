@@ -881,6 +881,7 @@ impl KernelBackend for ScenarioBackend {
                         EvalSeedResult {
                             factor_id: item.factor_id,
                             report: Some(qsuite_factor_types::eval::FactorEvalReport {
+                                scope_coverage: None,
                                 research: Some(ResearchMetrics {
                                     top5_ir_5d: Some(top5_ir),
                                     top5_ann_excess_5d: Some(top5_ex),

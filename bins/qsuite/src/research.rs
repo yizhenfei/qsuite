@@ -1580,13 +1580,14 @@ pub enum FactorSet {
         /// Save a fixed list of factor IDs (comma-separated). Choose exactly one of --factors and --spec.
         #[arg(long, value_delimiter = ',', conflicts_with = "spec")]
         factors: Vec<i64>,
-        /// Filter spec JSON or @path.json (@- for stdin). When study.fee_bps > 0, omit round_trip_cost_bps (defaults to 0.0 to avoid double-counting fees); passing 35.0 explicitly adds extra post-hoc cost on top of net returns.
+        /// Filter spec JSON or @path.json (@- for stdin). For an all-stock study, set scope_universe to an index code with rolling, eval_start or eval_end.
+        /// When study.fee_bps > 0, omit round_trip_cost_bps (defaults to 0.0 to avoid double-counting fees). Passing 35.0 explicitly adds extra post-hoc cost on top of net returns.
         #[arg(long, conflicts_with = "factors")]
         spec: Option<String>,
         /// Exclude all members of existing factor sets (comma-separated IDs). Requires --spec.
         #[arg(long, value_delimiter = ',')]
         exclude_set: Vec<i64>,
-        /// Return immediately with task_id and set id instead of waiting for orthogonal build
+        /// Return immediately with task_id and set id without waiting for the build
         #[arg(long, conflicts_with = "wait")]
         no_wait: bool,
         /// Explicitly wait for completion (default behavior)
@@ -1881,7 +1882,7 @@ pub enum Combine {
         /// Validate overrides and print resolved_config without starting training
         #[arg(long)]
         dry_run: bool,
-        /// Partial override JSON or @path.json (@- for stdin)
+        /// Partial override JSON or @path.json (@- for stdin). scope_universe inherits the selected factor set. Use predict_scope=all to extend subpool predictions to the parent study.
         #[arg(long, default_value = "{}", conflicts_with = "overrides_file")]
         overrides: String,
         /// Read partial override JSON from file
@@ -2257,6 +2258,7 @@ const COMBINE_CONFIG_KEYS: &[&str] = &[
     "ensemble_seeds",
     "signal_ema_halflife",
     "post_neutralize",
+    "scope_universe",
     "sample_filter",
     "rank_within_filtered",
     "predict_scope",

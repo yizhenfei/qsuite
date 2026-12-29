@@ -153,6 +153,9 @@ pub struct EvalConfig {
     #[serde(default)]
     pub end: Option<TradeDate>,
     pub universe: UniverseSpec,
+    /// Keep the formula's input grid intact and restrict its evaluation sample.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_universe: Option<SecurityId>,
     #[serde(default)]
     pub benchmark: Option<SecurityId>,
     pub min_list_days: i32,
@@ -177,6 +180,7 @@ impl EvalConfig {
             start,
             end: None,
             universe: "000300.SH".parse().expect("valid index"),
+            scope_universe: None,
             benchmark: None,
             min_list_days: 60,
             neutralize: None,
@@ -190,6 +194,14 @@ impl EvalConfig {
             param_overrides: vec![],
             custom_head: None,
             periods_per_year: None,
+        }
+    }
+    /// Stable sample identity for window reports, fingerprints and cache keys.
+    /// Native index studies have different listing-day and formula semantics.
+    pub fn sample_universe(&self) -> String {
+        match self.scope_universe {
+            Some(index) => format!("{}&{index}", self.universe),
+            None => self.universe.to_string(),
         }
     }
     pub fn resolved_benchmark(&self) -> SecurityId {
@@ -208,6 +220,10 @@ impl EvalConfig {
             .neutralize
             .unwrap_or_else(|| NeutralizeMode::default_for(&self.universe));
         for (invalid, field) in [
+            (
+                self.scope_universe.is_some() && self.universe != UniverseSpec::AllStock,
+                "scope_universe requires all-stock",
+            ),
             (self.min_list_days < 0, "min_list_days"),
             (!(0.0..=0.5).contains(&self.truncation), "truncation"),
             (self.decay > 60, "decay"),
@@ -470,6 +486,17 @@ pub struct FingerprintConfig {
     pub low_coverage_fallback: f64,
 }
 
+impl FingerprintConfig {
+    /// An archived scoped window can resolve its precise fingerprint key
+    /// without a second persisted hash or a scan of overlapping date ranges.
+    pub fn scoped_window_hash(&self, eval_config_hash: &str) -> String {
+        use sha2::{Digest, Sha256};
+        let key = serde_json::to_vec(&("fp_scoped_v1", eval_config_hash, self.sample_days))
+            .expect("serializable window identity");
+        format!("{:x}", Sha256::digest(key))
+    }
+}
+
 impl Default for FingerprintConfig {
     fn default() -> Self {
         Self {
@@ -603,7 +630,24 @@ pub struct ResearchMetrics {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScopeCoverageDay {
+    pub date: TradeDate,
+    pub universe_count: usize,
+    pub prediction_count: usize,
+    pub signal_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScopeCoverage {
+    pub daily: Vec<ScopeCoverageDay>,
+    pub prediction_ratio: Option<f64>,
+    pub universe_ratio: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FactorEvalReport {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_coverage: Option<ScopeCoverage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub research: Option<ResearchMetrics>,
     pub expr_hash: String,

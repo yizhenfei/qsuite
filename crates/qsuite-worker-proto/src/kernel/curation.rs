@@ -273,6 +273,7 @@ impl KernelSession<'_> {
         let mut eval = EvalConfig::new(dates[1].max(r.segment_start));
         eval.end = Some(resolved_end);
         eval.universe = r.universe;
+        eval.scope_universe = r.scope_universe;
         eval.benchmark = Some(r.benchmark);
         eval.min_list_days = r
             .min_list_days
@@ -1275,6 +1276,7 @@ fn index_universe_keeps_panel_scope_consistent_across_warmup_turnover() {
                 segment_start: days[8],
                 segment_end: Some(days[19]),
                 universe: UniverseSpec::Index(index),
+                scope_universe: None,
                 benchmark: index,
                 min_list_days: 0,
                 neutralize: NeutralizeMode::Sector,
@@ -1437,6 +1439,7 @@ fn top5_matches_prepared_seed_metrics_and_omission_preserves_fingerprints() {
                 segment_start: date("2024-01-05"),
                 segment_end: None,
                 universe: UniverseSpec::AllStock,
+                scope_universe: None,
                 benchmark: "000300.SH".parse().unwrap(),
                 min_list_days: 0,
                 neutralize: NeutralizeMode::None,

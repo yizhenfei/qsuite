@@ -1051,7 +1051,9 @@ fn request_demand(
             training(r.estimate_resources(sec_hint, safe_limit_bytes))
         }
         ComputeRequest::FinalizeCombine(r) => {
-            let mem_bytes = (r.blobs.len() as u64).saturating_mul(4);
+            let mem_bytes = (r.blobs.len() as u64)
+                .saturating_mul(4)
+                .saturating_add(r.scope_pool_bytes(latest, sec_hint as u64));
             ResourceDemand {
                 memory_mb: mem_bytes.div_ceil(MIB),
                 scratch_bytes: min_scratch,
@@ -1096,7 +1098,9 @@ fn request_demand(
             exact: false,
         },
         ComputeRequest::FinalizeGru(r) => {
-            let mem_bytes = (r.blobs.len() as u64).saturating_mul(4);
+            let mem_bytes = (r.blobs.len() as u64)
+                .saturating_mul(4)
+                .saturating_add(r.scope_pool_bytes(latest, sec_hint as u64));
             ResourceDemand {
                 memory_mb: mem_bytes.div_ceil(MIB),
                 scratch_bytes: min_scratch,
@@ -1117,7 +1121,14 @@ fn request_demand(
                 .saturating_mul(features)
                 .saturating_mul(16);
             ResourceDemand {
-                memory_mb: autograd.div_ceil(MIB),
+                memory_mb: autograd
+                    .saturating_add(qsuite_worker_proto::gru_scope_pool_bytes(
+                        &r.gru_config,
+                        &r.eval,
+                        latest,
+                        sec_hint as u64,
+                    ))
+                    .div_ceil(MIB),
                 scratch_bytes: min_scratch,
                 combine_slots: 0,
                 exact: false,
@@ -1136,7 +1147,14 @@ fn request_demand(
                 .saturating_mul(features)
                 .saturating_mul(16);
             ResourceDemand {
-                memory_mb: autograd.div_ceil(MIB),
+                memory_mb: autograd
+                    .saturating_add(qsuite_worker_proto::gru_scope_pool_bytes(
+                        &r.gru_config,
+                        &r.eval,
+                        latest,
+                        sec_hint as u64,
+                    ))
+                    .div_ceil(MIB),
                 scratch_bytes: min_scratch,
                 combine_slots: 0,
                 exact: false,

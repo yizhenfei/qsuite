@@ -45,6 +45,7 @@ fn sample_report(expr_hash: &str, ic_horizon: usize) -> FactorEvalReport {
     let start_date: TradeDate = "2020-01-02".parse().unwrap();
     let end_date: TradeDate = "2023-12-29".parse().unwrap();
     FactorEvalReport {
+        scope_coverage: None,
         research: Some(ResearchMetrics {
             rank_ic_1d: Some(0.02),
             rank_ic_5d: Some(0.03),

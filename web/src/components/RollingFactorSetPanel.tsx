@@ -395,6 +395,7 @@ export default function RollingFactorSetPanel({
                   {' '}<span className="muted">{segmentNames.get(activeSlice.segment_seq) ?? `第 ${activeSlice.segment_seq} 段`}</span>
                 </h3>
                 <p className="muted mono">
+                  {(loadedDetail?.scope_universe || detail.spec.scope_universe) && <>选片 {loadedDetail?.scope_universe || detail.spec.scope_universe} · </>}
                   筛选窗口 {activeSlice.window_start} ~ {activeSlice.window_end} · 当期入选 {activeSlice.factor_ids.length} 项
                   {hasPrev
                     ? ` · 新入 ${activeSlice.addedIds.length} / 退出 ${activeSlice.droppedIds.length} · 重合度 ${percent(activeSlice.jaccard_prev)}`

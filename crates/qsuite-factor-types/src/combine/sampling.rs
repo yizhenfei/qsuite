@@ -71,12 +71,47 @@ impl Default for SampleFilter {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Sampling {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_universe: Option<String>,
     pub filter: Box<SampleFilter>,
     pub rank_within_filtered: bool,
     pub predict_scope: PredictScope,
 }
+/// Scoped models use the original all-stock coordinates even for filtered output.
+/// Unscoped native index models retain their historical security axis.
+pub fn projection_universe(
+    train: &super::UniverseSpec,
+    scope: Option<&str>,
+) -> super::UniverseSpec {
+    if scope.is_some() {
+        super::UniverseSpec::AllStock
+    } else {
+        train.clone()
+    }
+}
+
+/// Study selection, training and archived projections share the same index registry.
+pub fn parse_scope_universe(scope: &str) -> Result<qsuite_core::SecurityId, String> {
+    use qsuite_core::index_registry::{IndexConstituentSource, broad_index_spec};
+    let id: qsuite_core::SecurityId = scope
+        .parse()
+        .map_err(|_| format!("invalid scope_universe {scope:?}, expected an index code"))?;
+    if id.to_string() != scope
+        || broad_index_spec(id)
+            .is_none_or(|spec| spec.constituent_source == IndexConstituentSource::None)
+    {
+        return Err(format!(
+            "scope_universe {scope} is not a stock universe index"
+        ));
+    }
+    Ok(id)
+}
+
 impl Sampling {
     pub fn validate(&self) -> Result<(), CombineTypeError> {
+        if let Some(scope) = &self.scope_universe {
+            parse_scope_universe(scope).map_err(CombineTypeError::InvalidConfig)?;
+        }
         let f = &self.filter;
         for (key, value, unit) in [
             ("min_circ_cap_yi", f.min_circ_cap_yi, 1_000_000_000_000_i64),

@@ -115,6 +115,7 @@ fn make_eval_report(
     let d1: TradeDate = "2020-01-02".parse().unwrap();
     let d2: TradeDate = "2024-12-31".parse().unwrap();
     FactorEvalReport {
+        scope_coverage: None,
         expr_hash: expr_hash.into(),
         eval_config_hash: eval_config_hash.into(),
         param_overrides_json: "{}".into(),

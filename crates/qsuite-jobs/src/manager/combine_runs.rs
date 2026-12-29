@@ -84,6 +84,11 @@ impl JobManager {
         input: CreateStudyCombineRunInput,
     ) -> Result<Value> {
         self.blocking(move |m| {
+            m.validate_model_scope(
+                &target,
+                input.factor_set_id,
+                input.combine_config.scope_universe.as_deref(),
+            )?;
             Ok(m.factor_service()
                 .dry_run_study_combine(Some(&target), &input)?)
         })
@@ -110,6 +115,11 @@ impl JobManager {
         let submitter = actor.submitted_by().map(str::to_owned);
         let (run, standalone) = self
             .blocking(move |m| {
+                m.validate_model_scope(
+                    &target,
+                    input.factor_set_id,
+                    input.combine_config.scope_universe.as_deref(),
+                )?;
                 let run = m.factor_service().create_study_combine_run_with_submitter(
                     Some(&target),
                     &input,

@@ -26,6 +26,7 @@ use worker::binary;
 
 fn sample_study_report(expr_hash: &str) -> FactorEvalReport {
     FactorEvalReport {
+        scope_coverage: None,
         research: None,
         expr_hash: expr_hash.to_owned(),
         eval_config_hash: "study-lock-eval".to_owned(),

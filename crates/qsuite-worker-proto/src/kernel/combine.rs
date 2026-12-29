@@ -152,7 +152,10 @@ pub(super) fn compute_wire_source_signals_on_eval(
             let view = child.prepare(&DataRequest {
                 eval_start: eval.start,
                 eval_end: Some(resolved_end),
-                universe: train_universe.clone(),
+                universe: qsuite_factor_types::combine::projection_universe(
+                    train_universe,
+                    gru_config.scope_universe.as_deref(),
+                ),
                 benchmark: Some(*train_benchmark),
                 min_list_days: *train_min_list_days,
                 warmup_days: warmup,
@@ -231,7 +234,10 @@ pub(super) fn compute_wire_source_signals_on_eval(
                     eval_start: pred_start,
                     eval_end: Some(resolved_end),
                     warmup_days: warmup,
-                    universe: train_universe.clone(),
+                    universe: qsuite_factor_types::combine::projection_universe(
+                        train_universe,
+                        sampling.as_ref().and_then(|s| s.scope_universe.as_deref()),
+                    ),
                     benchmark: Some(*train_benchmark),
                     min_list_days: *train_min_list_days,
                     fields,
@@ -960,12 +966,25 @@ impl KernelSession<'_> {
             ts_norm_window: req.ts_norm_window,
             ts_zscore_col_indices: req.ts_zscore_col_indices,
         };
-        let signals = if req.signal_ema_halflife.is_some()
-            && ctx.obs_dates().first().is_some_and(|&d| earliest < d)
-        {
-            let mut pred_eval = eval.clone();
-            pred_eval.start = earliest;
-            let pred_ctx = EvalContext::prepare(&mut pred_engine, &pred_eval, warmup, fields)?;
+        let mut pred_eval = eval.clone();
+        let extend = req.signal_ema_halflife.is_some()
+            && ctx.obs_dates().first().is_some_and(|&d| earliest < d);
+        let sampling = projection.sampling.clone();
+        let mut remap = false;
+        if let Some((benchmark, min_list_days)) = req.scope_parent {
+            remap = eval.universe != qsuite_eval::UniverseSpec::AllStock
+                || eval.benchmark != Some(benchmark)
+                || eval.min_list_days != min_list_days;
+            pred_eval.universe = qsuite_eval::UniverseSpec::AllStock;
+            pred_eval.benchmark = Some(benchmark);
+            pred_eval.min_list_days = min_list_days;
+        }
+        let signals = if extend || remap {
+            if extend {
+                pred_eval.start = earliest;
+            }
+            let pred_ctx =
+                EvalContext::prepare(&mut pred_engine, &pred_eval, warmup, fields.clone())?;
             predict_on_view_with_progress(
                 pred_ctx.0,
                 projection,
@@ -989,8 +1008,28 @@ impl KernelSession<'_> {
             )?
         };
         check_stop(stop)?;
+        let parent = if remap {
+            pred_eval.start = eval.start;
+            Some(EvalContext::prepare(
+                &mut pred_engine,
+                &pred_eval,
+                warmup,
+                fields,
+            )?)
+        } else {
+            None
+        };
+        let original = parent
+            .as_ref()
+            .map(|source| signal_matrix(source, &signals));
         let values = signal_matrix(&ctx, signals);
-        let report = ctx.evaluate_signal_matrix(&values, &req.factor_expr_hash, warmup, &eval)?;
+        let mut report =
+            ctx.evaluate_signal_matrix(&values, &req.factor_expr_hash, warmup, &eval)?;
+        parent.as_ref().unwrap_or(&ctx).record_scope_coverage(
+            &mut report,
+            original.as_deref().unwrap_or(&values),
+            sampling,
+        )?;
         check_stop(stop)?;
         Ok(EvalCombineOutput {
             panel_scope: ctx.panel_cache_scope(&eval),
