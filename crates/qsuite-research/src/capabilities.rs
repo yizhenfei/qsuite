@@ -91,6 +91,10 @@ pub struct Tables {
     pub minute_bar_years: Vec<i32>,
     pub intraday_agg_daily: bool,
     pub intraday_agg_daily_years: Vec<i32>,
+    pub cne5_exposure: bool,
+    pub cne5_factor_return: bool,
+    pub cne5_available: bool,
+    pub cne5_exposure_years: Vec<i32>,
     pub daily_bar_years: Vec<i32>,
 }
 
@@ -106,6 +110,7 @@ impl DataStoreCapabilities {
             }
         };
         let tables = &manifest.tables;
+        let cne5_available = manifest.cne5_available();
         let mut daily_bar_years = tables
             .daily_bar
             .iter()
@@ -217,6 +222,14 @@ impl DataStoreCapabilities {
                 minute_bar_years,
                 intraday_agg_daily: tables.intraday_agg_daily.is_some(),
                 intraday_agg_daily_years,
+                cne5_exposure: tables.cne5_exposure.is_some(),
+                cne5_factor_return: tables.cne5_factor_return.is_some(),
+                cne5_available,
+                cne5_exposure_years: tables
+                    .cne5_exposure
+                    .iter()
+                    .flat_map(|table| table.partitions.iter().map(|p| p.year))
+                    .collect(),
                 daily_bar_years,
             }),
             available_index_universes,

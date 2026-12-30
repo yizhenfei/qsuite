@@ -1053,6 +1053,20 @@ pub fn active_blob_hashes_in(conn: &Connection) -> Result<BTreeSet<String>> {
     let mut hashes = active_model_blob_hashes_in(conn)?;
     hashes.extend(active_fingerprint_blob_hashes_in(conn)?);
     hashes.extend(active_shard_checkpoint_blob_hashes_in(conn)?);
+    // Retained backups from before factor v46 have no CNE5 table.
+    if conn
+        .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='factor_cne5_evals'")?
+        .exists([])?
+    {
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT daily_blob_sha256 FROM factor_cne5_evals WHERE daily_blob_sha256 IS NOT NULL",
+        )?;
+        for hash in stmt.query_map([], |row| row.get::<_, String>(0))? {
+            let hash = hash?;
+            qsuite_storage::blobs::validate_sha256(&hash)?;
+            hashes.insert(hash);
+        }
+    }
     Ok(hashes)
 }
 

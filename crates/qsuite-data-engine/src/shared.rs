@@ -410,9 +410,9 @@ pub struct SharedDataEngine {
 }
 
 impl DataEngine {
-    /// Return the admitted manifest's security count and watermark together.
+    /// Return security count, watermark and maximum annual CNE5 rows in the admitted snapshot.
     /// A cold estimate reads only the manifest, before reserving panel memory.
-    pub fn pinned_market_shape(&self) -> Result<Option<(usize, TradeDate)>, DataEngineError> {
+    pub fn pinned_market_shape(&self) -> Result<Option<(usize, TradeDate, u64)>, DataEngineError> {
         let Some(admission) = self.session.admission.as_deref() else {
             return Ok(None);
         };
@@ -446,7 +446,14 @@ impl DataEngine {
             .ok_or_else(|| {
                 DataEngineError::DataError("missing or invalid security_info row count".into())
             })?;
-        Ok(Some((count, manifest.latest_trade_date()?)))
+        let cne5_rows = manifest
+            .tables
+            .cne5_exposure
+            .as_ref()
+            .filter(|_| manifest.tables.cne5_factor_return.is_some())
+            .and_then(|table| table.partitions.iter().map(|p| p.row_count).max())
+            .unwrap_or(0);
+        Ok(Some((count, manifest.latest_trade_date()?, cne5_rows)))
     }
 
     /// Count securities and available trading dates in an inclusive window

@@ -61,6 +61,7 @@ pub use forecast::{Express, Forecast};
 pub use fund_share::FundShare;
 pub use index_weight::{IndexWeight, PHASE2_WEIGHT_INDICES};
 
+pub mod cne5;
 pub mod crypto;
 pub use crypto::{
     BarInterval, BarTime, CN_A_CLOSE_OFFSET_MS, CN_A_OPEN_OFFSET_MS, CRYPTO_INSTRUMENT_MAX_LEN,

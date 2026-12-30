@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::Read;
@@ -87,6 +88,21 @@ pub struct ManifestTables {
     pub minute_bar: Option<MonthlyPartitionedTableManifest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub intraday_agg_daily: Option<PartitionedTableManifest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cne5_exposure: Option<PartitionedTableManifest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cne5_factor_return: Option<TableEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cne5_source: Option<crate::cne5::Cne5Source>,
+    /// Per observation day, independent digests for X, c2c labels and o2o labels.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub cne5_digests: BTreeMap<TradeDate, [String; 3]>,
+    /// Signal inputs by session. A correction to a sparse event does not
+    /// require scanning daily bars again.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub cne5_input_digests: BTreeMap<TradeDate, [String; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cne5_input_source: Option<String>,
 }
 
 /// Integrity metadata for a single-file Parquet table.
@@ -283,6 +299,7 @@ impl Manifest {
             self.tables.holder_number.as_ref(),
             self.tables.future_contract.as_ref(),
             self.tables.future_dominant.as_ref(),
+            self.tables.cne5_factor_return.as_ref(),
         ]
         .into_iter()
         .flatten()
@@ -322,6 +339,10 @@ impl Manifest {
                 .intraday_agg_daily
                 .as_ref()
                 .map(|table| &table.partitions),
+            self.tables
+                .cne5_exposure
+                .as_ref()
+                .map(|table| &table.partitions),
         ]
         .into_iter()
         .flatten()
@@ -358,6 +379,8 @@ impl ManifestTables {
             || self.daily_bar.is_some()
             || self.minute_bar.is_some()
             || self.intraday_agg_daily.is_some()
+            || self.cne5_exposure.is_some()
+            || self.cne5_factor_return.is_some()
             || self.has_non_index_tushare_tables()
     }
 

@@ -13,8 +13,8 @@ pub mod manager;
 mod mining_defaults;
 mod permits;
 pub use manager::{
-    ControlSignal, MiningLlmReconcileAction, TaskCapabilities, TaskContext, TaskExecutor,
-    TaskManager, TaskOutcome,
+    Cne5Backfill, Cne5Query, ControlSignal, MiningLlmReconcileAction, TaskCapabilities,
+    TaskContext, TaskExecutor, TaskManager, TaskOutcome,
 };
 pub use permits::{LlmPermit, ProviderPermitPool};
 pub mod store;

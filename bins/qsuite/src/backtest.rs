@@ -1,4 +1,6 @@
 use crate::*;
+#[cfg(test)]
+mod cne5_tests;
 mod compare;
 mod phase;
 mod report;
@@ -516,6 +518,12 @@ pub enum Backtest {
         /// Include month-by-month return and risk attribution table
         #[arg(long)]
         monthly: bool,
+        /// Include CNE5 holdings attribution
+        #[arg(long)]
+        cne5: bool,
+        /// Override the strategy benchmark with an index code or 'none' for absolute returns
+        #[arg(long, requires = "cne5", value_name = "INDEX|none", value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        benchmark: Option<String>,
         /// Number of top non-overlapping drawdown episodes to include (1..=20)
         #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u8).range(1..=20))]
         top_dd: u8,
@@ -846,6 +854,8 @@ impl Backtest {
             Self::Report {
                 target,
                 monthly,
+                cne5,
+                benchmark,
                 top_dd,
                 format: _,
             } => {
@@ -858,10 +868,7 @@ impl Backtest {
                 }
                 c.get(&query(
                     &format!("{runs}/report/{}", encode(&target)),
-                    json!({
-                        "monthly": monthly.then_some(true),
-                        "top_dd": (top_dd != 5).then_some(top_dd),
-                    }),
+                    report::query_fields(monthly, top_dd, cne5, benchmark),
                 ))
             }
             Self::Tag {

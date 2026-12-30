@@ -54,6 +54,7 @@ QSUITE_CLI_FORBIDDEN_DEPS: dict[str, str] = {
     "qsuite-lgbm": "bins/qsuite must not link LightGBM",
     "qsuite-factor": "bins/qsuite must not embed compute engines",
     "qsuite-eval": "bins/qsuite must not embed compute engines",
+    "qsuite-risk-cne5": "bins/qsuite must not embed compute engines",
     "qsuite-backtest": "bins/qsuite must not embed compute engines",
     "qsuite-gru": "bins/qsuite must remain a thin remote client",
     "qsuite-combine": "bins/qsuite must remain a thin remote client",
@@ -75,6 +76,7 @@ SQLITE_FORBIDDEN_DEPS: dict[str, str] = {
     "libsqlite3-sys": "compute and orchestration crates must not link SQLite directly",
 }
 NO_SQLITE_COMPUTE_CRATES: tuple[str, ...] = (
+    "qsuite-risk-cne5",
     "qsuite-factor",
     "qsuite-eval",
     "qsuite-combine",
@@ -87,6 +89,7 @@ NO_DIRECT_SQLITE_ORCHESTRATION_CRATES: tuple[str, ...] = (
 )
 
 FACTOR_TYPES_FORBIDDEN_DEPS: dict[str, str] = {
+    "qsuite-backtest-types": "factor and backtest contracts must remain independent",
     "qsuite-strategy-sdk": "qsuite-factor-types must stay decoupled from strategy SDK",
     "qsuite-strategy-sdk-macros": "qsuite-factor-types must stay decoupled from strategy SDK macros",
     "qsuite-llm-client": "qsuite-factor-types must not depend on outbound LLM clients",
@@ -125,6 +128,7 @@ LEAF_TYPES_DIRS: tuple[str, ...] = (
 )
 
 UNIQUE_TABLE_INSERT_OWNERS: dict[str, set[str]] = {
+    "factor_cne5_evals": {"crates/qsuite-factor-service/src/store/cne5.rs"},
     "factors": {"crates/qsuite-factor-service/src/store/register.rs"},
     "expr_candidates": {"crates/qsuite-factor-service/src/store/register.rs"},
     "mining_arena_factors": {"crates/qsuite-factor-service/src/store/mining_arenas.rs"},
@@ -137,6 +141,7 @@ FACTOR_SERVICE_OWNED_TABLES: frozenset[str] = frozenset(
         "factor_expr_analysis",
         "expr_candidates",
         "factor_evals",
+        "factor_cne5_evals",
         "factor_top5_screens",
         "factor_fingerprints",
         "factor_combine_specs",

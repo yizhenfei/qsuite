@@ -67,6 +67,7 @@ fn opt_in_and_independent_probes_do_not_modify_requests() {
             items: vec![],
         });
         let train = ComputeRequest::RunGruTrain(crate::RunGruTrainRequest {
+            diagnose_cne5: false,
             eval,
             gru_config: Default::default(),
             extra_factors: vec![],

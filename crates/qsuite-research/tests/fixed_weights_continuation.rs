@@ -494,6 +494,7 @@ fn rolling_continuation_continues_unaccepted_gru_leg_in_meta_combine() {
     let stop = std::sync::atomic::AtomicBool::new(false);
     let gru_out = KernelSession::with_local_cache_and_lgbm(&mut engine, &pool, None, |backend| {
         let req = ComputeRequest::RunGruTrain(RunGruTrainRequest {
+            diagnose_cne5: false,
             eval: seg1_eval.clone(),
             gru_config: gru_cfg.clone(),
             extra_factors: vec![WireCombineInputFactor {

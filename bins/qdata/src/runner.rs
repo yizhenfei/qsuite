@@ -1334,6 +1334,18 @@ fn dispatch<'a>(
         }
         _ => {}
     }
+    if matches!(
+        &cli.command,
+        Command::Sync {
+            only: Some(Dataset::Cne5),
+            ..
+        } | Command::Fetch {
+            only: Some(Dataset::Cne5),
+            ..
+        }
+    ) {
+        return Err("CNE5 is an offline dataset, use qdata build --only cne5".into());
+    }
     match cli.command {
         Command::Gc {
             min_age_secs,
@@ -1799,6 +1811,12 @@ fn run_command<'a>(
                 None
             };
             with_audit(store, "build", &date.to_string(), |audit| {
+                if only == Some(Dataset::Cne5) {
+                    if patch_dir.is_some() {
+                        return Err("CNE5 does not support --patch-dir".into());
+                    }
+                    return crate::cne5::build(store, date, force, out);
+                }
                 if only == Some(Dataset::EtfNav) {
                     return etf_nav_build(store, date, out);
                 }
@@ -1929,6 +1947,9 @@ fn verify_command(
         }
         if only.is_some_and(crate::ownership_runner::is_ownership) {
             return crate::ownership_runner::verify_ownership(store, out);
+        }
+        if only == Some(Dataset::Cne5) {
+            return crate::cne5::verify(store, out);
         }
         if only == Some(Dataset::EtfNav) {
             return etf_nav_verify(store, out);

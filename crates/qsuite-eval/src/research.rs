@@ -35,14 +35,14 @@ impl Average {
 }
 
 #[derive(Default)]
-struct Head {
+pub(crate) struct Head {
     returns: Vec<f64>,
     turnover: Average,
     previous: Vec<f64>,
 }
 
 impl Head {
-    fn rebalance(
+    pub(crate) fn rebalance(
         &mut self,
         selected: &[usize],
         returns: &[f64],
@@ -84,7 +84,7 @@ impl Head {
         }
     }
 
-    fn finish(self, h: usize, ann: f64) -> HeadMetrics {
+    pub(crate) fn finish(self, h: usize, ann: f64) -> HeadMetrics {
         let summary = metrics::ic_summary_with_ann(self.returns, h, ann);
         (
             summary.mean.map(|m| m * ann / h as f64),

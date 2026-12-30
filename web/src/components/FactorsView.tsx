@@ -533,6 +533,7 @@ export default function FactorsView({
           : undefined;
         return (
           <FactorDrawer
+            study={study}
             studyId={study?.id}
             rangeContext={activeRange ? { arenaId: activeRange.id, arenaName: activeRange.name, icHorizon: activeRange.ic_horizon ?? 1 } : undefined}
             market={effectiveMarket}

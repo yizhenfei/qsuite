@@ -2,11 +2,20 @@ use super::*;
 use qsuite_factor_service::{
     ArenaAttachReport, ArenaAttachRequest, ArenaSnapshotReport, ArenaSnapshotRequest,
 };
+use qsuite_jobs::{Cne5Backfill, Cne5Query};
 
 pub(super) fn routes() -> Router<JobManager> {
     Router::new()
         .route("/factors", get(list_factors).post(research::create))
         .route("/factors/{target}", get(get_factor).put(update_factor))
+        .route(
+            "/studies/{target}/factors/{id}/cne5",
+            get(get_factor_cne5).post(submit_factor_cne5),
+        )
+        .route(
+            "/studies/{target}/factors/cne5-backfill",
+            post(backfill_factor_cne5),
+        )
         .route("/studies/{target}/factors", post(research::attach_to_study))
         .route(
             "/studies/{target}/factors/attach-from-arenas",
@@ -50,6 +59,53 @@ pub(super) fn routes() -> Router<JobManager> {
                 .put(update_factor_set)
                 .delete(delete_factor_set),
         )
+}
+
+async fn get_factor_cne5(
+    State(manager): State<JobManager>,
+    ApiPath((target, id)): ApiPath<(String, i64)>,
+    ApiQuery(input): ApiQuery<Cne5Query>,
+) -> Result<Json<Value>, ApiError> {
+    blocking(move || manager.get_factor_cne5(&target, id, input))
+        .await
+        .map(Json)
+}
+
+async fn submit_factor_cne5(
+    State(manager): State<JobManager>,
+    Extension(principal): Extension<AuthPrincipal>,
+    ApiPath((target, id)): ApiPath<(String, i64)>,
+    ApiJson(input): ApiJson<Cne5Query>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let actor = principal.task_actor();
+    let result =
+        blocking(move || manager.submit_factor_cne5_for_actor(&actor, &target, id, input)).await?;
+    let status = if result["task_id"].is_i64() {
+        StatusCode::ACCEPTED
+    } else {
+        StatusCode::OK
+    };
+    Ok((status, Json(result)))
+}
+
+async fn backfill_factor_cne5(
+    State(manager): State<JobManager>,
+    Extension(principal): Extension<AuthPrincipal>,
+    ApiPath(target): ApiPath<String>,
+    ApiJson(input): ApiJson<Cne5Backfill>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let actor = principal.task_actor();
+    let result =
+        blocking(move || manager.backfill_factor_cne5_for_actor(&actor, &target, input)).await?;
+    let status = if result["tasks"]
+        .as_array()
+        .is_some_and(|tasks| tasks.iter().any(|t| t["task_id"].is_i64()))
+    {
+        StatusCode::ACCEPTED
+    } else {
+        StatusCode::OK
+    };
+    Ok((status, Json(result)))
 }
 
 async fn attach_from_arenas(

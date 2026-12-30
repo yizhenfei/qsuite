@@ -70,7 +70,8 @@ impl KernelBackend for ShardSpyBackend<'_> {
             ComputeRequest::RunGruShard(r) => {
                 self.gru_shards.push((r.fold_start, r.fold_end));
             }
-            ComputeRequest::FinalizeGru(_) => {
+            ComputeRequest::FinalizeGru(req) => {
+                assert!(!req.diagnose_cne5, "arena training skips CNE5");
                 self.gru_finalizes += 1;
                 if self.transient_fail_finalize {
                     return Err(ProtoError::Storage("worker disconnected".into()));
@@ -150,7 +151,7 @@ impl KernelBackend for ShardSpyBackend<'_> {
     }
 }
 
-fn gru_sharded_config() -> RunConfig {
+pub(super) fn gru_sharded_config() -> RunConfig {
     let mut eval = EvalConfig::new("2024-01-12".parse().unwrap());
     eval.end = Some("2024-01-24".parse().unwrap());
     eval.universe = UniverseSpec::AllStock;

@@ -1632,14 +1632,55 @@ pub(super) fn load_factor_source_spec_in(
     factor_id: i64,
     study_segment: Option<(i64, i32)>,
 ) -> Result<qsuite_factor_types::FactorSourceSpec> {
-    let mut visiting = BTreeSet::new();
-    load_factor_source_spec_depth(conn, factor_id, study_segment, 0, &mut visiting)
+    load_projection_source_in(conn, factor_id, study_segment, None)
+}
+
+/// A bounded projection checks the actual model selected for every leg, including
+/// the continuation of a meta-combine input. Resolve and check in one snapshot.
+pub(super) fn load_projection_source_in(
+    conn: &Connection,
+    factor_id: i64,
+    study_segment: Option<(i64, i32)>,
+    through: Option<qsuite_core::TradeDate>,
+) -> Result<qsuite_factor_types::FactorSourceSpec> {
+    load_factor_source_spec_depth(
+        conn,
+        factor_id,
+        study_segment,
+        through,
+        0,
+        &mut BTreeSet::new(),
+    )
+}
+
+fn check_projection_dates(
+    id: i64,
+    end: qsuite_core::TradeDate,
+    train_end: Option<&str>,
+    mut folds: impl ExactSizeIterator<Item = (qsuite_core::TradeDate, Option<qsuite_core::TradeDate>)>,
+) -> Result<()> {
+    let trained = train_end
+        .map(str::parse::<qsuite_core::TradeDate>)
+        .transpose()
+        .map_err(|_| {
+            FactorServiceError::InvalidInput(format!("invalid training date for factor #{id}"))
+        })?;
+    if folds.len() == 0
+        || trained.is_some_and(|d| d > end)
+        || folds.any(|(train, valid)| train > end || valid.is_some_and(|d| d > end))
+    {
+        return Err(FactorServiceError::Conflict(format!(
+            "factor #{id} has no verifiable model through {end}"
+        )));
+    }
+    Ok(())
 }
 
 fn load_factor_source_spec_depth(
     conn: &Connection,
     factor_id: i64,
     study_segment: Option<(i64, i32)>,
+    through: Option<qsuite_core::TradeDate>,
     depth: usize,
     visiting: &mut BTreeSet<i64>,
 ) -> Result<qsuite_factor_types::FactorSourceSpec> {
@@ -1711,16 +1752,17 @@ fn load_factor_source_spec_depth(
                             .flatten()
                         });
                     if is_rolling && seq > train_seg.unwrap_or(1) {
-                        let seg_row: Option<(String, String, String)> = conn
+                        let seg_row = conn
                             .query_row(
-                                "SELECT input_factors_json, extra_factors_json, model_blob_sha256
+                                "SELECT input_factors_json, extra_factors_json, model_blob_sha256, folds_json
                                  FROM factor_combine_segment_models
                                  WHERE factor_id = ?1 AND study_id = ?2 AND segment_seq = ?3",
                                 params![factor_id, sid, seq],
-                                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                                |r| Ok((r.get::<_,String>(0)?, r.get::<_,String>(1)?, r.get::<_,String>(2)?,
+                                    through.map(|_|r.get::<_,String>(3)).transpose()?)),
                             )
                             .optional()?;
-                        let (in_json, ex_json, sha) = seg_row.ok_or_else(|| {
+                        let (in_json, ex_json, sha, folds) = seg_row.ok_or_else(|| {
                             FactorServiceError::Conflict(
                                 "模型尚未完成该样本段的因果续滚评估，请先等待 SegmentEval 完成"
                                     .into(),
@@ -1731,8 +1773,27 @@ fn load_factor_source_spec_depth(
                         let extras =
                             serde_json::from_str::<Vec<LgbmInputFactorSnapshot>>(&ex_json)?;
                         spec.check_segment_inputs(&inputs, &extras)?;
+                        if let Some((end, raw)) = through.zip(folds) {
+                            let folds = serde_json::from_str::<
+                                Vec<qsuite_factor_types::combine::FoldSummary>,
+                            >(&raw)?;
+                            check_projection_dates(
+                                factor_id,
+                                end,
+                                None,
+                                folds.iter().map(|f| (f.train_end, f.valid_end)),
+                            )?;
+                        }
                         (inputs, extras, sha)
                     } else {
+                        if let Some(end) = through {
+                            check_projection_dates(
+                                factor_id,
+                                end,
+                                Some(&spec.train_end_date),
+                                spec.folds.iter().map(|f| (f.train_end, f.valid_end)),
+                            )?;
+                        }
                         (
                             spec.input_factors,
                             spec.extra_factors,
@@ -1765,6 +1826,7 @@ fn load_factor_source_spec_depth(
                                 conn,
                                 leg_id,
                                 study_segment,
+                                through,
                                 depth + 1,
                                 visiting,
                             )?);
@@ -1843,8 +1905,24 @@ fn load_factor_source_spec_depth(
                                         .into(),
                                 )
                             })?;
+                        if let Some(end) = through {
+                            check_projection_dates(
+                                factor_id,
+                                end,
+                                None,
+                                seg_model.folds.iter().map(|f| (f.train_end, f.valid_end)),
+                            )?;
+                        }
                         (seg_model.extra_factors, seg_model.model_blob_sha256)
                     } else {
+                        if let Some(end) = through {
+                            check_projection_dates(
+                                factor_id,
+                                end,
+                                Some(&spec.train_end_date),
+                                spec.folds.iter().map(|f| (f.train_end, f.valid_end)),
+                            )?;
+                        }
                         (spec.extra_factors, spec.model_blob_sha256)
                     }
                 } else {
@@ -2303,7 +2381,7 @@ fn f64_bits(v: f64) -> u64 {
     }
 }
 
-fn load_holdout_locked_settings(
+pub(super) fn load_holdout_locked_settings(
     conn: &Connection,
     study_id: i64,
     factor_id: i64,

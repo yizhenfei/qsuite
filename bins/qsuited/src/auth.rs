@@ -339,6 +339,7 @@ pub(crate) fn authorize(
                         | "holdout-backtest-candidates"
                         | "holdout-backtests",
                 ]
+                | ["studies", _, "factors", _, "cne5"]
                 | ["studies", _, "factor-sets", "page"]
                 | [
                     "studies",
@@ -463,6 +464,8 @@ pub(crate) fn authorize(
             | ["studies", _, "data", "market-stats"]
             | ["studies", _, "data", "market-stats", _, "cancel"]
             | ["studies", _, "seed-runs", _, "cancel" | "retry"]
+            | ["studies", _, "factors", _, "cne5"]
+            | ["studies", _, "factors", "cne5-backfill"]
             | ["studies", _, "factors", "attach-from-arenas"]
             | ["studies", _, "factor-sets", "preview" | "import"]
             | [
@@ -1717,6 +1720,21 @@ mod tests {
                 Uniform(RoleAccess::ResearchOnly),
             ),
             // --- factors.rs ---
+            (
+                "GET",
+                "/studies/{target}/factors/{id}/cne5",
+                Uniform(RoleAccess::ReadAll),
+            ),
+            (
+                "POST",
+                "/studies/{target}/factors/{id}/cne5",
+                Uniform(RoleAccess::ResearchOnly),
+            ),
+            (
+                "POST",
+                "/studies/{target}/factors/cne5-backfill",
+                Uniform(RoleAccess::ResearchOnly),
+            ),
             ("GET", "/factors", Uniform(RoleAccess::ReadAll)),
             ("POST", "/factors", Uniform(RoleAccess::ResearchOnly)),
             ("GET", "/factors/{target}", Uniform(RoleAccess::ReadAll)),

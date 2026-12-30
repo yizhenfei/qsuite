@@ -2,6 +2,7 @@
 mod backtest;
 #[cfg(feature = "backtest")]
 mod backtest_cache;
+mod cne5;
 mod combine;
 mod corr_pair;
 #[cfg(test)]
@@ -16,6 +17,8 @@ mod market_stats;
 mod monthly_tests;
 #[cfg(feature = "backtest")]
 pub mod plugin_cache;
+#[cfg(feature = "backtest")]
+mod portfolio_cne5;
 #[cfg(feature = "backtest")]
 mod score_export;
 use crate::*;
@@ -810,10 +813,10 @@ impl ComputeKernel {
     fn market_hint(
         &self,
         data: &DataEngine,
-    ) -> Result<(usize, Option<qsuite_core::TradeDate>), ProtoError> {
+    ) -> Result<(usize, Option<qsuite_core::TradeDate>, u64), ProtoError> {
         Ok(match data.pinned_market_shape()? {
-            Some((count, latest)) => (count, Some(latest)),
-            None => (self.engine.security_count_hint(), None),
+            Some((count, latest, cne5_rows)) => (count, Some(latest), cne5_rows),
+            None => (self.engine.security_count_hint(), None, 0),
         })
     }
     fn estimate_private_bytes_for_limit(
@@ -823,7 +826,7 @@ impl ComputeKernel {
         data: &DataEngine,
     ) -> Result<u64, ProtoError> {
         const SPILL_CAP_BYTES: u64 = 512 * 1024 * 1024;
-        let (securities, latest) = match request {
+        let (securities, latest, cne5_rows) = match request {
             ComputeRequest::EvalGru(r) => match &r.task {
                 GruEvalTask::CorrPairSpill { .. } => {
                     // No smaller tile remains. Reserve the actual calendar rows.
@@ -840,23 +843,24 @@ impl ComputeKernel {
                         .iter()
                         .all(|(_, item)| matches!(item, GruReference::Cached(_))) =>
                 {
-                    (self.engine.security_count_hint(), None)
+                    (self.engine.security_count_hint(), None, 0)
                 }
                 _ => self.market_hint(data)?,
             },
-            ComputeRequest::FinalizeCombine(r) if r.combine_config.scope_universe.is_some() => {
+            ComputeRequest::FinalizeCombine(_) => self.market_hint(data)?,
+            ComputeRequest::FinalizeGru(r)
+                if r.diagnose_cne5 || r.gru_config.scope_universe.is_some() =>
+            {
                 self.market_hint(data)?
             }
-            ComputeRequest::FinalizeGru(r) if r.gru_config.scope_universe.is_some() => {
-                self.market_hint(data)?
-            }
-            ComputeRequest::RunCombine(_)
+            ComputeRequest::EvalFactorCne5(_)
+            | ComputeRequest::RunCombine(_)
             | ComputeRequest::RunCombineShard(_)
             | ComputeRequest::EvalCombine(_)
             | ComputeRequest::EvalGpBatch(_)
             | ComputeRequest::RunGruTrain(_)
             | ComputeRequest::RunGruShard(_) => self.market_hint(data)?,
-            _ => (0, None),
+            _ => (0, None, 0),
         };
         let trading_days =
             |start: qsuite_core::TradeDate, end: Option<qsuite_core::TradeDate>| -> u64 {
@@ -870,7 +874,27 @@ impl ComputeKernel {
                 estimate_trading_days(start, end, latest)
             };
         let sec = securities as u64;
-        Ok(match request {
+        // Only a final study result uses this memory. Shards, continuation
+        // training, mining and snapshots without a CNE5 pair have no surcharge.
+        let auto_cne5 = match request {
+            ComputeRequest::RunCombine(r) => r.fold_index_offset == 0,
+            ComputeRequest::FinalizeCombine(_) => true,
+            ComputeRequest::EvalCombine(r) => r.diagnose_cne5,
+            ComputeRequest::RunGruTrain(r) => r.diagnose_cne5,
+            ComputeRequest::FinalizeGru(r) => r.diagnose_cne5,
+            _ => false,
+        };
+        // Exposure decoding retains one year of Rust rows and a Parquet batch.
+        let exposure_bytes = cne5_rows
+            .saturating_mul(std::mem::size_of::<qsuite_core::cne5::Cne5ExposureRow>() as u64)
+            .saturating_add(64 << 20);
+        let base = match request {
+            ComputeRequest::EvalFactorCne5(r) => {
+                let days = trading_days(r.eval.start, r.eval.end);
+                estimate_source_recompute_bytes(&r.source, days, sec)?
+                    .saturating_add(r.blobs.len() as u64)
+                    .saturating_add(exposure_bytes.max(264 * 1024 * 1024))
+            }
             ComputeRequest::CurateScreen(r) => r.private_memory_bytes()?,
             ComputeRequest::EvalGru(r) => {
                 let days = trading_days(r.eval.start, r.eval.end);
@@ -976,7 +1000,13 @@ impl ComputeKernel {
                 (r.blobs.len() as u64).saturating_add(PER_TASK_SCRATCH)
             }
             ComputeRequest::ComputeMarketStats(_) => 64 * 1024 * 1024,
+            ComputeRequest::PortfolioCne5(req) => req.memory_bytes(),
             _ => 0,
+        };
+        Ok(if auto_cne5 && cne5_rows != 0 {
+            base.saturating_add(exposure_bytes)
+        } else {
+            base
         })
     }
 
@@ -1130,7 +1160,7 @@ impl ComputeKernel {
         let result = match request {
             #[cfg(feature = "backtest")]
             ComputeRequest::RunBacktest(req) => {
-                let (sec_hint, _) = self.market_hint(session.data)?;
+                let (sec_hint, ..) = self.market_hint(session.data)?;
                 session.run_backtest(
                     *req,
                     stop,
@@ -1146,7 +1176,7 @@ impl ComputeKernel {
             }
             #[cfg(feature = "backtest")]
             ComputeRequest::ExportFactorScores(req) => {
-                let (sec_hint, _) = self.market_hint(session.data)?;
+                let (sec_hint, ..) = self.market_hint(session.data)?;
                 session.export_factor_scores(
                     *req,
                     stop,
@@ -1159,6 +1189,8 @@ impl ComputeKernel {
             }
             #[cfg(feature = "backtest")]
             ComputeRequest::ComputeMarketStats(req) => session.compute_market_stats(*req, stop),
+            #[cfg(feature = "backtest")]
+            ComputeRequest::PortfolioCne5(req) => session.portfolio_cne5(*req, stop),
             #[cfg(feature = "backtest")]
             ComputeRequest::RunCryptoBacktest(req) => session.run_crypto_backtest(*req, stop),
             other => session.execute_observed(other, stop, on_progress, probe),
@@ -1253,6 +1285,7 @@ fn should_release_idle_data(request: &ComputeRequest) -> bool {
             | ComputeRequest::RunCombineShard(_)
             | ComputeRequest::FinalizeCombine(_)
             | ComputeRequest::EvalCombine(_)
+            | ComputeRequest::EvalFactorCne5(_)
             | ComputeRequest::EvalSingleFactor(_)
             | ComputeRequest::RunGruTrain(_)
             | ComputeRequest::RunGruShard(_)
@@ -1261,6 +1294,7 @@ fn should_release_idle_data(request: &ComputeRequest) -> bool {
             | ComputeRequest::RunBacktest(_)
             | ComputeRequest::ExportFactorScores(_)
             | ComputeRequest::ComputeMarketStats(_)
+            | ComputeRequest::PortfolioCne5(_)
             | ComputeRequest::RunCryptoBacktest(_)
     )
 }
@@ -1504,6 +1538,9 @@ impl KernelSession<'_> {
             ComputeRequest::FinalizeCombine(req) => {
                 CombineCompleted(Box::new(self.finalize_combine(req, stop)?))
             }
+            ComputeRequest::EvalFactorCne5(req) => {
+                FactorCne5(Box::new(self.eval_factor_cne5(*req, stop)?))
+            }
             ComputeRequest::EvalSingleFactor(req) => {
                 let _lease = self.lease_external(1, stop)?;
                 let spec = FactorSpec::parse_toml(&req.spec_toml)?;
@@ -1526,6 +1563,11 @@ impl KernelSession<'_> {
             }
             ComputeRequest::ExportFactorScores(_) => {
                 return Err(ProtoError::Invalid("factor score export requires qworker"));
+            }
+            ComputeRequest::PortfolioCne5(_) => {
+                return Err(ProtoError::Invalid(
+                    "portfolio attribution requires qworker",
+                ));
             }
             ComputeRequest::ComputeMarketStats(_) => {
                 return Err(ProtoError::Invalid("market-stats export requires qworker"));
@@ -3589,6 +3631,7 @@ mod broker_tests {
 
         // Private peak memory estimates are strictly positive for heavy compute kinds.
         let gru_req = ComputeRequest::RunGruTrain(RunGruTrainRequest {
+            diagnose_cne5: false,
             eval: EvalConfig::new(day),
             gru_config: Default::default(),
             extra_factors: vec![],

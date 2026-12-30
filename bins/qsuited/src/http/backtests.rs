@@ -588,7 +588,10 @@ async fn update_target_meta(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ReportParams {
+    cne5: Option<bool>,
+    benchmark: Option<String>,
     monthly: Option<bool>,
     top_dd: Option<usize>,
 }
@@ -599,6 +602,8 @@ async fn report_target(
     ApiQuery(query): ApiQuery<ReportParams>,
 ) -> Result<Json<BacktestReport>, ApiError> {
     let opts = BacktestReportOptions {
+        cne5: query.cne5.unwrap_or(false),
+        benchmark: query.benchmark,
         monthly: query.monthly.unwrap_or(false),
         top_dd: query.top_dd.unwrap_or(DEFAULT_TOP_DD),
     };

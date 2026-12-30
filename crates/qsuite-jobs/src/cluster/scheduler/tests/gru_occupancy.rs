@@ -14,6 +14,7 @@ fn training_folds(ordered: bool, folds: usize) -> Input {
     let device_preference = DevicePreference::Auto;
     if !ordered {
         let req = ComputeRequest::RunGruTrain(RunGruTrainRequest {
+            diagnose_cne5: false,
             eval,
             gru_config,
             extra_factors: vec![],
