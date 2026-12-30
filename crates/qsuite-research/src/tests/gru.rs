@@ -102,6 +102,7 @@ impl KernelBackend for Framed<'_> {
         stop: &AtomicBool,
     ) -> Result<ComputeResponse, ProtoError> {
         if let ComputeRequest::RunGruTrain(train) = &req {
+            assert!(!train.diagnose_cne5, "arena training and mining skip CNE5");
             let units = req.estimated_units();
             assert!(units >= train.gru_config.gru.seeds.len());
             assert!(self.forecast.0 >= units && self.forecast.1 > 0);
@@ -236,6 +237,7 @@ fn gru_train_archive_replay_and_cancel() {
         assert_eq!(report.expr_hash, detail.factor.expr_hash);
         let day = cfg.eval.start;
         let request = ComputeRequest::EvalCombine(EvalCombineRequest {
+            diagnose_cne5: false,
             scope_parent: None,
             segment_start: day,
             segment_end: Some(day),
@@ -258,6 +260,9 @@ fn gru_train_archive_replay_and_cancel() {
             blobs: vec![],
         });
         let result = ComputeResponse::CombineEvaluated(Box::new(EvalCombineOutput {
+            cne5: None,
+            cne5_warning: None,
+            blobs: vec![],
             panel_scope: String::new(),
             report: *report,
         }));

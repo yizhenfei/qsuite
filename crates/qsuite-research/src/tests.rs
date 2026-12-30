@@ -1,4 +1,5 @@
 use crate::{FactorResearchExt, test_support::FactorResearchTestExt};
+mod combine_cne5;
 mod distributed_curation;
 mod study_discovery;
 use qsuite_eval::*;
@@ -2041,6 +2042,7 @@ fn lgbm_eval_request_and_archived_eval_include_context_factors() {
     .unwrap();
     match req {
         qsuite_worker_proto::ComputeRequest::EvalCombine(ev_req) => {
+            assert!(!ev_req.diagnose_cne5);
             assert_eq!(ev_req.extra_inputs.len(), 1);
             assert_eq!(ev_req.ts_norm_window, Some(12));
             assert_eq!(ev_req.ts_zscore_col_indices, vec![2]);
@@ -3038,6 +3040,7 @@ fn gru_rolling_continuation_combo_with_slice_extension_and_standalone_e2e() {
             let r1 = backend
                 .execute_request(
                     ComputeRequest::RunGruTrain(RunGruTrainRequest {
+                        diagnose_cne5: false,
                         eval: seg1_eval.clone(),
                         gru_config: gru_cfg.clone(),
                         extra_factors: crate::gru::inputs(&extra_snaps),
@@ -3055,6 +3058,7 @@ fn gru_rolling_continuation_combo_with_slice_extension_and_standalone_e2e() {
             let r2 = backend
                 .execute_request(
                     ComputeRequest::RunGruTrain(RunGruTrainRequest {
+                        diagnose_cne5: false,
                         eval: seg1_eval,
                         gru_config: pv_cfg.clone(),
                         extra_factors: vec![],
@@ -3362,6 +3366,7 @@ fn gru_rolling_continuation_sharded_and_idempotent_with_seg3_chain() {
             let res = backend
                 .execute_request(
                     ComputeRequest::RunGruTrain(RunGruTrainRequest {
+                        diagnose_cne5: false,
                         eval: seg1_eval,
                         gru_config: cfg.clone(),
                         extra_factors: vec![],
@@ -3514,7 +3519,10 @@ fn open_ended_segment_gru_continuation_prepares_shards_and_matches_unsharded() {
         ) -> std::result::Result<ComputeResponse, ProtoError> {
             match &req {
                 ComputeRequest::PrepareGru(_) => self.prepare_calls += 1,
-                ComputeRequest::FinalizeGru(_) => self.finalize_calls += 1,
+                ComputeRequest::FinalizeGru(req) => {
+                    assert!(!req.diagnose_cne5);
+                    self.finalize_calls += 1;
+                }
                 ComputeRequest::RunGruTrain(_) => self.single_train_calls += 1,
                 _ => {}
             }
@@ -3650,6 +3658,7 @@ fn open_ended_segment_gru_continuation_prepares_shards_and_matches_unsharded() {
             let res1 = backend
                 .execute_request(
                     ComputeRequest::RunGruTrain(RunGruTrainRequest {
+                        diagnose_cne5: false,
                         eval: seg1_eval,
                         gru_config: cfg.clone(),
                         extra_factors: vec![],
@@ -3667,6 +3676,7 @@ fn open_ended_segment_gru_continuation_prepares_shards_and_matches_unsharded() {
             let res2 = backend
                 .execute_request(
                     ComputeRequest::RunGruTrain(RunGruTrainRequest {
+                        diagnose_cne5: false,
                         eval: seg2_eval.clone(),
                         gru_config: cfg.clone(),
                         extra_factors: vec![],
@@ -4032,6 +4042,7 @@ fn segment_eval_allows_cross_study_static_factor_set_and_rejects_cross_study_rol
             let res = backend
                 .execute_request(
                     ComputeRequest::RunGruTrain(RunGruTrainRequest {
+                        diagnose_cne5: false,
                         eval: seg1_eval,
                         gru_config: gru_cfg.clone(),
                         extra_factors: vec![],

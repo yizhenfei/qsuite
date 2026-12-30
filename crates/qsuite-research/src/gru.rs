@@ -1059,6 +1059,7 @@ fn run_trials(
                                 .collect();
                         let fin_req =
                             ComputeRequest::FinalizeGru(qsuite_worker_proto::FinalizeGruRequest {
+                                diagnose_cne5: ctx.combine_segment().is_some(),
                                 eval: eval.clone(),
                                 gru_config: trial.candidate.train_config.clone(),
                                 extra_factors: inputs(&ctx.cfg.extra_factors),
@@ -1239,6 +1240,16 @@ fn run_trials(
 }
 
 impl Run<'_> {
+    fn combine_segment(&self) -> Option<(i64, i32)> {
+        match self.scope {
+            GruScope::Study {
+                study_id,
+                segment_seq,
+            } if self.cfg.mine.is_none() => Some((study_id, segment_seq)),
+            _ => None,
+        }
+    }
+
     fn training_eval(&self) -> EvalConfig {
         let mut eval = self.cfg.eval.clone();
         eval.end.get_or_insert(self.resolved_end);
@@ -1247,6 +1258,7 @@ impl Run<'_> {
 
     fn request(&self, trial: &Trial) -> RunGruTrainRequest {
         RunGruTrainRequest {
+            diagnose_cne5: self.combine_segment().is_some(),
             eval: self.training_eval(),
             gru_config: trial.candidate.train_config.clone(),
             extra_factors: inputs(&self.cfg.extra_factors),
@@ -1412,6 +1424,19 @@ impl Run<'_> {
                 &fingerprint.blob_bytes,
                 fingerprint.blob_sha256.as_str(),
             )?;
+            let cne5 = if let Some((study_id, segment_seq)) = self.combine_segment() {
+                combine::prepare_cne5_archive(
+                    study_id,
+                    segment_seq,
+                    report,
+                    output.cne5.as_deref(),
+                    output.cne5_warning.as_deref(),
+                    &output.blobs,
+                    self.blobs_dir,
+                )?
+            } else {
+                None
+            };
             let result = self.store.write_tx(|tx| {
                 if self.cfg.mine.is_some() {
                     let unchanged = match self.scope {
@@ -1454,7 +1479,7 @@ impl Run<'_> {
                     };
                 let candidate_json = serde_json::to_string(&trial.candidate)?;
                 let diagnostic_json = diagnostic.to_string();
-                FactorService::persist_accepted_gru_mining_trial_in(
+                let (factor, _) = FactorService::persist_accepted_gru_mining_trial_in(
                     tx,
                     CreateGruFactorInput {
                         name: generated.as_deref().or(self.cfg.name.as_deref()),
@@ -1491,6 +1516,9 @@ impl Run<'_> {
                         elapsed_ms: started.elapsed().as_millis() as u64,
                     },
                 )?;
+                if let Some(input) = &cne5 {
+                    FactorService::archive_factor_cne5_in(tx, factor.id, input)?;
+                }
                 check_stop(Some(self.stop))?;
                 let target = self
                     .cfg

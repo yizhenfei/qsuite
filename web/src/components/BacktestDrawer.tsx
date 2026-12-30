@@ -6,6 +6,7 @@ import { usePageSearch } from './usePageSearch';
 import { display, formatNum, formatPct, metrics, strategyLabel, totalFeesValue } from './backtest';
 import { barIntervalLabel, liquidityRoleLabel } from './crypto';
 import BacktestChart from './BacktestChart';
+import BacktestCne5 from './BacktestCne5';
 
 function namedMetric(label: string) {
   return metrics.find(m => m.label === label)!;
@@ -139,7 +140,8 @@ export default function BacktestDrawer({ studyId, run, close }: { studyId: numbe
     <ErrorText message={error} retry={retry} />
     {detail && r && <>
       <div className="drawer-toolbar"><div className="drawer-tabs work-tabs">
-        {['绩效与净值', '年度表现', '成交明细 (' + detail.trade_count + ')', '策略源码与配置'].map((label, i) =>
+        {['绩效与净值', '年度表现', '成交明细 (' + detail.trade_count + ')', '策略源码与配置',
+          ...(r.market === 'cn_a' ? ['CNE5 归因'] : [])].map((label, i) =>
           <button type="button" key={label} aria-pressed={tab === i} onClick={() => setTab(i)}>{label}</button>)}
       </div></div>
       <div className="drawer-body factor-drawer">
@@ -155,6 +157,7 @@ export default function BacktestDrawer({ studyId, run, close }: { studyId: numbe
           <strong>策略源码 {detail.build_seq ? `· 构建 v${detail.build_seq}` : ''}</strong>
           <div className="surface log-panel"><pre className="mono">{detail.frozen_source_code ?? '暂无源码'}</pre></div>
         </>}
+        {tab === 4 && r.market === 'cn_a' && <BacktestCne5 studyId={studyId} run={run} summary={r} />}
       </div>
     </>}
   </Dialog>;

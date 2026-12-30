@@ -5,7 +5,8 @@ mod preprocess;
 pub use engine::{
     combine_fields, combine_fields_for_config, combine_fields_for_projection,
     combine_fields_with_extra, combine_inference_warmup, combine_inference_warmup_for_projection,
-    fill_forward_label_row, resolve_ts_zscore_col_indices, schedule_strict,
+    fill_forward_label_row, finalize_combine_with_signals, resolve_ts_zscore_col_indices,
+    run_combine_with_signals, run_fixed_weights_with_signals, schedule_strict,
 };
 pub use linear::{predict_linear_matrix, predict_linear_row, predict_linear_row_f64};
 pub use preprocess::{

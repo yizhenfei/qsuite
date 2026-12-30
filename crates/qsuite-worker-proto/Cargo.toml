@@ -25,6 +25,7 @@ tempfile = { workspace = true, optional = true }
 qsuite-backtest-types.workspace = true
 qsuite-factor-types = { workspace = true, features = ["codec"] }
 qsuite-core.workspace = true
+qsuite-risk-cne5.workspace = true
 qsuite-store.workspace = true
 qsuite-data-engine.workspace = true
 qsuite-factor.workspace = true

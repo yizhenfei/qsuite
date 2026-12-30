@@ -7,11 +7,11 @@ use qsuite_eval::{EvalConfig, EvalContext, EvalError, FactorEvalReport, Neutrali
 use qsuite_factor_service::*;
 use qsuite_storage::blobs::{put_blob, read_blob};
 use qsuite_worker_proto::{
-    ComputeDemandSpec, ComputeKind, ComputeRequest, ComputeResponse, EvalCombineRequest,
-    FinalizeCombineRequest, KernelBackend, KernelProgress, MAX_MESSAGE_BYTES, OrderedItemSpec,
-    OrderedRequestSource, PrepareCombineRequest, ProtoError, RequestStream, RunCombineRequest,
-    RunCombineShardRequest, StreamDecision, WireCombineInputFactor, WireCombineShardPart,
-    WireFactorSetSlice,
+    Cne5Attachment, ComputeDemandSpec, ComputeKind, ComputeRequest, ComputeResponse,
+    EvalCombineRequest, FinalizeCombineRequest, KernelBackend, KernelProgress, MAX_MESSAGE_BYTES,
+    OrderedItemSpec, OrderedRequestSource, PrepareCombineRequest, ProtoError, RequestStream,
+    RunCombineRequest, RunCombineShardRequest, StreamDecision, WireCombineInputFactor,
+    WireCombineShardPart, WireFactorSetSlice,
 };
 use std::{
     ops::Range,
@@ -162,6 +162,49 @@ fn write_models(blobs_dir: &Path, folds: &[FoldModelSnapshot]) -> Result<String>
     Ok(put_blob(blobs_dir, &bundle)?)
 }
 
+pub(super) fn prepare_cne5_archive(
+    study_id: i64,
+    segment_seq: i32,
+    report: &FactorEvalReport,
+    attachment: Option<&Cne5Attachment>,
+    warning: Option<&str>,
+    blobs: &[u8],
+    blobs_dir: &Path,
+) -> Result<Option<Cne5Archive>> {
+    let Some(attachment) = attachment else {
+        if let Some(warning) = warning {
+            tracing::warn!(
+                study_id,
+                segment_seq,
+                warning,
+                "CNE5 diagnostic unavailable"
+            );
+        }
+        return Ok(None);
+    };
+    let out = attachment.unpack(blobs).map_err(combine_error)?;
+    let daily_blob_sha256 = put_blob(blobs_dir, &out.blobs)?;
+    Ok(Some(Cne5Archive {
+        study_id,
+        segment_seq,
+        start_date: out.start_date,
+        end_date: out.end_date,
+        data_latest_date: report.config.data_latest_date,
+        // The stored source pins any index scope. The archive records the parent study.
+        universe: report
+            .config
+            .universe
+            .split_once('&')
+            .map_or(report.config.universe.as_str(), |(parent, _)| parent)
+            .to_owned(),
+        ret_kind: qsuite_core::cne5::Cne5ReturnKind::O2o,
+        eval_config_hash: out.eval_config_hash,
+        cne5_spec_hash: out.cne5_spec_hash,
+        summary: out.summary,
+        daily_blob_sha256,
+    }))
+}
+
 pub(super) fn archive_lgbm_factor_in_study(
     store: &FactorService,
     study_id: i64,
@@ -265,7 +308,7 @@ pub(super) fn execute_study_combine_run_with_backend(
             .lgbm_spec
             .ok_or_else(|| invalid("missing archived combine specification"))?;
         let fee = eval_template.fee_bps;
-        let request = if spec.has_non_expr_inputs() {
+        let mut request = if spec.has_non_expr_inputs() {
             meta_combine_eval_request(
                 store,
                 id,
@@ -278,6 +321,9 @@ pub(super) fn execute_study_combine_run_with_backend(
         } else {
             lgbm_eval_request(spec, detail.factor.expr_hash, eval_template, blobs_dir)?
         };
+        if let ComputeRequest::EvalCombine(req) = &mut request {
+            req.diagnose_cne5 = true;
+        }
         let result = backend.execute_request_with_progress(request, stop, None);
         if stop.load(Ordering::Acquire) || matches!(result, Err(ProtoError::Cancelled)) {
             return Ok(store.get_study_combine_run(run_id)?.run);
@@ -287,7 +333,22 @@ pub(super) fn execute_study_combine_run_with_backend(
         };
         qsuite_worker_proto::gate::verify_eval_report_fee_bps(&output.report, fee)
             .map_err(combine_error)?;
-        return match store.complete_combine_reevaluation(run_id, id, &output.report, Some(stop)) {
+        let cne5 = prepare_cne5_archive(
+            run.study_id,
+            run.segment_seq,
+            &output.report,
+            output.cne5.as_deref(),
+            output.cne5_warning.as_deref(),
+            &output.blobs,
+            blobs_dir,
+        )?;
+        return match store.complete_combine_reevaluation(
+            run_id,
+            id,
+            &output.report,
+            cne5.as_ref(),
+            Some(stop),
+        ) {
             Ok(Some(done)) => Ok(done),
             Ok(None) | Err(FactorServiceError::Interrupted(_)) => {
                 Ok(store.get_study_combine_run(run_id)?.run)
@@ -810,12 +871,22 @@ pub(super) fn execute_study_combine_run_with_backend(
     if !sha.eq_ignore_ascii_case(&output.model_sha256) {
         return Err(invalid("combination model CAS digest mismatch"));
     }
-    let saved = store.complete_study_combine_run_with_extra(
+    let cne5 = prepare_cne5_archive(
+        run.study_id,
+        run.segment_seq,
+        &report.eval,
+        output.cne5.as_deref(),
+        output.cne5_warning.as_deref(),
+        &output.blobs,
+        blobs_dir,
+    )?;
+    let saved = store.complete_study_combine_run_with_cne5(
         run_id,
         &report,
         &snapshots,
         &extra_snapshots,
         &sha,
+        cne5.as_ref(),
         Some(stop),
     );
     match saved {
@@ -899,6 +970,7 @@ fn meta_combine_eval_request(
         return Err(invalid("expected Combine source for meta-combine eval"));
     };
     Ok(ComputeRequest::EvalCombine(EvalCombineRequest {
+        diagnose_cne5: false,
         scope_parent: None,
         segment_start: eval_template.start,
         segment_end: eval_template.end,
@@ -1005,6 +1077,7 @@ pub fn lgbm_eval_request_for_model(
         })
         .collect();
     Ok(ComputeRequest::EvalCombine(EvalCombineRequest {
+        diagnose_cne5: false,
         scope_parent,
         segment_start: eval_template.start,
         segment_end: eval_template.end,
@@ -1581,6 +1654,7 @@ pub(crate) fn ensure_segment_gru_continuation_model(
     let extra_wire = crate::gru::inputs(&new_extra);
     let fold_offset = prev_folds.len();
     let single_req = qsuite_worker_proto::RunGruTrainRequest {
+        diagnose_cne5: false,
         eval: train_eval.clone(),
         gru_config: train_cfg.clone(),
         extra_factors: extra_wire.clone(),
@@ -1730,6 +1804,7 @@ pub(crate) fn ensure_segment_gru_continuation_model(
                 .map(|p| p.ok_or_else(|| invalid("missing GRU continuation shard")))
                 .collect::<Result<Vec<_>>>()?;
             let fin_req = ComputeRequest::FinalizeGru(qsuite_worker_proto::FinalizeGruRequest {
+                diagnose_cne5: false,
                 eval: train_eval.clone(),
                 gru_config: train_cfg,
                 extra_factors: extra_wire,

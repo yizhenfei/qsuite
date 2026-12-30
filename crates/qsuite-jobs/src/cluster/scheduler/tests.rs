@@ -7,6 +7,7 @@ mod autoscaler_loopback;
 mod autoscaler_precision;
 mod cancel_pending;
 mod combine_demand;
+mod factor_cne5;
 mod gru_occupancy;
 mod model_fingerprints;
 mod observation_tests;
@@ -2522,6 +2523,7 @@ fn gru_idle_device_order_and_explicit_routing() {
         let mut nodes = BTreeMap::from([(1, cpu), (2, metal), (3, cuda)]);
         nodes.get_mut(&1).unwrap().hello.capabilities.gru_backend = B::Cpu;
         let request = ComputeRequest::RunGruTrain(RunGruTrainRequest {
+            diagnose_cne5: false,
             eval: qsuite_eval::EvalConfig::new("2025-01-02".parse().unwrap()),
             gru_config: Default::default(),
             extra_factors: vec![],
@@ -2613,6 +2615,7 @@ fn long_indivisible_compute_deadlines_exceed_300s_and_run_gru_is_serial() {
     let mut gru_eval = qsuite_eval::EvalConfig::new(start);
     gru_eval.end = Some(end);
     let gru_req = ComputeRequest::RunGruTrain(RunGruTrainRequest {
+        diagnose_cne5: false,
         eval: gru_eval.clone(),
         gru_config: Default::default(),
         extra_factors: vec![],
@@ -2659,6 +2662,7 @@ fn long_indivisible_compute_deadlines_exceed_300s_and_run_gru_is_serial() {
 
     // Explicit GPU preference remains serial / 1 host thread.
     let gpu_req = ComputeRequest::RunGruTrain(RunGruTrainRequest {
+        diagnose_cne5: false,
         eval: gru_eval.clone(),
         gru_config: Default::default(),
         extra_factors: vec![],
@@ -2774,6 +2778,7 @@ async fn cuda_gru_fails_fast_when_only_cpu_cloud_specs_configured() {
     let _cpu = attach(&c, 2);
     let mut backend = backend(&c);
     let req = ComputeRequest::RunGruTrain(RunGruTrainRequest {
+        diagnose_cne5: false,
         eval: qsuite_eval::EvalConfig::new("2025-01-02".parse().unwrap()),
         gru_config: Default::default(),
         extra_factors: vec![],
@@ -4728,6 +4733,7 @@ fn linear_combine_routes_without_lightgbm_and_uses_separate_cost_bucket() {
     assert!(with_lgbm.supports(&req_lgbm));
 
     let eval_linear = ComputeRequest::EvalCombine(EvalCombineRequest {
+        diagnose_cne5: false,
         scope_parent: None,
         segment_start: day,
         segment_end: Some(day),
@@ -4750,6 +4756,7 @@ fn linear_combine_routes_without_lightgbm_and_uses_separate_cost_bucket() {
         blobs: vec![],
     });
     let eval_lgbm = ComputeRequest::EvalCombine(EvalCombineRequest {
+        diagnose_cne5: false,
         model_kind: CombineModelKind::Lgbm,
         ..match eval_linear.clone() {
             ComputeRequest::EvalCombine(r) => r,
@@ -4780,6 +4787,7 @@ fn open_ended_gru_uses_latest_market_date_blocks_gap_and_sets_worker_wait() {
     cfg.gru.seeds = vec![42, 1024];
     let eval = qsuite_eval::EvalConfig::new("2025-01-02".parse().unwrap());
     let gru_req = ComputeRequest::RunGruTrain(RunGruTrainRequest {
+        diagnose_cne5: false,
         eval,
         gru_config: cfg,
         extra_factors: vec![],

@@ -4,23 +4,24 @@
 
 在多轮回测与 `phase-sweep` 实验中，研究员以往需要手写脚本拉取全量净值曲线计算分年/分月表现、Top-N 回撤、相关系数矩阵，并手动提取 `task_id` 检索日志中的 `WARN` / `ERROR` 与 `[RISK_SUMMARY]`。
 
-本设计在零 SQLite 迁移、零 `PROTOCOL_VERSION` / `ABI_VERSION` 变更、零重跑回测的前提下，基于既有 `backtest_equity`、`backtest_runs.metrics_json`、不可变 CAS `backtest_archives` 日志块以及受 Study 防火墙硬截断的 `index_daily_bar`，将 `qsuite backtest report` 与 `qsuite backtest compare` 升级为完整诊断与多组对照工具。
+常规报告与多组对照复用已归档的净值、绩效和日志，无需重跑回测。开启 [CNE5 持仓归因](cne5.md#3-回测持仓归因) 后，由同协议版本的 `qworker` 读取固定行情快照、解压日终持仓并计算逐日贡献。
 
 ## 2. 分层架构与接口契约
 
 ```text
 qsuite CLI (bins/qsuite)
-  ├─ backtest report  <target> [--monthly] [--top-dd 5] [--format table|markdown|json]
+  ├─ backtest report  <target> [--cne5 [--benchmark <INDEX|none>]] [--monthly] [--top-dd 5] [--format table|markdown|json]
   └─ backtest compare [targets...] [--targets a,b,...] [--baseline x] [--sort ...] [--format table|markdown|json]
           │ HTTP GET (readonly / research / admin)
           ▼
 qsuited HTTP (bins/qsuited/src/http/backtests.rs)
-  ├─ GET /studies/{target}/backtests/report/{exp_target}?monthly=false&top_dd=5
+  ├─ GET /studies/{target}/backtests/report/{exp_target}?monthly=false&top_dd=5&cne5=false
   └─ GET /studies/{target}/backtests/compare-targets?targets=...&baseline=...&sort=...
           │
           ▼
 JobManager 诊断与聚合层 (crates/qsuite-jobs/src/manager/backtest_report.rs)
   ├─ BacktestStore 批量只读查询 (backtest_equity + backtest_archive_chunks)
+  ├─ 可选 CNE5 归因（gzip 持仓块透传至 qworker，返回逐日汇总）
   ├─ CAS blobs_dir 流式解压扫描日志 (旧运行回退 task_log 文件)
   └─ market_data::read_index_daily_bar (仅 000300.SH / 000852.SH，硬截断 <= unlocked_end_date)
 ```
@@ -35,11 +36,13 @@ JobManager 诊断与聚合层 (crates/qsuite-jobs/src/manager/backtest_report.rs
 ### 2.1 `GET /studies/{target}/backtests/report/{exp_target}`
 
 - **Query 参数**：
+  - `cne5` 默认为 `false`。设为 `true` 后可用 `benchmark` 指定指数或 `none`（绝对收益），省略该参数时采用策略基准。基准覆盖仅作用于 CNE5 归因。相位组成员的策略基准不同时须显式指定基准。
   - `monthly: bool`（默认 `false`）：是否返回分月表现表。
   - `top_dd: usize`（默认 `5`，范围 `1..=20`）：返回 Top-N 非重叠回撤区间数。
 - **Response JSON**：
   - 保留 `resolve` 同构字段：`kind` (`"single"` | `"group"`), `summary`, `run`（单 run）或 `group_id` / `name` / `phases`（相位组）。
   - 新增字段：
+    - `cne5` 仅在请求归因时返回。包含行情清单、实际使用的基准、全期 `full`、分年 `yearly`、可选分月 `monthly` 和未覆盖明细 `uncovered_days`。各期贡献及权重为小数，风格暴露为标准化载荷。缺少日终持仓归档时返回错误。
     - `notices`: 去重汇总 `metrics.notices`（含避险 ETF 上市前降级等提示）。
     - `composite`: 仅 `group` 返回错峰等权组合汇总指标（`overlap_days / cagr / ann_vol / sharpe / max_dd / calmar / avg_util`）。
     - `index_exposures`: `000300.SH` 与 `000852.SH` 的全期日收益 OLS `{ pairs, beta, correlation }`。
@@ -65,7 +68,7 @@ JobManager 诊断与聚合层 (crates/qsuite-jobs/src/manager/backtest_report.rs
 ### 2.3 CLI 契约
 
 - 新增 `ReportFormatArg`（`table` 默认 | `markdown` | `json`）。全局 `--json` 等价于 `--format json`；同时传 `--json` 与非 `json` 的 `--format` 直接报错。
-- `qsuite backtest report <target> [--monthly] [--top-dd <1..=20>] [--format table|markdown|json]`
+- `qsuite backtest report <target> [--cne5 [--benchmark <INDEX|none>]] [--monthly] [--top-dd <1..=20>] [--format table|markdown|json]`
 - `qsuite backtest compare [targets...] [--targets <ids>] [--baseline <id>] [--sort <metric>] [--format table|markdown|json]`
   - `>= 2` 个目标（含两个数字 ID、组 ID、混合名称）统一调用 `/backtests/compare-targets`；
   - 传入单个 `group_id` 时展开其全部已完成 `run_ids` 后同样调用 `/backtests/compare-targets`，统一获得相关性矩阵、超额/IR、Beta 与 Markdown 输出。
@@ -79,10 +82,11 @@ JobManager 诊断与聚合层 (crates/qsuite-jobs/src/manager/backtest_report.rs
 5. **市场 Beta（`000300.SH` / `000852.SH`）**：读取 `index_daily_bar` 并经 Study `unlocked_end_date` 硬截断后做单遍 Welford OLS；若指数日线缺失导致有效配对不足 2 日，回退复用 `holdings_attribution.index_exposures`。
 6. **相对基线超额与 IR**：按两两共同交易日交集 $D_{i,b}$ 对齐日收益，令 $a_t = r_{i,t} - r_{b,t}$，计算 `cum_excess_return`、`ann_excess_return = CAGR_i - CAGR_b`、`tracking_error = s_a * sqrt(252)`、`ir = mean(a) * sqrt(252) / s_a`。
 7. **日志诊断与回退**：优先流式解压扫描不可变 CAS `backtest_archives (kind='logs')`，无归档的旧运行回退 `task_log` 文件；同时强化 `read_backtest_run_logs`，在滚动日志已轮转缺失时自动回退读取 CAS 归档日志。
+8. **CNE5 持仓归因**按[七项日收益拆解及 Carino 期间链接](cne5.md#日度拆解)计算。相位组先对共同交易日的收益和贡献等权平均，再逐期链接。服务进程最多缓存 8 份逐日汇总，成功结果可复用 120 秒。相同请求共享计算。若 8 份均在计算中，其他归因请求返回 HTTP 409。
 
 ## 4. 验证范围
 
 - `qsuite-backtest-store` 单元测试：批量净值曲线与归档日志哈希查询、Study/Segment 可见性过滤、损坏归档校验。
 - `qsuite-jobs` 单元测试：单 run 分年/分月（含首月基准还原）、Top-N 回撤（已收复与未收复）、相位组错峰等权合成与 `overlap_days`、OLS Beta 与 Study 防火墙截断、相关性矩阵、相对基线超额/IR、CAS 多块日志解压与截断护栏。
-- `qsuited` HTTP 集成测试：`/backtests/report/{target}` 与升级后 `/backtests/compare-targets`。
+- `qsuited` HTTP 集成测试覆盖 `/backtests/report/{target}` 与 `/backtests/compare-targets`。CNE5 归因通过本地 `qworker` 校验结算月份、可见范围、持仓归档完整性和缺表错误。
 - `qsuite` CLI 单元与远程契约测试：`--monthly`、`--top-dd`、`--format table|markdown|json`、`--json` 冲突校验及 GFM Markdown/Table 渲染。

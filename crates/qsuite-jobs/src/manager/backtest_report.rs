@@ -34,8 +34,10 @@ const MAX_SAMPLE_LOG_LINES: usize = 5;
 const MAX_LOG_CHUNK_READ: u64 = 256 * 1024;
 const EXPOSURE_BENCHMARKS: [&str; 2] = ["000300.SH", "000852.SH"];
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct BacktestReportOptions {
+    pub cne5: bool,
+    pub benchmark: Option<String>,
     pub monthly: bool,
     pub top_dd: usize,
 }
@@ -44,6 +46,8 @@ impl Default for BacktestReportOptions {
     fn default() -> Self {
         Self {
             monthly: false,
+            cne5: false,
+            benchmark: None,
             top_dd: DEFAULT_TOP_DD,
         }
     }
@@ -127,6 +131,8 @@ pub struct CompositeGroupMetrics {
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct BacktestReport {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cne5: Option<qsuite_risk_cne5::portfolio::Report>,
     #[serde(flatten)]
     pub target: ResolvedBacktestTarget,
     pub notices: Vec<String>,
@@ -1134,6 +1140,14 @@ impl JobManager {
             )));
         }
         let study = self.factor_service().resolve_study(Some(study_target))?;
+        if !opts.cne5 && opts.benchmark.is_some() {
+            return Err(JobsError::Invalid("benchmark requires cne5=true".into()));
+        }
+        if opts.cne5
+            && (study.market != "cn_a" || matches!(study.universe.as_str(), "all-etf" | "all_etf"))
+        {
+            return Err(JobsError::Invalid("CNE5 归因仅支持 A 股股票课题".into()));
+        }
         let store = self.backtest_store();
         let target =
             store.resolve_target_in_study(study.id, study.current_segment_seq, exp_target)?;
@@ -1141,11 +1155,21 @@ impl JobManager {
             ResolvedBacktestTarget::Single { run, .. } => vec![run.id],
             ResolvedBacktestTarget::Group { phases, .. } => phases.iter().map(|p| p.id).collect(),
         };
+        if opts.cne5 && member_ids.len() > MAX_COMPARE_MEMBER_RUNS {
+            return Err(JobsError::Invalid(format!(
+                "CNE5 归因最多支持 {MAX_COMPARE_MEMBER_RUNS} 条回测"
+            )));
+        }
         let curves = store.list_equity_curves_by_run_ids_in_study(
             study.id,
             study.current_segment_seq,
             &member_ids,
         )?;
+        let cne5 = if opts.cne5 {
+            Some(self.portfolio_cne5(&study, &target, &curves, &opts)?)
+        } else {
+            None
+        };
         let archive_hashes = store.archive_log_hashes_by_run_ids_in_study(
             study.id,
             study.current_segment_seq,
@@ -1250,6 +1274,7 @@ impl JobManager {
         };
 
         Ok(BacktestReport {
+            cne5,
             target,
             notices,
             composite,

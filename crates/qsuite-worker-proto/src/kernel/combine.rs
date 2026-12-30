@@ -3,10 +3,10 @@ use qsuite_combine::{
     CombineInputFactor, CombineRuntimeOptions, CombineShardFinalInput, CombineSlice,
     combine_fields_for_projection, combine_inference_warmup_for_projection,
     compute_factor_signals_cancellable, decode_signals_blob, encode_signals_blob,
-    finalize_combine_shards_with_extra, predict_on_view_for_window, predict_on_view_with_progress,
+    finalize_combine_with_signals, predict_on_view_for_window, predict_on_view_with_progress,
     predict_precomputed_legs_on_view, prepare_combine_schedule_with_extra,
-    run_combine_shard_with_extra_options, run_combine_with_extra_options,
-    run_precomputed_fixed_weights, signal_matrix,
+    run_combine_shard_with_extra_options, run_combine_with_signals, run_fixed_weights_with_signals,
+    signal_matrix,
 };
 use qsuite_core::{SecurityId, TradeDate};
 use qsuite_data_engine::DataRequest;
@@ -527,7 +527,7 @@ impl KernelSession<'_> {
                 });
             }
             let leg_refs: Vec<&DailySignals> = leg_outputs.iter().collect();
-            let (panel_scope, mut report) = run_precomputed_fixed_weights(
+            let (panel_scope, mut report, signals) = run_fixed_weights_with_signals(
                 &ctx,
                 &eval,
                 &req.combine_config,
@@ -548,14 +548,29 @@ impl KernelSession<'_> {
                     best_iteration: m.best_iteration,
                 })
                 .collect();
-            let blobs = qsuite_factor_types::combine::encode_fold_models_blob(&fold_models)
+            let mut blobs = qsuite_factor_types::combine::encode_fold_models_blob(&fold_models)
                 .map_err(|e| ProtoError::Parse(e.to_string()))?;
             let model_sha256 = sha256_hex(&blobs);
             let model_blob = BlobRef {
                 offset: 0,
                 len: u32::try_from(blobs.len()).map_err(|_| ProtoError::TooLarge)?,
             };
+            let (cne5, cne5_warning) = if req.fold_index_offset == 0 {
+                super::cne5::attach_diagnostic(
+                    self.data,
+                    &eval,
+                    req.segment_start,
+                    req.combine_config.scope_universe.as_deref(),
+                    &signals,
+                    stop,
+                    &mut blobs,
+                )?
+            } else {
+                (None, None)
+            };
             return Ok(RunCombineOutput {
+                cne5,
+                cne5_warning,
                 panel_scope,
                 report,
                 fold_summaries,
@@ -569,7 +584,7 @@ impl KernelSession<'_> {
         let slices = parse_slices(req.factor_set_slices);
         let scratch_ref = self.scratch.as_deref();
         let options = self.combine_runtime_options();
-        let (panel_scope, mut report) = run_combine_with_extra_options(
+        let (panel_scope, mut report, signals) = run_combine_with_signals(
             self.data,
             &inputs,
             &extra_inputs,
@@ -616,14 +631,29 @@ impl KernelSession<'_> {
                 best_iteration: m.best_iteration,
             })
             .collect();
-        let blobs = qsuite_factor_types::combine::encode_fold_models_blob(&fold_models)
+        let mut blobs = qsuite_factor_types::combine::encode_fold_models_blob(&fold_models)
             .map_err(|e| ProtoError::Parse(e.to_string()))?;
         let model_sha256 = sha256_hex(&blobs);
         let model_blob = BlobRef {
             offset: 0,
             len: u32::try_from(blobs.len()).map_err(|_| ProtoError::TooLarge)?,
         };
+        let (cne5, cne5_warning) = if req.fold_index_offset == 0 {
+            super::cne5::attach_diagnostic(
+                self.data,
+                &eval,
+                req.segment_start,
+                req.combine_config.scope_universe.as_deref(),
+                &signals,
+                stop,
+                &mut blobs,
+            )?
+        } else {
+            (None, None)
+        };
         Ok(RunCombineOutput {
+            cne5,
+            cne5_warning,
             panel_scope,
             report,
             fold_summaries,
@@ -781,7 +811,7 @@ impl KernelSession<'_> {
                 oos_raw_signals,
             });
         }
-        let (panel_scope, mut report) = finalize_combine_shards_with_extra(
+        let (panel_scope, mut report, signals) = finalize_combine_with_signals(
             self.data,
             &inputs,
             &extra_inputs,
@@ -804,14 +834,25 @@ impl KernelSession<'_> {
                 best_iteration: m.best_iteration,
             })
             .collect();
-        let blobs = qsuite_factor_types::combine::encode_fold_models_blob(&fold_models)
+        let mut blobs = qsuite_factor_types::combine::encode_fold_models_blob(&fold_models)
             .map_err(|e| ProtoError::Parse(e.to_string()))?;
         let model_sha256 = sha256_hex(&blobs);
         let model_blob = BlobRef {
             offset: 0,
             len: u32::try_from(blobs.len()).map_err(|_| ProtoError::TooLarge)?,
         };
+        let (cne5, cne5_warning) = super::cne5::attach_diagnostic(
+            self.data,
+            &eval,
+            req.segment_start,
+            req.combine_config.scope_universe.as_deref(),
+            &signals,
+            stop,
+            &mut blobs,
+        )?;
         Ok(RunCombineOutput {
+            cne5,
+            cne5_warning,
             panel_scope,
             report,
             fold_summaries,
@@ -827,6 +868,7 @@ impl KernelSession<'_> {
     ) -> Result<EvalCombineOutput, ProtoError> {
         check_stop(stop)?;
         req.validate_projection()?;
+        let scope = req.sampling.as_ref().and_then(|s| s.scope_universe.clone());
         let model_bytes = req.model_blob.bytes(&req.blobs)?;
         verify_blob_sha256(model_bytes, &req.model_sha256)?;
         let fold_models = qsuite_factor_types::combine::decode_fold_models_blob(model_bytes)
@@ -933,8 +975,26 @@ impl KernelSession<'_> {
             let report =
                 ctx.evaluate_signal_matrix(&values, &req.factor_expr_hash, warmup, &eval)?;
             check_stop(stop)?;
+            let panel_scope = ctx.panel_cache_scope(&eval);
+            let mut blobs = Vec::new();
+            let (cne5, cne5_warning) = if req.diagnose_cne5 {
+                super::cne5::attach_diagnostic(
+                    self.data,
+                    &eval,
+                    req.segment_start,
+                    scope.as_deref(),
+                    &values,
+                    stop,
+                    &mut blobs,
+                )?
+            } else {
+                (None, None)
+            };
             return Ok(EvalCombineOutput {
-                panel_scope: ctx.panel_cache_scope(&eval),
+                cne5,
+                cne5_warning,
+                blobs,
+                panel_scope,
                 report,
             });
         }
@@ -1033,8 +1093,26 @@ impl KernelSession<'_> {
             sampling,
         )?;
         check_stop(stop)?;
+        let panel_scope = ctx.panel_cache_scope(&eval);
+        let mut blobs = Vec::new();
+        let (cne5, cne5_warning) = if req.diagnose_cne5 {
+            super::cne5::attach_diagnostic(
+                self.data,
+                &eval,
+                req.segment_start,
+                scope.as_deref(),
+                &values,
+                stop,
+                &mut blobs,
+            )?
+        } else {
+            (None, None)
+        };
         Ok(EvalCombineOutput {
-            panel_scope: ctx.panel_cache_scope(&eval),
+            cne5,
+            cne5_warning,
+            blobs,
+            panel_scope,
             report,
         })
     }

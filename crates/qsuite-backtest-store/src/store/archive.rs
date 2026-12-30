@@ -88,6 +88,40 @@ impl BacktestStore {
         max: i32,
         run_ids: &[i64],
     ) -> Result<BTreeMap<i64, Vec<String>>> {
+        self.archive_hashes_in_study(study, max, run_ids, false)
+    }
+
+    /// Position blocks in part order. A missing manifest and a damaged block
+    /// index must remain distinguishable when reading historical results.
+    pub fn archive_position_hashes_by_run_ids_in_study(
+        &self,
+        study: i64,
+        max: i32,
+        run_ids: &[i64],
+    ) -> Result<BTreeMap<i64, Vec<String>>> {
+        self.archive_hashes_in_study(study, max, run_ids, true)
+    }
+
+    fn archive_hashes_in_study(
+        &self,
+        study: i64,
+        max: i32,
+        run_ids: &[i64],
+        positions: bool,
+    ) -> Result<BTreeMap<i64, Vec<String>>> {
+        let (kind, count, parts) = if positions {
+            (
+                "position",
+                "a.position_parts",
+                "c.part >= 0 AND c.part < a.position_parts",
+            )
+        } else {
+            (
+                "log",
+                "a.log_parts",
+                "c.part >= a.position_parts AND c.part < a.position_parts + a.log_parts",
+            )
+        };
         let mut unique = Vec::with_capacity(run_ids.len());
         let mut seen = HashSet::with_capacity(run_ids.len());
         for &id in run_ids {
@@ -113,7 +147,7 @@ impl BacktestStore {
                 bind.push(id.into());
             }
             let manifest_sql = format!(
-                "SELECT r.id, a.log_parts
+                "SELECT r.id, {count}
                  FROM backtest_runs r
                  INNER JOIN backtest_archives a ON r.id = a.run_id
                  WHERE r.study_id = ? AND r.segment_seq <= ? AND r.id IN ({placeholders})
@@ -124,8 +158,8 @@ impl BacktestStore {
                 Ok((r.get::<_, i64>(0)?, r.get::<_, usize>(1)?))
             })?;
             for mrow in mrows {
-                let (run_id, log_parts) = mrow?;
-                expected_counts.insert(run_id, log_parts);
+                let (run_id, part_count) = mrow?;
+                expected_counts.insert(run_id, part_count);
                 out.entry(run_id).or_default();
             }
             let chunk_sql = format!(
@@ -134,8 +168,7 @@ impl BacktestStore {
                  INNER JOIN backtest_archives a ON r.id = a.run_id
                  INNER JOIN backtest_archive_chunks c
                    ON c.run_id = r.id
-                  AND c.part >= a.position_parts
-                  AND c.part < a.position_parts + a.log_parts
+                  AND {parts}
                  WHERE r.study_id = ? AND r.segment_seq <= ? AND r.id IN ({placeholders})
                  ORDER BY r.id ASC, c.part ASC"
             );
@@ -152,7 +185,7 @@ impl BacktestStore {
             let actual = out.get(&run_id).map_or(0, Vec::len);
             if actual != expected {
                 return Err(Error::InvalidInput(format!(
-                    "incomplete backtest log archive for run {run_id}: expected {expected} parts, found {actual}"
+                    "incomplete backtest {kind} archive for run {run_id}: expected {expected} parts, found {actual}"
                 )));
             }
         }

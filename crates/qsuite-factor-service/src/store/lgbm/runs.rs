@@ -1,5 +1,6 @@
 use super::plan::{FrozenPlan, Inputs};
 use super::*;
+use crate::Cne5Archive;
 use FactorServiceError::{Conflict, InvalidInput, StudyBoundaryViolation};
 use qsuite_core::TradeDate;
 use qsuite_factor_types::combine::CombineReport;
@@ -1296,6 +1297,31 @@ impl FactorService {
         model_blob_sha256: &str,
         stop: Option<&AtomicBool>,
     ) -> Result<Option<StudyCombineRunRecord>> {
+        self.complete_study_combine_run_with_cne5(
+            run_id,
+            report,
+            input_factors,
+            extra_factors,
+            model_blob_sha256,
+            None,
+            stop,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the optional diagnostic and both feature lists belong to the same model commit"
+    )]
+    pub fn complete_study_combine_run_with_cne5(
+        &self,
+        run_id: i64,
+        report: &CombineReport,
+        input_factors: &[LgbmInputFactorSnapshot],
+        extra_factors: &[LgbmInputFactorSnapshot],
+        model_blob_sha256: &str,
+        cne5: Option<&Cne5Archive>,
+        stop: Option<&AtomicBool>,
+    ) -> Result<Option<StudyCombineRunRecord>> {
         self.write_tx(|tx| {
             let run = run_record(tx, run_id)?;
             if run.status != StudyCombineRunStatus::Running
@@ -1376,7 +1402,7 @@ impl FactorService {
                 Some(&plan),
                 Some(&hash),
             )?;
-            Self::finish_combine_in(tx, run_id, factor.id, report.folds.len() as i64, stop)
+            Self::finish_combine_in(tx, &run, factor.id, report.folds.len() as i64, cne5, stop)
         })
     }
 
@@ -1385,6 +1411,7 @@ impl FactorService {
         run_id: i64,
         id: i64,
         eval: &qsuite_factor_types::eval::FactorEvalReport,
+        cne5: Option<&Cne5Archive>,
         stop: Option<&AtomicBool>,
     ) -> Result<Option<StudyCombineRunRecord>> {
         self.write_tx(|tx| {
@@ -1422,17 +1449,27 @@ impl FactorService {
                 [id],
                 |r| r.get(0),
             )?;
-            Self::finish_combine_in(tx, run_id, id, folds, stop)
+            Self::finish_combine_in(tx, &run, id, folds, cne5, stop)
         })
     }
 
     fn finish_combine_in(
         tx: &Transaction<'_>,
-        run_id: i64,
+        run: &StudyCombineRunRecord,
         factor_id: i64,
         folds: i64,
+        cne5: Option<&Cne5Archive>,
         stop: Option<&AtomicBool>,
     ) -> Result<Option<StudyCombineRunRecord>> {
+        if let Some(input) = cne5 {
+            if input.study_id != run.study_id || input.segment_seq != run.segment_seq {
+                return Err(Conflict(
+                    "CNE5 diagnostic does not match combination segment".into(),
+                ));
+            }
+            Self::archive_factor_cne5_in(tx, factor_id, input)?;
+        }
+        let run_id = run.id;
         let stamp = now();
         let task = TaskStore::get_task_in(tx, run_id)?
             .ok_or_else(|| FactorServiceError::NotFound(format!("combine run #{run_id}")))?;

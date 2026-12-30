@@ -1,4 +1,5 @@
 mod batch;
+pub mod cne5;
 pub use batch::{BatchMeter, BatchPoolStats, ComputePool, default_compute_threads, evaluate_batch};
 use qsuite_core::TradeDate;
 mod config;

@@ -255,6 +255,23 @@ impl DataStore {
         };
         let t = &manifest.tables;
         let root = self.root();
+        // A source-only publish can leave the previous pair in the snapshot
+        // for the next incremental build. Never consume it as current data.
+        if t.cne5_exposure.is_some() || t.cne5_factor_return.is_some() {
+            let stale = t.cne5_exposure.is_some()
+                && t.cne5_factor_return.is_some()
+                && t.cne5_source.as_ref().is_some_and(|source| {
+                    manifest
+                        .cne5_source_hash()
+                        .is_ok_and(|d| d != source.snapshot_digest)
+                });
+            if !stale {
+                match self.inspect_cne5(manifest) {
+                    Ok(tables) => report.tables.extend(tables),
+                    Err(error) => report.issue("cne5", "snapshot", "validation", error),
+                }
+            }
+        }
         let cal = report.read(
             root,
             "trading_calendar",

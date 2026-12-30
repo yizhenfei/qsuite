@@ -7,6 +7,7 @@
 #[macro_use]
 mod macros;
 
+pub mod cne5;
 pub mod combine;
 pub mod eval;
 pub mod gate;

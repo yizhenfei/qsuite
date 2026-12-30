@@ -376,7 +376,7 @@ function FactorSetDrawer({ study, id, canManageSets, canCombine, notify, onClose
         </>}
       </>}
     </div>
-    {factor != null && <FactorDrawer studyId={detail?.unattached_ids?.includes(factor) ? undefined : study.id}
+    {factor != null && <FactorDrawer study={study} studyId={detail?.unattached_ids?.includes(factor) ? undefined : study.id}
       market={study.market} id={factor} canEditStatus={false} notify={notify}
       onClose={() => setFactor(undefined)} onNavigate={setFactor} onUpdated={() => { query.retry(); onMutated(); }} />}
   </Dialog>;

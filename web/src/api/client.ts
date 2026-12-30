@@ -8,7 +8,7 @@ import type {
   GpMiningRunRecord, GpMiningRunDetailResponse, StartGpRunRequest,
   StrategyTemplate, StrategyFilterStatus, StrategyDetail, StrategyPage, StrategyBuildRecord,
   CreateStrategyInput, UpdateStrategyInput, BacktestTaskRecord, SubmitBacktestTaskInput,
-  BacktestRunPage, BacktestRunDetail, BacktestTradePage, BacktestCompareItem,
+  BacktestRunPage, BacktestRunDetail, BacktestTradePage, BacktestCompareItem, Cne5Report,
   HoldoutBacktestListQuery, HoldoutBacktestCandidatePage, HoldoutBacktestPairPage, HoldoutBacktestPairDetail,
   HoldoutEvalSubmitResult, StudySignalRole,
   AutoscalerEventPageDto, AutoscalerSnapshot, SystemAlertPageDto, TaskAction, TaskEventPageDto,
@@ -115,6 +115,9 @@ export const api = {
     request<BacktestRunPage>(runs(id) + queryString(params), { signal }),
   studyBacktest: (id: number, run: number, signal?: AbortSignal) =>
     request<BacktestRunDetail>(`${runs(id)}/${run}`, { signal }),
+  studyBacktestCne5: (id: number, run: number, benchmark: string | undefined, signal: AbortSignal) =>
+    request<{ cne5?: Cne5Report | null }>(`${runs(id)}/report/${run}` +
+      queryString({ cne5: 'true', monthly: 'true', benchmark }), { signal }),
   deleteStudyBacktest: (id: number, run: number) =>
     write<{ deleted: boolean; id: number }>(`${runs(id)}/${run}`, 'DELETE'),
   studyBacktestTrades: (id: number, run: number, params: PageQuery & { side?: string }, signal?: AbortSignal) =>

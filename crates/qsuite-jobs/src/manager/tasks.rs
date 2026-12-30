@@ -66,6 +66,8 @@ pub struct TaskCapabilities {
 #[derive(Debug)]
 pub enum TaskOutcome {
     Completed,
+    /// The CAS object is durable. Publish its reference only if this epoch wins.
+    FactorCne5(Box<qsuite_factor_service::Cne5Archive>),
     Failed(String),
     Interrupted,
 }
@@ -808,7 +810,11 @@ impl TaskExecutor for FactorEvalExecutor {
                 .await
         }
         .await;
-        outcome_from(&ctx, res)
+        match res {
+            Ok(_) if shutting_down(&ctx.shutdown) => TaskOutcome::Interrupted,
+            Ok(outcome) => outcome,
+            Err(error) => TaskOutcome::Failed(error.to_string()),
+        }
     }
 }
 
@@ -1678,6 +1684,31 @@ impl TaskManager {
                         return Ok(());
                     }
                     TaskOutcome::Interrupted => return Ok(()),
+                    TaskOutcome::FactorCne5(archive) => {
+                        let (factor_id, window): (i64, String) = tx.query_row(
+                            "SELECT factor_id,json_extract(request_json,'$.window_hash')
+                             FROM factor_eval_tasks WHERE task_id=?1
+                             AND study_id=?2 AND segment_seq=?3
+                             AND json_extract(request_json,'$.kind')='factor_cne5'",
+                            params![id, archive.study_id, archive.segment_seq],
+                            |row| Ok((row.get(0)?, row.get(1)?)),
+                        )?;
+                        match FactorService::archive_factor_cne5_if_current_in(
+                            tx,
+                            factor_id,
+                            &archive,
+                            Some(&window),
+                        ) {
+                            Ok(()) => Completed,
+                            Err(error) => {
+                                tx.execute(
+                                    "UPDATE tasks SET error_message=? WHERE task_id=?",
+                                    params![error.to_string(), id],
+                                )?;
+                                Failed
+                            }
+                        }
+                    }
                     TaskOutcome::Completed => Completed,
                     TaskOutcome::Failed(msg) => {
                         tx.execute(

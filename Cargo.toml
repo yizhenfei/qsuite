@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/qsuite-core",
+    "crates/qsuite-risk-cne5",
     "crates/qsuite-storage",
     "crates/qsuite-store",
     "crates/qsuite-ingest",
@@ -73,6 +74,7 @@ toml = { version = "0.8", default-features = false, features = ["parse", "preser
 rusqlite = { version = "0.44", features = ["bundled", "fallible_uint"] }
 ureq = { version = "3", features = ["gzip","platform-verifier"] }
 qsuite-core = { path = "crates/qsuite-core" }
+qsuite-risk-cne5 = { path = "crates/qsuite-risk-cne5" }
 qsuite-storage = { path = "crates/qsuite-storage", default-features = false }
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }

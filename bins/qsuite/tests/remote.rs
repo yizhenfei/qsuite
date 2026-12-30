@@ -1,5 +1,7 @@
 #[path = "remote/arena_intake.rs"]
 mod arena_intake;
+#[path = "remote/factor_cne5.rs"]
+mod factor_cne5;
 #[path = "remote/post_neutralize.rs"]
 mod post_neutralize;
 #[path = "remote/scope_universe.rs"]

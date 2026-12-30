@@ -9,6 +9,7 @@ rust-version.workspace = true
 serde.workspace = true
 qsuite-factor-types.workspace = true
 qsuite-core.workspace = true
+qsuite-risk-cne5.workspace = true
 qsuite-factor.workspace = true
 qsuite-data-engine.workspace = true
 qsuite-store.workspace = true

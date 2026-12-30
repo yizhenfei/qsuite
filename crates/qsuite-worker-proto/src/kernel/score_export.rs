@@ -906,6 +906,7 @@ mod tests {
             };
 
             let eval_req = ComputeRequest::EvalCombine(EvalCombineRequest {
+                diagnose_cne5: false,
                 scope_parent: None,
                 segment_start: eval.start,
                 segment_end: eval.end,
@@ -994,6 +995,7 @@ mod tests {
             let mut later_eval = eval.clone();
             later_eval.start = dates[85];
             let ema_eval_req = ComputeRequest::EvalCombine(EvalCombineRequest {
+                diagnose_cne5: false,
                 scope_parent: None,
                 segment_start: later_eval.start,
                 segment_end: later_eval.end,
@@ -1307,6 +1309,7 @@ mod tests {
             };
 
             let bad_eval = ComputeRequest::EvalCombine(EvalCombineRequest {
+                diagnose_cne5: false,
                 scope_parent: None,
                 segment_start: eval.start,
                 segment_end: eval.end,
@@ -1339,6 +1342,7 @@ mod tests {
             ));
 
             let good_eval = ComputeRequest::EvalCombine(EvalCombineRequest {
+                diagnose_cne5: false,
                 scope_parent: None,
                 segment_start: eval.start,
                 segment_end: eval.end,
@@ -1551,6 +1555,7 @@ mod tests {
         ];
         for bad_pn in invalid_pns {
             let bad_eval = EvalCombineRequest {
+                diagnose_cne5: false,
                 scope_parent: None,
                 segment_start: eval.start,
                 segment_end: eval.end,

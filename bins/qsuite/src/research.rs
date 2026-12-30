@@ -1,9 +1,16 @@
 use crate::*;
 mod arena_intake;
+mod cne5;
 mod period_gates;
 use arena_intake::{ArenaSelection, ImportSnapshot};
 #[derive(Subcommand)]
 pub enum Factor {
+    /// Diagnose style exposure and residual alpha, reusing cached results.
+    Cne5(cne5::Submit),
+    /// Read a cached diagnosis, optionally including daily observations.
+    Cne5Show(cne5::Show),
+    /// Preview a page of missing diagnoses or dispatch it with --apply.
+    Cne5Backfill(cne5::Backfill),
     Check {
         file: PathBuf,
         #[arg(long)]
@@ -215,6 +222,9 @@ fn study_id(c: &Client) -> Result<Option<i64>> {
 impl Factor {
     pub fn run(self, c: &Client, raw: bool) -> Result<Value> {
         match self {
+            Self::Cne5(args) => args.run(c),
+            Self::Cne5Show(args) => args.run(c),
+            Self::Cne5Backfill(args) => args.run(c),
             Self::Check {
                 file,
                 param,

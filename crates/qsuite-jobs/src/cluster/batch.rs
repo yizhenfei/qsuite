@@ -25,11 +25,14 @@ pub(super) fn result_size(out: &ComputeResponse) -> Result<usize, ProtoError> {
     use ComputeResponse::*;
     Ok(size(out)?
         + match out {
+            PortfolioAttributed(v) => v.pending.len(),
             SeedsEvaluated(v) => v.blobs.len(),
+            FactorCne5(v) => v.blobs.len(),
             RunGruTrain(v) => v.blobs.len(),
             GruShardCompleted(v) => v.blobs.len(),
             CombineShardCompleted(v) => v.blobs.len(),
             CombineCompleted(v) => v.blobs.len(),
+            CombineEvaluated(v) => v.blobs.len(),
             CurationInspected(v) => v.blobs.len(),
             FingerprintsComputed(v) | FingerprintsRefreshed(v) => v.blobs.len(),
             EvalGru(v) => match v.as_ref() {
@@ -85,8 +88,10 @@ impl OrderedStreamInput {
     pub fn payload_bytes(req: &ComputeRequest) -> Result<usize, ProtoError> {
         Ok(size(req)?
             + match req {
+                ComputeRequest::PortfolioCne5(b) => b.blobs.len(),
                 ComputeRequest::RunBacktest(b) => b.blobs.len(),
                 ComputeRequest::ExportFactorScores(b) => b.blobs.len(),
+                ComputeRequest::EvalFactorCne5(b) => b.blobs.len(),
                 ComputeRequest::EvalGru(b) => b.blobs.len(),
                 ComputeRequest::RunCombine(b) => b.blobs.len(),
                 ComputeRequest::EvalCombine(b) => b.blobs.len(),
@@ -240,7 +245,11 @@ impl Input {
                 max_parallelism = b.estimated_parallelism();
                 Vec::new()
             }
-            ExportFactorScores(_) => {
+            ExportFactorScores(_) | EvalFactorCne5(_) => {
+                max_parallelism = 1;
+                Vec::new()
+            }
+            PortfolioCne5(_) => {
                 max_parallelism = 1;
                 Vec::new()
             }
@@ -327,8 +336,10 @@ impl Input {
         };
         let bytes = size(&payload)?
             + match &payload {
+                PortfolioCne5(b) => b.blobs.len(),
                 RunBacktest(b) => b.blobs.len(),
                 ExportFactorScores(b) => b.blobs.len(),
+                EvalFactorCne5(b) => b.blobs.len(),
                 RunCryptoBacktest(b) => b.blobs.len(),
                 EvalGru(b) => b.blobs.len(),
                 RunCombine(b) => b.blobs.len(),
@@ -677,6 +688,12 @@ fn validate_pair(
                 let fp_bytes = fp.verify_compressed_attachment(&o.blobs)?;
                 end += fp_bytes.len();
             }
+            if let Some(attachment) = &o.cne5 {
+                if !b.diagnose_cne5 || attachment.curve.offset as usize != end {
+                    return Err(ProtoError::Invalid("unexpected GRU CNE5 attachment"));
+                }
+                end += attachment.unpack(&o.blobs)?.blobs.len();
+            }
             if end != o.blobs.len() {
                 return Err(ProtoError::Invalid("unclaimed GRU response bytes"));
             }
@@ -695,6 +712,12 @@ fn validate_pair(
                 }
                 let fp_bytes = fp.verify_compressed_attachment(&o.blobs)?;
                 end += fp_bytes.len();
+            }
+            if let Some(attachment) = &o.cne5 {
+                if !b.diagnose_cne5 || attachment.curve.offset as usize != end {
+                    return Err(ProtoError::Invalid("unexpected GRU CNE5 attachment"));
+                }
+                end += attachment.unpack(&o.blobs)?.blobs.len();
             }
             if end != o.blobs.len() {
                 return Err(ProtoError::Invalid("unclaimed GRU response bytes"));
@@ -786,6 +809,31 @@ fn validate_pair(
         }
         (ExportFactorScores(req), FactorScoresExported(out)) => {
             out.format == req.format && out.payload.len() as u64 == out.total_bytes
+        }
+        (EvalFactorCne5(req), FactorCne5(out)) => {
+            let hash = |s: &str| {
+                s.len() == 64
+                    && s.bytes()
+                        .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+                    && s.bytes().any(|b| b != b'0')
+            };
+            let end = req.eval.end.unwrap_or(req.unlocked_end);
+            range == (0..1)
+                && manifest_id == Some(req.market_manifest.as_str())
+                && !req.market_manifest.is_empty()
+                && end <= req.unlocked_end
+                && out.start_date == req.eval.start
+                && out.end_date == end
+                && hash(&out.eval_config_hash)
+                && hash(&out.cne5_spec_hash)
+                && (0.0..=1.0).contains(&out.summary.avg_coverage)
+                && out.summary.extra.ridge_days <= out.summary.valid_days
+                && out.summary.extra.top_industries.len() <= 3
+                && qsuite_risk_cne5::codec::decode_daily(&out.blobs, req.eval.start, end)
+                    .is_ok_and(|days| days.len() == out.summary.valid_days)
+        }
+        (PortfolioCne5(req), PortfolioAttributed(out)) => {
+            manifest_id == Some(req.market_manifest.as_str()) && out.matches_request(req)
         }
         (ComputeMarketStats(req), MarketStatsComputed(out)) => {
             out.format == req.format && out.payload.len() as u64 == out.total_bytes
