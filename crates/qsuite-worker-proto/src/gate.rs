@@ -86,10 +86,15 @@ fn period_stats(pnls: impl ExactSizeIterator<Item = f64>) -> (Option<f64>, Optio
             largest = largest.max(pnl);
         }
     }
-    (
-        (count > 0).then(|| positive as f64 / count as f64),
-        (total.is_finite() && total > 0.0).then(|| largest / total),
-    )
+    if count == 0 {
+        return (None, None);
+    }
+    let share = if total.is_finite() && total > 0.0 {
+        Some(largest / total)
+    } else {
+        None
+    };
+    (Some(positive as f64 / count as f64), share)
 }
 
 struct StabilityLimits {
