@@ -106,6 +106,52 @@ fn short_window_skips_only_disabled_checks_in_signal_and_both_verdicts() {
 }
 
 #[test]
+fn task_rejections_respect_disabled_shared_limits_and_legacy_period_defaults() {
+    let mut report = report();
+    let mut legacy = QualityGateConfig::default();
+    let off = ArenaAdmissionGate {
+        min_ic_periods: Some(None),
+        min_positive_year_ratio: Some(None),
+        max_single_year_pnl_share: Some(None),
+        ..Default::default()
+    };
+    report.yearly_breakdown.clear();
+    for failure in [
+        QualityFailure::InsufficientPeriods,
+        QualityFailure::UnstablePeriods,
+        QualityFailure::SinglePeriodConcentration,
+    ] {
+        let mut verdict = evaluate_quality_gate(&report, 100.0, &legacy);
+        verdict.failures.retain(|f| *f == failure);
+        assert_eq!(verdict.failures, [failure]);
+        assert!(!is_task_only_rejection(&[], &verdict, &report, 100.0, None));
+        assert!(is_task_only_rejection(
+            &[],
+            &verdict,
+            &report,
+            100.0,
+            Some(&off)
+        ));
+    }
+    report.config.ic_horizon = 5;
+    report.rank_ic.periods = 40;
+    legacy.min_ic_periods = Some(41);
+    let verdict = evaluate_quality_gate(&report, 100.0, &legacy);
+    assert!(is_task_only_rejection(&[], &verdict, &report, 100.0, None));
+    let shared = ArenaAdmissionGate {
+        min_ic_periods: Some(Some(41)),
+        ..off
+    };
+    assert!(!is_task_only_rejection(
+        &[],
+        &verdict,
+        &report,
+        100.0,
+        Some(&shared)
+    ));
+}
+
+#[test]
 fn calendar_months_sum_before_counting_and_survive_series_trimming() {
     let mut report = report();
     report.daily = vec![

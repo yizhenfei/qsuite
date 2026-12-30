@@ -1,3 +1,5 @@
+#[path = "proposal_guards/period_limits.rs"]
+mod period_limits;
 #[path = "proposal_guards/style_limits.rs"]
 mod style_limits;
 

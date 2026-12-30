@@ -317,15 +317,41 @@ pub fn evaluate_arena_admission_gate(
     )
 }
 
-/// A style failure is private only when the candidate passes every shared
-/// arena threshold. The task's own quality verdict can include stricter limits.
-pub fn is_task_only_style_rejection(
-    failures: &[StyleFailure],
+/// Keep a task's stricter style or period limits out of the shared rejection
+/// cache. An unconfigured arena retains its legacy period rejection policy.
+pub fn is_task_only_rejection(
+    style_failures: &[StyleFailure],
+    verdict: &QualityVerdict,
     report: &FactorEvalReport,
     universe_avg: f64,
     arena: Option<&ArenaAdmissionGate>,
 ) -> bool {
-    !failures.is_empty()
+    use QualityFailure::*;
+    let defaults = QualityGateConfig::defaults_for_horizon(report.config.ic_horizon);
+    let restricted = !style_failures.is_empty()
+        || verdict.failures.iter().any(|failure| match failure {
+            UnstableMonths | SingleMonthConcentration => true,
+            InsufficientPeriods => {
+                arena.is_some_and(|g| g.min_ic_periods.is_some())
+                    || defaults
+                        .min_ic_periods
+                        .is_none_or(|n| report.rank_ic.periods >= n)
+            }
+            UnstablePeriods => {
+                arena.is_some_and(|g| g.min_positive_year_ratio.is_some())
+                    || defaults
+                        .min_positive_year_ratio
+                        .is_none_or(|n| verdict.positive_period_ratio >= n)
+            }
+            SinglePeriodConcentration => {
+                arena.is_some_and(|g| g.max_single_year_pnl_share.is_some())
+                    || defaults
+                        .max_single_year_pnl_share
+                        .is_none_or(|n| verdict.max_single_period_share <= n)
+            }
+            _ => false,
+        });
+    restricted
         && arena.is_none_or(|gate| evaluate_arena_admission_gate(report, universe_avg, gate).passed)
 }
 

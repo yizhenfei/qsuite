@@ -1254,16 +1254,36 @@ impl JobManager {
                 toml::Value::String(extra_prompt.to_owned()),
             );
         }
-        let raw_qg_explicit = {
-            let qg = config.get("quality_gate").and_then(toml::Value::as_table);
-            gate_presence(|key| qg.is_some_and(|t| t.contains_key(key)))
-        };
+        let range = self.mining_arena(req.mining_arena_id)?;
+        // Inspect the caller's TOML before injecting site defaults. Existing
+        // snapshots include cross-sectional defaults even for crypto jobs.
+        let qg = config.get("quality_gate").and_then(toml::Value::as_table);
+        let supplied = |key: &str| qg.is_some_and(|t| t.contains_key(key));
+        if range.market == "crypto" {
+            let unsupported = [
+                "min_ic_periods",
+                "min_positive_year_ratio",
+                "max_single_year_pnl_share",
+                "min_positive_month_ratio",
+                "max_single_month_pnl_share",
+            ]
+            .into_iter()
+            .filter(|key| supplied(key))
+            .map(|key| format!("quality_gate.{key}"))
+            .collect::<Vec<_>>();
+            if !unsupported.is_empty() {
+                return Err(JobsError::Invalid(format!(
+                    "crypto mining arenas do not support cross-sectional period gates: {}",
+                    unsupported.join(", ")
+                )));
+            }
+        }
+        let raw_qg_explicit = gate_presence(supplied);
         let raw_eval_ic_horizon = config
             .get("eval")
             .and_then(toml::Value::as_table)
             .and_then(|t| t.get("ic_horizon"))
             .cloned();
-        let range = self.mining_arena(req.mining_arena_id)?;
         defaults.fill_for_arena(&mut config, &range, Default::default())?;
         Self::ensure_active_mining_arena(&range)?;
         req.mining_arena_id = range.id;

@@ -2641,9 +2641,11 @@ impl MiningArenaRecord {
             && self.min_ic_periods.is_none()
             && gate.min_ic_periods.is_some()
         {
-            gate.min_ic_periods = qsuite_factor_types::gate::QualityGateConfig::default()
-                .min_ic_periods
-                .map(|periods| periods / self.ic_horizon as usize);
+            gate.min_ic_periods =
+                qsuite_factor_types::gate::QualityGateConfig::defaults_for_horizon(
+                    self.ic_horizon as usize,
+                )
+                .min_ic_periods;
         }
         if let Some(arena_gate) = self.admission_gate() {
             arena_gate.tighten_quality_gate_with_explicit(gate, explicit);

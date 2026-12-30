@@ -48,6 +48,15 @@ quality_gate! {
     @ "snapshot" max_single_month_pnl_share: Option<f64> = None => |v| v.is_none_or(valid_ratio),
 }
 
+impl QualityGateConfig {
+    /// Only implicit defaults are scaled to the number of non-overlapping IC periods.
+    pub fn defaults_for_horizon(horizon: usize) -> Self {
+        let mut gate = Self::default();
+        gate.min_ic_periods = gate.min_ic_periods.map(|n| n / horizon.max(1));
+        gate
+    }
+}
+
 section! { DedupGateConfig, "dedup_gate",
     max_abs_rank_corr: f64 = 0.60 => |v| (0.0..=1.0).contains(v),
     coarse_margin: f64 = 0.10 => |v| (0.0..=1.0).contains(v),

@@ -106,6 +106,8 @@ ALTER TABLE mining_arenas ADD COLUMN min_rank_autocorr_1d REAL;
 
 提交任务时，省略字段继承靶场设置，靶场也未设置时沿用原默认值。靶场关闭的项目可以由任务显式开启。靶场给出数值时，任务可以收紧限制，下限取较大值，上限取较小值。GP 和 GRU 挖掘的 `quality_gate` 用 JSON `null` 关闭，LLM 的 `[quality_gate]` 和 GRU 任务快照用 TOML `false` 关闭。GRU 单次训练只检查靶场启用的数值门槛。执行与恢复沿用已解析的门槛。
 
+LLM 和 GP 候选通过靶场准入检查、仅因任务额外设置的周期门槛被拒时，拒绝原因只记入任务诊断。其他任务仍可重评同一表达式。候选同时违反靶场门槛时保留共享拒绝记录。
+
 ### 4.3 靶场只许收紧继承（`MiningArenaRecord`）
 
 定义在 `MiningArenaRecord` 上的唯一真源方法：
