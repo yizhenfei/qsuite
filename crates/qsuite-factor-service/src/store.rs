@@ -14,6 +14,8 @@ mod study;
 use recovery::resumed_snapshot_in;
 mod top5_screen;
 use study::{load_study, require_phase};
+mod cne5;
+pub use cne5::{Cne5Archive, Cne5Inputs};
 pub(crate) mod convergence;
 pub(crate) mod curation;
 mod eval;
@@ -371,6 +373,13 @@ pub const FACTOR_MIGRATIONS: &[Migration] = &[
         version: 45,
         name: "mining_arena_period_gates",
         sql: include_str!("schema_v45.sql"),
+    },
+    Migration {
+        disable_foreign_keys: false,
+        namespace: NAMESPACE,
+        version: 46,
+        name: "factor_cne5_evals",
+        sql: include_str!("schema_v46.sql"),
     },
 ];
 

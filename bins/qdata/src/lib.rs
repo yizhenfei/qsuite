@@ -1,4 +1,5 @@
 pub mod cli;
+mod cne5;
 pub mod crypto_runner;
 pub mod cutoff;
 mod intraday_runner;

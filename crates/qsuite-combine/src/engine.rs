@@ -1449,6 +1449,43 @@ pub fn run_combine_with_extra_options<L: CombineThreadLease>(
     scratch: Option<&dyn ScratchAdmission>,
     options: CombineRuntimeOptions,
 ) -> Result<(String, CombineReport), CombineError> {
+    run_combine_with_signals(
+        store,
+        inputs,
+        extra_inputs,
+        slices,
+        fold_index_offset,
+        eval_config,
+        combine_config,
+        library_path,
+        acquire,
+        stopped,
+        on_progress,
+        scratch,
+        options,
+    )
+    .map(|(scope, report, _)| (scope, report))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "worker variant of the same combine kernel, retaining the final OOS matrix"
+)]
+pub fn run_combine_with_signals<L: CombineThreadLease>(
+    store: &mut DataEngine,
+    inputs: &[CombineInputFactor],
+    extra_inputs: &[CombineInputFactor],
+    slices: &[CombineSlice],
+    fold_index_offset: usize,
+    eval_config: &EvalConfig,
+    combine_config: &CombineConfig,
+    library_path: Option<&Path>,
+    acquire: impl FnOnce() -> Result<(Option<usize>, L), CombineError>,
+    stopped: impl Fn() -> bool + Sync,
+    on_progress: Option<&mut dyn FnMut(CombineProgressEvent)>,
+    scratch: Option<&dyn ScratchAdmission>,
+    options: CombineRuntimeOptions,
+) -> Result<(String, CombineReport, Vec<f64>), CombineError> {
     run_inner(
         store,
         inputs,
@@ -1465,7 +1502,6 @@ pub fn run_combine_with_extra_options<L: CombineThreadLease>(
         options,
         scratch,
     )
-    .map(|(scope, report, _)| (scope, report))
 }
 
 pub fn prepare_combine_schedule(
@@ -1707,9 +1743,40 @@ pub fn finalize_combine_shards_with_extra(
     combine_config: &CombineConfig,
     factors: Vec<CombineFactorMeta>,
     extra_factors: Vec<CombineFactorMeta>,
-    mut shards: Vec<CombineShardFinalInput>,
+    shards: Vec<CombineShardFinalInput>,
     stopped: impl Fn() -> bool + Sync,
 ) -> Result<(String, CombineReport), CombineError> {
+    finalize_combine_with_signals(
+        store,
+        inputs,
+        extra_inputs,
+        slices,
+        eval_config,
+        combine_config,
+        factors,
+        extra_factors,
+        shards,
+        stopped,
+    )
+    .map(|(scope, report, _)| (scope, report))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "worker variant of the same combine kernel, retaining the final OOS matrix"
+)]
+pub fn finalize_combine_with_signals(
+    store: &mut DataEngine,
+    inputs: &[CombineInputFactor],
+    extra_inputs: &[CombineInputFactor],
+    slices: &[CombineSlice],
+    eval_config: &EvalConfig,
+    combine_config: &CombineConfig,
+    factors: Vec<CombineFactorMeta>,
+    extra_factors: Vec<CombineFactorMeta>,
+    mut shards: Vec<CombineShardFinalInput>,
+    stopped: impl Fn() -> bool + Sync,
+) -> Result<(String, CombineReport, Vec<f64>), CombineError> {
     let check_stop = || check_stop(&stopped);
     check_stop()?;
     combine_config.validate_for_universe(&eval_config.universe)?;
@@ -1885,6 +1952,7 @@ pub fn finalize_combine_shards_with_extra(
             feature_importance,
             oos_predicted_cells,
         },
+        oos_signal,
     ))
 }
 
@@ -3932,6 +4000,27 @@ pub fn run_precomputed_fixed_weights(
     fold_index_offset: usize,
     stopped: impl Fn() -> bool + Sync,
 ) -> Result<(String, CombineReport), CombineError> {
+    run_fixed_weights_with_signals(
+        ctx,
+        eval_config,
+        combine_config,
+        factors,
+        leg_signals,
+        fold_index_offset,
+        stopped,
+    )
+    .map(|(scope, report, _)| (scope, report))
+}
+
+pub fn run_fixed_weights_with_signals(
+    ctx: &EvalContext,
+    eval_config: &EvalConfig,
+    combine_config: &CombineConfig,
+    factors: Vec<CombineFactorMeta>,
+    leg_signals: &[&Signals],
+    fold_index_offset: usize,
+    stopped: impl Fn() -> bool + Sync,
+) -> Result<(String, CombineReport, Vec<f64>), CombineError> {
     check_stop(&stopped)?;
     combine_config.validate_for_universe(&eval_config.universe)?;
     if !combine_config.is_fixed_weights() {
@@ -4047,6 +4136,7 @@ pub fn run_precomputed_fixed_weights(
             feature_importance,
             oos_predicted_cells,
         },
+        oos_values,
     ))
 }
 

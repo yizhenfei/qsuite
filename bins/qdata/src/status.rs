@@ -46,6 +46,7 @@ fn print_manifest(m: &Manifest, out: &mut impl Write) -> io::Result<()> {
         ("index_constituent", &t.index_constituent),
         ("future_contract", &t.future_contract),
         ("future_dominant", &t.future_dominant),
+        ("cne5_factor_return", &t.cne5_factor_return),
     ] {
         if let Some(e) = table {
             writeln!(
@@ -82,6 +83,7 @@ fn print_manifest(m: &Manifest, out: &mut impl Write) -> io::Result<()> {
         ("fund_share", &t.fund_share),
         ("future_daily_bar", &t.future_daily_bar),
         ("intraday_agg_daily", &t.intraday_agg_daily),
+        ("cne5_exposure", &t.cne5_exposure),
     ] {
         if let Some(table) = table {
             writeln!(
@@ -92,6 +94,9 @@ fn print_manifest(m: &Manifest, out: &mut impl Write) -> io::Result<()> {
                 table.latest_trade_date.as_deref().unwrap_or("none")
             )?;
         }
+    }
+    if t.cne5_exposure.is_some() || t.cne5_factor_return.is_some() {
+        writeln!(out, "cne5: available={}", m.cne5_available())?;
     }
     if let Some(table) = &t.minute_bar {
         writeln!(

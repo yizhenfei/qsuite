@@ -110,7 +110,7 @@ fn f64_bits(v: f64) -> u64 {
     }
 }
 
-fn locked_param_map(json_text: &str) -> Result<BTreeMap<String, String>> {
+pub(super) fn locked_param_map(json_text: &str) -> Result<BTreeMap<String, String>> {
     let raw: BTreeMap<String, serde_json::Value> = serde_json::from_str(json_text)
         .map_err(|e| JobsError::Invalid(format!("invalid locked param_overrides_json: {e}")))?;
     Ok(raw
@@ -319,7 +319,7 @@ fn load_factor_eval_row(
              FROM factor_eval_tasks e
              JOIN tasks t USING(task_id)
              WHERE e.task_id = ?1 AND e.study_id = ?2 AND e.segment_seq <= ?3
-               AND COALESCE(json_extract(e.request_json, '$.kind'), '') NOT IN ('score_export', 'factor_corr', 'market_stats')",
+               AND COALESCE(json_extract(e.request_json, '$.kind'), '') NOT IN ('score_export', 'factor_corr', 'market_stats', 'factor_cne5')",
             params![task_id, study_id, max_segment_seq],
             |r| {
                 Ok((
@@ -778,7 +778,7 @@ impl JobManager {
                             "SELECT 1 FROM factor_eval_tasks fe
                              INNER JOIN tasks tk ON tk.task_id = fe.task_id
                              WHERE fe.study_id = ?1 AND fe.segment_seq = ?2 AND fe.factor_id = ?3
-                               AND COALESCE(json_extract(fe.request_json, '$.kind'), '') NOT IN ('score_export','factor_corr','market_stats')
+                               AND COALESCE(json_extract(fe.request_json, '$.kind'), '') NOT IN ('score_export','factor_corr','market_stats','factor_cne5')
                                AND tk.status IN ('queued','running','pausing','paused','cancelling')",
                         )?
                         .exists(params![current.id, holdout_seq, prep.factor_id])?;
@@ -1100,7 +1100,7 @@ impl JobManager {
         task_id: i64,
         ctx: &TaskContext,
         shutdown: &mut watch::Receiver<bool>,
-    ) -> Result<()> {
+    ) -> Result<TaskOutcome> {
         let scope = qsuite_worker_proto::observe::Scope::task(task_id, ctx.task.run_epoch);
         scope.mark("eval_read_queue");
         let (mining_arena_id, study_id, segment_seq, factor_id, request_json) = self
@@ -1135,6 +1135,16 @@ impl JobManager {
             .ok()
             .and_then(|v| v.get("kind").and_then(|k| k.as_str()).map(str::to_owned));
         match task_kind.as_deref() {
+            Some("factor_cne5") => {
+                let (Some(sid), Some(seq), Some(fid)) = (study_id, segment_seq, factor_id) else {
+                    return Err(JobsError::Invalid(
+                        "missing CNE5 study, segment or factor".into(),
+                    ));
+                };
+                return self
+                    .run_factor_cne5((sid, seq, fid), &request_json, ctx, shutdown)
+                    .await;
+            }
             Some("score_export") => {
                 let sid = study_id.ok_or_else(|| JobsError::Invalid("missing study_id".into()))?;
                 let seq =
@@ -1143,7 +1153,8 @@ impl JobManager {
                     factor_id.ok_or_else(|| JobsError::Invalid("missing factor_id".into()))?;
                 return self
                     .run_factor_score_export(task_id, sid, seq, fid, request_json, ctx, shutdown)
-                    .await;
+                    .await
+                    .map(|()| TaskOutcome::Completed);
             }
             Some("factor_corr") => {
                 let sid = study_id.ok_or_else(|| JobsError::Invalid("missing study_id".into()))?;
@@ -1151,13 +1162,15 @@ impl JobManager {
                     segment_seq.ok_or_else(|| JobsError::Invalid("missing segment_seq".into()))?;
                 return self
                     .run_factor_corr(task_id, sid, seq, request_json, ctx, shutdown)
-                    .await;
+                    .await
+                    .map(|()| TaskOutcome::Completed);
             }
             Some("market_stats") => {
                 let sid = study_id.ok_or_else(|| JobsError::Invalid("missing study_id".into()))?;
                 return self
                     .run_market_stats_export(task_id, sid, request_json, ctx, shutdown)
-                    .await;
+                    .await
+                    .map(|()| TaskOutcome::Completed);
             }
             _ => {}
         }
@@ -1379,20 +1392,20 @@ impl JobManager {
                 stop.store(true, Ordering::Release);
                 cancel.send_replace(true);
                 let _ = work.await;
-                return Ok(());
+                return Ok(TaskOutcome::Interrupted);
             }
             _ = shutdown_requested(shutdown) => {
                 drain.store(true, Ordering::Release);
                 stop.store(true, Ordering::Release);
                 self.inner.cluster.changed();
                 let _ = work.await;
-                return Ok(());
+                return Ok(TaskOutcome::Interrupted);
             }
         };
         if shutting_down(shutdown) || *control.borrow() != ControlSignal::Run {
-            return Ok(());
+            return Ok(TaskOutcome::Interrupted);
         }
-        result
+        result.map(|()| TaskOutcome::Completed)
     }
 }
 
@@ -1485,6 +1498,7 @@ fn build_factor_eval_request(
             };
             Ok(ComputeRequest::EvalCombine(
                 qsuite_worker_proto::EvalCombineRequest {
+                    diagnose_cne5: false,
                     scope_parent: sampling
                         .as_ref()
                         .and_then(|s| s.scope_universe.as_ref())

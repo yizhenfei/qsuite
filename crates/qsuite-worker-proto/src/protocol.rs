@@ -309,6 +309,7 @@ pub enum ComputeKind {
     RunBacktest,
     ExportFactorScores,
     MarketStats,
+    PortfolioCne5,
     PrepareCuration,
     CurateInspect,
     CurateScreen,
@@ -321,6 +322,7 @@ pub enum ComputeKind {
     RefreshFingerprints,
     ExactDedup,
     FinalizeRound,
+    EvalFactorCne5,
     EvalSingleFactor,
     CompileStrategy,
     EvalCryptoFactor,
@@ -371,6 +373,7 @@ impl WorkerCapabilities {
             RefreshFingerprints,
             ExactDedup,
             FinalizeRound,
+            EvalFactorCne5,
             EvalSingleFactor,
             EvalCryptoFactor,
             RunCryptoGru,
@@ -379,6 +382,7 @@ impl WorkerCapabilities {
             compute_kinds.push(RunBacktest);
             compute_kinds.push(ExportFactorScores);
             compute_kinds.push(MarketStats);
+            compute_kinds.push(PortfolioCne5);
             compute_kinds.push(RunCryptoBacktest);
         }
         compute_kinds.extend([
@@ -475,6 +479,7 @@ impl ComputeRequest {
             {
                 ComputeKind::RankCorrelation
             }
+            Self::EvalFactorCne5(_) => ComputeKind::EvalFactorCne5,
             Self::EvalGru(_) => ComputeKind::EvalGru,
             Self::PrepareCombine(_) => ComputeKind::PrepareCombine,
             Self::RunCombine(_) | Self::RunCombineShard(_) => ComputeKind::RunCombine,
@@ -484,6 +489,7 @@ impl ComputeRequest {
             Self::RunBacktest(_) => ComputeKind::RunBacktest,
             Self::ExportFactorScores(_) => ComputeKind::ExportFactorScores,
             Self::ComputeMarketStats(_) => ComputeKind::MarketStats,
+            Self::PortfolioCne5(_) => ComputeKind::PortfolioCne5,
             Self::PrepareCuration(_) => ComputeKind::PrepareCuration,
             Self::CurateInspect(_) => ComputeKind::CurateInspect,
             Self::CurateScreen(_) => ComputeKind::CurateScreen,
@@ -539,12 +545,14 @@ impl ComputeRequest {
                 .mounted_factors
                 .iter()
                 .any(|f| f.source.requires_lightgbm()),
+            Self::EvalFactorCne5(r) => r.source.requires_lightgbm(),
             Self::ExportFactorScores(r) => r.source.requires_lightgbm(),
             _ => false,
         }
     }
     pub fn estimated_units(&self) -> usize {
         match self {
+            Self::PortfolioCne5(b) => b.chunks.len().max(1),
             Self::CurateInspect(b) => b.items.len(),
             Self::EvalSeeds(b) => b.items.len(),
             Self::ScreenTop5(b) => b.items.len(),
@@ -914,6 +922,10 @@ pub struct FinalizeCombineRequest {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunCombineOutput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cne5: Option<Box<Cne5Attachment>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cne5_warning: Option<String>,
     pub panel_scope: String,
     pub report: qsuite_combine::CombineReport,
     pub fold_summaries: Vec<qsuite_factor_types::combine::LgbmFoldMeta>,
@@ -924,6 +936,8 @@ pub struct RunCombineOutput {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EvalCombineRequest {
+    #[serde(default)]
+    pub diagnose_cne5: bool,
     /// Scoped models are projected on their original all-stock grid before
     /// aligning to the host study's evaluation grid.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -994,8 +1008,63 @@ impl EvalCombineRequest {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EvalCombineOutput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cne5: Option<Box<Cne5Attachment>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cne5_warning: Option<String>,
+    #[serde(skip)]
+    pub blobs: Vec<u8>,
     pub panel_scope: String,
     pub report: FactorEvalReport,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EvalFactorCne5Request {
+    pub source: WireFactorSource,
+    pub eval: EvalConfig,
+    pub market_manifest: String,
+    pub ret_kind: qsuite_core::cne5::Cne5ReturnKind,
+    pub unlocked_end: TradeDate,
+    #[serde(skip)]
+    pub blobs: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Cne5Output {
+    pub start_date: TradeDate,
+    pub end_date: TradeDate,
+    pub summary: qsuite_factor_types::cne5::Cne5SignalSummary,
+    pub eval_config_hash: String,
+    pub cne5_spec_hash: String,
+    #[serde(skip)]
+    pub blobs: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Cne5Attachment {
+    pub curve: BlobRef,
+    pub sha256: String,
+    pub output: Cne5Output,
+}
+
+impl Cne5Attachment {
+    pub fn unpack(&self, blobs: &[u8]) -> Result<Cne5Output, ProtoError> {
+        let bytes = self.curve.bytes(blobs)?;
+        crate::verify_blob_sha256(bytes, &self.sha256)?;
+        let days = qsuite_risk_cne5::codec::decode_daily(
+            bytes,
+            self.output.start_date,
+            self.output.end_date,
+        )
+        .map_err(ProtoError::Parse)?;
+        if days.len() != self.output.summary.valid_days {
+            return Err(ProtoError::Invalid("CNE5 daily length mismatch"));
+        }
+        Ok(Cne5Output {
+            blobs: bytes.to_vec(),
+            ..self.output.clone()
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1013,6 +1082,8 @@ pub struct EvalSingleFactorOutput {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunGruTrainRequest {
+    #[serde(default)]
+    pub diagnose_cne5: bool,
     pub eval: EvalConfig,
     pub gru_config: GruTrainConfig,
     pub extra_factors: Vec<WireCombineInputFactor>,
@@ -1026,6 +1097,10 @@ pub struct RunGruTrainRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunGruTrainResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cne5: Option<Box<Cne5Attachment>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cne5_warning: Option<String>,
     pub report: FactorEvalReport,
     pub folds: Vec<GruFoldSummary>,
     pub oos_predicted_cells: usize,
@@ -1097,6 +1172,8 @@ pub struct WireGruShardPart {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FinalizeGruRequest {
+    #[serde(default)]
+    pub diagnose_cne5: bool,
     pub eval: EvalConfig,
     pub gru_config: GruTrainConfig,
     pub extra_factors: Vec<WireCombineInputFactor>,
@@ -1209,6 +1286,7 @@ pub enum ComputeRequest {
     RunBacktest(Box<RunBacktestRequest>),
     ExportFactorScores(Box<ExportFactorScoresRequest>),
     ComputeMarketStats(Box<ComputeMarketStatsRequest>),
+    PortfolioCne5(Box<PortfolioCne5Request>),
     PrepareCuration(PrepareCurationRequest),
     CurateInspect(CurateInspectBatch),
     CurateScreen(CurateScreenBatch),
@@ -1221,6 +1299,7 @@ pub enum ComputeRequest {
     RefreshFingerprints(RefreshFingerprintsBatch),
     ExactDedup(ExactDedupBatch),
     FinalizeRound(FinalizeRoundBatch),
+    EvalFactorCne5(Box<EvalFactorCne5Request>),
     EvalSingleFactor(Box<EvalSingleFactorRequest>),
     CompileStrategy(Box<CompileStrategyRequest>),
     EvalCryptoFactor(Box<EvalCryptoFactorRequest>),
@@ -1241,6 +1320,7 @@ pub enum ComputeResponse {
     BacktestCompleted(Box<RunBacktestOutput>),
     FactorScoresExported(Box<ExportFactorScoresOutput>),
     MarketStatsComputed(Box<ComputeMarketStatsOutput>),
+    PortfolioAttributed(Box<PortfolioCne5Output>),
     CurationPrepared(PrepareCurationOutput),
     CurationInspected(CurateInspectOutput),
     CurationScreened(CurateScreenOutput),
@@ -1253,6 +1333,7 @@ pub enum ComputeResponse {
     FingerprintsRefreshed(RefreshFingerprintsOutput),
     DedupCompleted(ExactDedupOutput),
     RoundFinalized,
+    FactorCne5(Box<Cne5Output>),
     SingleFactorEvaluated(Box<EvalSingleFactorOutput>),
     StrategyCompiled(Box<CompileStrategyOutput>),
     CryptoFactorEvaluated(Box<qsuite_factor_types::eval::TimeSeriesEvalReport>),
@@ -1478,7 +1559,15 @@ impl MasterToWorker {
     fn attachments(&mut self) -> Option<&mut Vec<u8>> {
         match self {
             Self::Request {
+                payload: ComputeRequest::EvalFactorCne5(req),
+                ..
+            } => Some(&mut req.blobs),
+            Self::Request {
                 payload: ComputeRequest::EvalGru(req),
+                ..
+            } => Some(&mut req.blobs),
+            Self::Request {
+                payload: ComputeRequest::PortfolioCne5(req),
                 ..
             } => Some(&mut req.blobs),
             Self::Request {
@@ -1537,6 +1626,8 @@ impl WorkerToMaster {
         } = self
         {
             match response {
+                ComputeResponse::FactorCne5(o) => Some(&mut o.blobs),
+                ComputeResponse::CombineEvaluated(o) => Some(&mut o.blobs),
                 ComputeResponse::RunGruTrain(o) => Some(&mut o.blobs),
                 ComputeResponse::GruShardCompleted(o) => Some(&mut o.blobs),
                 ComputeResponse::CombineShardCompleted(o) => Some(&mut o.blobs),
@@ -1544,6 +1635,7 @@ impl WorkerToMaster {
                 ComputeResponse::BacktestCompleted(out) => Some(&mut out.archive),
                 ComputeResponse::FactorScoresExported(out) => Some(&mut out.payload),
                 ComputeResponse::MarketStatsComputed(out) => Some(&mut out.payload),
+                ComputeResponse::PortfolioAttributed(out) => Some(&mut out.pending),
                 ComputeResponse::FingerprintsComputed(o)
                 | ComputeResponse::FingerprintsRefreshed(o) => Some(&mut o.blobs),
                 ComputeResponse::EvalGru(o) => match o.as_mut() {
@@ -2400,6 +2492,68 @@ pub struct RunBacktestRequest {
     pub params: BTreeMap<String, String>,
 }
 pub const BACKTEST_CHUNK_SIZE: usize = 256 * 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PortfolioCne5Request {
+    pub market_manifest: String,
+    pub run_id: i64,
+    pub unlocked_end: TradeDate,
+    pub benchmark: Option<SecurityId>,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub initial_cash: rust_decimal::Decimal,
+    pub curve: Vec<qsuite_backtest_types::DailyEquityRow>,
+    pub first_part: usize,
+    pub last_batch: bool,
+    pub next_row: usize,
+    pub columns: usize,
+    /// Compressed unfinished day followed by unmodified gzip CAS objects.
+    pub prefix_size: usize,
+    pub chunks: Vec<(String, BlobRef)>,
+    #[serde(skip)]
+    pub blobs: Vec<u8>,
+}
+
+impl PortfolioCne5Request {
+    pub fn memory_bytes(&self) -> u64 {
+        // One exposure year, daily bars, index weights, lookup tables and codec buffers.
+        (1024_u64 << 20).saturating_add(self.blobs.len() as u64)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PortfolioCne5Output {
+    pub run_id: i64,
+    pub next_row: usize,
+    pub columns: usize,
+    pub days: Vec<(TradeDate, qsuite_risk_cne5::portfolio::Attribution)>,
+    #[serde(skip)]
+    pub pending: Vec<u8>,
+}
+
+impl PortfolioCne5Output {
+    pub fn matches_request(&self, req: &PortfolioCne5Request) -> bool {
+        let start = if req.first_part == 0 {
+            0
+        } else {
+            req.next_row.saturating_add(1).min(req.curve.len())
+        };
+        let end = self.next_row.saturating_add(1).min(req.curve.len());
+        self.run_id == req.run_id
+            && matches!(self.columns, 8 | 10)
+            && (req.columns == 0 || req.columns == self.columns)
+            && self.next_row >= req.next_row
+            && self.next_row <= req.curve.len()
+            && (!req.last_batch || (self.next_row == req.curve.len() && self.pending.is_empty()))
+            && req.curve.get(start..end).is_some_and(|rows| {
+                rows.len() == self.days.len()
+                    && rows.iter().zip(&self.days).all(|(row, (date, day))| {
+                        row.trade_date == *date
+                            && *date <= req.unlocked_end
+                            && day.validate().is_ok()
+                    })
+            })
+    }
+}
 /// Default intra-node CPU parallelism budget for a backtest mounting model
 /// factors (`Combine` or `Gru`). Matches the ~12–17 cores sustained by mounted
 /// factor generation on multi-core workers so 4C workers reserve the whole node
@@ -3197,6 +3351,7 @@ fn gru_shard_messages_round_trip_with_binary_attachments() {
         manifest_id: None,
         estimated_core_secs: None,
         payload: ComputeRequest::PrepareGru(PrepareGruRequest {
+            diagnose_cne5: false,
             eval: eval.clone(),
             gru_config: Default::default(),
             extra_factors: vec![],
@@ -3311,6 +3466,7 @@ fn gru_shard_messages_round_trip_with_binary_attachments() {
         manifest_id: None,
         estimated_core_secs: None,
         payload: ComputeRequest::FinalizeGru(FinalizeGruRequest {
+            diagnose_cne5: false,
             eval,
             gru_config: Default::default(),
             extra_factors: vec![],
@@ -3349,6 +3505,7 @@ fn gru_device_and_lightgbm_requirements() {
     let eval = EvalConfig::new("2024-01-02".parse().unwrap());
     let train = |device_preference| {
         ComputeRequest::RunGruTrain(RunGruTrainRequest {
+            diagnose_cne5: false,
             eval: eval.clone(),
             gru_config: Default::default(),
             extra_factors: vec![],
@@ -3665,6 +3822,7 @@ fn model_attachments_omit_inline_payloads_and_hash_content_not_offset() {
 
     // 1. EvalCombineRequest carries only BlobRef + digest in JSON header, never raw bytes.
     let mut eval_req = EvalCombineRequest {
+        diagnose_cne5: false,
         scope_parent: None,
         segment_start: "2024-01-02".parse().unwrap(),
         segment_end: Some("2024-06-28".parse().unwrap()),

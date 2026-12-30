@@ -38,6 +38,7 @@ use tokio::{
 const FETCH_TIMEOUT_SECS: u64 = 30;
 
 mod combine_runs;
+mod factor_cne5;
 mod factor_corr;
 mod factor_evals;
 mod factor_score_exports;
@@ -46,6 +47,7 @@ mod gru;
 mod llm_proposals;
 mod study_data;
 pub use combine_runs::CombineRunListFilter;
+pub use factor_cne5::{Cne5Backfill, Cne5Query};
 pub use factor_corr::*;
 pub use factor_evals::*;
 pub use factor_score_exports::*;
@@ -60,6 +62,7 @@ pub use study_data::*;
 mod background;
 mod backtest_report;
 mod backtests;
+mod portfolio_cne5;
 pub use backtest_report::*;
 pub use backtests::ArchivePart;
 mod control;
@@ -274,6 +277,7 @@ struct Inner {
     codex_probe_cache: Mutex<HashMap<String, (std::time::Instant, CodexLoginProbe)>>,
     market_data: DataStore,
     combine_calendar: Arc<combine_runs::CombineCalendar>,
+    portfolio_cache: portfolio_cne5::Cache,
     pit_sector_cache:
         Mutex<std::collections::VecDeque<(String, Arc<backtests::archive::PitSectorLookup>)>>,
     calendar: Mutex<CalendarCache>,
@@ -661,6 +665,7 @@ impl JobManager {
                 sync_lock: Mutex::new(()),
                 combine_calendar: Arc::new(combine_runs::CombineCalendar(market_data.clone())),
                 market_data,
+                portfolio_cache: Default::default(),
                 pit_sector_cache: Mutex::default(),
                 calendar: Mutex::new(CalendarCache::default()),
                 rolling_estimates: Default::default(),

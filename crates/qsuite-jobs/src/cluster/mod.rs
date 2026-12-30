@@ -80,6 +80,7 @@ pub(crate) enum WorkloadId {
     SegmentLgbmEval(i64, i64, i32),
     FactorEval(u64),
     StrategyCompile(u64),
+    PortfolioCne5(u64),
 }
 
 // Local queue metadata only. Never encoded in the WebSocket frame.

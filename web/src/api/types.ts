@@ -2177,6 +2177,41 @@ export interface HoldingsAttribution {
   index_exposures: Record<string, { pairs: number; correlation: number | null; beta: number | null }>;
 }
 
+interface Cne5AttributionDetail {
+  name: string;
+  exposure: number;
+  contribution: number;
+}
+
+export interface Cne5Period {
+  period: string;
+  trading_days: number;
+  portfolio_return: number;
+  benchmark_return: number;
+  excess_return: number;
+  country: number;
+  style: number;
+  industry: number;
+  specific: number;
+  basis: number;
+  non_equity_and_cash: number;
+  execution: number;
+  benchmark_gap: number;
+  uncovered: number;
+  uncovered_weight: number;
+  styles: Cne5AttributionDetail[];
+  industries: Cne5AttributionDetail[];
+}
+
+export interface Cne5Report {
+  benchmark: string | null;
+  manifest_id: string;
+  full: Cne5Period;
+  yearly: Cne5Period[];
+  monthly?: Cne5Period[];
+  uncovered_days: { trade_date: string; weight: number }[];
+}
+
 export interface BacktestRunSummary {
   market?: MarketDomain;
   bar_interval?: string;

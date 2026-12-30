@@ -22,6 +22,8 @@ use tokio::sync::watch;
 use crate::{JobManager, JobsError, Result, Store, maintain_job_logs};
 
 mod backup;
+#[cfg(test)]
+mod cne5_tests;
 mod headroom;
 mod release;
 mod staging;

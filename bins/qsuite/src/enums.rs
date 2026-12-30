@@ -50,6 +50,11 @@ impl ArenaIcHorizonArg {
     }
 }
 
+cli_enum!(Cne5ReturnKindArg {
+    O2o => "o2o",
+    C2c => "c2c",
+});
+
 cli_enum!(FactorKindArg {
     Expr => "expr",
     Lgbm => "lgbm",
@@ -325,6 +330,7 @@ mod tests {
     #[test]
     fn all_cli_enums_match_value_variants() {
         assert_enum_all_matches_variants::<MarketArg>(MarketArg::ALL);
+        assert_enum_all_matches_variants::<Cne5ReturnKindArg>(Cne5ReturnKindArg::ALL);
         assert_enum_all_matches_variants::<FactorKindArg>(FactorKindArg::ALL);
         assert_enum_all_matches_variants::<FactorStatusArg>(FactorStatusArg::ALL);
         assert_enum_all_matches_variants::<FactorSourceArg>(FactorSourceArg::ALL);

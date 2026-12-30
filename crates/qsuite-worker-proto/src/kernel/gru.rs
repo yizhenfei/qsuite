@@ -554,8 +554,13 @@ impl KernelSession<'_> {
         Ok(blobs)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the GRU mining and combine paths share model packaging but request distinct optional artifacts"
+    )]
     fn package_gru_train_response(
         &mut self,
+        diagnose_cne5: bool,
         eval: &EvalConfig,
         gru_config: &GruTrainConfig,
         extra_factors: &[WireCombineInputFactor],
@@ -584,7 +589,22 @@ impl KernelSession<'_> {
             None
         };
         check_stop(stop)?;
+        let (cne5, cne5_warning) = if diagnose_cne5 {
+            super::cne5::attach_diagnostic(
+                self.data,
+                eval,
+                eval.start,
+                gru_config.scope_universe.as_deref(),
+                &out.oos_signals,
+                stop,
+                &mut blobs,
+            )?
+        } else {
+            (None, None)
+        };
         Ok(RunGruTrainResponse {
+            cne5,
+            cne5_warning,
             report: out.eval,
             folds: out.folds,
             oos_predicted_cells: out.oos_predicted_cells,
@@ -739,6 +759,7 @@ impl KernelSession<'_> {
         };
         check_stop(stop)?;
         self.package_gru_train_response(
+            req.diagnose_cne5,
             &req.eval,
             &req.gru_config,
             &req.extra_factors,
@@ -876,6 +897,7 @@ impl KernelSession<'_> {
         )?;
         check_stop(stop)?;
         self.package_gru_train_response(
+            req.diagnose_cne5,
             &req.eval,
             &req.gru_config,
             &req.extra_factors,

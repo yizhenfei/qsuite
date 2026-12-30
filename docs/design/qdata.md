@@ -66,6 +66,8 @@
 - `industry`：证券申万行业分类（对应 `SecurityIndustry`）
 - `share-capital`：证券股本变动历史（对应 `ShareCapital`）
 
+另有显式选择的离线派生数据集 [`cne5`](cne5.md#1-风险模型预计算)。在股票行情、行业、股本、日频基础表和财报发布后，运行 `qdata build --only cne5`，再运行 `qdata verify --only cne5`。两张派生表在同一份清单中发布。`--force` 重算全部年份，`status` 显示配对状态。该数据集不参与默认抓取，显式传入 `fetch` 或 `sync` 会返回错误。
+
 ### 3.4 采集阶段（`fetch`）内部依赖与内存预归并衔接
 
 虽然 `fetch` 只写 `raw/`、不读写落盘 Parquet，但后续数据集的抓取目标客观依赖前置数据集的列表信息：

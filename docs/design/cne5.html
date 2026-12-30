@@ -1,0 +1,315 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>QSuite · CNE5 交互原型</title>
+<style>
+:root {
+  color-scheme:dark; --base:#0e0f14; --panel:#14151b; --raised:#1a1c23; --border:#2a2d37;
+  --text:#f4f4f6; --muted:#9ba2b5; --blue:#70aaff; --green:#31ce94; --orange:#e7a457;
+  font:13px/1.55 system-ui,"Noto Sans CJK SC",sans-serif; background:#090a0e; color:var(--text)
+}
+* {box-sizing:border-box}
+body {max-width:860px; margin:auto}
+header,.row,nav,.switch,.legend {display:flex; align-items:center; gap:10px; flex-wrap:wrap}
+header,.row {justify-content:space-between}
+header {padding:14px 16px; color:var(--muted)}
+header strong {font-size:14px; letter-spacing:.16em; color:var(--text)}
+main {background:var(--base); padding:18px; border:1px solid var(--border); min-height:calc(100vh - 70px)}
+nav {gap:18px; margin:18px 0 14px; border-bottom:1px solid var(--border); color:var(--muted)}
+nav span,nav b {padding-bottom:9px}
+nav b {border-bottom:2px solid currentColor; color:var(--text)}
+h1,h2,p {margin:0}
+h1 {font-size:17px; font-weight:600}
+h2 {font-size:14px; font-weight:600}
+small,.hint,footer {font-size:12px; color:var(--muted)}
+button,select {cursor:pointer; border:1px solid var(--border); border-radius:5px; padding:6px 10px; background:var(--raised); font:inherit; color:inherit}
+button:hover,select:hover {color:white; border-color:#545a6a}
+button:focus-visible,select:focus-visible,[tabindex]:focus-visible {outline:2px solid var(--blue)}
+.switch {background:var(--raised); border-radius:6px; padding:3px; gap:0}
+.switch button {font-size:12px; padding:4px 11px; border:0}
+.switch button[aria-pressed=true] {background:#343845; color:white}
+.primary {color:#11141b; background:var(--text); padding:8px 14px; font-weight:600}
+.primary:hover {background:var(--blue); color:var(--base)}
+button:disabled {opacity:.65; cursor:wait}
+.tag {background:#4c94ff1a; border-radius:4px; padding:3px 7px; font:12px monospace; color:var(--blue)}
+.num,td:not(:first-child),output,.metric b {font-family:ui-monospace,monospace; font-variant-numeric:tabular-nums}
+section,.metrics {background:var(--panel); border:1px solid var(--border); border-radius:8px; padding:14px 15px; margin-top:12px}
+.metrics {display:grid; grid-template-columns:repeat(4,1fr); gap:14px}
+.metric {padding-left:14px; border-left:1px solid var(--border)}
+.metric:first-child {padding:0; border:0}
+.metric b {font-size:19px; display:block; margin-top:3px; font-weight:500}
+.green {color:var(--green)}
+.blue {color:var(--blue)}
+.orange {color:var(--orange)}
+.grid {display:grid; grid-template-columns:1fr 1.1fr; gap:12px}
+.grid>* {min-width:0}
+.bar {display:grid; grid-template-columns:6em 1fr 4.7em; gap:6px; align-items:center; min-height:26px; font-size:12px}
+.bar:first-child {margin-top:9px}
+.bar:hover,.bar:focus {background:var(--raised); border-radius:3px}
+#styles .bar {position:relative}
+#styles .bar:is(:hover,:focus)::after {
+  content:attr(data-stats); position:absolute; right:0; bottom:100%; z-index:1; padding:5px 8px;
+  background:#303441; color:white; border-radius:4px; font:12px monospace
+}
+.bar .num {text-align:right}
+.track {height:100%; position:relative; border-inline:1px dashed var(--border); background:linear-gradient(to right,transparent calc(50% - .5px),#525969 calc(50% - .5px) calc(50% + .5px),transparent calc(50% + .5px))}
+.track i {position:absolute; top:calc(50% - 4px); height:8px; background:currentColor; border-radius:2px}
+.industry {display:flex; gap:8px 16px; flex-wrap:wrap; border-top:1px solid var(--border); margin-top:10px; padding-top:10px; font-size:12px}
+table {width:100%; border-collapse:collapse; margin:10px 0; font-size:12px}
+td,th {padding:7px 4px; text-align:right; white-space:nowrap; border-bottom:1px solid var(--border)}
+th {color:var(--muted); font-weight:400}
+td:first-child,th:first-child {text-align:left}
+tr:last-child td {border:0}
+.tight .row {padding-top:8px}
+.tight .row+.row {border-top:1px solid var(--border); margin-top:8px}
+.scroll {overflow-x:auto}
+.legend {font-size:12px; gap:16px; margin:8px 0}
+.legend i {display:inline-block; width:14px; height:2px; background:currentColor; margin:0 5px 3px 0}
+svg {width:100%; display:block; overflow:visible}
+svg text {fill:var(--muted); font:12px monospace}
+.empty {text-align:center; padding:64px 12px}
+.empty p {color:var(--muted); margin-bottom:14px}
+#components .bar {grid-template-columns:9em 1fr 6em; min-height:34px; font-size:13px}
+footer {margin:12px 0 0}
+[hidden] {display:none!important}
+@media(max-width:680px) {
+  main {padding:12px} header {padding:12px}
+  .grid {display:block}
+  .metrics {grid-template-columns:repeat(2,1fr)}
+  .metric:nth-child(odd) {border:none; padding:0}
+  nav {gap:12px; font-size:12px}
+  section {padding:12px}
+  #components .bar {grid-template-columns:8em 1fr 5em; font-size:12px}
+  .metric b {font-size:17px}
+}
+</style>
+</head>
+<body>
+<header>
+  <div><strong>QSUITE</strong>　交互原型 · 模拟数据</div>
+  <div class="row">
+    <div class="switch" aria-label="预览页面">
+      <button id="signal" aria-pressed="true">因子详情</button>
+      <button id="report" aria-pressed="false">回测详情</button>
+    </div>
+    <select id="scenario" aria-label="预览状态"></select>
+  </div>
+</header>
+<main>
+  <div id="factor">
+    <div class="row"><h1><small class="num">#1824</small>　量价反转与盈利质量　<span class="tag" id="kind">LINEAR</span></h1><small>中证 1000 增强 · 样本段 2</small></div>
+    <nav><span>概览与源码</span><span>评估明细 (6)</span><b>风格与纯 Alpha</b></nav>
+    <div class="row"><span class="hint">2024-01-02 至 2024-12-31　·　中证 1000</span>
+      <label>收益口径　<select id="price"><option value="open">开盘至开盘</option><option value="close">收盘至收盘</option></select></label>
+    </div>
+    <section id="empty" class="empty" hidden>
+      <p role="status" id="status">该因子在当前样本段尚未计算风格暴露与纯 Alpha。</p>
+      <button id="run" class="primary">运行 CNE5 诊断</button>
+    </section>
+    <div id="results">
+      <div class="metrics" id="summary"></div>
+      <div class="grid">
+        <section>
+          <div class="row"><h2>平均风格载荷</h2><small>悬停或聚焦查看统计量</small></div>
+          <div id="styles"></div>
+          <div class="industry"><small>行业前三</small><span>电子 <span class="num">+0.18</span></span><span>银行 <span class="num">−0.14</span></span><span>医药 <span class="num">+0.09</span></span></div>
+        </section>
+        <div>
+          <section>
+            <div class="row"><h2>原始与纯 Alpha 对照</h2><small>年化 ICIR</small></div>
+            <div class="scroll"><table>
+              <thead><tr><th>周期</th><th>原始 IC</th><th>纯 IC</th><th>原始 IR</th><th>纯 IR</th></tr></thead>
+              <tbody id="ic"></tbody>
+            </table></div>
+            <div class="row"><small>5 日 IC 保留率</small><output id="retention" class="green"></output></div>
+          </section>
+          <section class="tight">
+            <h2>纯 Alpha 收益</h2>
+            <div class="row"><small>Fama–MacBeth 年化收益</small><output class="green" id="fm"></output></div>
+            <div class="row"><small>IR / Newey–West t 值</small><output id="nw"></output></div>
+            <div class="row"><small>前 5% 组合 · 5 日年化超额 / IR</small><output id="top"></output></div>
+          </section>
+        </div>
+      </div>
+      <section>
+        <div class="row"><h2>逐日走势</h2><label>风格　<select id="style"></select></label></div>
+        <div class="legend"><span class="blue"><i></i><span id="legend"></span>载荷（左）</span><span class="green"><i></i>纯 Alpha 累计收益（右）</span></div>
+        <svg role="img" aria-label="逐日风格载荷与纯 Alpha 累计收益曲线" id="chart"></svg>
+      </section>
+    </div>
+  </div>
+  <div id="backtest" hidden>
+    <div class="row"><h1>回测 <small class="num">#2781</small>　中证 1000 增强对冲</h1><small>样本段 2 · 收盘至收盘</small></div>
+    <nav><span>绩效与净值</span><span>年度表现</span><span>成交明细</span><span>策略源码与配置</span><b>CNE5 归因</b></nav>
+    <section id="missing" class="empty" role="alert" hidden>缺少日终持仓归档，无法执行 CNE5 归因。</section>
+    <div id="attribution">
+      <div class="row">
+        <label>基准　<select id="benchmark"><option value="index">中证 1000（策略基准）</option><option value="none">无基准 · 绝对收益</option></select></label>
+        <label>期间　<select id="period"><option>全期 · 2023–2024</option><optgroup label="分年"><option>2024 年</option><option>2023 年</option></optgroup><optgroup label="分月示例"><option>2024 年 12 月</option><option>2024 年 11 月</option></optgroup></select></label>
+      </div>
+      <div id="totals" class="metrics"></div>
+      <section>
+        <div class="row"><h2 id="contribution"></h2><small>Carino 多期链接 · 百分点</small></div>
+        <div id="components"></div>
+        <div class="industry row"><small>七项贡献合计</small><output class="green" id="total"></output></div>
+      </section>
+      <section>
+        <div class="row"><h2>贡献明细</h2><div class="switch"><button id="styleDetail" aria-pressed="true">风格</button><button id="industryDetail" aria-pressed="false">行业</button></div></div>
+        <table><thead><tr><th id="detailTitle">风格</th><th>平均主动暴露</th><th>贡献（百分点）</th></tr></thead><tbody id="detail"></tbody></table>
+        <small>股指期货按有符号名义权重穿透。ETF、国债期货与未覆盖股票计入非股票与现金。</small>
+      </section>
+    </div>
+  </div>
+  <footer>cne5_cn_v1_hist　·　历史财报口径</footer>
+</main>
+<script>
+const el = id => document.getElementById(id)
+const names = ['市值','贝塔','动量','残差波动','非线性市值','账面市值比','流动性','盈利收益率','成长','杠杆']
+const loads = [-.42,.21,-.32,.19,.08,.26,-.14,.31,.12,-.09]
+const signed = x => (x > 0 ? '+' : '') + x.toFixed(2)
+const options = xs => xs.map(x => '<option>'+x+'</option>').join('')
+const metrics = rows => rows.map(([label,value,cls='']) =>
+  '<div class="metric"><small>'+label+'</small><b class="'+cls+'">'+value+'</b></div>').join('')
+function bar(name, v, max, title='', positive='blue') {
+  const size = Math.abs(v) / max * 49
+  return '<div class="bar" tabindex="0" data-stats="'+title+'" aria-label="'+name+' '+signed(v)+' '+title+'"><span>'+name+'</span><span class="track">'+
+    '<i class="'+(v<0?'orange':positive)+'" style="width:'+size+'%;left:'+(v<0?50-size:50)+'%"></i></span>'+
+    '<span class="num">'+signed(v)+'</span></div>'
+}
+el('style').innerHTML = options(names)
+const openPrice = () => el('price').value === 'open'
+function factor() {
+  const open = openPrice()
+  el('summary').innerHTML = metrics([
+    ['有效交易日',open?'240':'241'], ['平均覆盖率','98.64%'], ['总 R²','46.2%'], ['纯风格 R²','32.8%']
+  ])
+  el('styles').innerHTML = names.map((name,i)=>{
+    const sd = .12 + .015*i
+    return bar(name,loads[i],.5,'t 值 '+signed(loads[i]*Math.sqrt(open?240:241)/sd)+'　标准差 '+sd.toFixed(3))
+  }).join('')
+  const ic = open ? [[.032,.019,2.18,1.46],[.045,.031,2.42,1.83],[.038,.022,1.65,1.12]]
+                  : [[.041,.028,2.61,1.85],[.052,.039,2.89,2.11],[.043,.026,1.87,1.41]]
+  el('ic').innerHTML = ic.map((row,i)=>'<tr><td>'+[1,5,10][i]+' 日</td>'+
+    row.map((v,j)=>'<td class="'+(j%2?'green':'')+'">'+v.toFixed(j<2?3:2)+'</td>').join('')+'</tr>').join('')
+  el('retention').textContent = (ic[1][1]/ic[1][0]*100).toFixed(1)+'%'
+  el('fm').textContent = open?'+6.84%':'+8.17%'
+  el('nw').textContent = open?'1.69 / 1.57':'1.93 / 1.82'
+  el('top').textContent = open?'+9.45% / 1.31':'+11.25% / 1.55'
+  drawChart()
+}
+function drawChart() {
+  if (el('results').hidden || el('factor').hidden) return
+  const chart = el('chart'), w = chart.clientWidth, h = 156, i = el('style').selectedIndex
+  const days = openPrice()?240:241, drift = openPrice()?6.84:8.17
+  el('legend').textContent = names[i]
+  chart.setAttribute('viewBox','0 0 '+w+' '+(h+29))
+  const x = t => 38 + (w-74)*t
+  let svg = '', left = '', right = ''
+  for(let j=0; j<=4; j++){
+    const y = 8+j*h/4
+    svg += '<path stroke="#2a2d37" d="M38 '+y+'H'+(w-36)+'"/>'+
+      '<text x="0" y="'+(y+4)+'">'+(.8-.4*j).toFixed(1)+'</text>'+
+      '<text text-anchor="end" x="'+w+'" y="'+(y+4)+'">'+(10-3*j)+'%</text>'+
+      '<text text-anchor="middle" x="'+x(j/4)+'" y="'+(h+27)+'">'+['1 月','4 月','7 月','10 月','12 月'][j]+'</text>'
+  }
+  let seed = 361
+  function noise() {
+    seed = (seed*16807)%2147483647
+    return seed/2147483647-.5
+  }
+  let exposure = loads[i], fm = 0
+  for(let k=0;k<days;k++){
+    const t = k/(days-1)
+    exposure += (loads[i]-exposure)*.09 + .12*noise()
+    fm += drift/days + .34*noise()
+    const point = (k?' L':'M')+x(t).toFixed(1)+' '
+    left += point + (8 + h*(.8-exposure)/1.6).toFixed(1)
+    right += point + (8 + h*(10-fm)/12).toFixed(1)
+  }
+  chart.innerHTML = svg+'<g stroke-width="1.6" fill="none"><path stroke="var(--blue)" d="'+left+'"/>'+
+    '<path stroke="var(--green)" d="'+right+'"/></g>'
+}
+new ResizeObserver(drawChart).observe(el('chart'))
+el('style').onchange = drawChart
+el('price').onchange = factor
+
+const components = ['市场净敞口','风格','行业','特质纯 Alpha','股指期货基差','非股票与现金','执行差']
+const periods = [
+  [12.48,4.35,[-1.82,2.14,1.15,7.61,-.46,.39]],
+  [8.00,6.00,[-3.10,.92,.61,4.04,-.18,.26]],
+  [4.15,-1.56,[1.24,1.15,.48,3.30,-.24,.11]],
+  [1.23,.34,[-.20,.31,.08,.94,-.06,.02]],
+  [-.51,-1.24,[.54,.15,-.08,.24,-.04,.01]]
+]
+let byStyle = true
+function backtest() {
+  const [p,b,parts] = periods[el('period').selectedIndex]
+  const relative = el('benchmark').value==='index', benchmark = relative?b:0
+  const values = parts.slice()
+  if (!relative) {
+    values[0] += b*.82
+    values[1] += b*.13
+    values[2] += b*.05
+  }
+  const total = p-benchmark
+  values.push(total-values.reduce((a,x)=>a+x,0))
+  el('totals').innerHTML = metrics([['策略收益',signed(p)+'%'],['基准收益',signed(benchmark)+'%'],
+    [relative?'超额收益':'绝对收益',signed(total)+'%',total<0?'orange':'green'],['特质纯 Alpha',signed(values[3])+'%','green']])
+  el('contribution').textContent = relative?'超额收益贡献':'绝对收益贡献'
+  const max = Math.max(...values.map(Math.abs))
+  el('components').innerHTML = components.map((name,i)=>bar(name,values[i],max,name+' '+signed(values[i])+' 个百分点','green')).join('')
+  el('total').textContent = signed(total)+' 个百分点'
+  el('styleDetail').setAttribute('aria-pressed',byStyle)
+  el('industryDetail').setAttribute('aria-pressed',!byStyle)
+  el('detailTitle').textContent = byStyle?'风格':'行业'
+  const labels = byStyle?names:['电子','银行','医药生物','电力设备','其余行业']
+  const shares = byStyle?[.35,-.12,.18,.07,-.03,.09,.08,.25,.17,-.04]:[.47,.34,-.12,.17,.14]
+  el('detail').innerHTML = labels.map((name,i)=>{
+    const v = values[byStyle?1:2]*shares[i]
+    const exposure = byStyle?signed(loads[i]+(relative?0:.08)):signed([5.31,-2.19,1.08,-1.05,relative?-3.7:8.6][i])+'%'
+    return '<tr><td>'+name+'</td><td>'+exposure+'</td><td class="'+(v<0?'orange':'green')+'">'+signed(v)+'</td></tr>'
+  }).join('')
+}
+el('benchmark').onchange = el('period').onchange = backtest
+el('styleDetail').onclick = () => {byStyle=true; backtest()}
+el('industryDetail').onclick = () => {byStyle=false; backtest()}
+let pending
+function scenario(){
+  clearTimeout(pending)
+  const special = el('scenario').selectedIndex===1
+  el('kind').textContent = el('scenario').selectedIndex===0?'LINEAR':'EXPR'
+  el('empty').hidden = el('missing').hidden = !special
+  el('results').hidden = el('attribution').hidden = special
+  el('run').disabled = false
+  el('status').textContent = '该因子在当前样本段尚未计算风格暴露与纯 Alpha。'
+  if (el('backtest').hidden) factor()
+  else backtest()
+}
+function page(bt){
+  el('factor').hidden = bt
+  el('backtest').hidden = !bt
+  el('signal').setAttribute('aria-pressed',!bt)
+  el('report').setAttribute('aria-pressed',bt)
+  el('scenario').innerHTML = options(bt?['有持仓归档','缺少归档']:['合成模型 · 已诊断','单因子 · 未诊断'])
+  scenario()
+}
+el('signal').onclick = () => page(false)
+el('report').onclick = () => page(true)
+el('scenario').onchange = scenario
+el('run').onclick = () => {
+  el('run').disabled = true
+  el('status').textContent = '正在计算逐日暴露与纯 Alpha…'
+  pending = setTimeout(()=>{
+    el('empty').hidden = true
+    el('results').hidden = false
+    if (el('scenario').length===2) el('scenario').add(new Option('单因子 · 已诊断','done'))
+    el('scenario').value = 'done'
+    factor()
+  },850)
+}
+page(location.hash==='#backtest')
+</script>
+</body>
+</html>

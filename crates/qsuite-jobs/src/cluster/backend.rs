@@ -2153,6 +2153,13 @@ impl ClusterComputeBackend {
             telemetry: Default::default(),
         }
     }
+    pub(crate) fn for_portfolio(pin: ManifestPin, cancel: watch::Receiver<bool>) -> Self {
+        let workload = WorkloadId::PortfolioCne5(pin.cluster.next_id());
+        let mut backend = Self::new(pin.cluster.clone(), workload, cancel, Arc::default());
+        backend.dispatch.manifest = Some(pin.manifest_id().to_owned());
+        backend.dispatch.manifest_pin = Some(Arc::new(pin));
+        backend
+    }
     pub(crate) fn with_study_dispatch(
         mut self,
         guard: Option<qsuite_factor_service::StudyDispatchGuard>,
@@ -2323,7 +2330,9 @@ impl ClusterComputeBackend {
     ) -> Result<ComputeResponse, ProtoError> {
         let compute = (matches!(
             &req,
-            ComputeRequest::RunBacktest(_) | ComputeRequest::EvalSingleFactor(_)
+            ComputeRequest::RunBacktest(_)
+                | ComputeRequest::EvalSingleFactor(_)
+                | ComputeRequest::EvalFactorCne5(_)
         ) && self.dispatch.observed())
         .then(Instant::now);
         let mut lock = None;
@@ -2933,7 +2942,9 @@ impl ClusterComputeBackend {
         }
         let entry = (matches!(
             &req,
-            ComputeRequest::RunBacktest(_) | ComputeRequest::EvalSingleFactor(_)
+            ComputeRequest::RunBacktest(_)
+                | ComputeRequest::EvalSingleFactor(_)
+                | ComputeRequest::EvalFactorCne5(_)
         ) && self.dispatch.observed())
         .then(Instant::now);
         let runtime = self.runtime.clone();

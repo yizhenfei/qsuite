@@ -373,10 +373,53 @@ impl TaskStore {
         initial_cursor_json: &str,
         now: &str,
     ) -> Result<String> {
+        Self::bind_snapshot_in(
+            tx,
+            task_id,
+            run_epoch,
+            "running",
+            manifest_id,
+            initial_cursor_json,
+            now,
+        )
+    }
+
+    /// Protect an input selected at submission from GC while the new task is queued.
+    pub fn bind_new_task_snapshot_in(
+        tx: &Transaction<'_>,
+        task_id: i64,
+        manifest_id: &str,
+        initial_cursor_json: &str,
+        now: &str,
+    ) -> Result<()> {
+        let bound = Self::bind_snapshot_in(
+            tx,
+            task_id,
+            0,
+            "queued",
+            manifest_id,
+            initial_cursor_json,
+            now,
+        )?;
+        if !bound.eq_ignore_ascii_case(manifest_id) {
+            return Err(StorageError::TaskConflict(task_id));
+        }
+        Ok(())
+    }
+
+    fn bind_snapshot_in(
+        tx: &Transaction<'_>,
+        task_id: i64,
+        run_epoch: i64,
+        status: &str,
+        manifest_id: &str,
+        initial_cursor_json: &str,
+        now: &str,
+    ) -> Result<String> {
         let norm = normalize_hex_manifest_id(manifest_id)?;
         if !tx
-            .prepare("SELECT 1 FROM tasks WHERE task_id=?1 AND run_epoch=?2 AND status='running'")?
-            .exists(params![task_id, run_epoch])?
+            .prepare("SELECT 1 FROM tasks WHERE task_id=?1 AND run_epoch=?2 AND status=?3")?
+            .exists(params![task_id, run_epoch, status])?
         {
             return Err(StorageError::TaskConflict(task_id));
         }

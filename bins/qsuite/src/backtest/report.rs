@@ -2,6 +2,22 @@ use super::{fmt_num_summary, fmt_pct_summary, fmt_row_id, fmt_tags};
 use serde_json::{Value, json};
 use std::fmt::Write;
 
+mod cne5;
+
+pub(super) fn query_fields(
+    monthly: bool,
+    top_dd: u8,
+    cne5: bool,
+    benchmark: Option<String>,
+) -> Value {
+    json!({
+        "monthly": monthly.then_some(true),
+        "top_dd": (top_dd != 5).then_some(top_dd),
+        "cne5": cne5.then_some(true),
+        "benchmark": benchmark,
+    })
+}
+
 #[expect(
     clippy::float_arithmetic,
     reason = "Convert dimensionless return ratio to percentage for CLI display"
@@ -309,6 +325,9 @@ fn render_report(v: &Value, md: bool) -> String {
         }
     }
 
+    if v["cne5"].is_object() {
+        cne5::render(&mut out, &v["cne5"], md);
+    }
     out
 }
 

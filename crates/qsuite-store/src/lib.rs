@@ -59,7 +59,9 @@ pub use share_capital::*;
 pub mod verify;
 pub use verify::{TableSummary, VerifyIssue, VerifyOptions, VerifyReport};
 
+pub mod cne5;
 pub mod daily_basic;
+pub use cne5::*;
 mod dataset_codec;
 pub mod financial;
 pub mod intraday_agg;

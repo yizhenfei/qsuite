@@ -5,12 +5,13 @@ import type {
   CurationAssetScope, CurationOverride, CurationVerdict, FactorCurationRecord,
   FactorEvalWithDetail, FactorFullDetail, FactorKind, FactorArenaMembership, FactorRecord,
   FactorStatus, GruFactorSpec, LgbmFactorSpec, MarketDomain, MiningArenaFactorStatus, QuantileSummary,
-  RelatedFactorSummary, ScopeCoverage, UpdateFactor,
+  RelatedFactorSummary, ScopeCoverage, StudyRecord, UpdateFactor,
 } from '../api/types';
 import { miningArenaFactorOriginLabels, miningArenaFactorStatusLabels } from './ConsoleUI';
 import { Dialog, Empty, ErrorText, Pagination, dateLabel, errorMessage, useQuery } from './ui';
 import { ModelScopeSummary } from './ScopeFields';
 import CombineDiffCard from './CombineDiffCard';
+import FactorCne5 from './FactorCne5';
 import { features, losses } from './gru';
 import { preprocessing, targets, windows } from './combine';
 import { factorSources } from './rollingFactorSet';
@@ -686,6 +687,7 @@ function MetadataForm({ canEditStatus, factor, busy, error, save, cancel }: {
 
 export default function FactorDrawer({
   studyId,
+  study,
   market,
   rangeContext,
   canEditStatus = false,
@@ -698,10 +700,11 @@ export default function FactorDrawer({
   onDeriveCombine,
   onOpenImportance,
 }: {
-  initialTab?: 'overview' | 'evals' | 'lgbm' | 'gru';
+  initialTab?: 'overview' | 'evals' | 'cne5' | 'lgbm' | 'gru';
   onDeriveCombine?: (detail: FactorFullDetail) => void;
   onOpenImportance?: (factorId: number) => void;
   studyId?: number;
+  study?: StudyRecord;
   market?: MarketDomain;
   rangeContext?: { arenaId: number; arenaName: string; icHorizon?: number };
   canEditStatus?: boolean;
@@ -712,6 +715,12 @@ export default function FactorDrawer({
   onUpdated: () => void;
 }) {
   const isGlobal = studyId == null;
+  const readStudy = useCallback((signal: AbortSignal) => api.study(studyId!, signal), [studyId]);
+  const needsStudy = !isGlobal && market !== 'crypto' && study?.id !== studyId;
+  const context = useQuery(readStudy, { enabled: needsStudy });
+  const current = study?.id === studyId ? study : context.data?.study;
+  const stockStudy = current && current.id === studyId && market !== 'crypto' && current.market === 'cn_a'
+    && current.universe !== 'all-etf' ? current : undefined;
   const effectiveCanEditStatus = !isGlobal && canEditStatus;
   const readFactor = useCallback((signal: AbortSignal) => api.factor(id, signal, studyId), [id, studyId]);
   const detail = useQuery(readFactor);
@@ -732,6 +741,7 @@ export default function FactorDrawer({
   const spec = factor && (factor.kind === 'lgbm' || factor.kind === 'linear') ? data?.lgbm_spec : null;
 
   const tab = requestedTab === 'overview' || requestedTab === 'evals' ? requestedTab
+    : requestedTab === 'cne5' && stockStudy ? 'cne5'
     : data?.gru_spec ? 'gru' : spec ? 'lgbm' : 'overview';
 
   function toggleEditor(open: boolean) {
@@ -886,10 +896,12 @@ export default function FactorDrawer({
             save={(input) => void save(input, `已更新因子 #${id}`)} cancel={() => toggleEditor(false)} /> :
             <ErrorText message={actionError} />}
           {feedback && <div className="job-state green" role="status"><span className="dot" aria-hidden="true" />{feedback}</div>}
+          {needsStudy && <ErrorText message={context.error} retry={context.retry} />}
           <div className="drawer-toolbar factor-tabs">
             <div className="drawer-tabs" role="group" aria-label="因子详情">
               <button type="button" aria-pressed={tab === 'overview'} onClick={() => setTab('overview')}>{data.gru_spec ? '概览' : '概览与源码'}</button>
               <button type="button" aria-pressed={tab === 'evals'} onClick={() => setTab('evals')}>评估明细 ({data.evals.length})</button>
+              {stockStudy && <button type="button" aria-pressed={tab === 'cne5'} onClick={() => setTab('cne5')}>风格与纯 Alpha</button>}
               {data.gru_spec && <button type="button" aria-pressed={tab === 'gru'} onClick={() => setTab('gru')}>GRU 模型</button>}
               {spec && <button type="button" aria-pressed={tab === 'lgbm'} onClick={() => setTab('lgbm')}>因子合成</button>}
             </div>
@@ -897,6 +909,7 @@ export default function FactorDrawer({
           {tab === 'overview' && <Overview detail={data} navigate={navigate} busy={busy}
             setOverride={(v) => void saveOverride(v)}
             onToggleRange={(rid, next) => void toggleRangeMembership(rid, next)} />}
+          {tab === 'cne5' && stockStudy && <FactorCne5 key={stockStudy.id} study={stockStudy} factorId={id} />}
           {tab === 'evals' && (
             <Evaluations
               items={data.evals}

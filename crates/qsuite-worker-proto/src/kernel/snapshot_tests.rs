@@ -1,3 +1,4 @@
+mod cne5;
 use super::*;
 use qsuite_core::{Board, CALENDAR_START_DATE, SecurityInfo, TradeDate, TradingCalendar};
 use qsuite_store::{DataStore, SnapshotTables};

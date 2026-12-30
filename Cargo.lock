@@ -2282,6 +2282,7 @@ dependencies = [
  "parquet",
  "qsuite-core",
  "qsuite-ingest",
+ "qsuite-risk-cne5",
  "qsuite-storage",
  "qsuite-store",
  "serde_json",
@@ -2407,6 +2408,7 @@ dependencies = [
  "qsuite-data-engine",
  "qsuite-factor",
  "qsuite-factor-types",
+ "qsuite-risk-cne5",
  "qsuite-store",
  "serde",
  "serde_json",
@@ -2544,6 +2546,7 @@ dependencies = [
  "qsuite-mining",
  "qsuite-pricing",
  "qsuite-research",
+ "qsuite-risk-cne5",
  "qsuite-storage",
  "qsuite-store",
  "qsuite-strategy-compiler",
@@ -2674,6 +2677,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "qsuite-risk-cne5"
+version = "0.1.0"
+dependencies = [
+ "qsuite-core",
+ "rust_decimal",
+ "serde",
+ "sha2",
+ "zstd",
+]
+
+[[package]]
 name = "qsuite-storage"
 version = "0.1.0"
 dependencies = [
@@ -2749,6 +2763,7 @@ dependencies = [
  "qsuite-gru",
  "qsuite-lgbm",
  "qsuite-plugin-loader",
+ "qsuite-risk-cne5",
  "qsuite-store",
  "qsuite-strategy-sdk",
  "rust_decimal",

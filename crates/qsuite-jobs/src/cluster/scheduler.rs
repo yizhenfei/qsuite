@@ -158,7 +158,7 @@ impl WorkloadId {
             | Self::CombineRun(id)
             | Self::SegmentLgbmEval(id, ..) => Some(id),
             Self::FactorEval(id) => Some(id as i64),
-            Self::StrategyCompile(_) => None,
+            Self::StrategyCompile(_) | Self::PortfolioCne5(_) => None,
         }
     }
 }
@@ -368,11 +368,12 @@ impl CostBucket {
 fn cold(kind: ComputeKind) -> (&'static str, f64) {
     use ComputeKind::*;
     match kind {
+        PortfolioCne5 => ("archive_chunk", 0.15),
         RunBacktest | RunCryptoBacktest => ("trading_day", 0.05),
         CompileStrategy => ("build", 15.),
         PrepareGru | FinalizeGru => ("request", 1.),
         RunGruTrain | RunCryptoGru => ("fold_seed", 60.),
-        EvalGru => ("segment", 5.),
+        EvalGru | EvalFactorCne5 => ("segment", 5.),
         PrepareCombine | FinalizeCombine => ("request", 1.),
         RunCombine | RunCryptoCombine => ("fold_seed", 15.),
         EvalSingleFactor | EvalCombine | EvalCryptoFactor => ("segment", 3.),
@@ -1085,6 +1086,19 @@ fn request_demand(
                 exact: false,
             }
         }
+        ComputeRequest::EvalFactorCne5(r) => ResourceDemand {
+            // Signal workspace and model attachment, plus one rolling year of exposures.
+            memory_mb: 64 + 200 + (r.blobs.len() as u64).div_ceil(MIB),
+            scratch_bytes: min_scratch,
+            combine_slots: 0,
+            exact: false,
+        },
+        ComputeRequest::PortfolioCne5(r) => ResourceDemand {
+            memory_mb: r.memory_bytes().div_ceil(MIB),
+            scratch_bytes: min_scratch,
+            combine_slots: 0,
+            exact: false,
+        },
         ComputeRequest::ComputeMarketStats(_) => ResourceDemand {
             memory_mb: 64,
             scratch_bytes: min_scratch,
@@ -1732,6 +1746,7 @@ impl ComputeScheduler {
                             | ComputeKind::RunCombine
                             | ComputeKind::RunBacktest
                             | ComputeKind::EvalSingleFactor
+                            | ComputeKind::EvalFactorCne5
                             | ComputeKind::EvalCombine
                             | ComputeKind::EvalGru
                             | ComputeKind::RankCorrelation
@@ -1766,6 +1781,7 @@ impl ComputeScheduler {
                             | ComputeKind::RunCombine
                             | ComputeKind::RunBacktest
                             | ComputeKind::EvalSingleFactor
+                            | ComputeKind::EvalFactorCne5
                             | ComputeKind::EvalCombine
                             | ComputeKind::EvalGru
                             | ComputeKind::RankCorrelation
@@ -2635,8 +2651,10 @@ impl ComputeScheduler {
                 item_kind,
                 ComputeKind::RunBacktest
                     | ComputeKind::ExportFactorScores
+                    | ComputeKind::PortfolioCne5
                     | ComputeKind::MarketStats
                     | ComputeKind::EvalSingleFactor
+                    | ComputeKind::EvalFactorCne5
                     | ComputeKind::CompileStrategy
                     | ComputeKind::PrepareCombine
                     | ComputeKind::FinalizeCombine
@@ -2648,8 +2666,10 @@ impl ComputeScheduler {
                 b.input.payload,
                 ComputeRequest::RunBacktest(_)
                     | ComputeRequest::ExportFactorScores(_)
+                    | ComputeRequest::PortfolioCne5(_)
                     | ComputeRequest::ComputeMarketStats(_)
                     | ComputeRequest::EvalSingleFactor(_)
+                    | ComputeRequest::EvalFactorCne5(_)
                     | ComputeRequest::CompileStrategy(_)
                     | ComputeRequest::PrepareCombine(_)
                     | ComputeRequest::FinalizeCombine(_)
@@ -2701,6 +2721,8 @@ impl ComputeScheduler {
             ComputeKind::RunCombine
             | ComputeKind::RunBacktest
             | ComputeKind::ExportFactorScores
+            | ComputeKind::EvalFactorCne5
+            | ComputeKind::PortfolioCne5
             | ComputeKind::MarketStats => (3600., 86400.),
             ComputeKind::RankCorrelation => (
                 rank_correlation_min_deadline_secs(b, &chunk),
