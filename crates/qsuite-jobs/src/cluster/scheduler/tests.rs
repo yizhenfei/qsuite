@@ -8,10 +8,14 @@ mod autoscaler_precision;
 mod cancel_pending;
 mod combine_demand;
 mod factor_cne5;
+mod forecast_scope;
 mod gru_occupancy;
 mod model_fingerprints;
 mod observation_tests;
 mod prefetch;
+mod prefetch_yield;
+mod rolling_forecast;
+mod rolling_prefetch;
 mod study_dispatch;
 mod timeout_retry;
 
@@ -491,7 +495,7 @@ fn seeds(len: usize) -> ComputeRequest {
 fn batch(task: i64, id: u64, input: Arc<Input>) -> ComputeBatch {
     ComputeBatch {
         scan: None,
-        prefetch: false,
+        forecast_scope: ForecastScope::Default,
         streaming: false,
         backpressure_paused: false,
         buffered_result_bytes: 0,
@@ -697,6 +701,7 @@ fn supply_is_capped_and_cleared_only_for_the_current_epoch() {
     assert_eq!(demand.forecast_parallelism, 8);
     let forecast_key = (
         task_id,
+        ForecastScope::Default,
         "EvalSeeds".to_owned(),
         ComputeDemandSpec::for_kind(ComputeKind::EvalSeeds).key(),
     );
@@ -2633,6 +2638,7 @@ fn long_indivisible_compute_deadlines_exceed_300s_and_run_gru_is_serial() {
     let mut gru_b = batch(10, 10, gru_in);
     let gru_key = (
         10,
+        ForecastScope::Default,
         "RunGruTrain".to_owned(),
         ComputeDemandSpec::for_kind(ComputeKind::RunGruTrain).key(),
     );
@@ -4240,8 +4246,20 @@ fn capability_aware_forecasts_deduct_atomically_reject_stale_seq_and_verify_loca
     // Atomic deduction on submit doesn't go below zero.
     {
         let mut s = c.scheduler.lock().unwrap();
-        s.debit_forecast_item(WorkloadId::GruRun(42), 2, ComputeKind::RunGruTrain, 8, 1);
-        let key = (42, "gru_train".to_owned(), gru_spec.key());
+        s.debit_forecast_item(
+            WorkloadId::GruRun(42),
+            2,
+            ForecastScope::Default,
+            ComputeKind::RunGruTrain,
+            8,
+            1,
+        );
+        let key = (
+            42,
+            ForecastScope::Default,
+            "gru_train".to_owned(),
+            gru_spec.key(),
+        );
         assert_eq!(s.forecasts[&key].units, 12);
         assert_eq!(s.forecasts[&key].max_parallelism, 3);
     }
@@ -4632,7 +4650,7 @@ fn ordered_combine_shards_enforce_slot_expose_parallelism_and_use_fold_seed_cost
 
     let b = ComputeBatch {
         scan: None,
-        prefetch: false,
+        forecast_scope: ForecastScope::Default,
         streaming: true,
         backpressure_paused: false,
         buffered_result_bytes: 0,
@@ -4801,6 +4819,7 @@ fn open_ended_gru_uses_latest_market_date_blocks_gap_and_sets_worker_wait() {
 
     let gru_key = (
         1,
+        ForecastScope::Default,
         "gru_continuation".to_owned(),
         ComputeDemandSpec::for_kind(ComputeKind::RunGruTrain).key(),
     );

@@ -2,6 +2,8 @@ use super::*;
 use qsuite_factor_types::eval::Top5Screen;
 use rolling_eval::WindowEvaluation;
 
+mod prefetch_yield;
+
 struct Worker {
     full: RollingMockBackend,
     screened: Vec<i64>,

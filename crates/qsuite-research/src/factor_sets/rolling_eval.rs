@@ -2,7 +2,7 @@ use super::*;
 use qsuite_factor_types::eval::Top5Screen;
 use std::{
     path::PathBuf,
-    sync::{Condvar, LazyLock, Mutex, MutexGuard},
+    sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard},
     time::Duration,
 };
 
@@ -16,20 +16,26 @@ struct WindowKey {
     horizon: Option<usize>,
 }
 
-static FILLING: LazyLock<Mutex<HashSet<WindowKey>>> = LazyLock::new(Mutex::default);
+// Foreground owners have no stop handle. Only the speculative branch can
+// be asked to yield, and it keeps its registration until the stream exits.
+type Owners = HashMap<WindowKey, Option<Arc<AtomicBool>>>;
+static FILLING: LazyLock<Mutex<Owners>> = LazyLock::new(Mutex::default);
 static FILL_FINISHED: Condvar = Condvar::new();
 
-fn filling() -> MutexGuard<'static, HashSet<WindowKey>> {
+fn filling() -> MutexGuard<'static, Owners> {
     FILLING.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 struct CacheFill(WindowKey);
 
 impl WindowKey {
-    fn try_start(&self) -> Option<CacheFill> {
-        filling()
-            .insert(self.clone())
-            .then(|| CacheFill(self.clone()))
+    fn try_start(&self, prefetch_stop: Option<Arc<AtomicBool>>) -> Option<CacheFill> {
+        let mut active = filling();
+        let std::collections::hash_map::Entry::Vacant(slot) = active.entry(self.clone()) else {
+            return None;
+        };
+        slot.insert(prefetch_stop);
+        Some(CacheFill(self.clone()))
     }
 
     fn wait(
@@ -38,12 +44,20 @@ impl WindowKey {
         notify: impl FnOnce() -> Result<()>,
     ) -> Result<CacheFill> {
         let mut active = filling();
-        if active.contains(self) {
+        let mut notify = Some(notify);
+        while let Some(owner) = active.get(self) {
+            check_stop(stop)?;
+            let owner = owner.clone();
             drop(active);
-            notify()?;
+            if let Some(owner) = owner {
+                owner.store(true, Ordering::Release);
+            }
+            if let Some(notify) = notify.take() {
+                notify()?;
+            }
+            check_stop(stop)?;
             active = filling();
-            while active.contains(self) {
-                check_stop(stop)?;
+            if active.contains_key(self) {
                 active = FILL_FINISHED
                     .wait_timeout(active, Duration::from_millis(100))
                     .unwrap_or_else(|e| e.into_inner())
@@ -51,7 +65,7 @@ impl WindowKey {
             }
         }
         check_stop(stop)?;
-        active.insert(self.clone());
+        active.insert(self.clone(), None);
         Ok(CacheFill(self.clone()))
     }
 }
@@ -71,8 +85,8 @@ fn window_registration_is_scoped_and_unwind_safe() {
         candidates: "set".into(),
         horizon: Some(5),
     };
-    let guard = key.try_start().unwrap();
-    assert!(key.try_start().is_none());
+    let guard = key.try_start(None).unwrap();
+    assert!(key.try_start(None).is_none());
     for independent in [
         WindowKey {
             db: "two.db".into(),
@@ -95,14 +109,14 @@ fn window_registration_is_scoped_and_unwind_safe() {
             ..key.clone()
         },
     ] {
-        assert!(independent.try_start().is_some());
+        assert!(independent.try_start(None).is_some());
     }
     let result = std::panic::catch_unwind(move || {
         let _guard = guard;
         panic!("simulated backend panic");
     });
     assert!(result.is_err());
-    assert!(key.try_start().is_some());
+    assert!(key.try_start(None).is_some());
 }
 
 #[derive(Default)]
@@ -120,6 +134,7 @@ pub(super) struct EvaluationStats {
     pub wait: Duration,
     pub read: Duration,
     pub write: Duration,
+    pub evaluation_and_ranking: Duration,
 }
 
 impl EvaluationStats {
@@ -271,48 +286,105 @@ pub(super) struct WindowEvaluation<'a> {
 }
 
 type StageProgress<'a> = dyn FnMut(&str, usize, usize) -> Result<()> + 'a;
+pub(super) type Ranking = (Vec<FactorSetItemSummary>, EvaluationStats);
 
-impl WindowEvaluation<'_> {
-    /// Only missing, non-mandatory reports are eligible for early rejection.
-    /// Without a backend, apply cached screens only and leave all misses pending.
-    fn screen(
+struct Missing<'a> {
+    // Ordered candidates still eligible for a full report, including those
+    // whose screen hasn't run yet.
+    reports: Vec<&'a Candidate>,
+    screens: Vec<&'a Candidate>,
+    screen_total: usize,
+}
+
+pub(super) struct WindowProbe<'a> {
+    fill: Option<CacheFill>,
+    reports: HashMap<i64, FactorSetItemSummary>,
+    missing: Missing<'a>,
+    gate: Option<Gate>,
+    previous: HashSet<i64>,
+    required_count: usize,
+    stats: EvaluationStats,
+}
+
+impl WindowProbe<'_> {
+    pub(super) fn needs_compute(&self) -> bool {
+        !self.missing.reports.is_empty()
+    }
+}
+
+impl<'a> WindowEvaluation<'a> {
+    /// Read-only for both owners and followers. Apply cached rejections before
+    /// deciding whether the foreground needs a fill or can rank immediately.
+    fn missing(
         &self,
-        backend: Option<&mut dyn KernelBackend>,
-        gate: &Gate,
-        pending: &mut Vec<&Candidate>,
+        cached: impl Fn(i64) -> bool,
+        gate: Option<&Gate>,
         required: &HashSet<i64>,
-        progress: &mut StageProgress<'_>,
         stats: &mut EvaluationStats,
-    ) -> Result<()> {
-        let hash = &self.prepared.eval_config_hash;
-        let ids: Vec<_> = pending
+    ) -> Result<Missing<'a>> {
+        let mut work = Missing {
+            reports: self.compiled.iter().filter(|c| !cached(c.id)).collect(),
+            screens: Vec::new(),
+            screen_total: 0,
+        };
+        if work.reports.is_empty() {
+            return Ok(work);
+        }
+        let Some(gate) = gate else {
+            return Ok(work);
+        };
+        let ids: Vec<_> = work
+            .reports
             .iter()
             .map(|c| c.id)
             .filter(|id| !required.contains(id))
             .collect();
         let before = stats.read;
-        let mut screens = timed(&mut stats.read, || {
-            self.store.load_top5_screens(hash, gate.horizon, &ids)
+        let screens = timed(&mut stats.read, || {
+            self.store
+                .load_top5_screens(&self.prepared.eval_config_hash, gate.horizon, &ids)
         })?;
         stats.screen_reads += 1;
         stats.screen_hits = screens.len();
         stats.screen_read += stats.read.saturating_sub(before);
-        let missing: Vec<_> = pending
+        work.reports.retain(|&c| {
+            if required.contains(&c.id) {
+                return true;
+            }
+            if let Some(screen) = screens.get(&c.id) {
+                return screen.expr_hash != c.hash || !gate.rejects(screen);
+            }
+            work.screens.push(c);
+            true
+        });
+        work.screen_total = self
+            .compiled
             .iter()
-            .copied()
-            .filter(|c| !required.contains(&c.id) && !screens.contains_key(&c.id))
-            .collect();
+            .filter(|c| !required.contains(&c.id))
+            .count();
+        Ok(work)
+    }
+
+    fn evaluate_missing(
+        &self,
+        backend: &mut dyn KernelBackend,
+        gate: Option<&Gate>,
+        work: &mut Missing<'_>,
+        cached: usize,
+        progress: &mut StageProgress<'_>,
+        stats: &mut EvaluationStats,
+    ) -> Result<()> {
+        let missing = &work.screens;
         let total = missing.len();
         if total > 0
-            && let Some(backend) = backend
+            && let Some(gate) = gate
         {
+            check_stop(self.stop)?;
+            let hash = &self.prepared.eval_config_hash;
             stats.screened = total;
             let stage = format!("{} 日 Top 5% 初筛", gate.horizon);
-            let count = self
-                .compiled
-                .iter()
-                .filter(|c| !required.contains(&c.id))
-                .count();
+            let count = work.screen_total;
+            let mut rejected = HashSet::new();
             progress(&stage, count - total, count)?;
             let supply = SupplyClear(backend, ComputeKind::ScreenTop5);
             supply.0.report_supply(supply.1, total, total);
@@ -350,18 +422,22 @@ impl WindowEvaluation<'_> {
                     })?;
                     stats.screen_writes += 1;
                     stats.screen_write += stats.write.saturating_sub(before);
-                    screens.extend(out.items.into_iter().map(|s| (s.factor_id, s)));
+                    rejected.extend(
+                        out.items
+                            .iter()
+                            .filter(|s| gate.rejects(s))
+                            .map(|s| s.factor_id),
+                    );
                     let left = total - range.end;
                     progress(&stage, count - left, count)
                 },
             )?;
+            work.reports.retain(|c| !rejected.contains(&c.id));
         }
-        pending.retain(|c| {
-            required.contains(&c.id)
-                || !screens
-                    .get(&c.id)
-                    .is_some_and(|s| s.expr_hash == c.hash && gate.rejects(s))
-        });
+        if !work.reports.is_empty() {
+            check_stop(self.stop)?;
+            self.evaluate_full(backend, &work.reports, cached, progress, stats)?;
+        }
         Ok(())
     }
 
@@ -462,7 +538,7 @@ impl WindowEvaluation<'_> {
     /// window and backfills incumbents and final-window detail rows.
     pub(super) fn prefetch(&self, backend: &mut dyn KernelBackend) -> Result<()> {
         let gate = Gate::for_spec(self.spec, self.ann, self.prepared.eval.fee_bps);
-        let Some(_fill) = self.key(gate.as_ref()).try_start() else {
+        let Some(_fill) = self.key(gate.as_ref()).try_start(backend.prefetch_stop()) else {
             backend.observation().mark("fill_contended");
             return Ok(());
         };
@@ -474,30 +550,22 @@ impl WindowEvaluation<'_> {
         })?;
         stats.reads += 1;
         stats.full_hits = cached.len();
-        let mut pending: Vec<_> = self
-            .compiled
-            .iter()
-            .filter(|c| !cached.contains(&c.id))
-            .collect();
-        let mut silent = |_: &str, _, _| Ok(());
-        if !pending.is_empty()
-            && let Some(gate) = &gate
-        {
-            let known = self.spec.include_ids.iter().copied().collect();
-            self.screen(
-                Some(backend),
-                gate,
-                &mut pending,
-                &known,
-                &mut silent,
-                &mut stats,
-            )?;
-        }
-        if !pending.is_empty() {
-            self.evaluate_full(backend, &pending, cached.len(), &mut silent, &mut stats)?;
-        }
+        let required: HashSet<_> = self.spec.include_ids.iter().copied().collect();
+        let mut missing = self.missing(
+            |id| cached.contains(&id),
+            gate.as_ref(),
+            &required,
+            &mut stats,
+        )?;
+        self.evaluate_missing(
+            backend,
+            gate.as_ref(),
+            &mut missing,
+            cached.len(),
+            &mut |_, _, _| Ok(()),
+            &mut stats,
+        )?;
         if qsuite_worker_proto::observe::enabled() {
-            let required: HashSet<_> = self.spec.include_ids.iter().copied().collect();
             stats.record(
                 backend.observation(),
                 gate.as_ref(),
@@ -514,13 +582,24 @@ impl WindowEvaluation<'_> {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn ranked(
         &self,
         backend: &mut dyn KernelBackend,
         required: &HashSet<i64>,
         previous: &[i64],
         mut progress: impl FnMut(&str, usize, usize) -> Result<()>,
-    ) -> Result<(Vec<FactorSetItemSummary>, EvaluationStats)> {
+    ) -> Result<Ranking> {
+        let probe = self.probe(required, previous, &mut progress)?;
+        self.finish(backend, probe, progress)
+    }
+
+    pub(super) fn probe(
+        &self,
+        required: &HashSet<i64>,
+        previous: &[i64],
+        mut progress: impl FnMut(&str, usize, usize) -> Result<()>,
+    ) -> Result<WindowProbe<'a>> {
         let mut stats = EvaluationStats::default();
         let prev_set: HashSet<i64> = previous.iter().copied().collect();
         let mandatory_owned;
@@ -539,51 +618,71 @@ impl WindowEvaluation<'_> {
         let key = self.key(gate.as_ref());
         // Claim before reading so the uncontended path needs a single lookup.
         // A concurrent reader can still finish on a warm cache without waiting.
-        let mut fill = key.try_start();
-        let (mut reports, pending) = loop {
+        let mut fill = key.try_start(None);
+        loop {
             check_stop(self.stop)?;
             let reports = timed(&mut stats.read, || {
                 self.store.load_window_evals_by_hash(hash, &ids)
             })?;
             stats.reads += 1;
             stats.full_hits = reports.len();
-            let mut pending: Vec<_> = self
-                .compiled
-                .iter()
-                .filter(|c| !reports.contains_key(&c.id))
-                .collect();
-            if !pending.is_empty()
-                && let Some(gate) = &gate
-            {
-                self.screen(
-                    if fill.is_some() {
-                        Some(&mut *backend)
-                    } else {
-                        None
-                    },
+            let missing = self.missing(
+                |id| reports.contains_key(&id),
+                gate.as_ref(),
+                mandatory,
+                &mut stats,
+            )?;
+            if missing.reports.is_empty() || fill.is_some() {
+                check_stop(self.stop)?;
+                return Ok(WindowProbe {
+                    fill,
+                    reports,
+                    missing,
                     gate,
-                    &mut pending,
-                    mandatory,
-                    &mut progress,
-                    &mut stats,
-                )?;
-            }
-            if pending.is_empty() || fill.is_some() {
-                break (reports, pending);
+                    previous: prev_set,
+                    required_count: ids.iter().filter(|id| mandatory.contains(id)).count(),
+                    stats,
+                });
             }
             // The preceding fill may have committed only part of the window.
             // Discard the probe and reload under our own registration.
-            drop(pending);
+            drop(missing);
             drop(reports);
             fill = Some(timed(&mut stats.wait, || {
                 key.wait(self.stop, || progress("等待同窗评测", 0, 0))
             })?);
-        };
-        if !pending.is_empty() {
-            self.evaluate_full(backend, &pending, reports.len(), &mut progress, &mut stats)?;
+        }
+    }
+
+    pub(super) fn finish(
+        &self,
+        backend: &mut dyn KernelBackend,
+        probe: WindowProbe<'a>,
+        mut progress: impl FnMut(&str, usize, usize) -> Result<()>,
+    ) -> Result<Ranking> {
+        let WindowProbe {
+            fill,
+            mut reports,
+            mut missing,
+            gate,
+            previous: prev_set,
+            required_count,
+            mut stats,
+        } = probe;
+        let hash = &self.prepared.eval_config_hash;
+        let study_fee_bps = self.prepared.eval.fee_bps;
+        self.evaluate_missing(
+            backend,
+            gate.as_ref(),
+            &mut missing,
+            reports.len(),
+            &mut progress,
+            &mut stats,
+        )?;
+        if !missing.reports.is_empty() {
             // Read back only the newly written rows, using the same stored
             // representation and rounding as historical reports.
-            let written: Vec<_> = pending.iter().map(|c| c.id).collect();
+            let written: Vec<_> = missing.reports.iter().map(|c| c.id).collect();
             let more = timed(&mut stats.read, || {
                 self.store.load_window_evals_by_hash(hash, &written)
             })?;
@@ -636,8 +735,8 @@ impl WindowEvaluation<'_> {
             stats.record(
                 backend.observation(),
                 gate.as_ref(),
-                ids.len(),
-                ids.iter().filter(|id| mandatory.contains(id)).count(),
+                self.compiled.len(),
+                required_count,
             );
         }
         Ok((items, stats))

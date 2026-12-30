@@ -1,6 +1,7 @@
 use super::*;
 use qsuite_storage::tasks::TaskStore;
 
+mod adjacent_prefetch;
 mod publication_tests;
 
 const NOW: &str = "2024-02-07T00:00:00Z";

@@ -692,8 +692,16 @@ pub trait KernelBackend: AsKernelBackend {
     fn take_backtest_winner(&mut self) -> Option<crate::observe::Winner> {
         None
     }
+    /// A foreground reader can set this flag to ask a speculative cache fill
+    /// to stop dispatching and finish its in-flight work. The callback's own
+    /// stop flag remains available for cancellation.
+    fn prefetch_stop(&self) -> Option<Arc<AtomicBool>> {
+        None
+    }
+
     /// Run the foreground exactly once. A cluster may concurrently fill an
-    /// independent cache using a different compute kind on the same snapshot.
+    /// independent cache on the same snapshot. Both branches may issue the
+    /// same compute kind and must account for their own outstanding supply.
     /// Returning false cancels that work. Neither callback outlives this call.
     fn with_prefetch(
         &mut self,
