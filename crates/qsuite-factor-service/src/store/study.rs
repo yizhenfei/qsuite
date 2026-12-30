@@ -412,11 +412,50 @@ fn item(db: &Connection, id: i64) -> Result<StudyListItem> {
         ],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
+    let accepted_combo_count: usize = db.query_row(
+        "SELECT count(*) FROM study_factors sf JOIN factors f ON f.id=sf.factor_id
+         WHERE sf.study_id=?1 AND sf.status='accepted' AND f.kind IN ('lgbm','linear','gru')",
+        [id],
+        |r| r.get(0),
+    )?;
+    let backtest_run_count: usize = if has_table(db, "backtest_runs")? {
+        db.query_row(
+            "SELECT count(*) FROM backtest_runs WHERE study_id=?1",
+            [id],
+            |r| r.get(0),
+        )?
+    } else {
+        0
+    };
+    let mut active_task_count: usize = if has_table(db, "tasks")? {
+        db.query_row(
+            "SELECT count(*) FROM tasks
+             WHERE study_id=?1 AND status IN ('queued','running','pausing','paused','cancelling')",
+            [id],
+            |r| r.get(0),
+        )?
+    } else {
+        0
+    };
+    if has_table(db, "backtest_tasks")? && has_table(db, "tasks")? {
+        let extra_bt: usize = db.query_row(
+            "SELECT count(*) FROM backtest_tasks bt
+             INNER JOIN tasks t ON t.task_id=bt.task_id
+             WHERE bt.study_id=?1 AND (t.study_id IS NULL OR t.study_id<>?1)
+               AND t.status IN ('queued','running','pausing','paused','cancelling')",
+            [id],
+            |r| r.get(0),
+        )?;
+        active_task_count += extra_bt;
+    }
     Ok(StudyListItem {
         study,
         accepted_expr_count,
         evaluated_expr_count,
         total_factor_count,
+        accepted_combo_count,
+        backtest_run_count,
+        active_task_count,
     })
 }
 
@@ -606,6 +645,7 @@ impl FactorService {
             accepted_expr_count,
             evaluated_expr_count,
             total_factor_count,
+            ..
         } = item(tx, resolve_id(tx, Some(target))?)?;
         let accepted_lgbm_count: usize = tx.query_row(
             "SELECT count(*) FROM study_factors sf JOIN factors f ON f.id=sf.factor_id

@@ -1240,6 +1240,12 @@ pub struct StudyListItem {
     pub evaluated_expr_count: usize,
     pub accepted_expr_count: usize,
     pub total_factor_count: usize,
+    #[serde(default)]
+    pub accepted_combo_count: usize,
+    #[serde(default)]
+    pub backtest_run_count: usize,
+    #[serde(default)]
+    pub active_task_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]

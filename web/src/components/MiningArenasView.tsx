@@ -139,8 +139,8 @@ export default function MiningArenasView({
                     <span className="mono">{isCrypto ? cryptoInstrumentLabel(r.universe) : r.universe}</span>
                     <span className="muted">
                       {isCrypto
-                        ? ` · ${barIntervalLabel(r.bar_interval)} · ${r.fee_bps} bps · ${execPriceLabel(r.exec_price)}`
-                        : ` · ${neutralizeLabel(r.neutralize)} · ${execPriceLabel(r.exec_price)}`}
+                        ? ` · ${barIntervalLabel(r.bar_interval)} · ${r.fee_bps} bps · ${execPriceLabel(r.exec_price, 'crypto')}`
+                        : ` · ${neutralizeLabel(r.neutralize)} · ${execPriceLabel(r.exec_price, 'cn_a')}`}
                     </span>
                   </td>
                   <td className="mono nowrap">{r.start_date} ~ {r.end_date}</td>

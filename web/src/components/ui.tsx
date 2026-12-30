@@ -140,7 +140,8 @@ export function Dialog({ title, children, onClose, busy, drawer, wide, closeOnBa
     const dialog = ref.current!;
     const trigger = document.activeElement;
     dialog.showModal();
-    dialog.focus({ preventScroll: true });
+    const autofocus = dialog.querySelector<HTMLElement>('[data-autofocus], [autofocus]');
+    (autofocus ?? dialog).focus({ preventScroll: true });
     return () => {
       dialog.close();
       if (trigger instanceof HTMLElement && trigger.isConnected) trigger.focus();

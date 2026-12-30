@@ -239,7 +239,7 @@ export default function NewGruRunModal({
                 <span>股票池/标的　{labels.universe(targetRange!.universe)}</span>
                 <span>闭合窗　{targetRange!.start_date} ~ {targetRange!.end_date}</span>
                 <span>中性化　{neutralizeLabel(targetRange!.neutralize)}</span>
-                <span>成交价　{execPriceLabel(targetRange!.exec_price)}</span>
+                <span>成交价　{execPriceLabel(targetRange!.exec_price, targetRange!.market)}</span>
                 {targetRange!.market !== 'crypto' && <span>主周期　{targetRange!.ic_horizon ?? 1}d IC</span>}
               </>
             ) : (
@@ -247,7 +247,7 @@ export default function NewGruRunModal({
                 <span>股票池　{labels.universe(study!.universe)}</span>
                 <span>{segment?.name}　{segment?.start_date} – {segment?.end_date ?? '至今'}</span>
                 <span>中性化　{neutralizeLabel(study!.neutralize)}</span>
-                <span>成交价　{execPriceLabel(study!.exec_price)}</span>
+                <span>成交价　{execPriceLabel(study!.exec_price, study!.market)}</span>
               </>
             )}
           </div>

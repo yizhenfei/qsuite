@@ -1374,6 +1374,9 @@ export interface StudyListItem {
   evaluated_expr_count: number;
   accepted_expr_count: number;
   total_factor_count: number;
+  accepted_combo_count?: number;
+  backtest_run_count?: number;
+  active_task_count?: number;
 }
 
 export interface StudyPage {
@@ -1427,6 +1430,8 @@ export interface CreateStudyInput {
   min_list_days?: number;
   neutralize?: string;
   exec_price?: string;
+  ignore_discovery_watermark?: boolean;
+  holdout_policy?: 'frozen_last_fold' | 'rolling_continuation';
   segments: StudySegmentInput[];
   phases: StudyPhaseBinding[];
   set_default?: boolean;
