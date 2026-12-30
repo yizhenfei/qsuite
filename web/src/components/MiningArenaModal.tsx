@@ -1,9 +1,11 @@
+import { PeriodGateFields } from './PeriodGateFields';
+import { parsePeriodGates, periodGateEntries, periodGateInputs, periodGateUpdate } from './periodGates';
 import { StyleGateFields } from './StyleGateFields';
 import { parseStyleGate, styleConstraints, styleInputs } from './styleGate';
 import { useState } from 'react';
 import type { FormEvent } from 'react';
 import { api } from '../api/client';
-import type { MarketDomain, MiningArenaDetail, MiningArenaRecord, StyleGateConfig } from '../api/types';
+import type { MarketDomain, MiningArenaDetail, MiningArenaRecord, PeriodGateConfig, StyleGateConfig } from '../api/types';
 import { marketLabels } from './crypto';
 import { Dialog, ErrorText, errorMessage, useQuery } from './ui';
 import { execPriceLabel, isStockOnlyNeutralize, neutralizeLabel, neutralizeOptions } from './studyLabels';
@@ -65,6 +67,7 @@ export default function MiningArenaModal({
   const [minRankIcAnnIr, setMinRankIcAnnIr] = useState(
     existing?.arena.min_rank_ic_ann_ir != null ? String(existing.arena.min_rank_ic_ann_ir) : '',
   );
+  const [periods, setPeriods] = useState(() => periodGateInputs(existing?.arena));
   const [style, setStyle] = useState(() => styleInputs(existing?.arena));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
@@ -80,6 +83,7 @@ export default function MiningArenaModal({
     let parsedMinRankAutocorr: number | null = null;
     let parsedMinRankIc: number | null = null;
     let parsedMinRankIcAnnIr: number | null = null;
+    let parsedPeriods: PeriodGateConfig = {};
     let parsedStyle: StyleGateConfig = {};
     if (!isLocked) {
       if (!startDate || !endDate) return setError('挖掘靶场必须指定闭合时间窗（起止日期均必填）');
@@ -103,6 +107,9 @@ export default function MiningArenaModal({
           minRankIcAnnIr,
         });
         if (!gates.ok) return setError(gates.error);
+        const periodLimits = parsePeriodGates(periods);
+        if (!periodLimits.ok) return;
+        parsedPeriods = periodLimits.value;
         const limits = parseStyleGate(style, universe, isEdit);
         if (!limits.ok) return;
         parsedStyle = limits.value;
@@ -133,6 +140,7 @@ export default function MiningArenaModal({
               end_date: endDate,
               ...(isCrypto ? {} : {
                 ...parsedStyle,
+                ...periodGateUpdate(parsedPeriods, existing.arena),
                 ic_horizon: parsedIcHorizon,
                 max_two_sided_turnover: parsedMaxTurnover,
                 min_margin_bps: parsedMinMarginBps,
@@ -158,6 +166,7 @@ export default function MiningArenaModal({
           end_date: endDate,
           ...(isCrypto ? {} : {
             ...parsedStyle,
+            ...parsedPeriods,
             ic_horizon: parsedIcHorizon,
             max_two_sided_turnover: parsedMaxTurnover ?? undefined,
             min_margin_bps: parsedMinMarginBps ?? undefined,
@@ -221,6 +230,8 @@ export default function MiningArenaModal({
                 {existing.arena.min_rank_autocorr_1d != null && (
                   <span>最低 1 日秩自相关 {existing.arena.min_rank_autocorr_1d}</span>
                 )}
+                {!isCrypto && periodGateEntries(existing.arena).map(([label, value]) =>
+                  <span key={label}>{label} {value}</span>)}
                 {styleConstraints(existing.arena).map((text) => <span key={text}>{text}</span>)}
                 {existing.arena.min_rank_ic != null && (
                   <span>最低主周期 RankIC {existing.arena.min_rank_ic}</span>
@@ -344,6 +355,7 @@ export default function MiningArenaModal({
                         value={minRankAutocorr} onChange={(e) => setMinRankAutocorr(e.target.value)} />
                     </label>
                   </div>
+                  <PeriodGateFields values={periods} onChange={setPeriods} />
                   <StyleGateFields values={style} onChange={setStyle} universe={universe} />
                 </>
               )}

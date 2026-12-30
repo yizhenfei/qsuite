@@ -1,3 +1,5 @@
+import { PeriodGateFields } from './PeriodGateFields';
+import { parsePeriodGates, periodGateInputs } from './periodGates';
 import { StyleGateFields } from './StyleGateFields';
 import { parseStyleGate, styleInputs } from './styleGate';
 import { useCallback, useMemo, useState } from 'react';
@@ -92,7 +94,6 @@ function defaultConfig(): GpMineConfig {
     quality_gate: {
       auto_flip_sign: true,
       min_coverage_ratio: 0.70,
-      min_ic_periods: 200,
       max_limit_up_blocked_ratio: 0.05,
       min_rank_ic_mean: 0.015,
       min_rank_ic_ann_ir: 1.00,
@@ -102,8 +103,6 @@ function defaultConfig(): GpMineConfig {
       min_fitness: 0.25,
       min_margin_bps: 2.0,
       max_two_sided_turnover: 1.20,
-      min_positive_year_ratio: 0.60,
-      max_single_year_pnl_share: 0.60,
     },
     dedup_gate: {
       max_abs_rank_corr: 0.60,
@@ -293,6 +292,7 @@ export default function NewGpRunModal({
   const [corrThreshold, setCorrThreshold] = useState('0.50');
   const [corrPenalty, setCorrPenalty] = useState('0.85');
 
+  const [periods, setPeriods] = useState(() => periodGateInputs());
   const [style, setStyle] = useState(() => styleInputs());
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [minFitness, setMinFitness] = useState('0.25');
@@ -357,6 +357,8 @@ export default function NewGpRunModal({
       cfg.fitness.corr_threshold = Number(corrThreshold);
       cfg.fitness.corr_penalty = Number(corrPenalty);
 
+      const periodLimits = parsePeriodGates(periods, targetRange);
+      if (!periodLimits.ok) return setShowAdvanced(true);
       const limits = parseStyleGate(style, targetRange.universe, false, targetRange);
       if (!limits.ok) return setShowAdvanced(true);
       if (Object.keys(limits.value).length) cfg.style_gate = limits.value;
@@ -370,7 +372,7 @@ export default function NewGpRunModal({
       setBusy(true);
       const created = await api.startArenaGpRun(targetRange.id, {
         name: name.trim() || undefined,
-        config: stripArenaGovernedGpDefaults(cfg),
+        config: stripArenaGovernedGpDefaults(cfg, periodLimits.value),
       });
       onCreated(created);
     } catch (cause) {
@@ -403,6 +405,7 @@ export default function NewGpRunModal({
               onChange={(e) => {
                 setSelectedRangeId(e.target.value ? Number(e.target.value) : undefined);
                 setSeedFactorIds([]);
+                setPeriods({});
               }}
               required
             >
@@ -592,7 +595,10 @@ export default function NewGpRunModal({
             {showAdvanced ? '收起高级门控' : '展开高级门控（风格、质量与去重阈值）'}
           </button>
           {showAdvanced && targetRange && (
-            <StyleGateFields values={style} onChange={setStyle} universe={targetRange.universe} inherited={targetRange} />
+            <>
+              <PeriodGateFields values={periods} onChange={setPeriods} arena={targetRange} />
+              <StyleGateFields values={style} onChange={setStyle} universe={targetRange.universe} inherited={targetRange} />
+            </>
           )}
           {showAdvanced && (
             <div className="field-grid three">

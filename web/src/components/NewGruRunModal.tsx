@@ -1,10 +1,14 @@
+import { PeriodGateFields } from './PeriodGateFields';
+import { parsePeriodGates, periodGateInputs } from './periodGates';
 import { useCallback, useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
 import { ApiRequestError, api } from '../api/client';
-import type { GruDevice, GruFeature, GruLoss, GruMiningRunRecord, MiningArenaRecord, StartGruRunRequest, StudyRecord } from '../api/types';
+import type { GruDevice, GruFeature, GruLoss, GruMiningRunRecord, MiningArenaRecord, SampleOptions, StartGruRunRequest, StudyFactorSetRecord, StudyRecord } from '../api/types';
 import { features, losses } from './gru';
 import { execPriceLabel, neutralizeLabel, useStudyLabels } from './studyLabels';
 import { Dialog, Empty, ErrorText, Pagination, errorMessage, useQuery } from './ui';
+import { TrainingScope } from './ScopeFields';
+import { setTrainingScope, supportsScope } from './scopeUniverse';
 
 const SET_PAGE_SIZE = 6;
 
@@ -40,7 +44,7 @@ function Choices({ name, options, multiple }: { name: string; options: Record<st
   );
 }
 
-function buildRequest(form: FormData, mine: boolean, isRangeMode: boolean, factorSetId: number | null): StartGruRunRequest {
+function buildRequest(form: FormData, mine: boolean, isRangeMode: boolean, factorSetId: number | null, scope: SampleOptions): StartGruRunRequest {
   const value = (key: string) => String(form.get(key) ?? '');
   const [seq, hidden, layers, dropout, horizon, rate] = dimensions.map(([key, label]) => numbers(value(key), key, label));
   const seeds = value('seeds').split(/[;；]/).map((group) => numbers(group, 'seeds', '随机种子'));
@@ -59,6 +63,7 @@ function buildRequest(form: FormData, mine: boolean, isRangeMode: boolean, facto
       factor_set_id,
       device,
       gru_config: {
+        ...scope,
         feature_set: featureSets[0],
         seq_len: seq[0],
         label_horizon: horizon[0],
@@ -80,6 +85,7 @@ function buildRequest(form: FormData, mine: boolean, isRangeMode: boolean, facto
     device,
     mine_config: {
       walk_forward: {
+        ...scope,
         window_mode: 'rolling',
         train_window: 240,
         valid_window: 40,
@@ -132,7 +138,14 @@ export default function NewGruRunModal({
   const [searchInput, setSearchInput] = useState('');
   const [searchQuery, setSearchQuery] = useState('');
   const [setPage, setSetPage] = useState(0);
-  const [selectedSet, setSelectedSet] = useState<{ id: number; name: string } | null>(null);
+  const [selectedSet, setSelectedSet] = useState<StudyFactorSetRecord | null>(null);
+  const [scope, setScope] = useState<SampleOptions>({});
+
+  function changeSet(next: StudyFactorSetRecord | null) {
+    setSelectedSet(next);
+    setScope(setTrainingScope(scope, next?.spec.scope_universe));
+  }
+  const [periods, setPeriods] = useState(() => periodGateInputs());
   const [mine, setMine] = useState(isRangeMode);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
@@ -183,7 +196,13 @@ export default function NewGruRunModal({
     setBusy(true);
     setError(undefined);
     try {
-      const payload = buildRequest(new FormData(event.currentTarget), mine, isRangeMode, selectedSet?.id ?? null);
+      const payload = buildRequest(new FormData(event.currentTarget), mine, isRangeMode, selectedSet?.id ?? null,
+        supportsScope(study) ? scope : {});
+      if (payload.mode === 'mine' && targetRange?.market === 'cn_a') {
+        const limits = parsePeriodGates(periods, targetRange);
+        if (!limits.ok) return;
+        if (Object.keys(limits.value).length) payload.mine_config.quality_gate = limits.value;
+      }
       const created = isRangeMode
         ? await api.startArenaGruRun(targetRange!.id, payload)
         : await api.startStudyGruCombine(study!.id, payload);
@@ -205,7 +224,7 @@ export default function NewGruRunModal({
         <div className="dialog-body form-stack">
           {isRangeMode && !range && (
             <label>目标挖掘靶场 *
-              <select value={targetRange!.id} onChange={(e) => setSelectedRangeId(Number(e.target.value))}>
+              <select value={targetRange!.id} onChange={(e) => { setSelectedRangeId(Number(e.target.value)); setPeriods({}); }}>
                 {activeRanges.map((r) => (
                   <option key={r.id} value={r.id}>
                     {r.name}（{r.universe} · {r.start_date} ~ {r.end_date}）
@@ -232,7 +251,7 @@ export default function NewGruRunModal({
               </>
             )}
           </div>
-          <div className="filter-list">
+          <div className="filter-list flex-none">
             {[true, false].map((mode) => (
               <button
                 type="button"
@@ -246,7 +265,7 @@ export default function NewGruRunModal({
               </button>
             ))}
           </div>
-          <div className="field-grid two">
+          <div className="field-grid two scope-fields">
             {!isRangeMode && (
               <section className="surface job-section form-stack" aria-label="输入因子集">
                 <div className="toolbar">
@@ -266,7 +285,7 @@ export default function NewGruRunModal({
                     onChange={(e) => setSearchInput(e.target.value)}
                   />
                   {selectedSet && (
-                    <button type="button" className="button muted" disabled={busy} onClick={() => setSelectedSet(null)}>
+                    <button type="button" className="button muted" disabled={busy} onClick={() => changeSet(null)}>
                       清除选择
                     </button>
                   )}
@@ -285,9 +304,10 @@ export default function NewGruRunModal({
                           value={s.id}
                           disabled={busy || !s.factor_count}
                           checked={selectedSet?.id === s.id}
-                          onChange={() => setSelectedSet({ id: s.id, name: s.name })}
+                          onChange={() => changeSet(s)}
                         />{' '}
                         {s.name} <span className="mono muted">#{s.id}</span>
+                        {s.spec.scope_universe && <span className="mono blue"> · {s.spec.scope_universe}</span>}
                       </span>
                       <span className="mono muted">{s.factor_count} 项</span>
                     </label>
@@ -303,16 +323,21 @@ export default function NewGruRunModal({
                 </div>
               </section>
             )}
-            <label>计算设备
-              <select name="device">
-                <option value="auto">自动优先 GPU</option>
-                <option value="cuda">CUDA</option>
-                <option value="metal">Metal</option>
-                <option value="cpu">CPU</option>
-              </select>
-            </label>
+            <div className="form-stack">
+              <label>计算设备
+                <select name="device">
+                  <option value="auto">自动优先 GPU</option>
+                  <option value="cuda">CUDA</option>
+                  <option value="metal">Metal</option>
+                  <option value="cpu">CPU</option>
+                </select>
+              </label>
+              {supportsScope(study) && selectedSet && <fieldset disabled={busy}>
+                <TrainingScope stacked universes={labels.universes} inherited={selectedSet.spec.scope_universe}
+                  config={scope} change={setScope} />
+              </fieldset>}
+            </div>
           </div>
-          {!isRangeMode && <ErrorText message={sets.error} retry={sets.retry} />}
           <div key={String(mine)} className="form-stack">
             <div>内置行情特征{mine && '（可多选）'}<Choices name="feature" options={featureOptions} multiple={mine} /></div>
             <div>损失函数<Choices name="loss" options={losses} multiple={mine} /></div>
@@ -332,6 +357,9 @@ export default function NewGruRunModal({
               </>}
             </div>
           </div>
+          {mine && targetRange?.market === 'cn_a' && (
+            <PeriodGateFields values={periods} onChange={setPeriods} arena={targetRange} />
+          )}
           <ErrorText message={error} />
         </div>
         <div className="dialog-footer">

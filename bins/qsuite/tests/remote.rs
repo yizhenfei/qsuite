@@ -2,6 +2,8 @@
 mod arena_intake;
 #[path = "remote/post_neutralize.rs"]
 mod post_neutralize;
+#[path = "remote/scope_universe.rs"]
+mod scope_universe;
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};

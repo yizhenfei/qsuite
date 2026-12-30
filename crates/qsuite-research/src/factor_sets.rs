@@ -868,6 +868,25 @@ fn execute_exact_orthogonal(
 
 type PitWindowSelection = (Vec<(i64, usize)>, Vec<FieldGroupQuotaShortfall>);
 
+fn check_window_scope(prepared: &PrepareSeedEvalOutput, items: &[EvalSeedResult]) -> Result<()> {
+    if prepared.eval.scope_universe.is_none() {
+        return Ok(());
+    }
+    let sample = prepared.eval.sample_universe();
+    for item in items {
+        if item.report.as_ref().is_some_and(|report| {
+            report.eval_config_hash != prepared.eval_config_hash || report.config.universe != sample
+        }) || item
+            .fingerprint
+            .as_ref()
+            .is_some_and(|fp| fp.universe != sample)
+        {
+            return Err(invalid("factor set evaluation scope_universe mismatch"));
+        }
+    }
+    Ok(())
+}
+
 fn evaluate_pit_window_candidates(
     store: &FactorService,
     backend: &mut dyn KernelBackend,
@@ -935,6 +954,7 @@ fn evaluate_pit_window_candidates(
             {
                 return Err(invalid("point-in-time eval batch mismatch"));
             }
+            check_window_scope(prepared, &out.items)?;
             let mut reports = Vec::with_capacity(out.items.len());
             let mut fps = Vec::new();
             for item in out.items {
@@ -1104,7 +1124,7 @@ pub(super) fn execute(
             &plan.study,
             pit_start,
             pit_end,
-            plan.spec.neutralize,
+            Some(&plan.spec),
             None,
             (plan.study.market != "cn_a").then(|| {
                 let m = plan
@@ -1160,7 +1180,7 @@ pub(super) fn execute(
             &plan.study,
             parse_stored(seg.start_date.clone())?,
             seg.end_date.clone().map(parse_stored).transpose()?,
-            plan.spec.neutralize,
+            Some(&plan.spec),
             None,
             (plan.study.market != "cn_a").then(|| {
                 let m = plan
@@ -2164,6 +2184,7 @@ mod rolling_tests {
                         items.push(EvalSeedResult {
                             factor_id: item.factor_id,
                             report: Some(qsuite_factor_types::eval::FactorEvalReport {
+                                scope_coverage: None,
                                 research: Some(ResearchMetrics {
                                     custom_head_ann_excess: Some(0.25),
                                     custom_head_ir: Some(1.2),
@@ -2212,6 +2233,7 @@ mod rolling_tests {
                                     margin_bps: Some(10.0),
                                 },
                                 constraints: qsuite_factor_types::eval::ConstraintStats::default(),
+                                monthly_breakdown: Vec::new(),
                                 yearly_breakdown: Vec::new(),
                                 quantiles: None,
                                 daily: Vec::new(),

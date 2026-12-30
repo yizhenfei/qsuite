@@ -47,7 +47,7 @@ impl Grid {
         // Partition blocks have their own LoadAdmission. A session owns
         // masks and group rows. An index also gathers all six base columns
         // and the requested fields into contiguous buffers.
-        let mut cell = 3u64;
+        let mut cell = 3u64 + u64::from(eval.scope_universe.is_some());
         if matches!(eval.universe, qsuite_eval::UniverseSpec::Index(_)) {
             let base = size_of::<f64>()
                 + 3 * size_of::<u16>()

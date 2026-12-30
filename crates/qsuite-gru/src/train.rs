@@ -815,7 +815,11 @@ pub fn finalize_gru_shards_with_slices(
     let extras = check_extras(extra_factors)?;
     validate_gru_slices(config, extras.len(), slices)?;
     let warmup = total_warmup(config, &extras)?;
-    let mut request = eval_config.data_request(warmup, qsuite_factor::FieldSet::new())?;
+    let mut fields = qsuite_factor::FieldSet::new();
+    if config.scope_universe.is_some() {
+        fields.insert(qsuite_factor::BuiltinField::AdjVolume);
+    }
+    let mut request = eval_config.data_request(warmup, fields)?;
     request
         .sim_context
         .as_mut()
@@ -907,8 +911,9 @@ pub fn finalize_gru_shards_with_slices(
             "GRU shard coverage incomplete: got {next_fold}/{expected_total_folds} folds"
         )));
     }
-    let eval =
+    let mut eval =
         ctx.evaluate_signal_matrix(&oos_signals, &spec_hash, inference_warmup, eval_config)?;
+    ctx.record_scope_coverage(&mut eval, &oos_signals, common.sampling())?;
     Ok(GruTrainOutput {
         fingerprint: fingerprint
             .map(|fp| ctx.fingerprint_from_signal(&oos_signals, inference_warmup, eval_config, fp))
@@ -1300,12 +1305,13 @@ fn train_checked(
     let target_start = shard.oos_row_start * n;
     oos_signals[target_start..target_start + shard.oos_signals_slice.len()]
         .copy_from_slice(&shard.oos_signals_slice);
-    let eval = ctx.evaluate_signal_matrix(
+    let mut eval = ctx.evaluate_signal_matrix(
         &oos_signals,
         &shard.spec_hash,
         inference_warmup,
         eval_config,
     )?;
+    ctx.record_scope_coverage(&mut eval, &oos_signals, common.sampling())?;
     Ok(GruTrainOutput {
         fingerprint: fingerprint
             .map(|fp| ctx.fingerprint_from_signal(&oos_signals, inference_warmup, eval_config, fp))
@@ -1389,7 +1395,11 @@ fn run_fold_range(
         });
     }
     let is_cpu = matches!(device, Device::Cpu);
-    let pool = ctx.sample_pool(config.walk_forward().sampling(), true)?;
+    let pool = ctx.sample_pool_from(
+        config.walk_forward().sampling(),
+        true,
+        min_train_row.min(min_pred_row),
+    )?;
     let first_obs_idx = ctx
         .obs_dates()
         .first()
@@ -1557,7 +1567,7 @@ fn run_fold_range(
                     config.label_horizon,
                     config.label_mode,
                     has_eligible.then_some(&eligible_fn as &dyn Fn(usize) -> bool),
-                    config.rank_within_filtered.unwrap_or(true),
+                    config.scope_universe.is_some() || config.rank_within_filtered.unwrap_or(true),
                     &mut label_section,
                     &mut labels[row * n..(row + 1) * n],
                 );
@@ -2272,6 +2282,11 @@ pub fn train_crypto_gru_with_options(
     options: GruRuntimeOptions,
     stop: &AtomicBool,
 ) -> Result<TsGruTrainOutput, GruError> {
+    if config.scope_universe.is_some() {
+        return Err(GruError::InvalidConfig(
+            "scope_universe is unsupported for crypto GRU".into(),
+        ));
+    }
     config.validate(extras.len())?;
     eval_config
         .validate()
@@ -2791,9 +2806,11 @@ fn predict_tfb_chunks(
             let row = &mut out_rows
                 [(base_day + local_idx) * securities..(base_day + local_idx + 1) * securities];
             for &col in &day_sec.securities {
-                row[col] = 0.0;
+                if day_sec.output.as_ref().is_none_or(|output| output[col]) {
+                    row[col] = 0.0;
+                    total_samples += 1;
+                }
             }
-            total_samples += day_sec.securities.len();
         }
         for view in views {
             let all_preds = view.predict_tfb(&x_tfb)?;
@@ -2812,11 +2829,22 @@ fn predict_tfb_chunks(
                 if section.iter().any(|&(_, value)| !value.is_finite()) {
                     return Err(GruError::Data("non-finite GRU prediction".into()));
                 }
-                standardize(&mut section);
+                if let Some(reference) = &day_sec.reference {
+                    let (scale, mean, std) = qsuite_factor::stats::standardize_moments(
+                        reference.iter().map(|&idx| section[idx].1),
+                    );
+                    for (_, score) in &mut section {
+                        *score = qsuite_factor::stats::apply_standardize(*score, scale, mean, std);
+                    }
+                } else {
+                    standardize(&mut section);
+                }
                 let row = &mut out_rows
                     [(base_day + local_idx) * securities..(base_day + local_idx + 1) * securities];
                 for (col, score) in section {
-                    row[col] += score * inv_models;
+                    if day_sec.output.as_ref().is_none_or(|output| output[col]) {
+                        row[col] += score * inv_models;
+                    }
                 }
                 offset += len;
             }
@@ -3031,7 +3059,7 @@ pub fn predict_gru_signals_on_view_with_threads(
     let oos_feature_start = first_obs_idx
         .min(panel.eval_start_idx)
         .saturating_sub(config.seq_len.saturating_sub(1));
-    let pool = view.sample_pool(config.walk_forward().sampling(), false)?;
+    let pool = view.sample_pool_from(config.walk_forward().sampling(), false, oos_feature_start)?;
     let mut window = RollingFeatureWindow::new(
         panel,
         mask,

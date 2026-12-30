@@ -47,6 +47,9 @@ impl TaskManager {
     ) -> Result<StudyFactorSetDetail> {
         let submitter = actor.submitted_by().map(str::to_owned);
         self.blocking(move |m| {
+            if let Some(scope) = input.spec.scope_universe.as_deref() {
+                m.validate_model_scope(&target, None, Some(scope))?;
+            }
             let result = m.factor_service().create_study_factor_set_with_submitter(
                 Some(&target),
                 &input,

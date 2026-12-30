@@ -236,6 +236,7 @@ fn gru_train_archive_replay_and_cancel() {
         assert_eq!(report.expr_hash, detail.factor.expr_hash);
         let day = cfg.eval.start;
         let request = ComputeRequest::EvalCombine(EvalCombineRequest {
+            scope_parent: None,
             segment_start: day,
             segment_end: Some(day),
             eval_template: cfg.eval.clone(),
@@ -262,6 +263,7 @@ fn gru_train_archive_replay_and_cancel() {
         }));
         assert_eq!(result.completed_units(request.estimated_units()), 3);
         let filtered_sampling = qsuite_factor_types::combine::Sampling {
+            scope_universe: None,
             filter: Box::new(qsuite_factor_types::combine::SampleFilter {
                 exclude_st: true,
                 exclude_entry_limit_up: true,

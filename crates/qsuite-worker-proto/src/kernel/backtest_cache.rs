@@ -2563,6 +2563,7 @@ mod tests {
         ];
         let exprs = vec![expr];
         let mk_sampling = |types: Option<Vec<OwnershipType>>| Sampling {
+            scope_universe: None,
             filter: Box::new(SampleFilter {
                 ownership_types: types,
                 ..Default::default()

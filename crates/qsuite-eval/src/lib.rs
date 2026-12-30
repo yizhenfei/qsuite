@@ -12,10 +12,13 @@ mod fingerprint_tests;
 #[allow(clippy::float_arithmetic)]
 mod health;
 mod metrics;
+#[cfg(test)]
+mod scope_universe_tests;
 pub use health::{SignalHealthSummary, SignalXHealthSummary};
 pub(crate) mod neutralize;
 mod research;
 pub use research::HeadMetrics;
+mod scope_coverage;
 mod sim;
 pub mod time_series;
 mod timing;
@@ -24,7 +27,8 @@ mod universe;
 pub use config::*;
 pub use dedup::*;
 pub use metrics::{
-    IcPeriodRow, IcSummary, PortfolioMetrics, QuantileBucketMetrics, QuantileSummary, YearlyMetrics,
+    IcPeriodRow, IcSummary, MonthlyMetrics, PortfolioMetrics, QuantileBucketMetrics,
+    QuantileSummary, YearlyMetrics, monthly_breakdown,
 };
 pub use time_series::{
     TimeSeriesDailyRow, TimeSeriesEvalConfig, TimeSeriesEvalMetrics, TimeSeriesEvalReport,
@@ -127,7 +131,7 @@ pub fn seed_config_hash(
         data_latest_date: view.latest,
         trading_days: view.eval_dates.len(),
         warmup_days: 0,
-        universe: c.universe.to_string(),
+        universe: c.sample_universe(),
         benchmark: view.benchmark.to_string(),
         min_list_days: c.min_list_days,
         neutralize: c.neutralize.unwrap(),
@@ -466,7 +470,7 @@ fn summary_config(
         data_latest_date: context.latest,
         trading_days,
         warmup_days,
-        universe: config.universe.to_string(),
+        universe: config.sample_universe(),
         benchmark: context.benchmark.to_string(),
         min_list_days: config.min_list_days,
         neutralize: context.mode(),
@@ -519,6 +523,7 @@ fn build_report(
         .then(|| metrics::quantiles_with_ann(sim.quantiles, ann));
     let research = research::summarize(context, sample, config, &rank_ic, quantiles.as_ref());
     FactorEvalReport {
+        scope_coverage: None,
         research: Some(research),
         expr_hash,
         eval_config_hash: fingerprint(
@@ -538,6 +543,7 @@ fn build_report(
         portfolio: metrics::portfolio_with_ann(&sim.daily, config.booksize, true, ann),
         constraints: sim.constraints,
         yearly_breakdown: metrics::yearly_with_ann(&sim.daily, config.booksize, ann),
+        monthly_breakdown: monthly_breakdown(&sim.daily),
         quantiles,
         daily: sim.daily,
         ic_series: sim.ic,

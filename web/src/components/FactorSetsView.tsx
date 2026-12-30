@@ -236,7 +236,7 @@ export default function FactorSetsView(props: Props) {
         setFilter('all');
         if (isBuildingSet(detail)) {
           previousBuilding.current.add(detail.id);
-          notify(`已提交正交建集任务「${detail.name}」`, 'green');
+          notify(`已提交建集任务「${detail.name}」`, 'green');
         } else {
           notify(`已保存因子集「${detail.name}」`, 'green');
         }
@@ -337,7 +337,7 @@ function FactorSetDrawer({ study, id, canManageSets, canCombine, notify, onClose
               <button className="button primary" disabled={busy} onClick={() => void cancelOrRetry('retry')}>重试构建</button>
             )}
             {isReady && <button className="button" disabled={busy} onClick={() => onCreate({ parentSetId: id })}>以此为基底派生新集</button>}
-            {!isRolling && detail.source_kind === 'derived' && <button className="button" disabled={busy}
+            {detail.source_kind === 'derived' && <button className="button" disabled={busy}
               onClick={() => onCreate({ initialSpec: detail.spec })}>按原规则重算派生</button>}
             <button className="button" disabled={busy} onClick={() => { setError(undefined); setAction('edit'); }}>编辑信息</button>
             <button className="text-button red" disabled={busy} onClick={() => { setError(undefined); setAction('delete'); }}>删除</button>

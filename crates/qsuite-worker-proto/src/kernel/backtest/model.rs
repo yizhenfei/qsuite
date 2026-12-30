@@ -244,7 +244,8 @@ impl ModelContext<'_> {
                 // Expanding either edge can move the EMA origin or make the
                 // window reach the first prediction fold. Only the decoded
                 // model can establish a safe history anchor below.
-                let align = signal_ema_halflife.is_none()
+                let align = sampling.as_ref().is_none_or(|s| s.scope_universe.is_none())
+                    && signal_ema_halflife.is_none()
                     && checked.iter().all(CheckedFactor::is_start_date_invariant);
                 let window = if align { self.aligned } else { self.exact };
                 let (inputs, extras) = checked.split_at(input_exprs.len());
@@ -274,7 +275,16 @@ impl ModelContext<'_> {
                                 !matches!(train_universe, UniverseSpec::Index(_)),
                             );
                         }
-                        Ok((folds, held, start, key.start_date))
+                        let eval_start = key.start_date;
+                        if sampling
+                            .as_ref()
+                            .is_some_and(|s| s.scope_universe.is_some())
+                        {
+                            // The EMA seed window does not validate the preceding
+                            // observation. Only cache the requested coverage.
+                            key.start_date = start;
+                        }
+                        Ok((folds, held, start, eval_start))
                     },
                     |(folds, _held, start, eval_start)| {
                         let _history = if eval_start < start {
@@ -309,7 +319,10 @@ impl ModelContext<'_> {
                             eval_start,
                             eval_end: Some(sig_end),
                             warmup_days: warmup,
-                            universe: train_universe.clone(),
+                            universe: qsuite_factor_types::combine::projection_universe(
+                                train_universe,
+                                sampling.as_ref().and_then(|s| s.scope_universe.as_deref()),
+                            ),
                             benchmark: Some(*train_benchmark),
                             min_list_days: *train_min_list_days,
                             fields: qsuite_combine::combine_fields_for_projection(
@@ -324,8 +337,9 @@ impl ModelContext<'_> {
                             || session.pool.num_threads(),
                             ExternalThreadLease::threads,
                         );
-                        let rows = qsuite_combine::predict_on_view_with_progress(
+                        let rows = qsuite_combine::predict_on_view_for_window(
                             view,
+                            start,
                             qsuite_combine::Projection {
                                 preprocess: *preprocess,
                                 sampling: sampling.clone(),
@@ -384,7 +398,8 @@ impl ModelContext<'_> {
                     .map(|f| FactorSpec::parse_toml(&f.expr_toml))
                     .collect::<Result<Vec<_>, _>>()?;
                 let extras = qsuite_gru::check_gru_extras(&extra_specs)?;
-                let align = extras.iter().all(CheckedFactor::is_start_date_invariant);
+                let align = gru_config.scope_universe.is_none()
+                    && extras.iter().all(CheckedFactor::is_start_date_invariant);
                 let (sig_start, sig_end) = if align { self.aligned } else { self.exact };
                 key.start_date = sig_start;
                 key.end_date = sig_end;
@@ -400,7 +415,10 @@ impl ModelContext<'_> {
                     let view = data.prepare(&DataRequest {
                         eval_start: sig_start,
                         eval_end: Some(sig_end),
-                        universe: train_universe.clone(),
+                        universe: qsuite_factor_types::combine::projection_universe(
+                            train_universe,
+                            gru_config.scope_universe.as_deref(),
+                        ),
                         benchmark: Some(*train_benchmark),
                         min_list_days: *train_min_list_days,
                         warmup_days: warmup,

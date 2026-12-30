@@ -1,3 +1,4 @@
+mod plan;
 use super::*;
 use FactorServiceError::InvalidInput;
 use qsuite_factor_types::eval::CompressedFingerprint;
@@ -7,6 +8,9 @@ use qsuite_storage::tasks::{TaskKind, TaskPriority, TaskStatus, TaskStore};
 const GRU_RUN_SELECT: &str = "SELECT
     r.task_id, r.mining_arena_id, r.study_id, r.segment_seq, r.config_hash, r.config_toml,
     r.trials_total, r.total_accepted,
+    CASE WHEN r.training_plan_json IS NOT NULL
+        THEN coalesce(json_extract(r.training_plan_json,'$.selection_scope'),'all-stock')
+    END AS selection_universe,
     CASE t.status
         WHEN 'pausing' THEN 'running'
         WHEN 'paused' THEN 'running'
@@ -171,6 +175,7 @@ impl FactorService {
             input,
             prepared_fp_sha256,
             true,
+            None,
         )?;
         Ok((factor, eval_id))
     }
@@ -180,6 +185,7 @@ impl FactorService {
         input: CreateGruFactorInput<'_>,
         prepared_fp_sha256: Option<&str>,
         enforce_arena_ic_horizon: bool,
+        training_plan: Option<&str>,
     ) -> Result<(FactorRecord, i64, bool)> {
         validate_sha256(input.model_blob_sha256).map_err(|e| InvalidInput(e.to_string()))?;
         input
@@ -190,6 +196,11 @@ impl FactorService {
         let c = &report.config;
         match (input.mining_arena_id, input.study_id) {
             (Some(arena_id), None) => {
+                if input.gru_config.scope_universe.is_some() || training_plan.is_some() {
+                    return Err(InvalidInput(
+                        "scope_universe requires a study GRU combine".into(),
+                    ));
+                }
                 if input.segment_seq.is_some() {
                     return Err(InvalidInput(
                         "range GRU factor cannot specify segment_seq".into(),
@@ -317,7 +328,7 @@ impl FactorService {
                         "study GRU combine requires factor_set_id".into(),
                     ));
                 }
-                factor_sets::validate_link(tx, sid, input.factor_set_id)?;
+                let factor_set_id = plan::verify_submission(tx, &study, &input, training_plan)?;
                 eval::check_range(
                     &study,
                     seq,
@@ -397,10 +408,10 @@ impl FactorService {
                         "INSERT INTO factor_gru_specs(factor_id, train_universe, train_benchmark,
                          train_min_list_days, train_start_date, train_end_date, gru_config_json,
                          extra_factors_json, model_blob_sha256, folds_json, oos_predicted_cells,
-                         factor_set_id) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                         factor_set_id, training_plan_json) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         params![
                             id,
-                            c.universe,
+                            input.gru_config.scope_universe.as_deref().unwrap_or(&c.universe),
                             c.benchmark,
                             c.min_list_days,
                             c.start_date.to_string(),
@@ -410,7 +421,8 @@ impl FactorService {
                             input.model_blob_sha256,
                             serde_json::to_string(input.folds)?,
                             input.oos_predicted_cells,
-                            input.factor_set_id,
+                            factor_set_id,
+                            training_plan,
                         ],
                     )?;
                     id
@@ -758,9 +770,9 @@ impl FactorService {
                 "persist_accepted_gru_mining_trial_in requires Accepted outcome".into(),
             ));
         }
-        let Some((run_arena_id, run_study_id, run_segment_seq, run_config_toml)) = tx
-            .query_row(
-                "SELECT mining_arena_id, study_id, segment_seq, config_toml
+        let Some((run_arena_id, run_study_id, run_segment_seq, run_config_toml, training_plan)) =
+            tx.query_row(
+                "SELECT mining_arena_id, study_id, segment_seq, config_toml, training_plan_json
                    FROM gru_mining_runs
                   WHERE task_id = ?1",
                 [attempt_input.run_id],
@@ -770,6 +782,7 @@ impl FactorService {
                         r.get::<_, Option<i64>>(1)?,
                         r.get::<_, Option<i32>>(2)?,
                         r.get::<_, String>(3)?,
+                        r.get::<_, Option<String>>(4)?,
                     ))
                 },
             )
@@ -810,6 +823,7 @@ impl FactorService {
                     factor_input,
                     None,
                     enforce_arena_ic_horizon,
+                    training_plan.as_deref(),
                 )?;
             if let Some(expected_id) = attempt_input.factor_id
                 && expected_id != factor.id
@@ -1076,7 +1090,8 @@ pub(super) fn load_spec(conn: &Connection, id: i64) -> Result<FactorGruSpec> {
     let row = rows.next()?.ok_or_else(|| {
         FactorServiceError::Storage(format!("missing GRU specification for factor #{id}"))
     })?;
-    Ok(FactorGruSpec {
+    let mut spec = FactorGruSpec {
+        selection_universe: None,
         train_universe: row.get("train_universe")?,
         train_benchmark: row.get("train_benchmark")?,
         train_min_list_days: row.get("train_min_list_days")?,
@@ -1088,7 +1103,10 @@ pub(super) fn load_spec(conn: &Connection, id: i64) -> Result<FactorGruSpec> {
         factor_set_id: row.get("factor_set_id")?,
         folds: serde_json::from_str(&row.get::<_, String>("folds_json")?)?,
         oos_predicted_cells: row.get("oos_predicted_cells")?,
-    })
+    };
+    let raw: Option<String> = row.get("training_plan_json")?;
+    spec.selection_universe = plan::model_selection(raw.as_deref(), &spec)?;
+    Ok(spec)
 }
 
 fn read_segment_gru_model(row: &rusqlite::Row<'_>) -> Result<SegmentGruModelRecord> {
@@ -1178,6 +1196,17 @@ pub(super) fn factor_gru_train_segment_seq_in(
 
 impl FactorService {
     pub fn save_segment_gru_model(&self, rec: &SegmentGruModelRecord) -> Result<()> {
+        self.save_segment_gru_with_slices(rec, &[])
+    }
+
+    pub fn save_segment_gru_with_slices(
+        &self,
+        rec: &SegmentGruModelRecord,
+        slices: &[FactorSetSliceRecord],
+    ) -> Result<()> {
+        let slices_json = (!slices.is_empty())
+            .then(|| serde_json::to_string(slices))
+            .transpose()?;
         validate_sha256(&rec.model_blob_sha256).map_err(|e| InvalidInput(e.to_string()))?;
         let extra_json = serde_json::to_string(&rec.extra_factors)?;
         let folds_json = serde_json::to_string(&rec.folds)?;
@@ -1203,13 +1232,14 @@ impl FactorService {
             tx.execute(
                 "INSERT INTO factor_gru_segment_models (
                     factor_id, study_id, segment_seq, extra_factors_json,
-                    model_blob_sha256, folds_json, oos_predicted_cells, created_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                    model_blob_sha256, folds_json, oos_predicted_cells, created_at, continuation_slices_json
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
                  ON CONFLICT(factor_id, study_id, segment_seq) DO UPDATE SET
                     extra_factors_json = excluded.extra_factors_json,
                     model_blob_sha256 = excluded.model_blob_sha256,
                     folds_json = excluded.folds_json,
-                    oos_predicted_cells = excluded.oos_predicted_cells",
+                    oos_predicted_cells = excluded.oos_predicted_cells,
+                    continuation_slices_json = excluded.continuation_slices_json",
                 params![
                     rec.factor_id,
                     rec.study_id,
@@ -1219,6 +1249,7 @@ impl FactorService {
                     folds_json,
                     rec.oos_predicted_cells,
                     created_at,
+                    slices_json,
                 ],
             )?;
             Ok(())

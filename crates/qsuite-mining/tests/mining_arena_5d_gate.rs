@@ -43,6 +43,7 @@ fn make_report(
         fitness: Some(0.55),
     };
     FactorEvalReport {
+        scope_coverage: None,
         research: Some(ResearchMetrics {
             rank_ic_1d: Some(0.008),
             rank_ic_5d: Some(rank_ic_mean),
@@ -91,6 +92,7 @@ fn make_report(
         },
         portfolio: base_portfolio.clone(),
         constraints: ConstraintStats::default(),
+        monthly_breakdown: Vec::new(),
         yearly_breakdown: vec![
             YearlyMetrics {
                 year: 2019,
@@ -166,8 +168,8 @@ fn weak_1d_strong_5d_factor_rejected_in_1d_arena_and_accepted_in_5d_arena() {
     arena_1d.tighten_quality_gate(&mut gate_1d);
     let mut gate_5d = QualityGateConfig::default();
     arena_5d.tighten_quality_gate(&mut gate_5d);
-    assert_eq!(gate_1d.min_ic_periods, 200);
-    assert_eq!(gate_5d.min_ic_periods, 40);
+    assert_eq!(gate_1d.min_ic_periods, Some(200));
+    assert_eq!(gate_5d.min_ic_periods, Some(40));
 
     // Same economic signal: weak 1d (0.008 < 0.015), strong 5d (0.025, 150 non-overlapping 5d periods).
     let report_1d = make_report(1, 750, 0.008, 0.90, 18.0, 0.20, 0.85);
@@ -224,7 +226,7 @@ fn arena5_calibrated_four_way_and_gate_allows_0010_and_enforces_margin_ir_ic() {
 
     let mut qg = QualityGateConfig::default();
     arena5.tighten_quality_gate(&mut qg);
-    assert_eq!(qg.min_ic_periods, 40);
+    assert_eq!(qg.min_ic_periods, Some(40));
     assert_eq!(qg.min_rank_ic_mean, 0.009);
     assert_eq!(qg.min_rank_ic_ann_ir, 1.531);
     assert_eq!(qg.min_margin_bps, 15.0);
@@ -339,12 +341,12 @@ fn explicit_default_quality_gate_fields_reject_strictly_and_never_tighten_waterm
     let mut g_omit = QualityGateConfig::default();
     arena_a.tighten_quality_gate_with_explicit(&mut g_omit, QualityGateExplicit::default());
     arena_a.enforce_quality_gate_floors(&mut g_omit);
-    assert_eq!(g_omit.min_ic_periods, 40);
+    assert_eq!(g_omit.min_ic_periods, Some(40));
     assert!(evaluate_quality_gate(&rep_a, 100.0, &g_omit).passed);
 
     for explicit_periods in [199_usize, 200_usize] {
         let mut g = QualityGateConfig {
-            min_ic_periods: explicit_periods,
+            min_ic_periods: Some(explicit_periods),
             ..QualityGateConfig::default()
         };
         arena_a.tighten_quality_gate_with_explicit(
@@ -355,7 +357,7 @@ fn explicit_default_quality_gate_fields_reject_strictly_and_never_tighten_waterm
             },
         );
         arena_a.enforce_quality_gate_floors(&mut g);
-        assert_eq!(g.min_ic_periods, explicit_periods);
+        assert_eq!(g.min_ic_periods, Some(explicit_periods));
         let verdict = evaluate_quality_gate(&rep_a, 100.0, &g);
         assert!(
             !verdict.passed,

@@ -93,6 +93,7 @@ impl KernelBackend for RecordingPrefetchBackend {
                     items.push(EvalSeedResult {
                         factor_id: item.factor_id,
                         report: Some(qsuite_factor_types::eval::FactorEvalReport {
+                            scope_coverage: None,
                             expr_hash: checked.expr_hash,
                             eval_config_hash: self.eval_config_hash.clone(),
                             param_overrides_json: "{}".into(),
@@ -146,6 +147,7 @@ impl KernelBackend for RecordingPrefetchBackend {
                                 top5_ir_5d: Some(3.0),
                                 ..Default::default()
                             }),
+                            monthly_breakdown: Vec::new(),
                             yearly_breakdown: Vec::new(),
                             quantiles: None,
                             daily: Vec::new(),
@@ -231,6 +233,7 @@ fn add_arena_factor(
         win_rate: Some(0.6),
     };
     let report = qsuite_factor_types::eval::FactorEvalReport {
+        scope_coverage: None,
         expr_hash: checked.expr_hash.clone(),
         eval_config_hash: format!("arena-{arena_id}-{watermark}"),
         param_overrides_json: "{}".into(),
@@ -274,6 +277,7 @@ fn add_arena_factor(
         },
         constraints: qsuite_factor_types::eval::ConstraintStats::default(),
         research: Some(ResearchMetrics::default()),
+        monthly_breakdown: Vec::new(),
         yearly_breakdown: Vec::new(),
         quantiles: None,
         daily: Vec::new(),
@@ -1156,6 +1160,7 @@ fn rolling_v3_recovery_ignores_legacy_rolling_v2_last_candidate_id_truncation_an
         win_rate: Some(0.6),
     };
     let cached_f1_report = qsuite_factor_types::eval::FactorEvalReport {
+        scope_coverage: None,
         expr_hash: f1_checked.expr_hash,
         eval_config_hash: slice0_hash.clone(),
         param_overrides_json: "{}".into(),
@@ -1209,6 +1214,7 @@ fn rolling_v3_recovery_ignores_legacy_rolling_v2_last_candidate_id_truncation_an
             top5_ir_5d: Some(3.0),
             ..Default::default()
         }),
+        monthly_breakdown: Vec::new(),
         yearly_breakdown: Vec::new(),
         quantiles: None,
         daily: Vec::new(),

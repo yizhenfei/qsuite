@@ -254,8 +254,14 @@ export interface QuantileSummary {
   monotonicity: number | null;
 }
 
+export interface ScopeCoverage {
+  daily: { date: string; universe_count: number; prediction_count: number; signal_count: number }[];
+  prediction_ratio: number | null;
+  universe_ratio: number | null;
+}
+
 export interface FactorEvalWithDetail extends FactorEvalSummary {
-  detail: { yearly_breakdown: FactorYearlyMetrics[]; quantiles: QuantileSummary | null };
+  detail: { yearly_breakdown: FactorYearlyMetrics[]; quantiles: QuantileSummary | null; scope_coverage?: ScopeCoverage | null };
 }
 
 export interface FactorListItem {
@@ -330,6 +336,7 @@ export interface SampleFilter {
 }
 
 export interface SampleOptions {
+  scope_universe?: string | null;
   sample_filter?: SampleFilter | null;
   rank_within_filtered?: boolean | null;
   predict_scope?: 'filtered' | 'all' | null;
@@ -458,6 +465,7 @@ export interface FactorSetSliceRecord {
 }
 
 export interface FactorSetFilterSpec {
+  scope_universe?: string | null;
   accepted_only?: boolean;
   parent_set_id?: number | null;
   parent_snapshot_version?: number;
@@ -590,6 +598,7 @@ export interface StudyFactorSetDetail extends StudyFactorSetRecord {
 }
 
 export interface FactorSetSliceDetail {
+  scope_universe?: string | null;
   slice: FactorSetSliceRecord;
   items: FactorSetItemSummary[];
   prev_slice_seq?: number | null;
@@ -622,7 +631,16 @@ export interface CreateStudyCombineRunInput {
   combine_config: CombineConfig;
 }
 
+export interface StudyCombineDryRun {
+  factor_count: number;
+  selection_universe: string;
+  train_universe: string;
+  predict_universe: string;
+  resolved_config: CombineConfig;
+}
+
 export interface StudyCombineRunRecord extends CreateStudyCombineRunInput {
+  selection_universe?: string;
   factor_set_name?: string | null;
   id: number;
   study_id: number;
@@ -655,6 +673,7 @@ export interface SingleFactorBenchmark {
 }
 
 export interface LgbmFactorSpec {
+  selection_universe?: string;
   factor_set_id?: number | null;
   factor_set_name?: string | null;
   base_factor_id?: number | null;
@@ -2280,7 +2299,9 @@ export type GruBackendCapability = 'cpu' | 'metal' | 'cuda';
 export type GruDevice = GruBackendCapability | 'auto';
 export type GruFeature = 'price_volume_std' | 'ohlcv_basic' | 'none';
 export type GruLoss = 'ic_loss' | 'mse' | 'huber';
-type GruWalkForward = Omit<CombineConfig, 'label_horizon' | 'lgbm' | keyof SampleOptions>;
+type GruWalkForward = Pick<CombineConfig,
+  'window_mode' | 'train_window' | 'valid_window' | 'retrain_every' | 'embargo_days'
+  | 'label_mode' | 'preprocess' | 'scope_universe' | 'predict_scope'>;
 
 interface GruHyperParams {
   hidden_size: number;
@@ -2307,6 +2328,7 @@ export interface GruTrainConfig extends GruWalkForward, SampleOptions {
 }
 
 export interface GruFactorSpec {
+  selection_universe?: string;
   train_universe: string;
   train_benchmark: string;
   train_min_list_days: number;
@@ -2333,6 +2355,7 @@ export interface GruFactorSpec {
 }
 
 export interface GruMiningRunRecord {
+  selection_universe?: string;
   id: number;
   mining_arena_id: number | null;
   study_id: number | null;
@@ -2403,12 +2426,7 @@ interface GruMineInput {
     extra_factors?: never[];
   };
   eval?: Partial<{ truncation: number; decay: number; booksize: number; ic_horizon: number; quantiles: boolean }>;
-  quality_gate?: Partial<{
-    auto_flip_sign: boolean; min_coverage_ratio: number; min_ic_periods: number; max_limit_up_blocked_ratio: number;
-    min_rank_ic_mean: number; min_rank_ic_ann_ir: number; min_rank_ic_t_stat: number; min_monotonicity_corr: number;
-    min_ir: number; min_fitness: number; min_margin_bps: number; max_two_sided_turnover: number | null;
-    min_positive_year_ratio: number; max_single_year_pnl_share: number;
-  }>;
+  quality_gate?: Partial<QualityGateConfig>;
   dedup_gate?: Partial<{
     max_abs_rank_corr: number; coarse_margin: number; sample_days: number; low_coverage_fallback: number;
     allow_replace: boolean; replace_min_fitness_gain: number; replace_max_turnover_ratio: number;
@@ -2516,7 +2534,19 @@ export interface RejectLlmMiningProposalInput {
 }
 export type MiningArenaFactorOrigin = 'llm' | 'gru' | 'gp' | 'import';
 
-export interface MiningArenaRecord extends StyleGateConfig {
+export interface PeriodGateConfig {
+  min_ic_periods?: number | null;
+  min_positive_year_ratio?: number | null;
+  max_single_year_pnl_share?: number | null;
+  min_positive_month_ratio?: number | null;
+  max_single_month_pnl_share?: number | null;
+}
+
+export type PeriodGateUpdate = {
+  [K in keyof PeriodGateConfig]?: PeriodGateConfig[K] | 'inherit';
+};
+
+export interface MiningArenaRecord extends StyleGateConfig, PeriodGateConfig {
   id: number;
   market: MarketDomain;
   bar_interval: string;
@@ -2541,7 +2571,7 @@ export interface MiningArenaRecord extends StyleGateConfig {
   updated_at: string;
 }
 
-export interface CreateMiningArenaInput extends StyleGateConfig {
+export interface CreateMiningArenaInput extends StyleGateConfig, PeriodGateConfig {
   market: MarketDomain;
   bar_interval: string;
   fee_bps: number;
@@ -2562,7 +2592,7 @@ export interface CreateMiningArenaInput extends StyleGateConfig {
   min_rank_ic_ann_ir?: number | null;
 }
 
-export interface UpdateMiningArenaInput extends StyleGateConfig {
+export interface UpdateMiningArenaInput extends StyleGateConfig, PeriodGateUpdate {
   bar_interval?: string;
   fee_bps?: number;
   name?: string;
@@ -2819,12 +2849,13 @@ export type QualityFailure =
   | 'low_rank_autocorr'
   | 'unstable_periods'
   | 'single_period_concentration'
+  | 'unstable_months'
+  | 'single_month_concentration'
   | 'style_exposure';
 
-export interface QualityGateConfig {
+export interface QualityGateConfig extends PeriodGateConfig {
   auto_flip_sign: boolean;
   min_coverage_ratio: number;
-  min_ic_periods?: number;
   max_limit_up_blocked_ratio: number;
   min_rank_ic_mean?: number;
   min_rank_ic_ann_ir?: number;
@@ -2835,8 +2866,6 @@ export interface QualityGateConfig {
   min_margin_bps: number;
   max_two_sided_turnover: number | null;
   min_rank_autocorr_1d?: number | null;
-  min_positive_year_ratio: number;
-  max_single_year_pnl_share: number;
 }
 
 export interface DedupGateConfig {

@@ -3,6 +3,9 @@
     reason = "synthetic RankIC and evaluation fixtures use floating-point metrics"
 )]
 
+#[path = "arena_import_schema/period_gates.rs"]
+mod period_gates;
+
 use qsuite_core::{MarketDomain, TradeDate};
 use qsuite_factor::compile_expr;
 use qsuite_factor_service::{
@@ -69,6 +72,7 @@ fn cn_a_report(
         win_rate: Some(0.62),
     };
     FactorEvalReport {
+        scope_coverage: None,
         research: Some(ResearchMetrics {
             rank_ic_1d: Some(rank_ic_mean),
             rank_ic_5d: Some(rank_ic_mean),
@@ -118,6 +122,7 @@ fn cn_a_report(
             margin_bps: Some(12.0),
         },
         constraints: ConstraintStats::default(),
+        monthly_breakdown: Vec::new(),
         yearly_breakdown: Vec::new(),
         quantiles: None,
         daily: vec![],
@@ -869,7 +874,13 @@ fn selection_filters_caches_and_crypto_validation() {
 
     // Cache loading for cn_a.
     let cache = svc
-        .load_cn_a_import_cache(&[f_src, f_manual], "ev-src", "fp-missing", (100, 60))
+        .load_cn_a_import_cache(
+            &svc.get_mining_arena(&dst_arena.to_string()).unwrap().arena,
+            &[f_src, f_manual],
+            "ev-src",
+            "fp-missing",
+            (100, 60),
+        )
         .unwrap();
     assert!(cache.contains_key(&f_src));
     assert!(!cache[&f_src].has_fingerprint);

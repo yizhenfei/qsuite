@@ -84,7 +84,9 @@ pub(super) async fn capabilities(
                 "default_ic_horizon": 1,
                 "admission_gate_fields": ([
                     "max_two_sided_turnover", "min_margin_bps", "min_rank_autocorr_1d",
-                    "ic_horizon", "min_rank_ic", "min_rank_ic_ann_ir"
+                    "ic_horizon", "min_rank_ic", "min_rank_ic_ann_ir",
+                    "min_ic_periods", "min_positive_year_ratio", "max_single_year_pnl_share",
+                    "min_positive_month_ratio", "max_single_month_pnl_share"
                 ].into_iter().chain(style_fields.iter().copied()).collect::<Vec<_>>()),
                 "rank_ic_ir_definition": "annualized (per_period_icir * sqrt(242 / ic_horizon) for cn_a)"
             },

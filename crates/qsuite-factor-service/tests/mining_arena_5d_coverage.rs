@@ -45,6 +45,7 @@ fn sample_report(expr_hash: &str, ic_horizon: usize) -> FactorEvalReport {
     let start_date: TradeDate = "2020-01-02".parse().unwrap();
     let end_date: TradeDate = "2023-12-29".parse().unwrap();
     FactorEvalReport {
+        scope_coverage: None,
         research: Some(ResearchMetrics {
             rank_ic_1d: Some(0.02),
             rank_ic_5d: Some(0.03),
@@ -110,6 +111,7 @@ fn sample_report(expr_hash: &str, ic_horizon: usize) -> FactorEvalReport {
             fitness: Some(0.6),
         },
         constraints: ConstraintStats::default(),
+        monthly_breakdown: Vec::new(),
         yearly_breakdown: Vec::new(),
         quantiles: None,
         daily: Vec::new(),

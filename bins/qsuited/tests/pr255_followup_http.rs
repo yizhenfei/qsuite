@@ -113,6 +113,7 @@ fn make_eval(
     let d1: TradeDate = "2020-01-02".parse().unwrap();
     let d2: TradeDate = "2023-12-29".parse().unwrap();
     FactorEvalReport {
+        scope_coverage: None,
         expr_hash: expr_hash.into(),
         eval_config_hash: eval_config_hash.into(),
         param_overrides_json: "{}".into(),
@@ -182,6 +183,7 @@ fn make_eval(
             rank_ic_20d: Some(0.03),
             ..Default::default()
         }),
+        monthly_breakdown: Vec::new(),
         yearly_breakdown: vec![YearlyMetrics {
             year: 2023,
             trading_days: 240,

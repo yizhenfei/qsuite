@@ -223,9 +223,13 @@ pub fn evaluate_archived_lgbm_factor(
     )
     .map_err(|e| FactorServiceError::Storage(e.to_string()))?;
     let values = qsuite_combine::signal_matrix(context, signals);
-    context
+    let mut report = context
         .evaluate_signal_matrix(&values, &factor.expr_hash, spec.warmup_days(), config)
-        .map_err(eval_error)
+        .map_err(eval_error)?;
+    context
+        .record_scope_coverage(&mut report, &values, spec.combine_config.sampling())
+        .map_err(eval_error)?;
+    Ok(report)
 }
 fn read_models(spec: &LgbmFactorSpec, blobs_dir: &Path) -> Result<Vec<FoldModelSnapshot>> {
     let bytes = read_blob(blobs_dir, &spec.model_blob_sha256)?;
@@ -895,6 +899,7 @@ fn meta_combine_eval_request(
         return Err(invalid("expected Combine source for meta-combine eval"));
     };
     Ok(ComputeRequest::EvalCombine(EvalCombineRequest {
+        scope_parent: None,
         segment_start: eval_template.start,
         segment_end: eval_template.end,
         eval_template,
@@ -917,6 +922,19 @@ fn meta_combine_eval_request(
     }))
 }
 
+fn scope_parent(spec: &LgbmFactorSpec) -> Result<Option<(qsuite_core::SecurityId, i32)>> {
+    spec.combine_config
+        .scope_universe
+        .as_ref()
+        .map(|_| {
+            Ok((
+                parse_stored(spec.train_benchmark.clone())?,
+                spec.train_min_list_days,
+            ))
+        })
+        .transpose()
+}
+
 pub fn lgbm_eval_request(
     spec: LgbmFactorSpec,
     factor_expr_hash: String,
@@ -925,7 +943,9 @@ pub fn lgbm_eval_request(
 ) -> Result<ComputeRequest> {
     spec.require_verified_inputs()?;
     let ts_zscore_col_indices = spec.ts_zscore_col_indices();
+    let parent = scope_parent(&spec)?;
     lgbm_eval_request_for_model(
+        parent,
         spec.input_factors,
         spec.extra_factors,
         spec.model_blob_sha256,
@@ -942,6 +962,7 @@ pub fn lgbm_eval_request(
     reason = "builds EvalCombineRequest from either base LgbmFactorSpec or SegmentCombineModelRecord"
 )]
 pub fn lgbm_eval_request_for_model(
+    scope_parent: Option<(qsuite_core::SecurityId, i32)>,
     input_factors: Vec<LgbmInputFactorSnapshot>,
     extra_factors: Vec<LgbmInputFactorSnapshot>,
     model_blob_sha256: String,
@@ -984,6 +1005,7 @@ pub fn lgbm_eval_request_for_model(
         })
         .collect();
     Ok(ComputeRequest::EvalCombine(EvalCombineRequest {
+        scope_parent,
         segment_start: eval_template.start,
         segment_end: eval_template.end,
         eval_template,
@@ -1057,6 +1079,12 @@ fn load_continuation_factor_set_slices(
         backend,
         Some(stop),
     )?;
+    wire_continuation_slices(slice_records)
+}
+
+fn wire_continuation_slices(
+    slice_records: Vec<FactorSetSliceRecord>,
+) -> Result<(Vec<FactorSetSliceRecord>, Vec<WireFactorSetSlice>)> {
     let wire_slices = slice_records
         .iter()
         .map(|s| {
@@ -1329,7 +1357,12 @@ fn ensure_segment_continuation_model_depth(
     };
     let seen_input_ids: std::collections::BTreeSet<i64> =
         new_inputs.iter().filter_map(|f| f.id).collect();
-    let eval_template = segment_template(study, segment_seq)?;
+    let mut eval_template = segment_template(study, segment_seq)?;
+    if let Some((benchmark, days)) = scope_parent(spec)? {
+        eval_template.universe = qsuite_eval::UniverseSpec::AllStock;
+        eval_template.benchmark = Some(benchmark);
+        eval_template.min_list_days = days;
+    }
     let (req_inputs, req_extra_inputs, req_leg_sources, req_blobs) = if spec.has_non_expr_inputs() {
         let mut builder = qsuite_worker_proto::BlobAttachmentBuilder::new();
         let mut legs = Vec::with_capacity(new_inputs.len());
@@ -1450,14 +1483,30 @@ pub(crate) fn ensure_segment_gru_continuation_model(
     if let Some(existing) = store.get_segment_gru_model(factor.id, study.id, segment_seq)? {
         return Ok(existing);
     }
-    let (slice_records, wire_slices) = load_continuation_factor_set_slices(
-        store,
-        study.id,
-        spec.factor_set_id,
-        segment_seq,
-        backend,
-        stop,
-    )?;
+    let scoped = spec.gru_config.scope_universe.is_some();
+    let (slice_records, wire_slices) = if scoped {
+        let records = match store.gru_continuation_plan(study, factor.id, segment_seq, spec)? {
+            Some(plan) => crate::factor_sets::extend_combine_slices(
+                store,
+                study,
+                &plan,
+                segment_seq,
+                backend,
+                stop,
+            )?,
+            None => Vec::new(),
+        };
+        wire_continuation_slices(records)?
+    } else {
+        load_continuation_factor_set_slices(
+            store,
+            study.id,
+            spec.factor_set_id,
+            segment_seq,
+            backend,
+            stop,
+        )?
+    };
     let (prev_extra, prev_sha, prev_folds, prev_cells) = if let Some(prev) =
         store.latest_segment_gru_model_up_to(factor.id, study.id, segment_seq - 1)?
     {
@@ -1521,7 +1570,10 @@ pub(crate) fn ensure_segment_gru_continuation_model(
         }
     }
     let mut train_eval = segment_template(study, segment_seq)?;
-    train_eval.universe = parse_stored(spec.train_universe.clone())?;
+    train_eval.universe = qsuite_factor_types::combine::projection_universe(
+        &parse_stored(spec.train_universe.clone())?,
+        spec.gru_config.scope_universe.as_deref(),
+    );
     train_eval.benchmark = Some(parse_stored(spec.train_benchmark.clone())?);
     train_eval.min_list_days = spec.train_min_list_days;
     let mut train_cfg = spec.gru_config.clone();
@@ -1772,7 +1824,11 @@ pub(crate) fn ensure_segment_gru_continuation_model(
         oos_predicted_cells: prev_cells.saturating_add(out.oos_predicted_cells),
         created_at: String::new(),
     };
-    store.save_segment_gru_model(&rec)?;
+    if scoped {
+        store.save_segment_gru_with_slices(&rec, &slice_records)?;
+    } else {
+        store.save_segment_gru_model(&rec)?;
+    }
     save.status = "committed";
     Ok(rec)
 }
@@ -1920,6 +1976,7 @@ pub(super) fn evaluate_frozen_lgbm_on_segment_with_backend(
                 &spec.combine_config,
             );
             lgbm_eval_request_for_model(
+                scope_parent(spec)?,
                 seg_model.input_factors,
                 seg_model.extra_factors,
                 seg_model.model_blob_sha256,

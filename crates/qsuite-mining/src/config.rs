@@ -14,7 +14,7 @@ pub struct MineConfig {
     pub eval: MineEvalConfig,
     #[serde(default)]
     pub complexity_gate: ComplexityGateConfig,
-    #[serde(default)]
+    #[serde(default, with = "qsuite_factor_types::gate::QualityGateSnapshot")]
     pub quality_gate: QualityGateConfig,
     #[serde(default, skip_serializing_if = "StyleGateConfig::is_empty")]
     pub style_gate: StyleGateConfig,

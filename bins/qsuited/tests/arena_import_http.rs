@@ -82,6 +82,7 @@ fn sample_report(expr_hash: &str, eval_hash: &str, rank_ic: f64, ir: f64) -> Fac
         win_rate: Some(0.6),
     };
     FactorEvalReport {
+        scope_coverage: None,
         research: Some(ResearchMetrics {
             rank_ic_1d: Some(rank_ic),
             rank_ic_5d: Some(rank_ic),
@@ -131,6 +132,7 @@ fn sample_report(expr_hash: &str, eval_hash: &str, rank_ic: f64, ir: f64) -> Fac
             margin_bps: Some(12.0),
         },
         constraints: ConstraintStats::default(),
+        monthly_breakdown: Vec::new(),
         yearly_breakdown: Vec::new(),
         quantiles: None,
         daily: vec![],

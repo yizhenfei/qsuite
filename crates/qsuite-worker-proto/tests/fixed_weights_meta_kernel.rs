@@ -82,7 +82,7 @@ fn synthetic_market() -> (TempDir, DataStore, Vec<TradeDate>) {
 
 #[test]
 fn protocol_v51_heterogeneous_meta_combine_eval_export_corr_and_depth_guard() {
-    assert_eq!(PROTOCOL_VERSION, 54);
+    assert_eq!(PROTOCOL_VERSION, 56);
     let (_dir, store, dates) = synthetic_market();
     #[cfg(feature = "backtest")]
     let manifest_id = qsuite_data_engine::DataEngine::new(store.clone())
@@ -261,6 +261,7 @@ fn protocol_v51_heterogeneous_meta_combine_eval_export_corr_and_depth_guard() {
         *model_blob = b_ref;
     }
     let eval_req = ComputeRequest::EvalCombine(EvalCombineRequest {
+        scope_parent: None,
         segment_start: start,
         segment_end: Some(end),
         eval_template: eval_template.clone(),
@@ -596,6 +597,7 @@ fn run_combine_vs_eval_combine_two_layer_ema_bit_exact_parity_and_warmup() {
         _ => unreachable!(),
     };
     let eval_req = ComputeRequest::EvalCombine(EvalCombineRequest {
+        scope_parent: None,
         segment_start: start,
         segment_end: Some(end),
         eval_template,
@@ -864,6 +866,7 @@ fn protocol_pack_affinity_rebase_verify_and_eval_memory_coverage() {
     assert_eq!(decoded_req.blobs, dst_blobs);
 
     let eval_req = ComputeRequest::EvalCombine(EvalCombineRequest {
+        scope_parent: None,
         segment_start: start,
         segment_end: Some(end),
         eval_template: EvalConfig::new(start),
@@ -1180,6 +1183,7 @@ fn eval_combine_and_corr_matrix_later_window_ema_extension_and_progress() {
 
     // 1) EvalCombine on later window (extend_for_ema = true).
     let eval_req = ComputeRequest::EvalCombine(EvalCombineRequest {
+        scope_parent: None,
         segment_start: later_start,
         segment_end: Some(end),
         eval_template: eval_later.clone(),

@@ -1223,6 +1223,8 @@ mod tests {
                             failures: Vec::new(),
                             coverage_ratio: 1.0,
                             positive_period_ratio: 0.6,
+                            positive_month_ratio: None,
+                            max_single_month_pnl_share: None,
                             max_single_period_share: 0.1,
                         },
                         universe_avg: 300.0,

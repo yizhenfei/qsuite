@@ -1,3 +1,6 @@
+import { PeriodGateFields } from './PeriodGateFields';
+import { parsePeriodGates, periodGates, periodInputsFromToml, writePeriodGatesToToml } from './periodGates';
+import type { PeriodGateInputs } from './periodGates';
 import { parse } from 'smol-toml';
 import type { TomlTable } from 'smol-toml';
 import { UniverseSelect } from './UniverseSelect';
@@ -26,7 +29,7 @@ export interface MiningFormState extends NumericParameters {
   minRankIc: string;
   maxTurnover: string;
   maxCorr: string;
-  posYear: string;
+  periods: PeriodGateInputs;
   autoFlip: boolean;
   windowProbe: boolean;
   allowReplace: boolean;
@@ -56,7 +59,7 @@ const LEGACY_SNAPSHOT_DEFAULTS: MiningFormState = {
   minRankIc: '0.015',
   maxTurnover: '1.20',
   maxCorr: '0.60',
-  posYear: '0.60',
+  periods: {},
   autoFlip: true,
   windowProbe: true,
   allowReplace: false,
@@ -68,8 +71,8 @@ const LEGACY_SNAPSHOT_DEFAULTS: MiningFormState = {
   icHorizon: '1',
 };
 
-export const ADVANCED_KEYS: (keyof MiningFormState)[] = [
-  'minIr', 'minFitness', 'minRankIc', 'maxTurnover', 'maxCorr', 'posYear',
+export const ADVANCED_KEYS: (keyof Omit<MiningFormState, 'periods'>)[] = [
+  'minIr', 'minFitness', 'minRankIc', 'maxTurnover', 'maxCorr',
   'autoFlip', 'windowProbe', 'allowReplace', 'maxRounds', 'maxTokens',
   'minListDays', 'truncation', 'decay', 'icHorizon',
 ];
@@ -88,7 +91,6 @@ const jobFields = {
   minFitness: ['quality_gate', 'min_fitness'],
   minRankIc: ['quality_gate', 'min_rank_ic_mean'],
   maxTurnover: ['quality_gate', 'max_two_sided_turnover'],
-  posYear: ['quality_gate', 'min_positive_year_ratio'],
   autoFlip: ['quality_gate', 'auto_flip_sign'],
   windowProbe: ['window_probe', 'enabled'],
   maxCorr: ['dedup_gate', 'max_abs_rank_corr'],
@@ -109,7 +111,7 @@ export function jobDefaults(config: MiningConfig, model?: LlmModel): MiningFormS
     const value = config[section][key];
     return [field, typeof value === 'boolean' ? value : String(value ?? '')];
   })) as Pick<MiningFormState, keyof typeof jobFields>;
-  return { ...parameters, ...fields, reasoningEffort: model?.default_reasoning_effort ?? '', extraPrompt: '' };
+  return { ...parameters, ...fields, periods: {}, reasoningEffort: model?.default_reasoning_effort ?? '', extraPrompt: '' };
 }
 
 export function num(value: string) {
@@ -123,7 +125,8 @@ export function differs(current: string, baseline: string) {
 }
 
 export function countModifiedAdvanced(form: MiningFormState, defaults = LEGACY_SNAPSHOT_DEFAULTS) {
-  return ADVANCED_KEYS.filter((key) => {
+  const periodChanges = periodGates.filter(([key]) => form.periods[key] !== defaults.periods[key]).length;
+  return periodChanges + ADVANCED_KEYS.filter((key) => {
     const current = form[key];
     const baseline = defaults[key];
     if (key === 'maxTurnover' && (current === '' || baseline === '')) return current !== baseline;
@@ -149,6 +152,9 @@ export function buildTomlFromForm(
   }
   const result = applyEdits(config, edits);
   stripUntouchedArenaGatesFromToml(result, range, explicitGates);
+  const periods = parsePeriodGates(form.periods);
+  if (!periods.ok) throw new Error(periods.error);
+  writePeriodGatesToToml(result.quality_gate, periods.value);
   if (model?.reasoning_efforts.length) result.llm.reasoning_effort = form.reasoningEffort;
   if (form.extraPrompt.trim()) result.llm.extra_prompt = form.extraPrompt;
   if (!form.endDate && config.eval.end_date !== undefined) result.eval.end_date = '';
@@ -188,7 +194,6 @@ export function validateForm(form: MiningFormState, model: LlmModel): string | u
     ?? floatRange(form.minRankIc, 0, 1, '最低 RankIC')
     ?? (num(form.maxTurnover) >= 0 && Number.isFinite(num(form.maxTurnover)) ? undefined : '最大双边换手须为非负数')
     ?? floatRange(form.maxCorr, 0, 1, '去重相关上限')
-    ?? floatRange(form.posYear, 0, 1, '正收益年占比')
     ?? intPositive(form.maxRounds, '最大轮次')
     ?? (form.maxTokens.trim() ? intPositive(form.maxTokens, 'Token 上限') : undefined)
     ?? (Number.isInteger(num(form.minListDays)) && num(form.minListDays) >= 0 ? undefined : '最小上市天数须为非负整数')
@@ -310,7 +315,7 @@ export function parseTomlToForm(raw: string | null | undefined, base?: MiningCon
       if ('min_fitness' in qg) parsed.minFitness = readTomlNumber(qg, 'quality_gate', 'min_fitness');
       if ('min_rank_ic_mean' in qg) parsed.minRankIc = readTomlNumber(qg, 'quality_gate', 'min_rank_ic_mean');
       if ('max_two_sided_turnover' in qg) parsed.maxTurnover = readTomlNumber(qg, 'quality_gate', 'max_two_sided_turnover');
-      if ('min_positive_year_ratio' in qg) parsed.posYear = readTomlNumber(qg, 'quality_gate', 'min_positive_year_ratio');
+      parsed.periods = periodInputsFromToml(qg);
       if ('auto_flip_sign' in qg) parsed.autoFlip = readTomlBool(qg, 'quality_gate', 'auto_flip_sign');
     }
     if ('window_probe' in doc) {
@@ -516,10 +521,6 @@ export function MiningConfigBody({
                       <input className="mono" type="number" min={0} max={1} step="any" disabled={locked} value={form.maxCorr}
                         onChange={(event) => patchForm?.('maxCorr', event.target.value)} />
                     </label>
-                    <label>正收益年占比
-                      <input className="mono" type="number" min={0} max={1} step="any" disabled={locked} value={form.posYear}
-                        onChange={(event) => patchForm?.('posYear', event.target.value)} />
-                    </label>
                     <label className="check-label check-align">
                       <input type="checkbox" disabled={locked} checked={form.autoFlip}
                         onChange={(event) => patchForm?.('autoFlip', event.target.checked)} />
@@ -537,6 +538,11 @@ export function MiningConfigBody({
                     </label>
                   </div>
                 </div>
+
+                {range?.market !== 'crypto' && (
+                  <PeriodGateFields values={form.periods} onChange={(v) => patchForm?.('periods', v)}
+                    arena={range} locked={locked} />
+                )}
 
                 <div className="advanced-group">
                   <div className="muted">单波预算</div>

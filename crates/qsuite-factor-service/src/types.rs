@@ -2,6 +2,7 @@ use crate::FactorServiceError;
 use qsuite_factor_types::combine::{
     CombineConfig, CombineReport, FeatureImportanceRow, FoldSummary,
 };
+use qsuite_factor_types::gate::deserialize_override;
 use serde::{Deserialize, Serialize};
 use std::{fmt, str::FromStr};
 
@@ -721,8 +722,12 @@ impl Default for ListFactorsQuery {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoredEvalDetail {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_coverage: Option<qsuite_factor_types::eval::ScopeCoverage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub research: Option<ResearchMetrics>,
     pub yearly_breakdown: Vec<qsuite_factor_types::eval::YearlyMetrics>,
+    #[serde(default)]
+    pub monthly_breakdown: Vec<qsuite_factor_types::eval::MonthlyMetrics>,
     pub quantiles: Option<qsuite_factor_types::eval::QuantileSummary>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -793,6 +798,8 @@ pub struct CombineInputIssue {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LgbmFactorSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection_universe: Option<String>,
     pub factor_set_id: Option<i64>,
     pub factor_set_name: Option<String>,
 
@@ -1423,6 +1430,8 @@ pub struct CombineExecution {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StudyCombineRunRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection_universe: Option<String>,
     pub factor_set_id: Option<i64>,
     pub factor_set_name: Option<String>,
     pub id: i64,
@@ -1789,6 +1798,9 @@ pub struct FactorSetFilterSpec {
     pub parent_snapshot_version: Option<i64>,
     pub secondary_set_id: Option<i64>,
     pub combine_op: Option<FactorSetCombineOp>,
+    /// Restricts evaluation and orthogonal selection, never the candidate ID list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_universe: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eval_start: Option<TradeDate>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1844,6 +1856,7 @@ const FACTOR_SET_SPEC_OWN_FIELDS: &[&str] = &[
     "parent_snapshot_version",
     "secondary_set_id",
     "combine_op",
+    "scope_universe",
     "eval_start",
     "eval_end",
     "neutralize",
@@ -1912,6 +1925,7 @@ impl<'de> Deserialize<'de> for FactorSetFilterSpec {
                         }
                         "secondary_set_id" => spec.secondary_set_id = map.next_value()?,
                         "combine_op" => spec.combine_op = map.next_value()?,
+                        "scope_universe" => spec.scope_universe = map.next_value()?,
                         "eval_start" => spec.eval_start = map.next_value()?,
                         "eval_end" => spec.eval_end = map.next_value()?,
                         "neutralize" => spec.neutralize = map.next_value()?,
@@ -2223,6 +2237,8 @@ pub struct StudyFactorSetPage {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FactorSetSliceDetail {
     pub slice: FactorSetSliceRecord,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_universe: Option<String>,
     pub items: Vec<FactorSetItemSummary>,
     #[serde(default)]
     pub prev_slice_seq: Option<usize>,
@@ -2366,9 +2382,9 @@ use qsuite_factor_types::{
 macro_rules! mining_record {
     (@column $field:ident) => { stringify!($field) };
     (@column $field:ident => $column:literal) => { $column };
-    ($name:ident, $label:ident: $enum:ty, $($field:ident: $ty:ty $(=> $column:literal)?),+ $(,)?) => {
+    ($name:ident, $label:ident: $enum:ty, $($(#[$attr:meta])* $field:ident: $ty:ty $(=> $column:literal)?),+ $(,)?) => {
         #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-        pub struct $name { pub $label: $enum, $(pub $field: $ty),+ }
+        pub struct $name { pub $label: $enum, $($(#[$attr])* pub $field: $ty),+ }
         impl $name {
             pub(crate) fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
                 let index = row.as_ref().column_index(stringify!($label))?;
@@ -2384,6 +2400,8 @@ pub type GruExtraFactorSnapshot = LgbmInputFactorSnapshot;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FactorGruSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection_universe: Option<String>,
     pub train_universe: String,
     pub train_benchmark: String,
     pub train_min_list_days: i32,
@@ -2420,6 +2438,8 @@ controlled_enum!(GruMiningOutcome, "snake_case", HashDup => "hash_dup", TrainFai
 
 mining_record! {
     GruMiningRunRecord, status: GruMiningRunStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    selection_universe: Option<String>,
     id: i64 => "task_id", task_id: i64 => "task_id", mining_arena_id: Option<i64>, study_id: Option<i64>, segment_seq: Option<i32>, trials_total: usize,
     error_message: Option<String>, finished_at: Option<String>, config_hash: String,
     config_toml: String, trials_completed: usize,
@@ -2493,6 +2513,36 @@ pub struct MiningArenaRecord {
     pub min_rank_ic: Option<f64>,
     #[serde(default)]
     pub min_rank_ic_ann_ir: Option<f64>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_override"
+    )]
+    pub min_ic_periods: Option<Option<usize>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_override"
+    )]
+    pub min_positive_year_ratio: Option<Option<f64>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_override"
+    )]
+    pub max_single_year_pnl_share: Option<Option<f64>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_override"
+    )]
+    pub min_positive_month_ratio: Option<Option<f64>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_override"
+    )]
+    pub max_single_month_pnl_share: Option<Option<f64>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_corr_vol: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2530,6 +2580,11 @@ impl MiningArenaRecord {
             min_rank_autocorr_1d: self.min_rank_autocorr_1d,
             min_rank_ic: self.min_rank_ic,
             min_rank_ic_ann_ir: self.min_rank_ic_ann_ir,
+            min_ic_periods: self.min_ic_periods,
+            min_positive_year_ratio: self.min_positive_year_ratio,
+            max_single_year_pnl_share: self.max_single_year_pnl_share,
+            min_positive_month_ratio: self.min_positive_month_ratio,
+            max_single_month_pnl_share: self.max_single_month_pnl_share,
             min_corr_vol: self.min_corr_vol,
             min_corr_size: self.min_corr_size,
             max_corr_vol: self.max_corr_vol,
@@ -2581,10 +2636,16 @@ impl MiningArenaRecord {
         gate: &mut qsuite_factor_types::gate::QualityGateConfig,
         explicit: qsuite_factor_types::gate::QualityGateExplicit,
     ) {
-        if self.ic_horizon > 1 && !explicit.min_ic_periods {
-            let default_periods =
-                qsuite_factor_types::gate::QualityGateConfig::default().min_ic_periods;
-            gate.min_ic_periods = default_periods / self.ic_horizon as usize;
+        if self.ic_horizon > 1
+            && !explicit.min_ic_periods
+            && self.min_ic_periods.is_none()
+            && gate.min_ic_periods.is_some()
+        {
+            gate.min_ic_periods =
+                qsuite_factor_types::gate::QualityGateConfig::defaults_for_horizon(
+                    self.ic_horizon as usize,
+                )
+                .min_ic_periods;
         }
         if let Some(arena_gate) = self.admission_gate() {
             arena_gate.tighten_quality_gate_with_explicit(gate, explicit);
@@ -2613,7 +2674,9 @@ impl MiningArenaRecord {
         if let Some(floor) = self.min_rank_autocorr_1d {
             cfg.fitness.min_rank_autocorr = cfg.fitness.min_rank_autocorr.max(floor);
         }
-        if self.ic_horizon > 1 && !explicit_fitness_min_ic_periods {
+        if !explicit_fitness_min_ic_periods && cfg.quality_gate.min_ic_periods.is_none() {
+            cfg.fitness.min_ic_periods = 0;
+        } else if self.ic_horizon > 1 && !explicit_fitness_min_ic_periods {
             let default_gp_periods =
                 qsuite_factor_types::gp::GpFitnessConfig::default().min_ic_periods;
             cfg.fitness.min_ic_periods = default_gp_periods / self.ic_horizon as usize;
@@ -2641,12 +2704,49 @@ pub struct CreateMiningArenaInput<'a> {
     pub min_rank_autocorr_1d: Option<f64>,
     pub min_rank_ic: Option<f64>,
     pub min_rank_ic_ann_ir: Option<f64>,
+    pub min_ic_periods: Option<Option<usize>>,
+    pub min_positive_year_ratio: Option<Option<f64>>,
+    pub max_single_year_pnl_share: Option<Option<f64>>,
+    pub min_positive_month_ratio: Option<Option<f64>>,
+    pub max_single_month_pnl_share: Option<Option<f64>>,
     pub min_corr_vol: Option<f64>,
     pub min_corr_size: Option<f64>,
     pub max_corr_vol: Option<f64>,
     pub max_abs_corr_vol: Option<f64>,
     pub max_corr_size: Option<f64>,
     pub max_abs_corr_size: Option<f64>,
+}
+
+/// PUT distinguishes an omitted patch from explicitly restoring the arena default.
+#[derive(Debug, Clone, Copy, Default)]
+pub enum ArenaGatePatch<T> {
+    #[default]
+    Keep,
+    Inherit,
+    Set(Option<T>),
+}
+
+impl<'de, T: serde::de::DeserializeOwned> Deserialize<'de> for ArenaGatePatch<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = serde_json::Value::deserialize(deserializer)?;
+        if raw == "inherit" {
+            Ok(Self::Inherit)
+        } else {
+            serde_json::from_value(raw)
+                .map(Self::Set)
+                .map_err(serde::de::Error::custom)
+        }
+    }
+}
+
+impl<T> ArenaGatePatch<T> {
+    pub(crate) fn apply(self, previous: Option<Option<T>>) -> Option<Option<T>> {
+        match self {
+            Self::Keep => previous,
+            Self::Inherit => None,
+            Self::Set(value) => Some(value),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -2668,6 +2768,11 @@ pub struct UpdateMiningArenaInput<'a> {
     pub min_rank_autocorr_1d: Option<Option<f64>>,
     pub min_rank_ic: Option<Option<f64>>,
     pub min_rank_ic_ann_ir: Option<Option<f64>>,
+    pub min_ic_periods: ArenaGatePatch<usize>,
+    pub min_positive_year_ratio: ArenaGatePatch<f64>,
+    pub max_single_year_pnl_share: ArenaGatePatch<f64>,
+    pub min_positive_month_ratio: ArenaGatePatch<f64>,
+    pub max_single_month_pnl_share: ArenaGatePatch<f64>,
     pub min_corr_vol: Option<Option<f64>>,
     pub min_corr_size: Option<Option<f64>>,
     pub max_corr_vol: Option<Option<f64>>,

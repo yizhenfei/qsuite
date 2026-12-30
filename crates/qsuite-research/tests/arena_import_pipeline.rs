@@ -3,6 +3,8 @@
     reason = "synthetic RankIC, Sharpe, and correlation test fixtures use floating-point arithmetic"
 )]
 
+#[path = "arena_import_pipeline/period_gates.rs"]
+mod period_gates;
 #[path = "arena_import_pipeline/style_gate.rs"]
 mod style_gate;
 
@@ -177,6 +179,7 @@ fn cn_a_report(
     )
     .unwrap();
     FactorEvalReport {
+        scope_coverage: None,
         research: Some(ResearchMetrics {
             corr_vol: Some(-0.1),
             corr_size: Some(0.05),
@@ -212,6 +215,7 @@ fn cn_a_report(
             margin_bps: Some(margin_bps),
         },
         constraints: ConstraintStats::default(),
+        monthly_breakdown: Vec::new(),
         yearly_breakdown: [2021, 2022, 2023]
             .into_iter()
             .map(|year| qsuite_factor_types::eval::YearlyMetrics {

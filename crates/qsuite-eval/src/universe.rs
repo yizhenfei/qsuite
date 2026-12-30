@@ -207,6 +207,7 @@ impl<'a> EvalContext<'a> {
             obs_dates,
             panel,
             fingerprint_columns: None,
+            scope_mask: None,
             mask: UniverseMask::new(dates.len(), n, mask).unwrap(),
             initial_price_history: vec![None; n],
             max_warmup_days: eval_start_idx,
@@ -225,9 +226,18 @@ impl<'a> EvalContext<'a> {
     pub(crate) fn sample_observation_range(&self) -> std::ops::Range<usize> {
         self.first..self.obs_dates.len().min(self.obs_groups.len())
     }
+    /// Expressions use the original panel mask. Membership in the observation
+    /// sample is determined on T, without filtering any forward prices.
+    pub(crate) fn sample_mask(&self) -> &qsuite_factor::UniverseMask {
+        self.scope_mask.as_ref().unwrap_or_else(|| self.mask())
+    }
     pub(crate) fn observation_mask_count(&self, observation: usize) -> usize {
         let row = self.panel.eval_start_idx + observation;
-        self.mask.row(row).iter().filter(|&&member| member).count()
+        self.sample_mask()
+            .row(row)
+            .iter()
+            .filter(|&&member| member)
+            .count()
     }
 
     pub(crate) fn check_config(&self, c: &EvalConfig) -> Result<(), EvalError> {
@@ -240,8 +250,12 @@ impl<'a> EvalContext<'a> {
     pub(crate) fn check_projection_config(&self, c: &EvalConfig) -> Result<(), EvalError> {
         let mode = c.validate_mode()?;
         if !self.sim_context.is_some_and(|sim| {
-            sim.neutralize == mode && sim.exec_price == c.exec_price && sim.decay == c.decay
-        }) || c.start != self.start
+            sim.neutralize == mode
+                && sim.exec_price == c.exec_price
+                && sim.decay == c.decay
+                && sim.scope_universe == c.scope_universe
+        }) || c.scope_universe.is_some() != self.scope_mask.is_some()
+            || c.start != self.start
             || c.end != self.end
             || c.universe != self.universe
             || c.resolved_benchmark() != self.benchmark
@@ -321,7 +335,7 @@ impl<'a> EvalContext<'a> {
     ) -> Observation<'s> {
         let n = self.security_count();
         let row = self.panel.eval_start_idx + o;
-        let mask = self.mask.row(row);
+        let mask = self.sample_mask().row(row);
         let groups = &self.obs_groups[o];
         let risk = self.panel.risk_status.row(row);
         let mode = self.mode();

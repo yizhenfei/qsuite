@@ -25,6 +25,9 @@ const RUN_SELECT: &str = "SELECT r.task_id,r.study_id,r.segment_seq,
  CASE t.status WHEN 'pausing' THEN 'running' WHEN 'paused' THEN 'running' WHEN 'cancelling' THEN 'running' ELSE t.status END AS status,
  r.target_name,r.description,r.tags_json,r.archived_at,r.base_factor_id,
  r.input_factor_ids_json,r.combine_config_json,
+ CASE WHEN json_extract(r.combine_config_json,'$.scope_universe') IS NOT NULL
+   THEN coalesce(json_extract(r.training_plan_json,'$.scope.selection_scope'),'all-stock')
+ END AS selection_universe,
  t.progress_done AS done_folds,coalesce(t.progress_total,0) AS total_folds,
  r.result_factor_id,f.name AS result_factor_name,t.error_message,r.consecutive_failures,
  t.created_at,t.started_at,t.updated_at,t.finished_at,r.factor_set_id,s.name AS factor_set_name
@@ -51,6 +54,7 @@ fn read_run(db: &Connection, r: &rusqlite::Row<'_>) -> Result<StudyCombineRunRec
     };
     let task_id: i64 = r.get("task_id")?;
     Ok(StudyCombineRunRecord {
+        selection_universe: r.get("selection_universe")?,
         factor_set_id: r.get("factor_set_id")?,
         factor_set_name: r.get("factor_set_name")?,
         id: task_id,
@@ -556,13 +560,21 @@ fn admit<'a>(
             "linear.method=fixed_weights is only supported on market cn_a (not crypto)".into(),
         ));
     }
+    let mut normalized_config = input.combine_config.clone();
+    normalized_config.scope_universe = FactorService::resolve_model_scope_in(
+        tx,
+        study,
+        input.factor_set_id,
+        normalized_config.scope_universe.as_deref(),
+    )?;
+    if normalized_config.scope_universe.is_some() {
+        normalized_config.predict_scope = Some(normalized_config.predict_scope.unwrap_or_default());
+    }
     require_phase(study, PhaseKind::FactorCombine)?;
     if study.universe == "all-etf" {
-        input
-            .combine_config
-            .validate_for_universe(&qsuite_factor_types::eval::UniverseSpec::AllEtf)
+        normalized_config.validate_for_universe(&qsuite_factor_types::eval::UniverseSpec::AllEtf)
     } else {
-        input.combine_config.validate()
+        normalized_config.validate()
     }
     .map_err(|e| InvalidInput(e.to_string()))?;
     let name = input
@@ -590,7 +602,6 @@ fn admit<'a>(
                 .into(),
         ));
     }
-    let mut normalized_config = input.combine_config.clone();
     let source = plan::submission_source(tx, study, input.factor_set_id)?;
     let ids = validated_inputs(
         tx,
@@ -633,8 +644,23 @@ impl FactorService {
         } = admit(&tx, &study, input, dates.as_deref())?;
         qsuite_core::meta::normalize_tags(&input.tags).map_err(InvalidInput)?;
         qsuite_core::meta::normalize_note(input.description.as_deref()).map_err(InvalidInput)?;
+        let selection = Self::resolve_model_scope_in(&tx, &study, input.factor_set_id, None)?;
+        let train = normalized_config
+            .scope_universe
+            .as_ref()
+            .unwrap_or(&study.universe);
+        let predict = if normalized_config.predict_scope
+            == Some(qsuite_factor_types::combine::PredictScope::All)
+        {
+            &study.universe
+        } else {
+            train
+        };
         Ok(serde_json::json!({
             "valid": true,
+            "selection_universe": selection.as_ref().unwrap_or(&study.universe),
+            "train_universe": train,
+            "predict_universe": predict,
             "study_id": study.id,
             "segment_seq": study.current_segment_seq,
             "factor_set_id": input.factor_set_id,

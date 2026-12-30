@@ -161,12 +161,30 @@ fn normalize_gru_factor_name(raw: Option<String>) -> Result<Option<String>> {
 }
 
 impl StartGruRun {
+    fn requested_scope(&self) -> Option<&str> {
+        self.gru_config
+            .as_ref()
+            .and_then(|c| c.scope_universe.as_deref())
+            .or_else(|| {
+                self.mine_config
+                    .as_ref()?
+                    .walk_forward
+                    .scope_universe
+                    .as_deref()
+            })
+    }
+
     fn create_in_arena(
         self,
         m: &JobManager,
         arena_target: &str,
         submitted_by: Option<&str>,
     ) -> Result<Run> {
+        if self.requested_scope().is_some() {
+            return Err(invalid(
+                "scope_universe is only supported for study GRU combines",
+            ));
+        }
         let name = normalize_gru_factor_name(self.name)?;
         if self.factor_set_id.is_some() {
             return Err(invalid(
@@ -254,7 +272,20 @@ impl StartGruRun {
                 }
             };
             let arena_admission_gate = if mine.is_none() || !range.style_gate().is_empty() {
-                range.admission_gate()
+                // The train admission check has no implicit thresholds. Store only
+                // active limits, as TOML cannot encode a nested explicit null.
+                range.admission_gate().and_then(|mut gate| {
+                    gate.min_ic_periods = gate.min_ic_periods.filter(Option::is_some);
+                    gate.min_positive_year_ratio =
+                        gate.min_positive_year_ratio.filter(Option::is_some);
+                    gate.max_single_year_pnl_share =
+                        gate.max_single_year_pnl_share.filter(Option::is_some);
+                    gate.min_positive_month_ratio =
+                        gate.min_positive_month_ratio.filter(Option::is_some);
+                    gate.max_single_month_pnl_share =
+                        gate.max_single_month_pnl_share.filter(Option::is_some);
+                    (!gate.is_empty()).then_some(gate)
+                })
             } else {
                 None
             };
@@ -292,7 +323,9 @@ impl StartGruRun {
         study_target: &str,
         submitted_by: Option<&str>,
     ) -> Result<Run> {
+        let requested = self.requested_scope().map(str::to_owned);
         let name = normalize_gru_factor_name(self.name)?;
+        m.validate_model_scope(study_target, self.factor_set_id, requested.as_deref())?;
         let factor_set_id = self
             .factor_set_id
             .ok_or_else(|| invalid("study GRU combine requires factor_set_id"))?;
@@ -309,6 +342,12 @@ impl StartGruRun {
                     "sample_filter.ownership_types is only supported on market cn_a (not crypto)",
                 ));
             }
+            let scope = FactorService::resolve_model_scope_in(
+                tx,
+                &study,
+                Some(factor_set_id),
+                requested.as_deref(),
+            )?;
             if !study.is_phase_active(PhaseKind::FactorCombine) {
                 return Err(JobsError::Conflict(
                     "study requires an active factor_combine phase".into(),
@@ -340,6 +379,10 @@ impl StartGruRun {
                 match (self.mode, self.gru_config, self.mine_config) {
                     (Mode::Train, config, None) => {
                         let mut config = config.unwrap_or_default();
+                        if scope.is_some() {
+                            config.scope_universe = scope;
+                            config.predict_scope.get_or_insert_default();
+                        }
                         let device = self.device.unwrap_or(config.gru.device);
                         config.gru.device = device;
                         config.validate(extra_factors.len()).map_err(invalid)?;
@@ -352,6 +395,10 @@ impl StartGruRun {
                             study.min_list_days,
                             &eval,
                         )?;
+                        if scope.is_some() {
+                            cfg.walk_forward.scope_universe = scope;
+                            cfg.walk_forward.predict_scope.get_or_insert_default();
+                        }
                         if !cfg.search.extra_factors.is_empty() {
                             return Err(invalid("select GRU channels with factor_set_id"));
                         }
@@ -384,7 +431,7 @@ impl StartGruRun {
             };
             let raw = toml::to_string(&config).map_err(invalid)?;
             let hash = format!("{:x}", Sha256::digest(raw.as_bytes()));
-            Ok(FactorService::create_gru_mining_run_with_submitter_in(
+            let run = FactorService::create_gru_mining_run_with_submitter_in(
                 tx,
                 CreateGruMiningRunInput {
                     mining_arena_id: None,
@@ -395,7 +442,24 @@ impl StartGruRun {
                     config_toml: &raw,
                 },
                 submitted_by,
-            )?)
+            )?;
+            let policy = match (&config.train, &config.mine) {
+                (Some(train), _) => train.walk_forward().sampling(),
+                (_, Some(mine)) => mine.train_config([0; 9]).walk_forward().sampling(),
+                _ => None,
+            };
+            if let Some(policy) = policy.filter(|p| p.scope_universe.is_some()) {
+                FactorService::freeze_gru_plan_in(
+                    tx,
+                    &study,
+                    run.id,
+                    factor_set_id,
+                    policy,
+                    &config.extra_factors,
+                )?;
+                return Ok(FactorService::get_gru_mining_run_in(tx, run.id)?);
+            }
+            Ok(run)
         })
     }
 }
@@ -1090,6 +1154,8 @@ mod tests {
                 extra_factors: vec![],
             },
             walk_forward: qsuite_factor_types::gru::GruWalkForwardConfig {
+                scope_universe: None,
+                predict_scope: None,
                 window_mode: qsuite_factor_types::combine::WindowMode::Rolling,
                 train_window: 40,
                 valid_window: 10,

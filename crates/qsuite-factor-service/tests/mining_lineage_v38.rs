@@ -45,6 +45,7 @@ fn make_report(expr_hash: &str) -> FactorEvalReport {
     let d1: TradeDate = "2020-01-02".parse().unwrap();
     let d2: TradeDate = "2024-12-31".parse().unwrap();
     FactorEvalReport {
+        scope_coverage: None,
         expr_hash: expr_hash.into(),
         eval_config_hash: format!("cfg_{expr_hash}"),
         param_overrides_json: "{}".into(),
@@ -105,6 +106,7 @@ fn make_report(expr_hash: &str) -> FactorEvalReport {
         constraints: ConstraintStats::default(),
         quantiles: None,
         research: None,
+        monthly_breakdown: Vec::new(),
         yearly_breakdown: Vec::new(),
         daily: Vec::new(),
         ic_series: Vec::new(),

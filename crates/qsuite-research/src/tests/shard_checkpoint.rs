@@ -157,6 +157,7 @@ fn gru_sharded_config() -> RunConfig {
     eval.neutralize = Some(NeutralizeMode::Market);
     eval.min_list_days = 0;
     let train = GruTrainConfig {
+        scope_universe: None,
         window_mode: WindowMode::Rolling,
         train_window: 3,
         valid_window: 0,

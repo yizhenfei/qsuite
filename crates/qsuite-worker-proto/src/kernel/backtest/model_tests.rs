@@ -136,6 +136,7 @@ impl Fixture {
             model_kind: CombineModelKind::Linear,
             preprocess: FeaturePreprocess::CsZscore,
             sampling: Some(Sampling {
+                scope_universe: None,
                 filter: Default::default(),
                 rank_within_filtered: true,
                 predict_scope: Default::default(),
@@ -472,9 +473,7 @@ fn recursive_combine_only_reuses_same_start_and_keeps_projection_fields_separate
     ));
 }
 
-#[test]
-fn gru_reuses_validated_window_and_rejects_corrupt_attachment() {
-    let fixture = Fixture::new();
+pub(super) fn gru_source(fixture: &Fixture) -> (WireFactorSource, Vec<u8>) {
     let mut cfg = GruTrainConfig {
         feature_set: BuiltinFeatureSet::None,
         seq_len: 3,
@@ -489,7 +488,7 @@ fn gru_reuses_validated_window_and_rejects_corrupt_attachment() {
         &qsuite_gru::resolve_device(DevicePreference::Cpu).unwrap(),
     )
     .unwrap();
-    let mut bytes = encode_gru_models_blob(&[GruModelEntry {
+    let bytes = encode_gru_models_blob(&[GruModelEntry {
         fold_index: 0,
         seed,
         pred_start: fixture.dates[9],
@@ -516,6 +515,13 @@ fn gru_reuses_validated_window_and_rejects_corrupt_attachment() {
             len: bytes.len() as u32,
         },
     };
+    (source, bytes)
+}
+
+#[test]
+fn gru_reuses_validated_window_and_rejects_corrupt_attachment() {
+    let fixture = Fixture::new();
+    let (source, mut bytes) = gru_source(&fixture);
     let cache = Arc::default();
     assert_eq!(
         fixture

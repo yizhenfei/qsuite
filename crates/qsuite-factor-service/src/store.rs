@@ -9,6 +9,7 @@ use std::{
 };
 
 mod recovery;
+mod scope;
 mod study;
 use recovery::resumed_snapshot_in;
 mod top5_screen;
@@ -356,6 +357,20 @@ pub const FACTOR_MIGRATIONS: &[Migration] = &[
         version: 43,
         name: "arena_factor_set_snapshots",
         sql: include_str!("schema_v43.sql"),
+    },
+    Migration {
+        disable_foreign_keys: false,
+        namespace: NAMESPACE,
+        version: 44,
+        name: "frozen_gru_plans",
+        sql: include_str!("schema_v44.sql"),
+    },
+    Migration {
+        disable_foreign_keys: false,
+        namespace: NAMESPACE,
+        version: 45,
+        name: "mining_arena_period_gates",
+        sql: include_str!("schema_v45.sql"),
     },
 ];
 

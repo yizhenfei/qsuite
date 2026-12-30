@@ -1,13 +1,15 @@
 import { useCallback, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { api } from '../api/client';
-import type { CombineConfig, LgbmTrainParams, StudyRecord, StudyCombineRunRecord } from '../api/types';
+import type { CombineConfig, LgbmTrainParams, StudyRecord, StudyCombineRunRecord, StudyCombineDryRun } from '../api/types';
 import { Dialog, Empty, ErrorText, Pagination, errorMessage, useQuery } from './ui';
 import { SetTable } from './FactorSetTables';
 import { factorName, metric, percent } from './FactorDrawer';
 import { combineAutoNamePlaceholder, combineModelKinds, linearLosses, linearMethods, linearValidMetrics, loadFactors, objectives, preprocessing, targets, toggleId, windows } from './combine';
 import type { CombineModalDraft } from './combine';
 import { useStudyLabels } from './studyLabels';
+import { TrainingScope } from './ScopeFields';
+import { setTrainingScope, supportsScope } from './scopeUniverse';
 import type { LinearMethod, LinearTrainParams } from '../api/types';
 
 export type { CombineModalDraft } from './combine';
@@ -202,7 +204,7 @@ function Training({ config: c, change, study }: {
           onChange={(e) => linearPatch({ non_negative: e.target.checked })} />
           <span>{linMethod === 'ic_ir_linear' ? '非负截断（负 IC-IR 置 0，全 ≤ 0 退化等权）' : '非负权重约束 (β ≥ 0)'}</span>
         </label>}
-      {isZeroParam && <p className="muted">零参数截面合成不消耗前置训练窗，直接在当前样本段每个交易日输出合成信号（缺失值填 0）。</p>}
+      {isZeroParam && <p className="muted">零参数截面合成无需前置训练窗，在当前样本段按日输出信号。</p>}
     </> : <>
       <button type="button" className="toolbar combine-advanced" aria-expanded={advancedOpen}
         onClick={toggleAdvanced}>
@@ -242,6 +244,7 @@ export default function NewCombineModal({ study, draft, onClose, onSubmitted }: 
   const labels = useStudyLabels();
   const segment = study.segments.find((s) => s.seq === study.current_segment_seq)!;
   const pool = useQuery(useCallback((signal: AbortSignal) => loadFactors(study.id, 'expr', signal), [study.id]));
+  const [dryRun, setDryRun] = useState<StudyCombineDryRun>();
   const [config, setConfig] = useState(
     draft.initialConfig?.linear?.method === 'fixed_weights'
       ? defaults
@@ -255,6 +258,7 @@ export default function NewCombineModal({ study, draft, onClose, onSubmitted }: 
   const [choice, setChoice] = useState(draft.factorSetId);
   const chosenSetId = choice ?? sets[0]?.id;
   const chosenSet = sets.find(s => s.id === chosenSetId);
+  const inherited = mode === 'set' ? chosenSet?.spec.scope_universe : undefined;
   const subset = mode === 'subset';
   const [selection, setSelection] = useState(() => new Set(draft.initialFeatureIds));
   const [search, setSearch] = useState('');
@@ -268,26 +272,44 @@ export default function NewCombineModal({ study, draft, onClose, onSubmitted }: 
   const selectedIds = new Set(allIds.filter((id) => selection.has(id)));
   const activeCount = mode === 'set' ? chosenSet?.factor_count ?? 0 : subset ? selectedIds.size : accepted.length;
   const waiting = !manualMode && (draft.factorSetId != null || !draft.initialFeatureIds) && setsQuery.loading;
+  const canSubmit = !busy && !waiting && activeCount >= 2 && (config.linear != null || config.lgbm.max_depth !== 0);
   const base = draft.baseFactorFeatureIds && new Set(draft.baseFactorFeatureIds);
   const filtered = usable.filter(({ factor }) =>
     `#${factor.id} ${factor.name} ${factor.description ?? ''}`.toLowerCase().includes(search.trim().toLowerCase()))
     .sort((a, b) => (b.eval?.[sort] ?? -Infinity) - (a.eval?.[sort] ?? -Infinity));
 
+  function changeSource(next: typeof mode, id = chosenSetId) {
+    if (next === mode && id === chosenSetId) return;
+    setDryRun(undefined);
+    setMode(next);
+    setChoice(id);
+    setConfig(setTrainingScope(config, next === 'set' ? sets.find(s => s.id === id)?.spec.scope_universe : undefined));
+  }
+
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (busy || waiting || activeCount < 2) return;
+    if (!canSubmit) return;
+    const preview = (event.nativeEvent as SubmitEvent).submitter?.getAttribute('value') === 'dry-run';
     const form = new FormData(event.currentTarget);
     const target = String(form.get('name')).trim();
     if (target && !/^[a-z][a-z0-9_]*$/.test(target)) return setError('模型名称须以小写字母开头，只能包含小写字母、数字和下划线');
     setBusy(true);
     setError(undefined);
+    setDryRun(undefined);
     try {
-      onSubmitted(await api.startStudyCombineRun(study.id, {
+      const input = {
         target_name: target || null, description: String(form.get('description')).trim() || null,
         factor_set_id: mode === 'set' ? chosenSetId : null,
         base_factor_id: draft.baseFactorId ?? null, input_factor_ids: subset ? Array.from(selectedIds) : null,
-        combine_config: { ...config, embargo_days: config.embargo_days ?? config.label_horizon + 1 },
-      }));
+        combine_config: {
+          ...setTrainingScope(config, inherited || config.scope_universe),
+          embargo_days: config.embargo_days ?? config.label_horizon + 1,
+        },
+      };
+      if (preview) {
+        setDryRun(await api.dryRunStudyCombine(study.id, input));
+        setBusy(false);
+      } else onSubmitted(await api.startStudyCombineRun(study.id, input));
     } catch (cause) {
       setError(errorMessage(cause));
       setBusy(false);
@@ -295,7 +317,7 @@ export default function NewCombineModal({ study, draft, onClose, onSubmitted }: 
   }
 
   return <Dialog wide title={draft.baseFactorId ? `从模型 #${draft.baseFactorId} 派生任务` : '新建合成任务'} busy={busy} onClose={onClose}>
-    <form className="dialog-form combine-form" onSubmit={submit}>
+    <form className="dialog-form combine-form" onSubmit={submit} onChange={() => setDryRun(undefined)}>
       <fieldset className="dialog-body form-stack" disabled={busy}>
         <dl className="combine-contract">
           {[
@@ -312,18 +334,18 @@ export default function NewCombineModal({ study, draft, onClose, onSubmitted }: 
         <div className="toolbar">
           <strong>输入特征范围</strong>
           <div className="mode-switch">
-            <button type="button" className={mode === 'set' ? 'active' : ''} onClick={() => setMode('set')}>按因子集选择 ({sets.length})</button>
-            <button type="button" className={mode === 'all' ? 'active' : ''} onClick={() => setMode('all')}>全部已采纳 ({accepted.length})</button>
+            <button type="button" className={mode === 'set' ? 'active' : ''} onClick={() => changeSource('set')}>按因子集选择 ({sets.length})</button>
+            <button type="button" className={mode === 'all' ? 'active' : ''} onClick={() => changeSource('all')}>全部已采纳 ({accepted.length})</button>
             <button type="button" className={subset ? 'active' : ''} onClick={() => {
               if (!subset && !selection.size && !draft.initialFeatureIds) setSelection(new Set(allIds));
-              setMode('subset');
+              changeSource('subset');
             }}>{subset || draft.initialFeatureIds ? `手动勾选子集 (${selectedIds.size} / ${usable.length})` : '手动勾选子集'}</button>
           </div>
         </div>
         <ErrorText message={setsQuery.error} retry={setsQuery.retry} />
         {setsQuery.loading && <span className="muted">正在加载因子集…</span>}
         {mode === 'set' && setsQuery.data && (sets.length
-          ? <SetTable sets={sets} selected={chosenSetId} onOpen={setChoice} />
+          ? <SetTable sets={sets} selected={chosenSetId} onOpen={id => changeSource('set', id)} />
           : <Empty>请在「因子集」中新建因子集，或切换到「全部已采纳」或「手动勾选子集」。</Empty>)}
         <ErrorText message={pool.error} retry={pool.retry} />
         {pool.loading && <span className="muted">正在加载特征池…</span>}
@@ -334,8 +356,8 @@ export default function NewCombineModal({ study, draft, onClose, onSubmitted }: 
             <select aria-label="公式因子排序" value={sort} onChange={(e) => { setSort(e.target.value as typeof sort); setPage(0); }}>
               <option value="ir">按单因子 IR 排序</option><option value="fitness">按 Fitness 排序</option>
             </select>
-            <button type="button" className="button" onClick={() => setSelection(new Set(allIds))}>全选</button>
-            <button type="button" className="button" onClick={() => setSelection(new Set())}>清空</button>
+            <button type="button" className="button" onClick={() => { setDryRun(undefined); setSelection(new Set(allIds)); }}>全选</button>
+            <button type="button" className="button" onClick={() => { setDryRun(undefined); setSelection(new Set()); }}>清空</button>
           </div>
           <div className="surface table-scroll">
             <table className="data-table compact">
@@ -353,12 +375,22 @@ export default function NewCombineModal({ study, draft, onClose, onSubmitted }: 
           </div>
           <Pagination page={page} hasNext={(page + 1) * 8 < filtered.length} onChange={setPage} />
         </>}
-        <Training study={study} config={config} change={setConfig} />
+        {supportsScope(study) && !waiting && <TrainingScope universes={labels.universes} inherited={inherited}
+          config={config} change={setConfig} />}
+        <Training study={study} config={config} change={next => { setDryRun(undefined); setConfig(next); }} />
       </fieldset>
+      {dryRun && <dl className="combine-contract" aria-live="polite">
+        <div><dt className="green">试运行通过</dt><dd>{dryRun.factor_count} 项输入</dd></div>
+        <div><dt className="muted">选片范围</dt><dd>{labels.universe(dryRun.selection_universe)}</dd></div>
+        <div><dt className="muted">训练股票池</dt><dd>{labels.universe(dryRun.train_universe)}</dd></div>
+        <div><dt className="muted">预测范围</dt><dd>{labels.universe(dryRun.predict_universe)}
+          {dryRun.resolved_config.sample_filter && dryRun.resolved_config.predict_scope !== 'all' && ' · 过滤后'}</dd></div>
+      </dl>}
       <footer className="dialog-footer study-footer">
         <ErrorText message={error ?? ((mode === 'set' ? chosenSet : pool.data) && activeCount < 2 ? '至少选择 2 个输入特征' : undefined)} />
         <button type="button" className="button muted" disabled={busy} onClick={onClose}>取消</button>
-        <button type="submit" className="button primary" disabled={busy || waiting || activeCount < 2 || (!config.linear && config.lgbm.max_depth === 0)}>
+        <button type="submit" className="button" value="dry-run" disabled={!canSubmit}>试运行</button>
+        <button type="submit" className="button primary" disabled={!canSubmit}>
           {busy ? '提交中…' : '提交合成任务'}
         </button>
       </footer>

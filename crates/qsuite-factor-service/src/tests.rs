@@ -1,6 +1,7 @@
 mod arena_intake;
 mod fingerprint_entries;
 mod gp_correlation_stats;
+mod gru_scope;
 mod rolling_last_window;
 mod style_admission;
 
@@ -197,6 +198,7 @@ pub(crate) fn report(factor: &FactorRecord, universe: &str) -> FactorEvalReport 
         margin_bps: None,
     };
     FactorEvalReport {
+        scope_coverage: None,
         research: None,
         expr_hash: factor.expr_hash.clone(),
         eval_config_hash: universe.into(),
@@ -223,6 +225,7 @@ pub(crate) fn report(factor: &FactorRecord, universe: &str) -> FactorEvalReport 
         rank_ic: ic,
         portfolio: portfolio.clone(),
         constraints: Default::default(),
+        monthly_breakdown: Vec::new(),
         yearly_breakdown: vec![YearlyMetrics {
             year: 2025,
             trading_days: 1,
@@ -4232,7 +4235,7 @@ JOIN factors m ON m.id=l.factor_id
 WHERE f.kind='expr' AND f.source_model='model' AND f.canonical_hash='h' AND sf.status='accepted' AND sf.status_note='keep' AND e.id=11 AND fp.id=4 AND m.kind='lgbm' AND l.model_blob_sha256='lgbm-blob'").unwrap().exists([]).unwrap());
     db.execute_batch("INSERT INTO factors(kind,expr_toml,expr_hash,source,created_at,updated_at) VALUES('gru',NULL,'gru-hash','gru','old','new');").unwrap();
     assert_eq!(db.last_insert_rowid(), 100);
-    db.execute_batch("INSERT INTO factor_gru_specs VALUES(100,'all-stock','000300.SH',30,'2020-01-01','2021-01-01','{}','[]','gru-blob','[]',123,5)").unwrap();
+    db.execute_batch("INSERT INTO factor_gru_specs(factor_id,train_universe,train_benchmark,train_min_list_days,train_start_date,train_end_date,gru_config_json,extra_factors_json,model_blob_sha256,folds_json,oos_predicted_cells,factor_set_id) VALUES(100,'all-stock','000300.SH',30,'2020-01-01','2021-01-01','{}','[]','gru-blob','[]',123,5)").unwrap();
     assert_eq!(
         active_model_blob_hashes_in(&db).unwrap(),
         ["gru-blob".to_string(), "lgbm-blob".to_string()].into()

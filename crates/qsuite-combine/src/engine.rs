@@ -557,7 +557,8 @@ fn forward_labels(
     let n = grid.securities;
     let mut labels = vec![f32::NAN; grid.sample_cells.len()];
     let mut section = Vec::with_capacity(n);
-    let rank_within = pool.is_some_and(|p| p.policy.rank_within_filtered);
+    let rank_within =
+        pool.is_some_and(|p| p.policy.scope_universe.is_some() || p.policy.rank_within_filtered);
     for row in 0..grid.rows.saturating_sub(1 + horizon) {
         let eligible_fn =
             |sample: usize| pool.is_none_or(|p| p.label(origin * n + grid.sample_cells[sample]));
@@ -937,10 +938,50 @@ fn rank_into_unit(
     stats::rank_values_with_sorter(sorter, values, order, |pos, r| out[pos] = r);
 }
 
+// A relaxed reference can contain additional stocks needed for ranking.
+// After fitting each seed's transform, emit only the requested population.
+struct FusionScope<'a> {
+    reference: &'a [bool],
+    output: Option<&'a [bool]>,
+}
+
+fn fusion_scope(
+    pool: Option<&qsuite_data_engine::SamplePool>,
+    row: usize,
+    width: usize,
+) -> Option<FusionScope<'_>> {
+    let pool = pool.filter(|p| p.policy.scope_universe.is_some())?;
+    let range = row * width..(row + 1) * width;
+    Some(FusionScope {
+        reference: &pool.reference()?[range.clone()],
+        output: (pool.policy.predict_scope == crate::PredictScope::Filtered)
+            .then(|| &pool.members[range]),
+    })
+}
+
+fn score_cell(
+    pool: Option<&qsuite_data_engine::SamplePool>,
+    cell: usize,
+    matrix: &[f32],
+    sample: usize,
+    features: usize,
+) -> bool {
+    let Some(pool) = pool else { return true };
+    if pool.policy.scope_universe.is_none() {
+        return pool.predicts(cell);
+    }
+    // LightGBM can predict an all-missing row. Without a usable feature,
+    // keep the signal missing even when projecting onto the whole parent.
+    (pool.predicts(cell) || pool.reference().is_some_and(|m| m[cell]))
+        && matrix[sample * features..(sample + 1) * features]
+            .iter()
+            .any(|v| v.is_finite())
+}
+
 fn fuse_day_members(
     member_scores: &[Vec<f64>],
     active_positions: &[usize],
-    securities: usize,
+    scope: Option<FusionScope<'_>>,
     use_unit_rank: bool,
     sorter: &mut RankSorter,
     order: &mut Vec<usize>,
@@ -951,10 +992,18 @@ fn fuse_day_members(
     if k == 0 || active_positions.is_empty() {
         return;
     }
+    let emit = |col: usize| scope.as_ref().and_then(|s| s.output).is_none_or(|m| m[col]);
     if k == 1 && !use_unit_rank {
+        if scope.as_ref().is_some_and(|s| {
+            !active_positions
+                .iter()
+                .any(|&col| s.reference[col] && member_scores[0][col].is_finite())
+        }) {
+            return;
+        }
         for &col in active_positions {
             let v = member_scores[0][col];
-            if v.is_finite() {
+            if emit(col) && v.is_finite() {
                 out_row[col] = v;
             }
         }
@@ -963,7 +1012,7 @@ fn fuse_day_members(
     let valid_cols: Vec<usize> = active_positions
         .iter()
         .copied()
-        .filter(|&col| col < securities && member_scores.iter().all(|m| m[col].is_finite()))
+        .filter(|&col| col < out_row.len() && member_scores.iter().all(|m| m[col].is_finite()))
         .collect();
     let m = valid_cols.len();
     if m == 0 {
@@ -974,15 +1023,33 @@ fn fuse_day_members(
     let mut accum = vec![0.0_f64; m];
     for scores in member_scores {
         vals.clear();
-        vals.extend(valid_cols.iter().map(|&col| scores[col]));
-        rank_into_unit(&vals, sorter, order, &mut ranked);
+        if let Some(scope) = &scope {
+            vals.extend(
+                valid_cols
+                    .iter()
+                    .filter(|&&col| scope.reference[col])
+                    .map(|&col| scores[col]),
+            );
+            if vals.is_empty() {
+                return;
+            }
+            vals.sort_unstable_by(f64::total_cmp);
+            for (&col, rank) in valid_cols.iter().zip(&mut ranked) {
+                *rank = stats::rank_empirical_unit(&vals, scores[col]);
+            }
+        } else {
+            vals.extend(valid_cols.iter().map(|&col| scores[col]));
+            rank_into_unit(&vals, sorter, order, &mut ranked);
+        }
         for (a, &r) in accum.iter_mut().zip(&ranked) {
             *a += r;
         }
     }
     let inv_k = 1.0 / k as f64;
     for (&col, sum) in valid_cols.iter().zip(accum) {
-        out_row[col] = sum * inv_k;
+        if emit(col) {
+            out_row[col] = sum * inv_k;
+        }
     }
 }
 
@@ -1439,7 +1506,11 @@ pub fn prepare_combine_schedule_with_extra(
         .map(|input| check_factor(&input.spec))
         .collect::<Result<Vec<_>, _>>()?;
     let plan = plan_combine_warmup(&checked, &ts_cols, combine_config)?;
-    let request = eval_config.data_request(plan.load_warmup, FieldSet::new())?;
+    let mut fields = FieldSet::new();
+    if combine_config.scope_universe.is_some() {
+        fields.insert(BuiltinField::AdjVolume);
+    }
+    let request = eval_config.data_request(plan.load_warmup, fields)?;
     let ctx = EvalContext(store.prepare(&request)?);
     let panel = ctx.panel();
     if panel.eval_start_idx < plan.required_history {
@@ -1659,7 +1730,11 @@ pub fn finalize_combine_shards_with_extra(
         .map(|input| check_factor(&input.spec))
         .collect::<Result<Vec<_>, _>>()?;
     let plan = plan_combine_warmup(&checked, &ts_cols, combine_config)?;
-    let request = eval_config.data_request(plan.load_warmup, FieldSet::new())?;
+    let mut fields = FieldSet::new();
+    if combine_config.scope_universe.is_some() {
+        fields.insert(BuiltinField::AdjVolume);
+    }
+    let request = eval_config.data_request(plan.load_warmup, fields)?;
     let ctx = EvalContext(store.prepare(&request)?);
     if ctx.panel().eval_start_idx < plan.required_history {
         return Err(CombineError::InsufficientHistory {
@@ -1790,8 +1865,9 @@ pub fn finalize_combine_shards_with_extra(
         &ctx,
     )?;
     check_stop()?;
-    let eval =
+    let mut eval =
         ctx.evaluate_signal_matrix(&oos_signal, &combo_hash, plan.inference_warmup, eval_config)?;
+    ctx.record_scope_coverage(&mut eval, &oos_signal, combine_config.sampling())?;
     let oos_predicted_cells = oos_signal
         .iter()
         .filter(|signal| signal.is_finite())
@@ -1861,6 +1937,8 @@ struct FoldOutput {
 }
 
 struct FoldExecShared<'a> {
+    pool: Option<&'a qsuite_data_engine::SamplePool>,
+    feature_start_idx: usize,
     library: Option<&'a LgbmLibrary>,
     linear_params: Option<&'a qsuite_factor_types::combine::LinearTrainParams>,
     fixed_weights: Option<&'a [f64]>,
@@ -1986,7 +2064,7 @@ fn execute_fold_job(
                 fuse_day_members(
                     &member_rows,
                     &active_cols,
-                    n,
+                    fusion_scope(shared.pool, shared.feature_start_idx + day.row, n),
                     shared.use_unit_rank,
                     &mut rank_sorter,
                     &mut rank_order,
@@ -2192,7 +2270,7 @@ fn execute_fold_job(
             fuse_day_members(
                 &member_rows,
                 &active_cols,
-                n,
+                fusion_scope(shared.pool, shared.feature_start_idx + day.row, n),
                 shared.use_unit_rank,
                 &mut rank_sorter,
                 &mut rank_order,
@@ -2428,7 +2506,11 @@ fn run_folds_inner(
     }
 
     let is_zero_param = combine_config.is_zero_param_linear();
-    let pool = ctx.sample_pool(combine_config.sampling(), true)?;
+    let pool = ctx.sample_pool_from(
+        combine_config.sampling(),
+        true,
+        feature_start_idx + shard_start,
+    )?;
     let mut features = window::Features::new_for_range_with_ts_cols(
         panel,
         ctx.mask(),
@@ -2660,6 +2742,8 @@ fn run_folds_inner(
     let fixed_weights_vec = resolve_fixed_weights_for_ids(&input_ids_opt, combine_config)?;
 
     let shared = FoldExecShared {
+        pool: pool.as_ref(),
+        feature_start_idx,
         library: library.as_ref(),
         linear_params: combine_config.linear.as_ref(),
         fixed_weights: fixed_weights_vec.as_deref(),
@@ -2867,10 +2951,15 @@ fn run_folds_inner(
                 let len = day_samples.len();
                 let mut active = Vec::with_capacity(len);
                 for (local, &cell) in features.layout.sample_cells[day_samples].iter().enumerate() {
-                    if pool
-                        .as_ref()
-                        .is_none_or(|p| p.predicts(cell + feature_start_idx * n))
-                    {
+                    if score_cell(
+                        pool.as_ref(),
+                        cell + feature_start_idx * n,
+                        &matrix,
+                        offset + local,
+                        active_indices
+                            .as_ref()
+                            .map_or(total_feature_count, Vec::len),
+                    ) {
                         active.push((local, cell % n));
                     }
                 }
@@ -3094,8 +3183,9 @@ fn run_inner<L: CombineThreadLease>(
         eval_config,
         &ctx,
     )?;
-    let eval =
+    let mut eval =
         ctx.evaluate_signal_matrix(&full_oos, &combo_hash, plan.inference_warmup, eval_config)?;
+    ctx.record_scope_coverage(&mut eval, &full_oos, combine_config.sampling())?;
     let oos_predicted_cells = full_oos.iter().filter(|signal| signal.is_finite()).count();
     Ok((
         out.panel_scope,
@@ -3286,7 +3376,13 @@ fn predict_combo_signals_impl(
         },
         eval_end: Some(end),
         warmup_days: warmup,
-        universe: universe.clone(),
+        universe: qsuite_factor_types::combine::projection_universe(
+            universe,
+            projection
+                .sampling
+                .as_ref()
+                .and_then(|s| s.scope_universe.as_deref()),
+        ),
         benchmark,
         min_list_days,
         fields: combine_fields_for_projection(&checked, projection.post_neutralize.as_ref()),
@@ -3299,14 +3395,16 @@ fn predict_combo_signals_impl(
     } else {
         None
     };
-    let mut signals = predict_on_view_with_runtime(
+    let mut signals = predict_on_view_for_window(
         view,
+        start,
         projection,
         &checked,
         fold_models,
         library_path,
         compute_threads,
         || stop.load(Ordering::Acquire),
+        None,
     )?;
     if let Some(first_date) = target_first {
         signals.retain(|&date, _| date >= first_date);
@@ -3360,6 +3458,36 @@ pub fn predict_on_view_with_progress(
     library_path: Option<&Path>,
     compute_threads: Option<usize>,
     stopped: impl Fn() -> bool + Sync,
+    on_progress: Option<&mut dyn FnMut(usize, usize)>,
+) -> Result<Signals, CombineError> {
+    predict_on_view_for_window(
+        view,
+        view.start,
+        preprocess,
+        checked,
+        fold_models,
+        library_path,
+        compute_threads,
+        stopped,
+        on_progress,
+    )
+}
+
+/// `requested_start` is the original evaluation start, before extending the
+/// view to replay the EMA from the first prediction fold.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "replay needs the requested window as well as the model and runtime options"
+)]
+pub fn predict_on_view_for_window(
+    view: &DataView,
+    requested_start: TradeDate,
+    preprocess: impl Into<crate::Projection>,
+    checked: &[CheckedFactor],
+    fold_models: &[FoldModelSnapshot],
+    library_path: Option<&Path>,
+    compute_threads: Option<usize>,
+    stopped: impl Fn() -> bool + Sync,
     mut on_progress: Option<&mut dyn FnMut(usize, usize)>,
 ) -> Result<Signals, CombineError> {
     check_stop(&stopped)?;
@@ -3407,7 +3535,17 @@ pub fn predict_on_view_with_progress(
     let threads = compute_threads
         .unwrap_or_else(qsuite_eval::default_compute_threads)
         .max(1);
-    let pool = view.sample_pool(projection.sampling, false)?;
+    // Extending the view to T also loads T-1 (or more for decay). These
+    // extra rows warm up expressions but cannot contribute to the EMA.
+    let first_model_row = if projection.signal_ema_halflife.is_some()
+        && view.start == models[0].pred_start
+        && view.start < requested_start
+    {
+        first + dates.partition_point(|&date| date < view.start)
+    } else {
+        first
+    };
+    let pool = view.sample_pool_from(projection.sampling, false, first_model_row)?;
     let mut features = Features::new_with_ts_cols(
         panel,
         mask,
@@ -3548,7 +3686,13 @@ pub fn predict_on_view_with_progress(
                         features.layout.sample_cells[day_samples].iter().enumerate()
                     {
                         let col = cell % n;
-                        if pool.as_ref().is_none_or(|p| p.predicts(cell + first * n)) {
+                        if score_cell(
+                            pool.as_ref(),
+                            cell + first * n,
+                            &matrix,
+                            offset + local,
+                            local_features,
+                        ) {
                             active_cols.push(col);
                             for (m_idx, scores) in all_scores.iter().enumerate() {
                                 member_rows[m_idx][col] = scores[offset + local];
@@ -3559,7 +3703,7 @@ pub fn predict_on_view_with_progress(
                     fuse_day_members(
                         &member_rows,
                         &active_cols,
-                        n,
+                        fusion_scope(pool.as_ref(), first + row, n),
                         use_unit_rank,
                         &mut rank_sorter,
                         &mut rank_order,
@@ -3692,8 +3836,8 @@ pub fn predict_precomputed_legs_on_view(
         leg_buf.fill(f64::NAN);
         let ref_row = pool
             .as_ref()
-            .filter(|p| p.policy.rank_within_filtered)
-            .map(|p| &p.members[abs_row * n..(abs_row + 1) * n]);
+            .and_then(|p| p.reference())
+            .map(|members| &members[abs_row * n..(abs_row + 1) * n]);
         for (j, leg_map) in leg_signals.iter().enumerate() {
             let Some(daily) = leg_map.get(&date) else {
                 continue;
@@ -3752,7 +3896,7 @@ pub fn predict_precomputed_legs_on_view(
         fuse_day_members(
             &member_rows,
             &active_cols,
-            n,
+            fusion_scope(pool.as_ref(), abs_row, n),
             use_unit_rank,
             &mut rank_sorter,
             &mut rank_order,
@@ -3906,7 +4050,11 @@ pub fn run_precomputed_fixed_weights(
     ))
 }
 
-pub fn signal_matrix(context: &EvalContext, signals: Signals) -> Vec<f64> {
+pub fn signal_matrix(
+    context: &EvalContext,
+    signals: impl std::borrow::Borrow<Signals>,
+) -> Vec<f64> {
+    let signals = signals.borrow();
     let dates = context.obs_dates();
     let securities = &context.panel().securities;
     let columns: std::collections::HashMap<_, _> = securities
@@ -4032,6 +4180,11 @@ fn run_time_series_combine_with_threads(
     threads: usize,
 ) -> Result<TsCombineReport, CombineError> {
     combine_config.validate()?;
+    if combine_config.scope_universe.is_some() {
+        return Err(CombineError::InvalidConfig(
+            "scope_universe is not supported for crypto time-series combine".into(),
+        ));
+    }
     if combine_config.post_neutralize.is_some() {
         return Err(CombineError::InvalidConfig(
             "post_neutralize is not supported for crypto time-series combine".into(),
@@ -5264,7 +5417,7 @@ fn fuse_day_members_drops_incomplete_members_and_preserves_single_seed_raw() {
     fuse_day_members(
         &[vec![10.0, 20.0, 30.0]],
         &[0, 1, 2],
-        3,
+        None,
         false,
         &mut sorter,
         &mut order,
@@ -5276,7 +5429,7 @@ fn fuse_day_members_drops_incomplete_members_and_preserves_single_seed_raw() {
     fuse_day_members(
         &[vec![1.0, 2.0, 3.0], vec![10.0, f64::NAN, 5.0]],
         &[0, 1, 2],
-        3,
+        None,
         true,
         &mut sorter,
         &mut order,
