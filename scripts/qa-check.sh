@@ -306,6 +306,7 @@ for p in json.loads(sys.argv[1])["test_packages"]:
         done
     fi
 
+    ./scripts/prebuild-coverage-cli.sh "${pkg_args[@]}"
     local nextest_profile="${QSUITE_NEXTEST_PROFILE:-default}"
     if command -v cargo-nextest >/dev/null 2>&1; then
         echo "==> [diff-cov] cargo nextest run --locked --profile $nextest_profile ${pkg_args[*]}"

@@ -591,6 +591,7 @@ jobs:
             done
           fi
 
+          ./scripts/prebuild-coverage-cli.sh "${pkg_args[@]}"
           cargo nextest run --locked --profile ci --no-fail-fast "${pkg_args[@]}"
           cargo llvm-cov report --lcov --output-path /tmp/diff-cov.lcov
 
