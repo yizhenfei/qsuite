@@ -308,6 +308,57 @@ impl Plan<'_> {
         .prefetch(backend)
     }
 
+    fn with_next(
+        &self,
+        backend: &mut dyn KernelBackend,
+        parent: observe::Scope,
+        next: Option<(TradeDate, RollingSliceScope<'_>)>,
+        ann: f64,
+        foreground: impl FnOnce(&mut dyn KernelBackend) -> Result<()>,
+    ) -> Result<()> {
+        if let Some((start, scope)) = next {
+            let target = observe::Scope {
+                window: parent.window.and_then(|w| w.checked_add(1)),
+                prefetch: true,
+                ..parent
+            };
+            target.mark("prefetch_plan");
+            let mut foreground = Some(foreground);
+            let mut result = None;
+            backend.with_prefetch(
+                self.stop.unwrap_or(&AtomicBool::new(false)),
+                &mut |backend| {
+                    let Some(run) = foreground.take() else {
+                        return false;
+                    };
+                    let outcome = run(backend);
+                    let ok = outcome.is_ok();
+                    result = Some(outcome);
+                    ok
+                },
+                &mut |backend, stop| {
+                    backend.set_observation(target);
+                    let mut span = target.span("prefetch");
+                    let result = self.prefetch(backend, start, scope, ann, stop);
+                    span.status = match &result {
+                        Ok(()) => "returned",
+                        Err(FactorServiceError::Interrupted(_)) => "cancelled",
+                        Err(_) if stop.load(std::sync::atomic::Ordering::Acquire) => "cancelled",
+                        Err(_) => "error",
+                    };
+                    if let Err(error) = result {
+                        tracing::debug!(%error, window_end = %scope.window_end,
+                            "rolling prefetch stopped; foreground will recheck the cache");
+                    }
+                },
+            );
+            result.ok_or_else(|| invalid("missing foreground rolling selection"))?
+        } else {
+            parent.mark("prefetch_disabled");
+            foreground(backend)
+        }
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "the independent next window has no selection or checkpoint state"
@@ -344,32 +395,41 @@ impl Plan<'_> {
             stop: self.stop,
         };
         let started = Instant::now();
-        let (ranked, stats) =
-            evaluation.ranked(backend, required, previous, |stage, done, total| {
+        let parent = progress.scope;
+        let probe = evaluation.probe(required, previous, |stage, done, total| {
+            progress.evaluation(stage, done, total)
+        })?;
+        let needs_compute = probe.needs_compute();
+        let rank = |backend: &mut dyn KernelBackend, progress: &mut Progress<'_>| -> Result<_> {
+            let (ranked, mut stats) = evaluation.finish(backend, probe, |stage, done, total| {
                 progress.evaluation(stage, done, total)
             })?;
-        let evaluation_elapsed = started.elapsed().saturating_sub(stats.read + stats.write);
-        let expressions = compiled.iter().map(|c| (c.id, c.expr.as_str())).collect();
-        let position = progress.state.position.clone();
-        let saved_ids = progress.current()?.selected.clone();
-        if position.is_none() {
-            progress.save(&format!("筛选 {} 个候选", ranked.len()), false)?;
-        }
-        let selection = Selection {
-            spec: self.spec,
-            rolling: self.rolling,
-            ann,
-            study_fee_bps: self.study.fee_bps,
-            previous,
-            ranked: &ranked,
+            stats.evaluation_and_ranking =
+                started.elapsed().saturating_sub(stats.read + stats.write);
+            Ok((ranked, stats))
         };
-        let mut correlation = Duration::ZERO;
-        let mut waves = 0;
-        let parent = progress.scope;
-        let wave_index = std::cell::Cell::new(0usize);
-        let kept_checked = std::cell::Cell::new(false);
-        let peer_checked = std::cell::Cell::new(false);
-        let mut select = |backend: &mut dyn KernelBackend| {
+        let select = |backend: &mut dyn KernelBackend,
+                      progress: &mut Progress<'_>,
+                      (ranked, stats): rolling_eval::Ranking| {
+            let expressions = compiled.iter().map(|c| (c.id, c.expr.as_str())).collect();
+            let position = progress.state.position.clone();
+            let saved_ids = progress.current()?.selected.clone();
+            if position.is_none() {
+                progress.save(&format!("筛选 {} 个候选", ranked.len()), false)?;
+            }
+            let selection = Selection {
+                spec: self.spec,
+                rolling: self.rolling,
+                ann,
+                study_fee_bps: self.study.fee_bps,
+                previous,
+                ranked: &ranked,
+            };
+            let mut correlation = Duration::ZERO;
+            let mut waves = 0;
+            let wave_index = std::cell::Cell::new(0usize);
+            let kept_checked = std::cell::Cell::new(false);
+            let peer_checked = std::cell::Cell::new(false);
             let mut foreground = parent.span("foreground");
             let (selected, shortfalls) = selection.select(
                 position.as_ref().map(|p| (p, saved_ids.as_slice())),
@@ -420,66 +480,42 @@ impl Plan<'_> {
             backend.set_observation(parent);
             progress.complete_window(selected, shortfalls)?;
             foreground.status = "completed";
-            Ok::<_, FactorServiceError>(count)
-        };
-        let selected = if let Some((start, scope)) = next
-            && self.spec.max_abs_rank_corr.is_some()
-            && ranked.len() > 1
-        {
-            let target = observe::Scope {
-                window: parent.window.and_then(|w| w.checked_add(1)),
-                prefetch: true,
-                ..parent
-            };
-            target.mark("prefetch_plan");
-            let mut result = None;
-            backend.with_prefetch(
-                self.stop.unwrap_or(&AtomicBool::new(false)),
-                &mut |backend| {
-                    let outcome = select(backend);
-                    let ok = outcome.is_ok();
-                    result = Some(outcome);
-                    ok
-                },
-                &mut |backend, stop| {
-                    backend.set_observation(target);
-                    let mut span = target.span("prefetch");
-                    let result = self.prefetch(backend, start, scope, ann, stop);
-                    span.status = match &result {
-                        Ok(()) => "returned",
-                        Err(_) if stop.load(std::sync::atomic::Ordering::Acquire) => "cancelled",
-                        Err(_) => "error",
-                    };
-                    if let Err(error) = result {
-                        tracing::debug!(%error, window_end = %scope.window_end,
-                            "rolling prefetch stopped; foreground will recheck the cache");
-                    }
-                },
+            drop(foreground);
+            tracing::info!(
+                task_id = ?progress.task.as_ref().map(|t| t.id),
+                study_id = self.study.id,
+                window_end = %prepared.resolved_end,
+                candidates = compiled.len(),
+                compilation_reused,
+                screened = stats.screened,
+                evaluated = stats.evaluated,
+                qualified = ranked.len(),
+                selected = count,
+                waves,
+                evaluation_and_ranking_ms = stats.evaluation_and_ranking.as_millis(),
+                same_window_wait_ms = stats.wait.as_millis(),
+                cache_read_ms = stats.read.as_millis(),
+                cache_write_ms = stats.write.as_millis(),
+                correlation_ms = correlation.as_millis(),
+                "rolling factor selection completed"
             );
-            result.ok_or_else(|| invalid("missing foreground rolling selection"))??
-        } else {
-            parent.mark("prefetch_disabled");
-            select(backend)?
+            Ok(())
         };
-        tracing::info!(
-            task_id = ?progress.task.as_ref().map(|t| t.id),
-            study_id = self.study.id,
-            window_end = %prepared.resolved_end,
-            candidates = compiled.len(),
-            compilation_reused,
-            screened = stats.screened,
-            evaluated = stats.evaluated,
-            qualified = ranked.len(),
-            selected,
-            waves,
-            evaluation_and_ranking_ms = evaluation_elapsed.as_millis(),
-            same_window_wait_ms = stats.wait.as_millis(),
-            cache_read_ms = stats.read.as_millis(),
-            cache_write_ms = stats.write.as_millis(),
-            correlation_ms = correlation.as_millis(),
-            "rolling factor selection completed"
-        );
-        Ok(())
+
+        // A warm reader only has useful work to overlap when it ranks enough
+        // candidates for a correlation pass. A cold owner starts both streams now.
+        if needs_compute {
+            self.with_next(backend, parent, next, ann, |backend| {
+                let ready = rank(backend, progress)?;
+                select(backend, progress, ready)
+            })
+        } else {
+            let ready = rank(backend, progress)?;
+            let next = next.filter(|_| self.spec.max_abs_rank_corr.is_some() && ready.0.len() > 1);
+            self.with_next(backend, parent, next, ann, |backend| {
+                select(backend, progress, ready)
+            })
+        }
     }
 }
 

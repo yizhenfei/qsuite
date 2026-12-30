@@ -636,7 +636,7 @@ fn prefetch_yields_to_later_correlation_waves_on_the_same_flow() {
     let mut background = batch(1, 1, Arc::new(Input::new(seeds(20), None).unwrap()));
     background.task_id = WorkloadId::FactorSetBuild(1);
     background.streaming = true;
-    background.prefetch = true;
+    background.forecast_scope = ForecastScope::Prefetch(1);
     let now = Instant::now();
     background.wait_started_at = Some(now);
     scheduler.submit(background, TaskPriority::Normal);

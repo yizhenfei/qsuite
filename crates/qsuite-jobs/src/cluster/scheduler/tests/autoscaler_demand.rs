@@ -396,6 +396,8 @@ pub(super) async fn start_loopback_ecs() -> (String, Arc<Mutex<LoopbackEcs>>) {
                 ecs.run_instances_calls += 1;
                 let id = format!("i-{}", ecs.instances.len() + 1);
                 let ty = p["InstanceType"].clone();
+                // The rolling forecast fixture uses the 16-vCPU g8a shape.
+                let cpu = if ty == "ecs.g8a.4xlarge" { 16 } else { 64 };
                 let inst = json!({
                     "InstanceId": id,
                     "InstanceName": p["InstanceName"],
@@ -404,8 +406,8 @@ pub(super) async fn start_loopback_ecs() -> (String, Arc<Mutex<LoopbackEcs>>) {
                     "ZoneId": "cn-test-a",
                     "Status": "Running",
                     "VpcAttributes": { "VSwitchId": "vsw-a", "PrivateIpAddress": { "IpAddress": ["127.0.0.1"] } },
-                    "Cpu": 64,
-                    "Memory": 262_144,
+                    "Cpu": cpu,
+                    "Memory": cpu * 4096,
                     "InstanceChargeType": "PostPaid",
                     "SpotStrategy": p["SpotStrategy"],
                     "CreationTime": Utc::now().to_rfc3339(),
@@ -6637,6 +6639,7 @@ fn autoscaler_retry_backoff_transition_and_prefetch_forecast_conservation_bounda
             s.debit_forecast_item(
                 WorkloadId::SeedRun(20),
                 1,
+                ForecastScope::Default,
                 ComputeKind::RankCorrelation,
                 1,
                 1,
@@ -6670,6 +6673,7 @@ fn autoscaler_retry_backoff_transition_and_prefetch_forecast_conservation_bounda
             s.debit_forecast_item(
                 WorkloadId::SeedRun(20),
                 1,
+                ForecastScope::Default,
                 ComputeKind::RankCorrelation,
                 1,
                 1,

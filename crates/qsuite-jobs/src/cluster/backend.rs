@@ -2,7 +2,7 @@ use super::observation::{Scan, Trace};
 use super::*;
 use super::{
     batch::{Input, ReadyItem, result_size},
-    scheduler::{Attempt, ComputeBatch, CostBucket},
+    scheduler::{Attempt, ComputeBatch, CostBucket, ForecastScope},
 };
 use qsuite_mining::ComputeBackend;
 use qsuite_storage::tasks::{TaskPriority, TaskStatus, TaskStore};
@@ -435,7 +435,8 @@ struct Dispatch {
     observation: observe::Scope,
     claim: Option<(i64, i64)>,
     study: Option<Arc<qsuite_factor_service::StudyDispatchGuard>>,
-    prefetch: bool,
+    forecast_scope: ForecastScope,
+    prefetch_yield: Option<Arc<AtomicBool>>,
     manifest: Option<String>,
     manifest_pin: Option<Arc<ManifestPin>>,
     scope: String,
@@ -459,7 +460,8 @@ pub(super) fn retry_resource_busy_for_test(
         observation: observe::Scope::task(workload.task_id().unwrap_or(1), 1),
         claim: None,
         study: None,
-        prefetch: false,
+        forecast_scope: ForecastScope::Default,
+        prefetch_yield: None,
         manifest: None,
         manifest_pin: None,
         scope: String::new(),
@@ -550,6 +552,12 @@ fn next_test_deadline(
 }
 
 impl Dispatch {
+    fn yield_requested(&self) -> bool {
+        self.prefetch_yield
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+    }
+
     fn scope(&self) -> observe::Scope {
         observe::Scope {
             task_id: self.workload.task_id(),
@@ -560,7 +568,7 @@ impl Dispatch {
                     && self.epoch.is_none_or(|actual| actual == epoch))
                 .then_some(epoch)
             }),
-            prefetch: self.prefetch,
+            prefetch: self.forecast_scope.is_prefetch(),
             ..self.observation
         }
     }
@@ -591,7 +599,7 @@ impl Dispatch {
                 .workload
                 .task_id()
                 .zip(self.epoch)
-                .filter(|_| !self.prefetch),
+                .filter(|_| !self.forecast_scope.is_prefetch()),
             on_waiting: self.on_waiting.clone(),
             reason: None,
             startup_failed: false,
@@ -721,7 +729,7 @@ impl Dispatch {
                 }
                 // Leave room for the next foreground stream and its replies
                 // even if this speculative request has a large expression list.
-                if self.prefetch {
+                if self.forecast_scope.is_prefetch() {
                     fits_bytes = fits_bytes.saturating_add(scheduler::STREAM_BUFFER_WATERMARK);
                 }
                 if let Some(reason) = scheduler.rejection(self.workload, fits_bytes, count_new) {
@@ -733,7 +741,7 @@ impl Dispatch {
                         ComputeBatch {
                             scan: scan.clone(),
                             task_id: self.workload,
-                            prefetch: self.prefetch,
+                            forecast_scope: self.forecast_scope,
                             run_epoch,
                             batch_id,
                             submitted_at: Instant::now(),
@@ -774,7 +782,7 @@ impl Dispatch {
             }
             // Speculative cache fills must not queue behind the foreground
             // when the task or cluster input budget has been exhausted.
-            if self.prefetch {
+            if self.forecast_scope.is_prefetch() {
                 return Err(ProtoError::Cancelled.into());
             }
             let wait = scan.as_ref().map(|_| Instant::now());
@@ -918,7 +926,7 @@ impl Dispatch {
             t.settled = Some(settled);
             t.disposition = if settled { "rejected" } else { "expired" };
         }
-        if !settled {
+        if !settled || self.yield_requested() {
             return Ok(());
         }
         let batch = s.batches.get_mut(&a.batch_id).unwrap();
@@ -1501,7 +1509,16 @@ impl Dispatch {
         let mut wait_tracker =
             ResourceWaitTracker::new(cluster.clone(), state.task, format!("{:?}:0", input.kind()));
         let mut denied = None;
+        let mut yielding = false;
         'feed: loop {
+            // A foreground reader needs this same cache. Stop allocating and
+            // finish the dispatched prefix through the usual ordered callbacks
+            // before handing it over. Parent cancellation still aborts the run.
+            if !yielding && self.yield_requested() {
+                cluster.close_forecast_scope(self.forecast_scope);
+                state.set(None);
+                yielding = true;
+            }
             // Either the outbound guard or the archive callback can see a
             // policy update first. In both cases stop allocating, account for
             // replies already in flight and discard their payloads.
@@ -1583,6 +1600,9 @@ impl Dispatch {
                 )
             };
             if !pending && tasks.is_empty() {
+                if yielding {
+                    return Err(ProtoError::Cancelled.into());
+                }
                 if let (Some(s), Some(start)) = (&ticket.2, collect) {
                     let _ = s.collect.set((start, Instant::now()));
                 }
@@ -1689,7 +1709,7 @@ impl Dispatch {
                     self.complete(done.map_err(std::io::Error::other)?, &input, &mut output, &mut accounting, &mut wait_tracker)?;
                 },
                 _=updates.changed()=>woke(),
-                _=tokio::time::sleep(Duration::from_millis(100)),if pending=>woke(),
+                _=tokio::time::sleep(Duration::from_millis(100)),if pending || (!yielding && self.prefetch_yield.is_some())=>woke(),
             }
         }
     }
@@ -1743,29 +1763,11 @@ impl Dispatch {
             while let Ok(msg) = producer_rx.try_recv() {
                 match msg {
                     ProducerMsg::Item { idx, item } => {
-                        let bytes = item.bytes;
-                        let work_units = item.request.estimated_units().max(1);
-                        let mut scheduler = cluster.scheduler.lock().unwrap();
-                        if let Some(ordered) = &input.ordered {
-                            let mut guard = ordered.lock().unwrap();
-                            guard.ready.insert(idx, item);
-                            if idx + 1 > guard.enqueued {
-                                guard.enqueued = idx + 1;
-                            }
-                        }
-                        if let Some(b) = scheduler.batches.get_mut(&ticket.1) {
-                            b.bytes = b.bytes.saturating_add(bytes);
-                        }
-                        let par_delta = input
-                            .ordered_spec(idx)
-                            .map_or(1, |s| s.max_parallelism.max(1));
-                        scheduler.debit_forecast_item(
-                            self.workload,
-                            self.epoch.unwrap_or(0),
-                            kind,
-                            work_units,
-                            par_delta,
-                        );
+                        cluster
+                            .scheduler
+                            .lock()
+                            .unwrap()
+                            .enqueue_ordered(ticket.1, idx, item);
                         cluster.updates.send_replace(());
                     }
                     ProducerMsg::Error(e) => {
@@ -2006,29 +2008,7 @@ impl Dispatch {
                     woke();
                     match msg {
                         ProducerMsg::Item { idx, item } => {
-                            let bytes = item.bytes;
-                            let work_units = item.request.estimated_units().max(1);
-                            let mut scheduler = cluster.scheduler.lock().unwrap();
-                            if let Some(ordered) = &input.ordered {
-                                let mut guard = ordered.lock().unwrap();
-                                guard.ready.insert(idx, item);
-                                if idx + 1 > guard.enqueued {
-                                    guard.enqueued = idx + 1;
-                                }
-                            }
-                            if let Some(b) = scheduler.batches.get_mut(&ticket.1) {
-                                b.bytes = b.bytes.saturating_add(bytes);
-                            }
-                            let par_delta = input
-                                .ordered_spec(idx)
-                                .map_or(1, |s| s.max_parallelism.max(1));
-                            scheduler.debit_forecast_item(
-                                self.workload,
-                                self.epoch.unwrap_or(0),
-                                kind,
-                                work_units,
-                                par_delta,
-                            );
+                            cluster.scheduler.lock().unwrap().enqueue_ordered(ticket.1, idx, item);
                             cluster.updates.send_replace(());
                         }
                         ProducerMsg::Error(e) => return Err(e),
@@ -2103,7 +2083,8 @@ impl ClusterComputeBackend {
         fork.dispatch.observation = self.dispatch.observation;
         fork.dispatch.claim = self.dispatch.claim;
         fork.dispatch.study = self.dispatch.study.clone();
-        fork.dispatch.prefetch = self.dispatch.prefetch;
+        fork.dispatch.forecast_scope = self.dispatch.forecast_scope;
+        fork.dispatch.prefetch_yield = self.dispatch.prefetch_yield.clone();
         fork.dispatch.epoch = self.dispatch.epoch;
         fork.dispatch.manifest = self.dispatch.manifest.clone();
         fork.dispatch.manifest_pin = self.dispatch.manifest_pin.clone();
@@ -2136,7 +2117,8 @@ impl ClusterComputeBackend {
                 study: None,
                 cluster,
                 workload,
-                prefetch: false,
+                forecast_scope: ForecastScope::Default,
+                prefetch_yield: None,
                 on_waiting: None,
                 epoch: None,
                 #[cfg(test)]
@@ -3095,6 +3077,38 @@ fn run_until_cancelled<T>(
     })
 }
 
+/// Keep branch cleanup independent of the caller's SupplyClear lifetime.
+/// In particular, a failed spawn or unwinding callback must also close it.
+struct ForecastBranch<'a> {
+    backend: &'a mut ClusterComputeBackend,
+    previous: ForecastScope,
+}
+
+impl<'a> ForecastBranch<'a> {
+    fn enter(backend: &'a mut ClusterComputeBackend, scope: ForecastScope) -> Self {
+        let dispatch = &mut backend.dispatch;
+        if let Some(id) = dispatch.workload.task_id()
+            && let Some(epoch) = dispatch
+                .epoch
+                .or_else(|| dispatch.context().ok().map(|v| v.0))
+        {
+            dispatch.cluster.open_forecast_scope(scope, (id, epoch));
+        }
+        Self {
+            previous: std::mem::replace(&mut dispatch.forecast_scope, scope),
+            backend,
+        }
+    }
+}
+
+impl Drop for ForecastBranch<'_> {
+    fn drop(&mut self) {
+        let dispatch = &mut self.backend.dispatch;
+        let scope = std::mem::replace(&mut dispatch.forecast_scope, self.previous);
+        dispatch.cluster.close_forecast_scope(scope);
+    }
+}
+
 // Signal the child before thread::scope joins it, including during unwinding.
 struct StopPrefetch<'a>(&'a AtomicBool);
 
@@ -3118,6 +3132,9 @@ impl KernelBackend for ClusterComputeBackend {
     fn take_backtest_winner(&mut self) -> Option<observe::Winner> {
         self.winner.take()
     }
+    fn prefetch_stop(&self) -> Option<Arc<AtomicBool>> {
+        self.dispatch.prefetch_yield.clone()
+    }
     fn with_prefetch(
         &mut self,
         stop: &AtomicBool,
@@ -3125,24 +3142,31 @@ impl KernelBackend for ClusterComputeBackend {
         prefetch: &mut PrefetchCallback<'_>,
     ) {
         let scope_trace = self.dispatch.scope();
-        if self.dispatch.prefetch || stop.load(Ordering::Acquire) || *self.cancel.borrow() {
+        if self.dispatch.forecast_scope.is_prefetch()
+            || stop.load(Ordering::Acquire)
+            || *self.cancel.borrow()
+        {
             scope_trace.mark("prefetch_skipped");
             foreground(self);
             return;
         }
+        let call = self.dispatch.cluster.next_id();
         let mut fork = self.fork_backend();
-        fork.dispatch.prefetch = true;
         let waiting = Arc::new(AtomicBool::new(false));
         fork.dispatch.on_waiting = Some(Arc::new({
             let waiting = waiting.clone();
             move |value| waiting.store(value, Ordering::Release)
         }));
         let child_stop = AtomicBool::new(false);
+        fork.dispatch.prefetch_yield = Some(Arc::new(AtomicBool::new(false)));
         std::thread::scope(|scope| {
             scope_trace.mark("spawn");
-            let child = std::thread::Builder::new().spawn_scoped(scope, || {
+            let next = ForecastBranch::enter(&mut fork, ForecastScope::Prefetch(call));
+            let local_stop = &child_stop;
+            let child = std::thread::Builder::new().spawn_scoped(scope, move || {
                 let start = observe::now();
-                prefetch(&mut fork, &child_stop);
+                prefetch(next.backend, local_stop);
+                drop(next);
                 start.zip(observe::now())
             });
             if child.is_err() {
@@ -3150,7 +3174,9 @@ impl KernelBackend for ClusterComputeBackend {
             }
             let cancel = StopPrefetch(&child_stop);
             let foreground_start = observe::now();
-            let success = foreground(self);
+            let current = ForecastBranch::enter(self, ForecastScope::Foreground(call));
+            let success = foreground(current.backend);
+            drop(current);
             let foreground_end = observe::now();
             if let Ok(child) = child {
                 // The fork shares the cancel watch. Callers can also stop a
@@ -4018,7 +4044,8 @@ impl KernelBackend for ClusterComputeBackend {
         stop: &AtomicBool,
         on_chunk: &mut StreamChunkCallback<'_>,
     ) -> Result<(), ProtoError> {
-        if stop.load(Ordering::Acquire) || *self.cancel.borrow() {
+        if stop.load(Ordering::Acquire) || *self.cancel.borrow() || self.dispatch.yield_requested()
+        {
             return Err(ProtoError::Cancelled);
         }
         match stream {
@@ -4101,6 +4128,9 @@ impl KernelBackend for ClusterComputeBackend {
         units: usize,
         max_parallelism: usize,
     ) {
+        if units > 0 && self.dispatch.yield_requested() {
+            return;
+        }
         let Some(task_id) = self.dispatch.workload.task_id() else {
             return;
         };
@@ -4113,16 +4143,19 @@ impl KernelBackend for ClusterComputeBackend {
             return;
         };
         let seq = self.dispatch.cluster.next_id();
-        self.dispatch.cluster.forecast(SupplyForecast {
-            task_id,
-            run_epoch,
-            stage: stage.to_owned(),
-            spec,
-            seq,
-            units,
-            max_parallelism: max_parallelism.min(units),
-            expires_at: Instant::now() + Duration::from_secs(600),
-        });
+        self.dispatch.cluster.forecast_in(
+            self.dispatch.forecast_scope,
+            SupplyForecast {
+                task_id,
+                run_epoch,
+                stage: stage.to_owned(),
+                spec,
+                seq,
+                units,
+                max_parallelism: max_parallelism.min(units),
+                expires_at: Instant::now() + Duration::from_secs(600),
+            },
+        );
     }
     fn execute_request(
         &mut self,
