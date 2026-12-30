@@ -82,7 +82,7 @@ fn synthetic_market() -> (TempDir, DataStore, Vec<TradeDate>) {
 
 #[test]
 fn protocol_v51_heterogeneous_meta_combine_eval_export_corr_and_depth_guard() {
-    assert_eq!(PROTOCOL_VERSION, 55);
+    assert_eq!(PROTOCOL_VERSION, 56);
     let (_dir, store, dates) = synthetic_market();
     #[cfg(feature = "backtest")]
     let manifest_id = qsuite_data_engine::DataEngine::new(store.clone())

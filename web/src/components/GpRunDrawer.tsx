@@ -7,7 +7,7 @@ import type {
   GpSeedMode,
 } from '../api/types';
 import { AppLink } from './AppLink';
-import { gpStages, statuses } from './ConsoleUI';
+import { gpStages, qualityDiagnostics, statuses } from './ConsoleUI';
 import FactorDrawer from './FactorDrawer';
 import { Dialog, Empty, ErrorText, decimalText, errorMessage, useQuery } from './ui';
 import type { Notify } from './ui';
@@ -346,6 +346,8 @@ export default function GpRunDrawer({
                             <td className="numeric mono">{elite.max_range_corr != null ? elite.max_range_corr.toFixed(2) : '—'}</td>
                             <td className={`nowrap ${gpOutcomeTone(elite.outcome)}`}>
                               {outcomeLabels[elite.outcome]}
+                              {elite.outcome === 'gate1_failed' && qualityDiagnostics(elite.diagnostic_json).map(reason =>
+                                <div key={reason}>{reason}</div>)}
                             </td>
                           </tr>
                         );

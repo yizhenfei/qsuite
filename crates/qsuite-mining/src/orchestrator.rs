@@ -2300,14 +2300,15 @@ impl<'a> MineOrchestrator<'a> {
         let description =
             (!candidate.hypothesis.trim().is_empty()).then_some(candidate.hypothesis.as_str());
         // A stricter task must not blacklist the expression for other LLM or GP jobs.
-        let task_only_style_rejection = task_restricted_probe
-            || is_task_only_style_rejection(
+        let task_only_rejection = task_restricted_probe
+            || is_task_only_rejection(
                 &style_failures,
+                &verdict,
                 &report,
                 universe_avg,
                 session.arena_gate.as_ref(),
             );
-        let reserve = if !style_failures.is_empty() || task_restricted_probe {
+        let reserve = if !style_failures.is_empty() || task_only_rejection {
             false
         } else {
             match &conflict_preview(&conflicts) {
@@ -2775,7 +2776,9 @@ impl<'a> MineOrchestrator<'a> {
                             }
                             let mut detail = json!({
                                 "failures": verdict.failures,
-                                "coverage_ratio": verdict.coverage_ratio
+                                "coverage_ratio": verdict.coverage_ratio,
+                                "positive_month_ratio": verdict.positive_month_ratio,
+                                "max_single_month_pnl_share": verdict.max_single_month_pnl_share,
                             });
                             if !style_failures.is_empty() {
                                 detail["style_failures"] = json!(style_failures);
@@ -2812,7 +2815,7 @@ impl<'a> MineOrchestrator<'a> {
                         diagnostic["window_probe"] =
                             json!({"style_failures": probe_style_failures});
                     }
-                    if !task_only_style_rejection
+                    if !task_only_rejection
                         && factor_id.is_none()
                         && let Ok(market) = session.market.parse::<qsuite_core::MarketDomain>()
                         && let Ok(compiled) = qsuite_factor::compile_expr(market, &expr_toml)
@@ -3088,18 +3091,19 @@ impl MineOrchestrator<'_> {
                 // Reserving or blacklisting the original would also block every
                 // variant that a less restrictive task could have selected.
                 for (window, variant) in group.variants {
-                    if let Some(Ok(eval)) = variant.evaluation
-                        && !eval.style_failures.is_empty()
-                    {
-                        original.task_restricted_probe |= is_task_only_style_rejection(
+                    if let Some(Ok(eval)) = variant.evaluation {
+                        original.task_restricted_probe |= is_task_only_rejection(
                             &eval.style_failures,
+                            &eval.verdict,
                             &eval.report,
                             eval.universe_avg,
                             session.arena_gate.as_ref(),
                         );
-                        original
-                            .probe_style_failures
-                            .insert(window, eval.style_failures);
+                        if !eval.style_failures.is_empty() {
+                            original
+                                .probe_style_failures
+                                .insert(window, eval.style_failures);
+                        }
                     }
                 }
                 continue;

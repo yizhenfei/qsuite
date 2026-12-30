@@ -86,6 +86,7 @@ fn sample_study_report(expr_hash: &str) -> FactorEvalReport {
             fitness: Some(1.3),
         },
         constraints: ConstraintStats::default(),
+        monthly_breakdown: Vec::new(),
         yearly_breakdown: Vec::new(),
         quantiles: None,
         daily: Vec::new(),

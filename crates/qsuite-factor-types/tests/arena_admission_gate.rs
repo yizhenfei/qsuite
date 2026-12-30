@@ -112,6 +112,7 @@ fn arena_admission_gate_tighten_and_floor_enforcement_cover_all_fields() {
             min_rank_ic_mean: true,
             min_rank_ic_ann_ir: false,
             min_ic_periods: true,
+            ..Default::default()
         },
     );
     assert_eq!(explicit_gate.min_rank_ic_mean, 0.015);

@@ -544,6 +544,7 @@ impl FactorService {
             scope_coverage: None,
             research: Default::default(),
             yearly_breakdown: Vec::new(),
+            monthly_breakdown: Vec::new(),
             quantiles: None,
         })?;
         let timestamp = now();
@@ -1054,6 +1055,7 @@ impl FactorService {
             scope_coverage: None,
             research: Default::default(),
             yearly_breakdown: Vec::new(),
+            monthly_breakdown: Vec::new(),
             quantiles: None,
         })?;
         let timestamp = now();
@@ -2206,6 +2208,7 @@ pub(super) fn archive_arena_eval_with_horizon_check(
         scope_coverage: report.scope_coverage.clone(),
         research: report.research,
         yearly_breakdown: report.yearly_breakdown.clone(),
+        monthly_breakdown: report.monthly_breakdown.clone(),
         quantiles: report.quantiles.clone(),
     })?;
     let p = &report.portfolio;
@@ -2441,6 +2444,7 @@ pub(super) fn upsert_eval_report(
         scope_coverage: report.scope_coverage.clone(),
         research: report.research,
         yearly_breakdown: report.yearly_breakdown.clone(),
+        monthly_breakdown: report.monthly_breakdown.clone(),
         quantiles: report.quantiles.clone(),
     })?;
     let c = &report.config;

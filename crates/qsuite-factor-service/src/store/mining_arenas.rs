@@ -2,7 +2,7 @@ use super::*;
 use FactorServiceError::{Conflict, InvalidInput, NotFound};
 use qsuite_core::{CryptoInstrumentId, SecurityId, TradeDate};
 use qsuite_factor_types::eval::{ExecPriceMode, NeutralizeMode, UniverseSpec};
-use qsuite_factor_types::gate::StyleGateConfig;
+use qsuite_factor_types::gate::{ArenaAdmissionGate, StyleGateConfig};
 use std::collections::BTreeMap;
 
 pub(crate) fn has_table(db: &Connection, name: &str) -> Result<bool> {
@@ -231,7 +231,43 @@ fn validate_arena_contract(
     Ok((start, end))
 }
 
+fn validate_period_gates(
+    market: &str,
+    gates: &ArenaAdmissionGate,
+    patch: Option<&UpdateMiningArenaInput<'_>>,
+) -> Result<()> {
+    if market == "crypto" {
+        // A reset to "inherit" also counts as a supplied cross-market field.
+        let mut unsupported = Vec::new();
+        macro_rules! check_field {
+            ($field:ident) => {
+                if gates.$field.is_some()
+                    || patch.is_some_and(|p| matches!(p.$field, ArenaGatePatch::Inherit))
+                {
+                    unsupported.push(stringify!($field));
+                }
+            };
+        }
+        check_field!(min_ic_periods);
+        check_field!(min_positive_year_ratio);
+        check_field!(max_single_year_pnl_share);
+        check_field!(min_positive_month_ratio);
+        check_field!(max_single_month_pnl_share);
+        if !unsupported.is_empty() {
+            return Err(InvalidInput(format!(
+                "crypto mining arenas do not support cross-sectional admission gate fields: {}",
+                unsupported.join(", ")
+            )));
+        }
+    }
+    gates
+        .validate()
+        .map_err(|key| InvalidInput(format!("invalid {key}")))
+}
+
 fn read_range(r: &rusqlite::Row<'_>) -> Result<MiningArenaRecord> {
+    let periods: ArenaAdmissionGate =
+        serde_json::from_str(&r.get::<_, String>("period_gates_json")?)?;
     Ok(MiningArenaRecord {
         id: r.get("id")?,
         market: r.get("market")?,
@@ -252,6 +288,11 @@ fn read_range(r: &rusqlite::Row<'_>) -> Result<MiningArenaRecord> {
         min_rank_autocorr_1d: r.get("min_rank_autocorr_1d")?,
         min_rank_ic: r.get("min_rank_ic")?,
         min_rank_ic_ann_ir: r.get("min_rank_ic_ann_ir")?,
+        min_ic_periods: periods.min_ic_periods,
+        min_positive_year_ratio: periods.min_positive_year_ratio,
+        max_single_year_pnl_share: periods.max_single_year_pnl_share,
+        min_positive_month_ratio: periods.min_positive_month_ratio,
+        max_single_month_pnl_share: periods.max_single_month_pnl_share,
         min_corr_vol: r.get("min_corr_vol")?,
         min_corr_size: r.get("min_corr_size")?,
         max_corr_vol: r.get("max_corr_vol")?,
@@ -849,6 +890,15 @@ impl FactorService {
             max_corr_size: input.max_corr_size,
             max_abs_corr_size: input.max_abs_corr_size,
         };
+        let periods = ArenaAdmissionGate {
+            min_ic_periods: input.min_ic_periods,
+            min_positive_year_ratio: input.min_positive_year_ratio,
+            max_single_year_pnl_share: input.max_single_year_pnl_share,
+            min_positive_month_ratio: input.min_positive_month_ratio,
+            max_single_month_pnl_share: input.max_single_month_pnl_share,
+            ..Default::default()
+        };
+        validate_period_gates(input.market, &periods, None)?;
         validate_arena_style(&style, input.market, input.universe)?;
         let name = validate_arena_name(tx, input.name, 0)?;
         let ic_horizon = input.ic_horizon.unwrap_or(1);
@@ -879,8 +929,8 @@ impl FactorService {
                 max_two_sided_turnover, min_margin_bps, min_rank_autocorr_1d,
                 min_rank_ic, min_rank_ic_ann_ir,
                 min_corr_vol, min_corr_size, max_corr_vol, max_abs_corr_vol, max_corr_size, max_abs_corr_size,
-                status, created_at, updated_at
-            ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,'active',?25,?25)
+                status, created_at, updated_at, period_gates_json
+            ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,'active',?25,?25,?26)
             RETURNING id",
             params![
                 input.market,
@@ -908,6 +958,7 @@ impl FactorService {
                 style.max_corr_size,
                 style.max_abs_corr_size,
                 stamp,
+                serde_json::to_string(&periods)?,
             ],
             |r| r.get::<_, i64>(0),
         )?;
@@ -1082,6 +1133,23 @@ impl FactorService {
                 .max_abs_corr_size
                 .unwrap_or(existing.max_abs_corr_size),
         };
+        let periods = ArenaAdmissionGate {
+            min_ic_periods: input.min_ic_periods.apply(existing.min_ic_periods),
+            min_positive_year_ratio: input
+                .min_positive_year_ratio
+                .apply(existing.min_positive_year_ratio),
+            max_single_year_pnl_share: input
+                .max_single_year_pnl_share
+                .apply(existing.max_single_year_pnl_share),
+            min_positive_month_ratio: input
+                .min_positive_month_ratio
+                .apply(existing.min_positive_month_ratio),
+            max_single_month_pnl_share: input
+                .max_single_month_pnl_share
+                .apply(existing.max_single_month_pnl_share),
+            ..Default::default()
+        };
+        validate_period_gates(&existing.market, &periods, Some(&input))?;
         validate_arena_style(&style, &existing.market, universe)?;
         if existing.market == "crypto" {
             validate_crypto_no_cross_sectional_gates(
@@ -1129,6 +1197,11 @@ impl FactorService {
             || opt_f64_changed(input.min_rank_autocorr_1d, existing.min_rank_autocorr_1d)
             || opt_f64_changed(input.min_rank_ic, existing.min_rank_ic)
             || opt_f64_changed(input.min_rank_ic_ann_ir, existing.min_rank_ic_ann_ir)
+            || periods.min_ic_periods != existing.min_ic_periods
+            || periods.min_positive_year_ratio != existing.min_positive_year_ratio
+            || periods.max_single_year_pnl_share != existing.max_single_year_pnl_share
+            || periods.min_positive_month_ratio != existing.min_positive_month_ratio
+            || periods.max_single_month_pnl_share != existing.max_single_month_pnl_share
             || style != existing.style_gate();
         if locked && contract_changed {
             return Err(Conflict(format!(
@@ -1189,7 +1262,7 @@ impl FactorService {
                 max_two_sided_turnover=?14, min_margin_bps=?15, min_rank_autocorr_1d=?16,
                 min_rank_ic=?17, min_rank_ic_ann_ir=?18,
                 min_corr_vol=?19, min_corr_size=?20, max_corr_vol=?21, max_abs_corr_vol=?22,
-                max_corr_size=?23, max_abs_corr_size=?24, status=?25, updated_at=?26
+                max_corr_size=?23, max_abs_corr_size=?24, status=?25, updated_at=?26, period_gates_json=?27
              WHERE id=?1",
             params![
                 id,
@@ -1218,6 +1291,7 @@ impl FactorService {
                 style.max_abs_corr_size,
                 status.to_string(),
                 now(),
+                serde_json::to_string(&periods)?,
             ],
         )?;
         let cancelled = if status == MiningArenaStatus::Archived

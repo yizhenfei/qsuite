@@ -47,6 +47,8 @@ pub enum QualityFailure {
     LowRankAutocorr,
     UnstablePeriods,
     SinglePeriodConcentration,
+    UnstableMonths,
+    SingleMonthConcentration,
     StyleExposure,
 }
 
@@ -56,6 +58,10 @@ pub struct QualityVerdict {
     pub coverage_ratio: f64,
     pub positive_period_ratio: f64,
     pub max_single_period_share: f64,
+    #[serde(default)]
+    pub positive_month_ratio: Option<f64>,
+    #[serde(default)]
+    pub max_single_month_pnl_share: Option<f64>,
     pub failures: Vec<QualityFailure>,
 }
 
@@ -67,28 +73,88 @@ fn at_most(value: Option<f64>, max: f64) -> bool {
     value.is_some_and(|x| x.is_finite() && x <= max)
 }
 
-fn yearly_period_stats(report: &FactorEvalReport) -> (bool, bool, f64, f64) {
-    let (mut positive, mut total, mut largest) = (0, 0.0, 0.0_f64);
-    let years = &report.yearly_breakdown;
-    let yearly_valid = !years.is_empty() && years.iter().all(|y| y.excess_pnl.is_finite());
-    for pnl in years.iter().map(|y| y.excess_pnl).filter(|&pnl| pnl > 0.0) {
-        positive += 1;
-        total += pnl;
-        largest = largest.max(pnl);
+fn period_stats(pnls: impl ExactSizeIterator<Item = f64>) -> (Option<f64>, Option<f64>) {
+    let count = pnls.len();
+    let (mut positive, mut total, mut largest) = (0_usize, 0.0, 0.0_f64);
+    for pnl in pnls {
+        if !pnl.is_finite() {
+            return (None, None);
+        }
+        if pnl > 0.0 {
+            positive += 1;
+            total += pnl;
+            largest = largest.max(pnl);
+        }
     }
-    let positive_period_ratio = if yearly_valid {
-        positive as f64 / years.len() as f64
+    if count == 0 {
+        return (None, None);
+    }
+    let share = if total.is_finite() && total > 0.0 {
+        Some(largest / total)
     } else {
-        0.0
+        None
     };
-    let share_valid = yearly_valid && total.is_finite() && total > 0.0;
-    let max_single_period_share = if share_valid { largest / total } else { 1.0 };
-    (
-        yearly_valid,
-        share_valid,
-        positive_period_ratio,
-        max_single_period_share,
-    )
+    (Some(positive as f64 / count as f64), share)
+}
+
+struct StabilityLimits {
+    min_positive_year_ratio: Option<f64>,
+    max_single_year_pnl_share: Option<f64>,
+    min_positive_month_ratio: Option<f64>,
+    max_single_month_pnl_share: Option<f64>,
+}
+
+fn finish_verdict(
+    report: &FactorEvalReport,
+    coverage_ratio: f64,
+    mut failures: Vec<QualityFailure>,
+    limits: StabilityLimits,
+) -> QualityVerdict {
+    let (year_ratio, year_share) =
+        period_stats(report.yearly_breakdown.iter().map(|y| y.excess_pnl));
+    // Older reports can still be evaluated when the original daily series is available.
+    let from_daily;
+    let months = if report.monthly_breakdown.is_empty() {
+        from_daily = qsuite_eval::monthly_breakdown(&report.daily);
+        &from_daily
+    } else {
+        &report.monthly_breakdown
+    };
+    let (month_ratio, month_share) = period_stats(months.iter().map(|m| m.excess_pnl));
+    if limits
+        .min_positive_year_ratio
+        .is_some_and(|min| !at_least(year_ratio, min))
+    {
+        failures.push(QualityFailure::UnstablePeriods);
+    }
+    if limits
+        .max_single_year_pnl_share
+        .is_some_and(|max| !at_most(year_share, max))
+    {
+        failures.push(QualityFailure::SinglePeriodConcentration);
+    }
+    // Monthly gates require positive excess P&L even at a zero win-rate floor.
+    if limits
+        .min_positive_month_ratio
+        .is_some_and(|min| month_share.is_none() || !at_least(month_ratio, min))
+    {
+        failures.push(QualityFailure::UnstableMonths);
+    }
+    if limits
+        .max_single_month_pnl_share
+        .is_some_and(|max| !at_most(month_share, max))
+    {
+        failures.push(QualityFailure::SingleMonthConcentration);
+    }
+    QualityVerdict {
+        passed: failures.is_empty(),
+        coverage_ratio,
+        positive_period_ratio: year_ratio.unwrap_or(0.0),
+        max_single_period_share: year_share.unwrap_or(1.0),
+        positive_month_ratio: month_ratio,
+        max_single_month_pnl_share: month_share,
+        failures,
+    }
 }
 
 fn signal_checks(
@@ -104,7 +170,7 @@ fn signal_checks(
         if valid { coverage } else { 0.0 },
         [
             valid && coverage >= cfg.min_coverage_ratio,
-            ic.periods >= cfg.min_ic_periods,
+            cfg.min_ic_periods.is_none_or(|min| ic.periods >= min),
             at_least(ic.mean, cfg.min_rank_ic_mean),
             at_least(ic.annualized_ir, cfg.min_rank_ic_ann_ir),
             at_least(ic.t_stat, cfg.min_rank_ic_t_stat),
@@ -138,8 +204,6 @@ pub fn evaluate_quality_gate(
     };
     let (coverage_ratio, [coverage, periods, mean, ir, t_stat]) =
         signal_checks(ic, pool_count, universe_count, cfg);
-    let (yearly_valid, share_valid, positive_period_ratio, max_single_period_share) =
-        yearly_period_stats(report);
     let monotonicity = report.quantiles.as_ref().and_then(|q| q.monotonicity);
     let turnover_ok = cfg
         .max_two_sided_turnover
@@ -170,16 +234,18 @@ pub fn evaluate_quality_gate(
         LowTurnoverMargin: at_least(p.margin_bps, cfg.min_margin_bps),
         HighTurnover: turnover_ok,
         LowRankAutocorr: autocorr_ok,
-        UnstablePeriods: yearly_valid && positive_period_ratio >= cfg.min_positive_year_ratio,
-        SinglePeriodConcentration: share_valid && max_single_period_share <= cfg.max_single_year_pnl_share,
     }
-    QualityVerdict {
-        passed: failures.is_empty(),
+    finish_verdict(
+        report,
         coverage_ratio,
-        positive_period_ratio,
-        max_single_period_share,
         failures,
-    }
+        StabilityLimits {
+            min_positive_year_ratio: cfg.min_positive_year_ratio,
+            max_single_year_pnl_share: cfg.max_single_year_pnl_share,
+            min_positive_month_ratio: cfg.min_positive_month_ratio,
+            max_single_month_pnl_share: cfg.max_single_month_pnl_share,
+        },
+    )
 }
 
 /// Evaluates only the mining arena's configured cross-sectional admission gates
@@ -201,9 +267,15 @@ pub fn evaluate_arena_admission_gate(
     } else {
         0.0
     };
-    let (_, _, positive_period_ratio, max_single_period_share) = yearly_period_stats(report);
     let rank_autocorr_1d = report.research.as_ref().and_then(|r| r.rank_autocorr_1d);
     let mut failures = Vec::new();
+    if gate
+        .min_ic_periods
+        .flatten()
+        .is_some_and(|min| report.rank_ic.periods < min)
+    {
+        failures.push(QualityFailure::InsufficientPeriods);
+    }
     if let Some(min_ic) = gate.min_rank_ic
         && !at_least(report.rank_ic.mean, min_ic)
     {
@@ -232,24 +304,54 @@ pub fn evaluate_arena_admission_gate(
     if !gate.style_gate().evaluate(report).is_empty() {
         failures.push(QualityFailure::StyleExposure);
     }
-    QualityVerdict {
-        passed: failures.is_empty(),
+    finish_verdict(
+        report,
         coverage_ratio,
-        positive_period_ratio,
-        max_single_period_share,
         failures,
-    }
+        StabilityLimits {
+            min_positive_year_ratio: gate.min_positive_year_ratio.flatten(),
+            max_single_year_pnl_share: gate.max_single_year_pnl_share.flatten(),
+            min_positive_month_ratio: gate.min_positive_month_ratio.flatten(),
+            max_single_month_pnl_share: gate.max_single_month_pnl_share.flatten(),
+        },
+    )
 }
 
-/// A style failure is private only when the candidate passes every shared
-/// arena threshold. The task's own quality verdict can include stricter limits.
-pub fn is_task_only_style_rejection(
-    failures: &[StyleFailure],
+/// Keep a task's stricter style or period limits out of the shared rejection
+/// cache. An unconfigured arena retains its legacy period rejection policy.
+pub fn is_task_only_rejection(
+    style_failures: &[StyleFailure],
+    verdict: &QualityVerdict,
     report: &FactorEvalReport,
     universe_avg: f64,
     arena: Option<&ArenaAdmissionGate>,
 ) -> bool {
-    !failures.is_empty()
+    use QualityFailure::*;
+    let defaults = QualityGateConfig::defaults_for_horizon(report.config.ic_horizon);
+    let restricted = !style_failures.is_empty()
+        || verdict.failures.iter().any(|failure| match failure {
+            UnstableMonths | SingleMonthConcentration => true,
+            InsufficientPeriods => {
+                arena.is_some_and(|g| g.min_ic_periods.is_some())
+                    || defaults
+                        .min_ic_periods
+                        .is_none_or(|n| report.rank_ic.periods >= n)
+            }
+            UnstablePeriods => {
+                arena.is_some_and(|g| g.min_positive_year_ratio.is_some())
+                    || defaults
+                        .min_positive_year_ratio
+                        .is_none_or(|n| verdict.positive_period_ratio >= n)
+            }
+            SinglePeriodConcentration => {
+                arena.is_some_and(|g| g.max_single_year_pnl_share.is_some())
+                    || defaults
+                        .max_single_year_pnl_share
+                        .is_none_or(|n| verdict.max_single_period_share <= n)
+            }
+            _ => false,
+        });
+    restricted
         && arena.is_none_or(|gate| evaluate_arena_admission_gate(report, universe_avg, gate).passed)
 }
 
@@ -706,6 +808,9 @@ pub fn verify_eval_report_fee_bps(
 pub use qsuite_factor_types::gate::*;
 
 #[cfg(test)]
+mod period_tests;
+
+#[cfg(test)]
 mod ts_gate_tests {
     use super::*;
     use qsuite_eval::{TimeSeriesEvalMetrics, TimeSeriesEvalReport, TimeSeriesPositionMode};
@@ -998,8 +1103,7 @@ mod ts_gate_tests {
         assert!(validate_candidate_eval_report(cs_expr, &cs_cfg, "m1", &cs_rep).is_err());
     }
 
-    #[test]
-    fn verify_eval_report_fee_bps_enforces_exact_normalized_match() {
+    pub(super) fn sample_cross_sectional_report() -> FactorEvalReport {
         let day = "2024-01-02".parse().unwrap();
         let ic = IcSummary {
             periods: 0,
@@ -1010,7 +1114,7 @@ mod ts_gate_tests {
             t_stat: None,
             win_rate: None,
         };
-        let mut report = FactorEvalReport {
+        FactorEvalReport {
             scope_coverage: None,
             research: None,
             expr_hash: "h".into(),
@@ -1056,10 +1160,17 @@ mod ts_gate_tests {
             },
             constraints: Default::default(),
             yearly_breakdown: vec![],
+            monthly_breakdown: vec![],
             quantiles: None,
             daily: vec![],
             ic_series: vec![],
-        };
+        }
+    }
+
+    #[test]
+    fn verify_eval_report_fee_bps_enforces_exact_normalized_match() {
+        let mut report = sample_cross_sectional_report();
+        let day = report.config.start_date;
         assert!(verify_eval_report_fee_bps(&report, 0.0).is_ok());
         assert!(verify_eval_report_fee_bps(&report, 15.0).is_err());
         report.config.fee_bps = 15.0;

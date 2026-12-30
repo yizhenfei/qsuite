@@ -1,12 +1,13 @@
 use super::*;
 use qsuite_factor_service::{
-    ArenaImportDetail, ArenaImportOptions, ArenaImportOutcome, ArenaImportRunPage,
+    ArenaGatePatch, ArenaImportDetail, ArenaImportOptions, ArenaImportOutcome, ArenaImportRunPage,
     ArenaImportRunRecord, CreateMiningArenaInput, FactorKind, FactorSortField, FactorSortOrder,
     GpMiningRunRecord, GruMiningAttemptRecord, GruMiningRunRecord, ListMiningArenaFactorsQuery,
     ListMiningArenasQuery, MiningArenaDetail, MiningArenaFactorOrigin, MiningArenaFactorPage,
     MiningArenaFactorStatus, MiningArenaPage, MiningArenaRecord, MiningArenaStatus,
     UpdateMiningArenaInput,
 };
+use qsuite_factor_types::gate::deserialize_override;
 use qsuite_jobs::{
     FactorEvalJobRecord, GpMiningRunDetailResponse, StartGpRun, StartGruRun, SubmitFactorEval,
 };
@@ -169,6 +170,16 @@ struct CreateRangeBody {
     min_rank_ic: Option<f64>,
     #[serde(default)]
     min_rank_ic_ann_ir: Option<f64>,
+    #[serde(default, deserialize_with = "deserialize_override")]
+    min_ic_periods: Option<Option<usize>>,
+    #[serde(default, deserialize_with = "deserialize_override")]
+    min_positive_year_ratio: Option<Option<f64>>,
+    #[serde(default, deserialize_with = "deserialize_override")]
+    max_single_year_pnl_share: Option<Option<f64>>,
+    #[serde(default, deserialize_with = "deserialize_override")]
+    min_positive_month_ratio: Option<Option<f64>>,
+    #[serde(default, deserialize_with = "deserialize_override")]
+    max_single_month_pnl_share: Option<Option<f64>>,
     #[serde(default)]
     min_corr_vol: Option<f64>,
     #[serde(default)]
@@ -209,6 +220,11 @@ async fn create(
                 min_rank_autocorr_1d: body.min_rank_autocorr_1d,
                 min_rank_ic: body.min_rank_ic,
                 min_rank_ic_ann_ir: body.min_rank_ic_ann_ir,
+                min_ic_periods: body.min_ic_periods,
+                min_positive_year_ratio: body.min_positive_year_ratio,
+                max_single_year_pnl_share: body.max_single_year_pnl_share,
+                min_positive_month_ratio: body.min_positive_month_ratio,
+                max_single_month_pnl_share: body.max_single_month_pnl_share,
                 min_corr_vol: body.min_corr_vol,
                 min_corr_size: body.min_corr_size,
                 max_corr_vol: body.max_corr_vol,
@@ -255,6 +271,16 @@ struct UpdateRangeBody {
     min_rank_ic: Option<Option<f64>>,
     #[serde(default, deserialize_with = "deserialize_double_option_f64")]
     min_rank_ic_ann_ir: Option<Option<f64>>,
+    #[serde(default)]
+    min_ic_periods: ArenaGatePatch<usize>,
+    #[serde(default)]
+    min_positive_year_ratio: ArenaGatePatch<f64>,
+    #[serde(default)]
+    max_single_year_pnl_share: ArenaGatePatch<f64>,
+    #[serde(default)]
+    min_positive_month_ratio: ArenaGatePatch<f64>,
+    #[serde(default)]
+    max_single_month_pnl_share: ArenaGatePatch<f64>,
     #[serde(default, deserialize_with = "deserialize_double_option_f64")]
     min_corr_vol: Option<Option<f64>>,
     #[serde(default, deserialize_with = "deserialize_double_option_f64")]
@@ -297,6 +323,11 @@ async fn update(
                     min_rank_autocorr_1d: body.min_rank_autocorr_1d,
                     min_rank_ic: body.min_rank_ic,
                     min_rank_ic_ann_ir: body.min_rank_ic_ann_ir,
+                    min_ic_periods: body.min_ic_periods,
+                    min_positive_year_ratio: body.min_positive_year_ratio,
+                    max_single_year_pnl_share: body.max_single_year_pnl_share,
+                    min_positive_month_ratio: body.min_positive_month_ratio,
+                    max_single_month_pnl_share: body.max_single_month_pnl_share,
                     min_corr_vol: body.min_corr_vol,
                     min_corr_size: body.min_corr_size,
                     max_corr_vol: body.max_corr_vol,

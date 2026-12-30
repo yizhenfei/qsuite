@@ -47,7 +47,7 @@ fn config_defaults_and_conversion() {
     assert_eq!(cfg.llm.crowded_library_limit, 12);
     assert_eq!(cfg.complexity_gate.max_ast_nodes, 64);
     let quality = cfg.quality_gate;
-    assert_eq!(quality.min_ic_periods, 200);
+    assert_eq!(quality.min_ic_periods, Some(200));
     for (actual, expected) in [
         (quality.min_rank_ic_mean, 0.015_f64),
         (quality.min_rank_ic_ann_ir, 1.00),
@@ -56,8 +56,8 @@ fn config_defaults_and_conversion() {
         (quality.min_ir, 0.80),
         (quality.min_fitness, 0.25),
         (quality.min_margin_bps, 2.0),
-        (quality.min_positive_year_ratio, 0.60),
-        (quality.max_single_year_pnl_share, 0.60),
+        (quality.min_positive_year_ratio.unwrap(), 0.60),
+        (quality.max_single_year_pnl_share.unwrap(), 0.60),
     ] {
         assert_eq!(actual.to_bits(), expected.to_bits());
     }
@@ -336,6 +336,8 @@ fn failed_quality_gate(coverage_ratio: f64, positive_period_ratio: f64) -> Quali
         passed: false,
         coverage_ratio,
         positive_period_ratio,
+        positive_month_ratio: None,
+        max_single_month_pnl_share: None,
         max_single_period_share: 0.7654321,
         failures: vec![QualityFailure::WeakRankIc],
     }
@@ -690,6 +692,7 @@ fn boundary_report() -> FactorEvalReport {
         ic: rank_ic.clone(),
         rank_ic,
         portfolio,
+        monthly_breakdown: Vec::new(),
         yearly_breakdown,
         constraints: ConstraintStats {
             limit_up_blocked_ratio: 0.05,

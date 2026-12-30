@@ -225,6 +225,7 @@ pub(crate) fn report(factor: &FactorRecord, universe: &str) -> FactorEvalReport 
         rank_ic: ic,
         portfolio: portfolio.clone(),
         constraints: Default::default(),
+        monthly_breakdown: Vec::new(),
         yearly_breakdown: vec![YearlyMetrics {
             year: 2025,
             trading_days: 1,

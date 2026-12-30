@@ -109,6 +109,7 @@ fn make_eval_report(expr_hash: &str, cfg_hash: &str, fee_bps: f64) -> FactorEval
         constraints: ConstraintStats::default(),
         quantiles: None,
         research: Some(ResearchMetrics::default()),
+        monthly_breakdown: Vec::new(),
         yearly_breakdown: Vec::new(),
         daily: Vec::new(),
         ic_series: Vec::new(),

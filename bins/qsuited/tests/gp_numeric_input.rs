@@ -123,7 +123,7 @@ async fn gp_rejects_wrong_numeric_types_and_duplicates_before_creating_work() {
     .await;
     let config: GpMineConfig = serde_json::from_str(run["config_json"].as_str().unwrap()).unwrap();
     assert_eq!(run["status"], "queued");
-    assert_eq!(config.quality_gate.min_ic_periods, 40);
+    assert_eq!(config.quality_gate.min_ic_periods, Some(40));
     assert_eq!(config.fitness.min_ic_periods, 24);
     assert_eq!(
         json!([

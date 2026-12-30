@@ -237,6 +237,7 @@ fn make_eval_report(
             top5_one_sided_turnover_5d: Some(0.18),
             ..Default::default()
         }),
+        monthly_breakdown: Vec::new(),
         yearly_breakdown: Vec::<YearlyMetrics>::new(),
         quantiles: None,
         daily: Vec::new(),

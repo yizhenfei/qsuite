@@ -749,7 +749,7 @@ pub struct GruMineConfig {
     pub eval: GruMineEvalConfig,
     pub walk_forward: GruWalkForwardConfig,
     pub search: GruSearchConfig,
-    #[serde(default)]
+    #[serde(default, with = "crate::gate::QualityGateSnapshot")]
     pub quality_gate: QualityGateConfig,
     #[serde(default)]
     pub dedup_gate: DedupGateConfig,
@@ -1112,7 +1112,7 @@ sample_days = 60
         assert!(eval.quantiles);
         assert_eq!(eval.resolved_benchmark().to_string(), "000852.SH");
         assert_eq!(cfg.search.extra_factors, ["mom"]);
-        assert_eq!(cfg.quality_gate.min_ic_periods, 60);
+        assert_eq!(cfg.quality_gate.min_ic_periods, Some(60));
         assert_eq!(cfg.dedup_gate.coarse_margin.to_bits(), 0.1_f64.to_bits());
         for (before, after) in [
             ("sample_days = 60", "sample_days = 0"),

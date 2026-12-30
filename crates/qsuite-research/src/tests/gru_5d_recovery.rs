@@ -107,11 +107,11 @@ fn gru_mine_config(ic_horizon: usize, min_ic_periods: usize) -> RunConfig {
             extra_factors: vec![],
         },
         quality_gate: qsuite_factor_types::gate::QualityGateConfig {
-            min_ic_periods,
+            min_ic_periods: Some(min_ic_periods),
             min_coverage_ratio: 0.0,
             max_limit_up_blocked_ratio: 1.0,
-            max_single_year_pnl_share: 1.0,
-            min_positive_year_ratio: 0.0,
+            max_single_year_pnl_share: Some(1.0),
+            min_positive_year_ratio: Some(0.0),
             ..Default::default()
         },
         dedup_gate: Default::default(),

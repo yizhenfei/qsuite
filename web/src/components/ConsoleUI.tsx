@@ -55,8 +55,30 @@ export const qualityFailureLabels: Record<QualityFailure, string> = {
   low_rank_autocorr: '1 日秩自相关过低',
   unstable_periods: '分年稳定性不足',
   single_period_concentration: '单年收益过度集中',
+  unstable_months: '正超额月份占比不足',
+  single_month_concentration: '单月收益过度集中',
   style_exposure: '风格暴露不符合限制',
 };
+// GP stores the verdict directly, GRU nests it under quality_gate.
+export function qualityDiagnostics(raw: string): string[] {
+  try {
+    const data = JSON.parse(raw);
+    const gate = data?.quality_gate ?? data;
+    if (!Array.isArray(gate?.failures)) return [];
+    const messages: string[] = [];
+    for (const failure of gate.failures) {
+      if (typeof failure !== 'string' || !Object.hasOwn(qualityFailureLabels, failure)) continue;
+      const reason = qualityFailureLabels[failure as QualityFailure];
+      const ratio = failure === 'unstable_months' ? gate.positive_month_ratio
+        : failure === 'single_month_concentration' ? gate.max_single_month_pnl_share : undefined;
+      messages.push(Number.isFinite(ratio) ? `${reason}（${percent(ratio)}）` : reason);
+    }
+    return messages;
+  } catch {
+    return [];
+  }
+}
+
 export const taskScopeLabels: Record<'mining_arena' | 'study' | 'global', string> = {
   mining_arena: '挖掘靶场',
   study: '研究课题',

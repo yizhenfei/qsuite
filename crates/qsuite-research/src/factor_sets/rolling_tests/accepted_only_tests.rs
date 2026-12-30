@@ -147,6 +147,7 @@ impl KernelBackend for RecordingPrefetchBackend {
                                 top5_ir_5d: Some(3.0),
                                 ..Default::default()
                             }),
+                            monthly_breakdown: Vec::new(),
                             yearly_breakdown: Vec::new(),
                             quantiles: None,
                             daily: Vec::new(),
@@ -276,6 +277,7 @@ fn add_arena_factor(
         },
         constraints: qsuite_factor_types::eval::ConstraintStats::default(),
         research: Some(ResearchMetrics::default()),
+        monthly_breakdown: Vec::new(),
         yearly_breakdown: Vec::new(),
         quantiles: None,
         daily: Vec::new(),
@@ -1212,6 +1214,7 @@ fn rolling_v3_recovery_ignores_legacy_rolling_v2_last_candidate_id_truncation_an
             top5_ir_5d: Some(3.0),
             ..Default::default()
         }),
+        monthly_breakdown: Vec::new(),
         yearly_breakdown: Vec::new(),
         quantiles: None,
         daily: Vec::new(),

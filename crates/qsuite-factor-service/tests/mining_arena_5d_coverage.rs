@@ -111,6 +111,7 @@ fn sample_report(expr_hash: &str, ic_horizon: usize) -> FactorEvalReport {
             fitness: Some(0.6),
         },
         constraints: ConstraintStats::default(),
+        monthly_breakdown: Vec::new(),
         yearly_breakdown: Vec::new(),
         quantiles: None,
         daily: Vec::new(),

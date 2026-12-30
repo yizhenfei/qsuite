@@ -100,6 +100,7 @@ fn sample_report(expr_hash: &str, ic_horizon: usize, fee_bps: f64) -> FactorEval
         },
         constraints: ConstraintStats::default(),
         quantiles: None,
+        monthly_breakdown: Vec::new(),
         yearly_breakdown: Vec::new(),
         daily: Vec::new(),
         ic_series: Vec::new(),

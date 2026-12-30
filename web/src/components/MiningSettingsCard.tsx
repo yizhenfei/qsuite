@@ -1,3 +1,6 @@
+import { PeriodGateFields } from './PeriodGateFields';
+import { parsePeriodGates, periodInputsFromToml, writePeriodGatesToToml } from './periodGates';
+import type { PeriodGateInputs } from './periodGates';
 import { UniverseSelect } from './UniverseSelect';
 import { isStockOnlyNeutralize } from './studyLabels';
 import { useState } from 'react';
@@ -14,6 +17,7 @@ export default function MiningSettingsCard({ notify }: { notify: Notify }) {
   const [minutes, setMinutes] = useState<string>();
   const [base, setBase] = useState<MiningConfig>();
   const [edits, setEdits] = useState<Edits>({});
+  const [periods, setPeriods] = useState<PeriodGateInputs>();
   const [raw, setRaw] = useState<string>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
@@ -31,13 +35,24 @@ export default function MiningSettingsCard({ notify }: { notify: Notify }) {
     setEdits(next);
   }
 
+  function formToml(base: MiningConfig) {
+    const config = applyEdits(base, edits);
+    if (periods) {
+      const parsed = parsePeriodGates(periods);
+      if (!parsed.ok) throw new Error(parsed.error);
+      writePeriodGatesToToml(config.quality_gate, parsed.value);
+    }
+    return serializeConfig(config);
+  }
+
   function switchMode() {
     if (!config) return;
     try {
-      if (raw === undefined) setRaw(serializeConfig(applyEdits(config, edits)));
+      if (raw === undefined) setRaw(formToml(config));
       else {
         setBase(parseSettings(raw));
         setEdits({});
+        setPeriods(undefined);
         setRaw(undefined);
       }
       setError(undefined);
@@ -53,6 +68,7 @@ export default function MiningSettingsCard({ notify }: { notify: Notify }) {
       setMinutes(defaults.minutes);
       setBase(defaults.config);
       setEdits({});
+      setPeriods(undefined);
       if (raw !== undefined) setRaw(query.data.defaults.config_toml);
       setError(undefined);
     } catch (cause) {
@@ -69,7 +85,7 @@ export default function MiningSettingsCard({ notify }: { notify: Notify }) {
     }
     setError(undefined);
     try {
-      const toml = raw ?? serializeConfig(applyEdits(config, edits));
+      const toml = raw ?? formToml(config);
       const { eval: evaluation, window_probe, dedup_gate } = parseSettings(toml);
       if (evaluation.end_date && String(evaluation.end_date) < String(evaluation.start_date)) {
         return setError('评测结束日期不能早于开始日期');
@@ -87,6 +103,7 @@ export default function MiningSettingsCard({ notify }: { notify: Notify }) {
       setMinutes(undefined);
       setBase(undefined);
       setEdits({});
+      setPeriods(undefined);
       if (raw !== undefined) setRaw(updated.current.config_toml);
       notify('挖矿默认配置已保存，新建任务将使用此配置');
     } catch (cause) {
@@ -157,6 +174,9 @@ export default function MiningSettingsCard({ notify }: { notify: Notify }) {
                 );
               })}
             </div>
+            {name === 'quality_gate' && (
+              <PeriodGateFields values={periods ?? periodInputsFromToml(config.quality_gate)} onChange={setPeriods} />
+            )}
           </section>
         ))}
         <div className="settings-actions">

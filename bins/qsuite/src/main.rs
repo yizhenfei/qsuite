@@ -64,7 +64,7 @@ enum Command {
     #[command(subcommand)]
     Study(research::Study),
     #[command(subcommand)]
-    MiningArena(research::MiningArena),
+    MiningArena(Box<research::MiningArena>),
     #[command(subcommand)]
     Factor(research::Factor),
     #[command(subcommand)]

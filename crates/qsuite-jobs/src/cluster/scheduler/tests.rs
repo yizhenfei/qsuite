@@ -5076,6 +5076,7 @@ async fn saturated_worker_projects_worker_wait_and_preserves_backoff_precedence(
                 margin_bps: None,
             },
             constraints: qsuite_eval::ConstraintStats::default(),
+            monthly_breakdown: Vec::new(),
             yearly_breakdown: Vec::new(),
             quantiles: None,
             daily: Vec::new(),

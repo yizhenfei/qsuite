@@ -1,3 +1,4 @@
+import { periodInputsFromToml } from './periodGates';
 import { parse, stringify } from 'smol-toml';
 import type { TomlTable } from 'smol-toml';
 import { api } from '../api/client';
@@ -54,7 +55,6 @@ export const sections: { name: string; title: string; fields: Field[] }[] = [
   ] },
   { name: 'quality_gate', title: '质量门控', fields: [
     decimal('min_coverage_ratio', '最低覆盖率', 0, 1),
-    integer('min_ic_periods', '最少 IC 期数'),
     decimal('max_limit_up_blocked_ratio', '涨停受阻比例上限', 0, 1),
     decimal('min_rank_ic_mean', '最低 RankIC 均值', 0, 1),
     decimal('min_rank_ic_ann_ir', '最低 RankIC 年化 IR'),
@@ -65,8 +65,6 @@ export const sections: { name: string; title: string; fields: Field[] }[] = [
     decimal('min_margin_bps', '最低单位交易收益（基点）'),
     decimal('max_two_sided_turnover', '最大双边换手', 0),
     decimal('min_rank_autocorr_1d', '最低 1 日秩自相关', -1, 1, true),
-    decimal('min_positive_year_ratio', '最低正收益年占比', 0, 1),
-    decimal('max_single_year_pnl_share', '单年盈亏占比上限', 0, 1),
     toggle('auto_flip_sign', '自动翻转负号'),
   ] },
   { name: 'window_probe', title: '窗口尺度探测', fields: [
@@ -107,6 +105,7 @@ export function parseSettings(raw: string): MiningConfig {
       if (!valid) throw new Error(`${label}缺失或格式错误`);
     }
   }
+  periodInputsFromToml(config.quality_gate);
   for (const key of ['protocol', 'endpoint', 'model', 'api_key', 'api_key_env', 'supports_json_object', 'reasoning_effort', 'extra_prompt']) {
     if (key in config.llm) throw new Error(`全站配置不能包含 llm.${key}`);
   }

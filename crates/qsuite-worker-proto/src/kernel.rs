@@ -12,6 +12,8 @@ mod curation;
 mod gru;
 #[cfg(feature = "backtest")]
 mod market_stats;
+#[cfg(test)]
+mod monthly_tests;
 #[cfg(feature = "backtest")]
 pub mod plugin_cache;
 #[cfg(feature = "backtest")]
