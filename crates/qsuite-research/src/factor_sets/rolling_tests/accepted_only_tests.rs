@@ -1281,13 +1281,15 @@ fn rolling_v3_recovery_ignores_legacy_rolling_v2_last_candidate_id_truncation_an
         assert_eq!(res_slice.factor_ids, vec![f2]);
     }
     // f1 was cached on slice 0 (evaluated only 3 times for slices 1..=3), while f2 was evaluated 4 times (slices 0..=3).
-    let eval_ids = res_backend.evaluated_ids.lock().unwrap();
+    let foreground = res_backend.evaluated_ids.lock().unwrap();
+    let prefetched = res_backend.prefetched_ids.lock().unwrap();
+    let eval_ids = foreground.iter().chain(prefetched.iter());
     assert_eq!(
-        eval_ids.iter().filter(|&&id| id == f1).count(),
+        eval_ids.clone().filter(|&&id| id == f1).count(),
         3,
         "slice 0 cached factor_evals row for f1 must be reused during v2->v3 recovery"
     );
-    assert_eq!(eval_ids.iter().filter(|&&id| id == f2).count(), 4);
+    assert_eq!(eval_ids.filter(|&&id| id == f2).count(), 4);
 
     // Verify final checkpoint was upgraded to rolling_v3 with last_candidate_id == f2.
     let updated_plan = res_store.prepare_factor_set_build(res_task).unwrap();

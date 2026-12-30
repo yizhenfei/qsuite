@@ -93,6 +93,7 @@ async fn cancelled_diagnosis_debits_forecast_and_charges_worker_time() {
         c.scheduler.lock().unwrap().debit_forecast_item(
             WorkloadId::FactorEval(id as u64),
             1,
+            ForecastScope::Default,
             ComputeKind::EvalFactorCne5,
             1,
             1,

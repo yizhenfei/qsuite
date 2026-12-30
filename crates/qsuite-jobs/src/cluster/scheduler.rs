@@ -5,7 +5,7 @@
 #[cfg(test)]
 mod tests;
 
-use super::batch::Input;
+use super::batch::{Input, ReadyItem};
 use super::*;
 use crate::{Capacity, DemandSlice, HostRelease};
 use qsuite_storage::{
@@ -86,6 +86,22 @@ impl SchedulerDemandSnapshot {
         } else {
             30.
         }
+    }
+}
+
+/// Local identity of a producer. Both branches can report the same kind and
+/// constraints concurrently, even before either one has submitted a batch.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(super) enum ForecastScope {
+    #[default]
+    Default,
+    Foreground(u64),
+    Prefetch(u64),
+}
+
+impl ForecastScope {
+    pub fn is_prefetch(self) -> bool {
+        matches!(self, Self::Prefetch(_))
     }
 }
 
@@ -524,7 +540,7 @@ impl Chunk {
 
 pub(super) struct ComputeBatch {
     pub scan: Option<Arc<observation::Scan>>,
-    pub prefetch: bool,
+    pub forecast_scope: ForecastScope,
     pub streaming: bool,
     pub backpressure_paused: bool,
     pub buffered_result_bytes: usize,
@@ -779,7 +795,8 @@ pub(super) struct ComputeScheduler {
     pub batches: BTreeMap<u64, ComputeBatch>,
     flows: HashMap<FlowKey, Flow>,
     costs: HashMap<String, ComputeCostStat>,
-    forecasts: HashMap<(i64, String, ComputeDemandSpecKey), SupplyForecast>,
+    forecasts: HashMap<(i64, ForecastScope, String, ComputeDemandSpecKey), SupplyForecast>,
+    forecast_owners: HashMap<ForecastScope, (i64, i64)>,
     pub(super) market_waits: HashMap<(i64, i64), usize>,
     stats: SchedulerDemandSnapshot,
     surplus: HashSet<u64>,
@@ -797,6 +814,7 @@ impl Default for ComputeScheduler {
             flows: HashMap::new(),
             costs: HashMap::new(),
             forecasts: HashMap::new(),
+            forecast_owners: HashMap::new(),
             market_waits: HashMap::new(),
             stats: SchedulerDemandSnapshot::default(),
             surplus: HashSet::new(),
@@ -1721,21 +1739,26 @@ impl ComputeScheduler {
             None
         }
     }
-    pub fn debit_forecast_item(
+    fn debit_forecast_item(
         &mut self,
         task_id: WorkloadId,
         run_epoch: i64,
+        scope: ForecastScope,
         kind: ComputeKind,
         units: usize,
         parallelism_delta: usize,
     ) {
         if let Some(id) = task_id.task_id() {
             let mut rem = units;
-            for f in self.forecasts.values_mut() {
+            for ((_, producer, _, _), f) in &mut self.forecasts {
                 if rem == 0 {
                     break;
                 }
-                if f.task_id == id && f.run_epoch == run_epoch && f.spec.kind == kind && f.units > 0
+                if *producer == scope
+                    && f.task_id == id
+                    && f.run_epoch == run_epoch
+                    && f.spec.kind == kind
+                    && f.units > 0
                 {
                     let take = rem.min(f.units);
                     f.units = f.units.saturating_sub(take);
@@ -1758,41 +1781,35 @@ impl ComputeScheduler {
         }
     }
     pub fn submit(&mut self, b: ComputeBatch, priority: TaskPriority) {
-        if !b.input.is_ordered()
-            && let Some(id) = b.task_id.task_id()
-        {
-            let kind = b.input.payload.kind();
-            let mut rem = gru_batch_units(&b).unwrap_or(b.input.work_units);
-            for f in self.forecasts.values_mut() {
-                if rem == 0 {
-                    break;
-                }
-                if f.task_id == id
-                    && f.run_epoch == b.run_epoch
-                    && f.spec.kind == kind
-                    && f.units > 0
-                {
-                    let take = rem.min(f.units);
-                    f.units = f.units.saturating_sub(take);
-                    rem = rem.saturating_sub(take);
-                    if matches!(
-                        kind,
-                        ComputeKind::RunGruTrain
-                            | ComputeKind::RunCombine
-                            | ComputeKind::RunBacktest
-                            | ComputeKind::EvalSingleFactor
-                            | ComputeKind::EvalFactorCne5
-                            | ComputeKind::EvalCombine
-                            | ComputeKind::EvalGru
-                            | ComputeKind::RankCorrelation
-                    ) {
-                        f.max_parallelism = f.max_parallelism.saturating_sub(1);
-                    }
-                }
-            }
+        if !b.input.is_ordered() {
+            self.debit_forecast_item(
+                b.task_id,
+                b.run_epoch,
+                b.forecast_scope,
+                b.input.payload.kind(),
+                gru_batch_units(&b).unwrap_or(b.input.work_units),
+                1,
+            );
         }
         self.flows.entry(b.task_id.flow_key()).or_default().weight = weight(priority);
         self.batches.insert(b.batch_id, b);
+    }
+    /// The ordered producer only materializes its lookahead. Each ready
+    /// item and its matching forecast debit become visible in one snapshot.
+    pub fn enqueue_ordered(&mut self, id: u64, idx: usize, item: ReadyItem) {
+        let Some(b) = self.batches.get_mut(&id) else {
+            return;
+        };
+        let units = item.request.estimated_units().max(1);
+        b.bytes = b.bytes.saturating_add(item.bytes);
+        let parallelism = {
+            let mut input = b.input.ordered.as_ref().unwrap().lock().unwrap();
+            input.ready.insert(idx, item);
+            input.enqueued = input.enqueued.max(idx + 1);
+            input.specs[idx].max_parallelism.max(1)
+        };
+        let (task, epoch, scope, kind) = (b.task_id, b.run_epoch, b.forecast_scope, b.input.kind());
+        self.debit_forecast_item(task, epoch, scope, kind, units, parallelism);
     }
     /// Use the worker's pool size, not the number of nodes, for the peak
     /// concurrent projections. Recompute after each bisection until a node
@@ -1920,7 +1937,7 @@ impl ComputeScheduler {
             .batches
             .values()
             .filter_map(|b| {
-                if b.prefetch
+                if b.forecast_scope.is_prefetch()
                     || b.backpressure_paused
                     || b.hard_error.is_some()
                     || !b.active.is_empty()
@@ -1988,14 +2005,25 @@ impl ComputeScheduler {
                 reserved_for_starving.insert(wid, bid);
             }
         }
-        // Within a flow, use spare capacity for prefetch only after checking
-        // foreground batches. The flow's service weight and accounting are unchanged.
-        // Prioritize non-streaming nested child batches (e.g. CurateScreen submitted inside
-        // CurateInspect's on_chunk callback) over outer streaming batches of the same flow,
-        // and skip any streaming batch currently blocked on channel backpressure.
+        // Keep nested foreground calls first within their flow. A single-item
+        // PrepareSeedEval gets one turn before the foreground stream so the
+        // next window can check its cache even when every refill is busy.
+        // Only charge() advances the cursor. Retries and bulk prefetch yield.
         let mut batch_ids: Vec<u64> = {
             let mut refs: Vec<&ComputeBatch> = self.batches.values().collect();
-            refs.sort_by_key(|b| (b.prefetch, b.streaming, b.batch_id));
+            refs.sort_by_key(|b| {
+                let first_prepare = b.cursor == 0
+                    && b.retries.is_empty()
+                    && matches!(b.input.payload, ComputeRequest::PrepareSeedEval(_));
+                let rank = match (b.forecast_scope.is_prefetch(), b.streaming) {
+                    (false, false) => 0,
+                    (true, false) if first_prepare => 1,
+                    (false, true) => 2,
+                    (true, false) => 3,
+                    (true, true) => 4,
+                };
+                (rank, b.batch_id)
+            });
             refs.into_iter().map(|b| b.batch_id).collect()
         };
         let cloud_enabled = self.cloud_enabled;
@@ -3140,6 +3168,11 @@ impl ComputeScheduler {
                 (default_mem, host_mem_mb)
             };
             let wait_secs = |since: Instant| {
+                // Yielding to the foreground must not make speculative work
+                // overdue in the capacity simulation. Keep actual wait metrics.
+                if b.forecast_scope.is_prefetch() {
+                    return 0.;
+                }
                 let secs = now.saturating_duration_since(since).as_secs_f64();
                 if secs >= 1. { secs } else { 0. }
             };
@@ -3558,29 +3591,63 @@ impl WorkerCluster {
             Instant::now(),
         )
     }
+    pub(super) fn open_forecast_scope(&self, scope: ForecastScope, task: (i64, i64)) {
+        self.scheduler
+            .lock()
+            .unwrap()
+            .forecast_owners
+            .insert(scope, task);
+    }
+    pub(super) fn close_forecast_scope(&self, scope: ForecastScope) {
+        let mut s = self.scheduler.lock().unwrap();
+        s.forecast_owners.remove(&scope);
+        let before = s.forecasts.len();
+        s.forecasts.retain(|(_, owner, _, _), _| *owner != scope);
+        let mut changed = s.forecasts.len() != before;
+        // The prefetch may yield before its ticket drops. Retire its queue
+        // and forecast together, retaining active attempts for settlement.
+        if scope.is_prefetch() {
+            for b in s.batches.values_mut().filter(|b| b.forecast_scope == scope) {
+                b.cursor = b.input.ordered_enqueued();
+                b.retries.clear();
+                changed = true;
+            }
+        }
+        if changed {
+            self.scale_wake.notify_one();
+            self.updates.send_replace(());
+        }
+    }
     pub(crate) fn forecast(&self, f: SupplyForecast) {
+        self.forecast_in(ForecastScope::Default, f);
+    }
+    pub(super) fn forecast_in(&self, scope: ForecastScope, f: SupplyForecast) {
         let mut scheduler = self.scheduler.lock().unwrap();
+        let scoped = scope != ForecastScope::Default;
+        if scoped && scheduler.forecast_owners.get(&scope) != Some(&(f.task_id, f.run_epoch)) {
+            return;
+        }
         let now = Instant::now();
-        scheduler
-            .forecasts
-            .retain(|_, v| v.expires_at > now && v.units > 0);
-        let key = (f.task_id, f.stage.clone(), f.spec.key());
+        // During a branch's lifetime keep its latest sequence even after
+        // clearing or fully debiting a report, so a late update cannot revive it.
+        scheduler.forecasts.retain(|(_, owner, _, _), v| {
+            v.expires_at > now && (v.units > 0 || *owner != ForecastScope::Default)
+        });
+        let key = (f.task_id, scope, f.stage.clone(), f.spec.key());
         if let Some(old) = scheduler.forecasts.get(&key) {
             if f.run_epoch < old.run_epoch {
                 return;
             }
-            if f.run_epoch == old.run_epoch && f.seq > 0 && old.seq > 0 && f.seq < old.seq {
+            if f.run_epoch == old.run_epoch
+                && f.seq > 0
+                && old.seq > 0
+                && (f.seq < old.seq || (scoped && f.seq == old.seq))
+            {
                 return;
             }
         }
-        if f.units == 0 || f.max_parallelism == 0 {
-            if scheduler
-                .forecasts
-                .get(&key)
-                .is_some_and(|old| old.run_epoch <= f.run_epoch)
-            {
-                scheduler.forecasts.remove(&key);
-            }
+        if !scoped && (f.units == 0 || f.max_parallelism == 0) {
+            scheduler.forecasts.remove(&key);
             self.scale_wake.notify_one();
         } else if f.spec.kind != ComputeKind::FinalizeRound && f.expires_at > now {
             scheduler.forecasts.insert(key, f);
@@ -3589,6 +3656,7 @@ impl WorkerCluster {
     }
     pub(crate) fn end_epoch(&self, id: i64, epoch: i64) {
         let mut s = self.scheduler.lock().unwrap();
+        s.forecast_owners.retain(|_, task| *task != (id, epoch));
         let before = s.forecasts.len();
         s.forecasts
             .retain(|_, f| f.task_id != id || f.run_epoch != epoch);
