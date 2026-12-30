@@ -10,7 +10,7 @@ use crate::{
     sim::period_return,
 };
 use qsuite_core::{
-    RiskStatus, TradeDate, TradeStatus,
+    RiskStatus, TradeDate, TradeStatus, TradingCalendar,
     cne5::{Cne5ExposureRow, Cne5ReturnKind, SPEC_VERSION},
 };
 use qsuite_factor::BuiltinField::AdjClose;
@@ -23,10 +23,11 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
-/// Precomputed digests avoid reading any Parquet payload on the control plane.
+/// Calendar dates, not the available digests, define the required observations.
 /// The curve date is the execution date. The observation precedes an open entry.
 pub fn spec_hash(
     m: &Manifest,
+    calendar: &TradingCalendar,
     start: TradeDate,
     end: TradeDate,
     kind: Cne5ReturnKind,
@@ -39,17 +40,29 @@ pub fn spec_hash(
     {
         return Err("CNE5 信号输入已变化，请运行 qdata build --only cne5".into());
     }
-    let digests = &m.tables.cne5_digests;
-    let prior = match kind {
-        Cne5ReturnKind::O2o => digests.range(..start).next_back(),
-        Cne5ReturnKind::C2c => None,
+    let open = kind == Cne5ReturnKind::O2o;
+    // The calendar anchor can precede all stock observations.
+    let first = if open {
+        calendar
+            .prev_trade_date(start)
+            .filter(|date| {
+                *date != qsuite_core::CALENDAR_START_DATE
+                    || m.tables.cne5_digests.contains_key(date)
+            })
+            .unwrap_or(start)
+    } else {
+        start
     };
-    let mut window = prior
-        .into_iter()
-        .chain(digests.range(start..=end))
-        .collect::<Vec<_>>();
-    if window.len() < 2 + usize::from(kind == Cne5ReturnKind::O2o) {
+    let window = m.cne5_sessions(calendar, first, end)?;
+    if window.len() < 2 + usize::from(open) {
         return Err("CNE5 可见交易日不足".into());
+    }
+    for date in window {
+        if !m.tables.cne5_input_digests.contains_key(date) {
+            return Err(format!(
+                "CNE5 缺少 {date} 的行情输入摘要，请运行 qdata build --only cne5"
+            ));
+        }
     }
     let mut hash = Sha256::new();
     hash.update(format!("cne5_spec_v1:{SPEC_VERSION}:{kind}:{start}:{end}:"));
@@ -62,8 +75,8 @@ pub fn spec_hash(
     }
     // The final day is a settlement day, and for open-to-open the
     // penultimate day is the last entry, never another observation.
-    window.truncate(window.len() - 1 - usize::from(kind == Cne5ReturnKind::O2o));
-    for (date, digest) in window {
+    for date in &window[..window.len() - 1 - usize::from(open)] {
+        let digest = &m.tables.cne5_digests[date];
         hash.update(date.days_since_epoch().to_le_bytes());
         hash.update(&digest[0]);
         hash.update(&digest[if kind == Cne5ReturnKind::C2c { 1 } else { 2 }]);

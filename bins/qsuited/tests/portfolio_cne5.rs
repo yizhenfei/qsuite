@@ -1,4 +1,6 @@
 mod common;
+#[path = "portfolio_cne5/coverage.rs"]
+mod coverage;
 
 use axum::{
     Router,

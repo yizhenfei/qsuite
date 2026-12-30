@@ -6,7 +6,7 @@ pub use codec::*;
 use std::collections::BTreeMap;
 
 use qsuite_core::{
-    Decimal,
+    Decimal, TradeDate, TradingCalendar,
     cne5::{Cne5ExposureRow, Cne5FactorReturnRow, Cne5ReturnKind, SPEC_VERSION},
 };
 use serde::{Deserialize, Serialize};
@@ -140,6 +140,31 @@ impl Manifest {
 
     pub fn cne5_available(&self) -> bool {
         self.cne5_pair().is_ok()
+    }
+
+    /// Require every trading day through settlement. A skipped regression
+    /// still has an exposure digest and does not imply incomplete coverage.
+    pub fn cne5_sessions<'a>(
+        &self,
+        calendar: &'a TradingCalendar,
+        start: TradeDate,
+        end: TradeDate,
+    ) -> Result<&'a [TradeDate], String> {
+        let dates = calendar.dates();
+        let first = dates.partition_point(|&d| d < start);
+        let stop = dates.partition_point(|&d| d <= end);
+        if first >= stop {
+            return Err("CNE5 可见交易日不足".into());
+        }
+        let sessions = &dates[first..stop];
+        for date in sessions {
+            if !self.tables.cne5_digests.contains_key(date) {
+                return Err(format!(
+                    "CNE5 预计算未覆盖交易日 {date}，请运行 qdata build --only cne5"
+                ));
+            }
+        }
+        Ok(sessions)
     }
 }
 

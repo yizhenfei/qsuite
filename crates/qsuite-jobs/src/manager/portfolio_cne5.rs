@@ -231,14 +231,23 @@ impl JobManager {
                 )));
             }
         }
-        if !market
+        let model = market
             .read_manifest()
-            .map_err(|e| JobsError::External(e.to_string()))?
-            .cne5_available()
-        {
+            .map_err(|e| JobsError::External(e.to_string()))?;
+        if !model.cne5_available() {
             return Err(JobsError::Invalid(
                 "行情快照缺少有效的 CNE5 暴露和因子收益".into(),
             ));
+        }
+        for run in &runs {
+            let rows = &curves[&run.id];
+            model
+                .cne5_sessions(
+                    &calendar,
+                    rows[0].trade_date,
+                    rows[rows.len() - 1].trade_date,
+                )
+                .map_err(|e| JobsError::Invalid(format!("回测 #{} {e}", run.id)))?;
         }
         let key = Key {
             study: study.id,

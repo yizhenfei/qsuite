@@ -1,3 +1,6 @@
+#[path = "factor_cne5/coverage.rs"]
+mod coverage;
+
 use qsuite_core::{
     Board, CALENDAR_START_DATE, DailyBar, Decimal, IndexConstituent, IndexDailyBar, RiskStatus,
     SecurityId, SecurityInfo, TradeDate, TradeStatus, TradingCalendar,
@@ -248,8 +251,9 @@ fn visible_settlements_and_source_parameters_are_preserved() {
     req.market_manifest.push('x');
     assert!(run(&kernel, req).is_err());
     let mut manifest = store.read_manifest().unwrap();
+    let calendar = store.read_trading_calendar().unwrap();
     let key = |m: &qsuite_store::Manifest| {
-        spec_hash(m, dates[7], dates[31], Cne5ReturnKind::O2o).unwrap()
+        spec_hash(m, &calendar, dates[7], dates[31], Cne5ReturnKind::O2o).unwrap()
     };
     manifest
         .tables

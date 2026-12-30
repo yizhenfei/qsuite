@@ -26,8 +26,9 @@ impl KernelSession<'_> {
         }
         let store = self.data.open_pinned_store(&req.market_manifest)?;
         let manifest = store.read_manifest().map_err(EvalError::from)?;
-        let spec =
-            spec_hash(&manifest, eval.start, end, req.ret_kind).map_err(ProtoError::Config)?;
+        let calendar = store.read_trading_calendar().map_err(EvalError::from)?;
+        let spec = spec_hash(&manifest, &calendar, eval.start, end, req.ret_kind)
+            .map_err(ProtoError::Config)?;
         eval.end = Some(end);
         // VWAP is a study simulation option. CNE5 forward outcomes always
         // settle on the specified open or close dates.
@@ -149,6 +150,7 @@ pub(super) fn attach_diagnostic(
         let kind = Cne5ReturnKind::O2o;
         let spec = spec_hash(
             &store.read_manifest().map_err(EvalError::from)?,
+            &store.read_trading_calendar().map_err(EvalError::from)?,
             segment_start,
             end,
             kind,

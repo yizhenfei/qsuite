@@ -35,6 +35,13 @@ impl KernelSession<'_> {
         let calendar = store
             .read_trading_calendar()
             .map_err(|e| ProtoError::Storage(e.to_string()))?;
+        if let (Some(first), Some(last)) = (req.curve.first(), req.curve.last()) {
+            store
+                .read_manifest()
+                .map_err(|e| ProtoError::Storage(e.to_string()))?
+                .cne5_sessions(&calendar, first.trade_date, last.trade_date)
+                .map_err(ProtoError::Config)?;
+        }
         let mut market =
             market::Snapshot::new(&store, req.unlocked_end).map_err(ProtoError::Storage)?;
         let output = run(&req, &calendar, &mut market, stop)?;

@@ -120,8 +120,12 @@ impl Window {
             ));
         }
         eval.end = Some(end);
-        let spec_hash = qsuite_eval::cne5::spec_hash(&manifest, eval.start, end, ret_kind)
-            .map_err(JobsError::Invalid)?;
+        let calendar = snapshot
+            .read_trading_calendar()
+            .map_err(|e| JobsError::External(e.to_string()))?;
+        let spec_hash =
+            qsuite_eval::cne5::spec_hash(&manifest, &calendar, eval.start, end, ret_kind)
+                .map_err(JobsError::Invalid)?;
         Ok(Some(Self {
             study,
             seq,
