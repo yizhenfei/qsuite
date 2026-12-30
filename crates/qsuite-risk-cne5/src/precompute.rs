@@ -229,7 +229,11 @@ impl Builder {
             ));
         }
         self.previous = Some(date);
-        let market = (weight > 0.).then(|| weighted_ret / weight);
+        let market = if weight > 0. {
+            Some(weighted_ret / weight)
+        } else {
+            None
+        };
         let mut raw = Vec::with_capacity(rows.len());
         for (row, (ret, cap, pb, turnover, suspended)) in rows.iter().zip(observations) {
             let stock = self
