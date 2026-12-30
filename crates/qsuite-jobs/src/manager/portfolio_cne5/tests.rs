@@ -31,7 +31,10 @@ fn cache_reuses_only_successful_visible_results_and_limits_inflight_reports() {
     for i in 2..=MAX_REPORTS {
         cache.acquire(&key(i as i64)).unwrap();
     }
-    assert!(cache.acquire(&key(91)).is_err());
+    assert!(
+        matches!(cache.acquire(&key(91)),Err(JobsError::Conflict(message)) if message.contains("繁忙"))
+    );
+    assert_eq!(cache.0.lock().unwrap().len(), MAX_REPORTS);
     fresh.set((Instant::now(), Ok(Vec::new()))).unwrap();
     assert!(Arc::ptr_eq(&fresh, &cache.acquire(&k).unwrap()));
     let changed = Key { segment: 2, ..k };

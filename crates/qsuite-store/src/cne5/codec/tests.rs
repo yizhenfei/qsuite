@@ -132,6 +132,16 @@ fn exposure_validation_rejects_invalid_weights_sectors_and_values_before_writing
     let path = dir.path().join("invalid.parquet");
     let row = exposure();
     assert!(write_cne5_exposure_parquet(&path, &[row, row]).is_err());
+    let invalid_sector = Cne5ExposureRow {
+        sector_code: 123456,
+        ..row
+    };
+    let InvariantViolation(reason) =
+        write_cne5_exposure_parquet(&path, &[invalid_sector]).unwrap_err()
+    else {
+        panic!("expected invalid sector to fail before writing");
+    };
+    assert_eq!(reason, "invalid CNE5 sector_code 123456");
     for (in_est_universe, est_weight) in [
         (true, 0.0),
         (true, 1.01),
@@ -155,10 +165,6 @@ fn exposure_validation_rejects_invalid_weights_sectors_and_values_before_writing
     for invalid in [
         Cne5ExposureRow {
             sector_code: 0,
-            ..row
-        },
-        Cne5ExposureRow {
-            sector_code: 123456,
             ..row
         },
         Cne5ExposureRow {
@@ -191,11 +197,20 @@ fn exposure_validation_rejects_invalid_weights_sectors_and_values_before_writing
 fn factor_return_validation_rejects_invalid_sample_and_non_finite_values() {
     let row = factor_return();
     assert!(validate_factor_returns(&[row, row]).is_err());
+    validate_factor_returns(&[Cne5FactorReturnRow {
+        sample_count: 100,
+        ..row
+    }])
+    .unwrap();
+    let InvariantViolation(reason) = validate_factor_returns(&[Cne5FactorReturnRow {
+        sample_count: 99,
+        ..row
+    }])
+    .unwrap_err() else {
+        panic!("expected sample size violation");
+    };
+    assert_eq!(reason, "invalid CNE5 sample_count 99");
     for invalid in [
-        Cne5FactorReturnRow {
-            sample_count: 99,
-            ..row
-        },
         Cne5FactorReturnRow {
             country: f64::NAN,
             ..row

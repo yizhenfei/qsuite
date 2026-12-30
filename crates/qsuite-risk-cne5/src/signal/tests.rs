@@ -297,6 +297,8 @@ fn fm_standardizes_only_eligible_rows_then_fits_weighted_intercept() {
 fn fm_rejects_misalignment_and_degenerate_intersections() {
     let x = [1.0, 2.0];
     let y = [Some(1.0), Some(2.0)];
+    // Two distinct eligible rows are enough. A flat response has a zero slope.
+    assert_eq!(fm_return(&x, &x, &[Some(1.0); 2]), Some(0.0));
     assert!(fm_return(&x, &x[..1], &y).is_none());
     assert!(fm_return(&x, &x, &y[..1]).is_none());
     assert!(fm_return(&x, &x, &[None, Some(1.0)]).is_none());
@@ -320,6 +322,7 @@ fn newey_west_bartlett_weights_use_full_sample_denominator() {
 
 #[test]
 fn newey_west_needs_finite_variation_and_observations_beyond_lag() {
+    assert_eq!(nw_tstat(&[1.0, 2.0], 1), Some(6.0));
     assert!(nw_tstat(&[], 0).is_none());
     assert!(nw_tstat(&[1.0], 0).is_none());
     assert!(nw_tstat(&[0.1; 100], 4).is_none());
