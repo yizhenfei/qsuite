@@ -7,7 +7,8 @@ use crate::{
 
 pub(crate) const ANN: f64 = 242.0;
 pub use qsuite_factor_types::eval::{
-    IcPeriodRow, IcSummary, PortfolioMetrics, QuantileBucketMetrics, QuantileSummary, YearlyMetrics,
+    IcPeriodRow, IcSummary, MonthlyMetrics, PortfolioMetrics, QuantileBucketMetrics,
+    QuantileSummary, YearlyMetrics,
 };
 fn mean(x: &[f64]) -> f64 {
     x.iter().sum::<f64>() / x.len() as f64
@@ -344,6 +345,21 @@ pub(crate) fn portfolio_with_ann(
             .map(|(v, s)| s * (ann.abs() / v.max(0.125)).sqrt()),
     }
 }
+/// Sum chronological observations within each represented calendar month.
+pub fn monthly_breakdown(rows: &[DailyEvalRow]) -> Vec<MonthlyMetrics> {
+    let key = |row: &DailyEvalRow| (row.date.year(), row.date.month());
+    rows.chunk_by(|a, b| key(a) == key(b))
+        .map(|rows| {
+            let (year, month) = key(&rows[0]);
+            MonthlyMetrics {
+                year,
+                month,
+                excess_pnl: rows.iter().map(|r| r.excess_pnl).sum(),
+            }
+        })
+        .collect()
+}
+
 #[cfg(test)]
 pub(crate) fn yearly(rows: &[DailyEvalRow], book: f64) -> Vec<YearlyMetrics> {
     yearly_with_ann(rows, book, ANN)

@@ -935,6 +935,7 @@ impl KernelBackend for ScenarioBackend {
                                     margin_bps: Some(10.0),
                                 },
                                 constraints: qsuite_factor_types::eval::ConstraintStats::default(),
+                                monthly_breakdown: Vec::new(),
                                 yearly_breakdown: Vec::new(),
                                 quantiles: None,
                                 daily: Vec::new(),

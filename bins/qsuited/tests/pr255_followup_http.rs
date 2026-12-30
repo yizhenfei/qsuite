@@ -183,6 +183,7 @@ fn make_eval(
             rank_ic_20d: Some(0.03),
             ..Default::default()
         }),
+        monthly_breakdown: Vec::new(),
         yearly_breakdown: vec![YearlyMetrics {
             year: 2023,
             trading_days: 240,

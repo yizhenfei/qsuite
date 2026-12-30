@@ -272,7 +272,20 @@ impl StartGruRun {
                 }
             };
             let arena_admission_gate = if mine.is_none() || !range.style_gate().is_empty() {
-                range.admission_gate()
+                // The train admission check has no implicit thresholds. Store only
+                // active limits, as TOML cannot encode a nested explicit null.
+                range.admission_gate().and_then(|mut gate| {
+                    gate.min_ic_periods = gate.min_ic_periods.filter(Option::is_some);
+                    gate.min_positive_year_ratio =
+                        gate.min_positive_year_ratio.filter(Option::is_some);
+                    gate.max_single_year_pnl_share =
+                        gate.max_single_year_pnl_share.filter(Option::is_some);
+                    gate.min_positive_month_ratio =
+                        gate.min_positive_month_ratio.filter(Option::is_some);
+                    gate.max_single_month_pnl_share =
+                        gate.max_single_month_pnl_share.filter(Option::is_some);
+                    (!gate.is_empty()).then_some(gate)
+                })
             } else {
                 None
             };

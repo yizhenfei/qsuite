@@ -643,6 +643,8 @@ fn window_probe_trigger_respects_auto_flip_sign() {
         passed: false,
         coverage_ratio: 0.9,
         positive_period_ratio: 0.5,
+        positive_month_ratio: None,
+        max_single_month_pnl_share: None,
         max_single_period_share: 0.5,
         failures: vec![QualityFailure::WeakRankIc],
     };
@@ -714,6 +716,7 @@ fn window_probe_trigger_respects_auto_flip_sign() {
             intended_buy_amt: 1.0,
             limit_up_blocked_ratio: 0.0,
         },
+        monthly_breakdown: Vec::new(),
         yearly_breakdown: vec![],
         quantiles: None,
         daily: vec![],

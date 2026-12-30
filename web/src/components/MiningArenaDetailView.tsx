@@ -1,3 +1,4 @@
+import { periodGateEntries } from './periodGates';
 import { styleConstraints } from './styleGate';
 import { useCallback, useEffect, useState } from 'react';
 import { api } from '../api/client';
@@ -86,6 +87,7 @@ function RangeOverview({
     gateEntries.push(['最低 1 日秩自相关', `>= ${r.min_rank_autocorr_1d}`]);
   }
 
+  if (!isCrypto) gateEntries.push(...periodGateEntries(r));
   const style = styleConstraints(r);
   if (style.length) gateEntries.push(['风格准入', style.join(' · ')]);
 

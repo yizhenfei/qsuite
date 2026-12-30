@@ -2,7 +2,7 @@
 
 ## 设计状态与变更约定
 
-- 靶场入池按收益、交易摩擦、自相关和风格暴露筛选。风格约束的继承与执行见[挖掘风格准入与合成后中性化](mining-style-exposure.md)。
+- 靶场对挖掘与导入的因子统一执行入池检查。风格约束的继承与执行见[挖掘风格准入与合成后中性化](mining-style-exposure.md)。
 - **关联需求**：岭渡平台能力需求 2A/5（关联 Study #22 `sector_size` 严格水印挖掘）
 - **前置姊妹设计**：
   - [global-factor-mining.md](global-factor-mining.md)（`v23` 全局挖掘靶场与 `discovery_end_date` 水印防火墙）
@@ -48,7 +48,11 @@
 
 ---
 
-## 3. 数据库 Schema 演进（`factor` 命名空间 `v36`）
+## 3. 数据库 Schema 演进
+
+`factor` v45 为 `mining_arenas` 新增 `period_gates_json`。默认值 `{}` 使旧靶场继续继承原门槛。键缺失、JSON `null`、数值分别表示继承、关闭、显式指定。靶场锁定后禁止修改这五项，`crypto` 靶场不接受这些字段。Worker 协议 v56 同步传输可选门槛、月度摘要与拒绝诊断。
+
+### 3.1 v36 交易摩擦与自相关
 
 - 迁移文件：`crates/qsuite-factor-service/src/schema_v36.sql`（`CURRENT_DB_VERSION = 36`，`disable_foreign_keys: false`）：
 
@@ -88,7 +92,21 @@ ALTER TABLE mining_arenas ADD COLUMN min_rank_autocorr_1d REAL;
     - `cfg.min_rank_autocorr_1d` 为 `None` 时恒通过（100% 兼容历史无 `research` 快照）；
     - 为 `Some(min)` 时要求值存在、有限且 `>= min`，否则记入 `QualityFailure::LowRankAutocorr`。
 
-### 4.2 靶场只许收紧继承（`MiningArenaRecord`）
+### 4.2 IC 期数与自然年、月稳定性
+
+| 字段 | 系统默认值 | 通过条件 |
+| --- | --- | --- |
+| `min_ic_periods` | 1d 为 200，5d 为 40 | 有效 RankIC 期数达到下限 |
+| `min_positive_year_ratio` | 0.60 | 正超额自然年占比达到下限 |
+| `max_single_year_pnl_share` | 0.60 | 最大正超额年份贡献占比不超过上限 |
+| `min_positive_month_ratio` | 关闭 | 正超额自然月占比达到下限 |
+| `max_single_month_pnl_share` | 关闭 | 最大正超额月份贡献占比不超过上限 |
+
+期数取非负整数，四项比例均取闭区间 `[0, 1]`。按交易日期的年和月汇总每日 `excess_pnl`，不完整的首尾月也计入。正超额月占比的分母是有观测的月份总数，单月贡献的分母只累计严格为正的月度超额。无有效月份或正超额总和不为正时，已开启的月度检查失败。诊断字段 `positive_month_ratio`、`max_single_month_pnl_share` 对应失败码 `unstable_months`、`single_month_concentration`。
+
+提交任务时，省略字段继承靶场设置，靶场也未设置时沿用原默认值。靶场关闭的项目可以由任务显式开启。靶场给出数值时，任务可以收紧限制，下限取较大值，上限取较小值。GP 和 GRU 挖掘的 `quality_gate` 用 JSON `null` 关闭，LLM 的 `[quality_gate]` 和 GRU 任务快照用 TOML `false` 关闭。GRU 单次训练只检查靶场启用的数值门槛。执行与恢复沿用已解析的门槛。
+
+### 4.3 靶场只许收紧继承（`MiningArenaRecord`）
 
 定义在 `MiningArenaRecord` 上的唯一真源方法：
 
@@ -102,7 +120,7 @@ $$\begin{aligned}
 
 $$\text{gp.fitness.min\_rank\_autocorr}' = \max(\text{gp.fitness.min\_rank\_autocorr},\ a_{\text{autocorr}}) \quad (\text{when } a_{\text{autocorr}} = \text{Some})$$
 
-### 4.3 三条挖掘管线的双层收口（先校验原始阈值、再收紧继承）
+### 4.4 三条挖掘管线的双层收口（先校验原始阈值、再收紧继承）
 
 全部 3 条管线均严格按「**先校验调用方原始配置合法性 → 再执行靶场只许收紧继承 → 复验落库/执行**」顺序执行，防止越界或非有限原始阈值被靶场值覆盖后绕过 `400 InvalidInput` 校验；其中 GRU 的 `train` 与 `mine` 两条路径均在入池前强制执行靶场入池门槛校验（`mine` 走 `tighten_quality_gate` + `evaluate_quality_gate`，`train` 在配置了靶场门槛时走 `evaluate_arena_admission_gate`，未达标记录 `Outcome::QualityFailed` 与 `diagnostic.quality_gate` 且不落盘 CAS / 不入池）：
 
@@ -118,6 +136,8 @@ $$\text{gp.fitness.min\_rank\_autocorr}' = \max(\text{gp.fitness.min\_rank\_auto
 
 ### 5.1 HTTP API 与 RBAC
 
+周期门槛使用 4.2 节的五个同名顶层字段。新建时省略表示继承，更新时省略保持原设置。写入 `null` 关闭检查，更新时写入字符串 `"inherit"` 恢复继承。读取时继承的键省略，关闭的键保留 `null`。
+
 - `POST /api/mining-arenas`（**Research / Admin**，对齐 `POST /api/studies`；`readonly` 返回 `403 forbidden_role`）：
   - `CreateRangeBody` 新增可选 `max_two_sided_turnover`、`min_margin_bps`、`min_rank_autocorr_1d`；
   - 市值与波动率门槛分别使用 `min_corr_size`、`max_corr_size`、`max_abs_corr_size` 和 `min_corr_vol`、`max_corr_vol`、`max_abs_corr_vol`。六项均可省略，`crypto` 禁用全部六项，`all-etf` 禁用市值三项。
@@ -132,7 +152,15 @@ $$\text{gp.fitness.min\_rank\_autocorr}' = \max(\text{gp.fitness.min\_rank\_auto
 
 ### 5.2 远程 CLI（`bins/qsuite mining-arena`）
 
-所有数值可选参数使用 `Option<serde_json::Number>` 防止 `NaN`/`inf` 静默丢失，离散枚举统一收归 `bins/qsuite/src/enums.rs`；`create` 对 `research / admin` 开放，`update` 与 `archive`（均调用 `PUT /api/mining-arenas/{target}`）仅限 `admin`，且不提供 `delete` 子命令：
+短区间靶场可以在创建或锁定前更新时关闭年度门槛并启用月度门槛。每项接受数值、`null` 或 `inherit`，`--clear-<字段>` 与传入 `null` 等效。
+
+```sh
+qsuite mining-arena update "$ARENA" \
+  --min-ic-periods null --min-positive-year-ratio null --max-single-year-pnl-share null \
+  --min-positive-month-ratio 0.6 --max-single-month-pnl-share 0.4
+```
+
+常规数值可选参数使用 `Option<serde_json::Number>` 防止 `NaN`/`inf` 静默丢失，离散枚举统一收归 `bins/qsuite/src/enums.rs`；`create` 对 `research / admin` 开放，`update` 与 `archive`（均调用 `PUT /api/mining-arenas/{target}`）仅限 `admin`，且不提供 `delete` 子命令：
 
 - `qsuite mining-arena create --name <NAME> --universe <U> --benchmark <B> --start-date <YYYY-MM-DD> --end-date <YYYY-MM-DD> [--market cn_a|crypto] [--neutralize <MODE>] [--exec-price open|vwap] [--bar-interval <IV>] [--min-list-days <N>] [--fee-bps <F>] [--description <D>] [--max-turnover <F>] [--min-margin-bps <F>] [--min-rank-autocorr <F>]`
 - `qsuite mining-arena update <TARGET> [--name ...] [--description ...] [--universe ...] [--benchmark ...] [--neutralize ...] [--exec-price ...] [--bar-interval ...] [--min-list-days ...] [--fee-bps ...] [--start-date ...] [--end-date ...] [--status active|archived] [--max-turnover <F> | --clear-max-turnover] [--min-margin-bps <F> | --clear-min-margin-bps] [--min-rank-autocorr <F> | --clear-min-rank-autocorr]`
@@ -144,6 +172,8 @@ $$\text{gp.fitness.min\_rank\_autocorr}' = \max(\text{gp.fitness.min\_rank\_auto
 
 ### 5.3 Web 控制台同步
 
+靶场新建和编辑表单提供继承、关闭和数值三种选择。详情页显示各项状态。LLM、GP、GRU 挖掘任务表单校验比例范围与靶场约束。
+
 - `web/src/api/types.ts`：`MiningArenaRecord`、`CreateMiningArenaInput`、`UpdateMiningArenaInput`、`QualityGateConfig` 与 `QualityFailure` 联合类型同步对齐；
 - `web/src/components/MiningArenaModal.tsx` 按市场展示可选入池门槛，锁定后只读。市值和波动率各有下限、上限、绝对值上限三个输入框，与 GP 任务共用校验逻辑。
 - `web/src/components/MiningArenaDetailView.tsx`：概览页仅在靶场配置了任意门槛时展示对应约束卡片，未配置时保持界面极简；
@@ -151,7 +181,7 @@ $$\text{gp.fitness.min\_rank\_autocorr}' = \max(\text{gp.fitness.min\_rank\_auto
 
 ---
 
-## 6. v38 演进：中低频靶场 5d 主准入门槛（0 `PROTOCOL_VERSION` 变更）
+## 6. 中低频靶场 5d 主准入门槛
 
 ### 6.1 背景与设计取舍
 
@@ -159,10 +189,10 @@ $$\text{gp.fitness.min\_rank\_autocorr}' = \max(\text{gp.fitness.min\_rank\_auto
 
 本演进通过**下沉驱动既有 `EvalConfig.ic_horizon`（`1 | 5`）**完成全链路闭环：
 
-1. **零 `PROTOCOL_VERSION` 变更（维持 `50`）**：`EvalConfig.ic_horizon`、`QualityGateConfig.{min_rank_ic_mean, min_rank_ic_ann_ir, min_ic_periods}` 与 `EvalGpBatchRequest.eval.ic_horizon` 均已是现成线缆字段，`ArenaAdmissionGate` 仅驻留控制面（`qsuited`）不经 Worker RPC 传输，无需升级 `qworker`。
+1. **主周期来源**。靶场的 `ic_horizon` 决定有效 IC 的采样间隔。
 2. **全管线语义统一**：LLM（`submit_mining_job_with_window` / `llm_proposals` / `MineOrchestrator`）、GP（`build_eval_config` / `execute_gp_run`）、GRU（`range_eval_config` / `StartGruRun` / `gru::execute_run`）及单因子靶场评测（`POST /api/mining-arenas/{target}/factor-evals`）统一锁定 `eval.ic_horizon = arena.ic_horizon`，使 probe 快筛、自动翻号、`window_probe`、GP 演化 `train_icir` 与终评准入全部围绕同一主周期运作，同时 `ResearchMetrics` 仍免费完整产出 `1d/5d/10d/20d` 全周期指标。
 3. **5d 非重叠采样周期折算与显式存在性（Presence）语义**：
-   - `sim::prepare_ic` 对 `ic_horizon = 5` 采用 `.step_by(5)` 非重叠步进采样。提交阶段仅对**调用方真正省略（absent）**的 `min_ic_periods` 字段按周期折算默认基线（`200 / 5 = 40`、GP `120 / 5 = 24`）；`ic_horizon == 1` 保持 `200 / 120` 不变。
+   - `sim::prepare_ic` 对 `ic_horizon = 5` 采用 `.step_by(5)` 非重叠步进采样。提交阶段仅在靶场和任务均未指定 `min_ic_periods` 且该项启用时按周期折算默认基线（`200 / 5 = 40`、GP `120 / 5 = 24`）；`ic_horizon == 1` 保持 `200 / 120` 不变。关闭 IC 期数门槛时，GP 演化预筛的 `fitness.min_ic_periods` 缺省值设为 0，显式值保持原值。
    - **严禁以 `value == Default::default()` 判定省略**：所有提交入口（LLM 直接提交 `POST /api/jobs`、LLM 提案、GP `StartGpRun`、GRU `MineInput`）均在反序列化/解析原始输入阶段记录字段存在性标志；调用方显式传入的任何值（即使恰等于系统默认值 `200` / `0.015` / `1.0` / `120`）均按显式值严格参与准入与单调收紧，绝不被靶场更宽松基线覆盖或被 5d 自动折算放宽。
    - 执行期钩子（`MineOrchestrator`、`gp::execute_gp_run`、`gru::execute_run`）仅执行纯单调底线检查（`enforce_quality_gate_floors` / `enforce_gp_floors`），不再对已落库快照重做默认值替换或周期折算。
 4. **基线替换 + 单调收紧（方案 B）**：当靶场配置 `min_rank_ic`（校验 `(0.0, 1.0]`，覆盖 `0.009` 等低频小值）或 `min_rank_ic_ann_ir`（校验 `> 0.0`，年化口径 `per_period_icir * sqrt(242 / ic_horizon)`，如 5d 单期 `0.22 ≈ 1.531`）时，仅对调用方省略该字段的任务以靶场值作为主准入基线；调用方显式传入时只许收紧（`max(caller, arena)`）、严禁放宽突破靶场基线；存量 `NULL` 靶场 100% 沿用默认 `0.015 / 1.00`。

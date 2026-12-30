@@ -1,4 +1,4 @@
-import type { FactorEvalWithDetail, GpMineConfig, MiningArenaRecord } from '../api/types';
+import type { FactorEvalWithDetail, GpMineConfig, MiningArenaRecord, PeriodGateConfig } from '../api/types';
 import { parse } from 'smol-toml';
 import type { TomlTable } from 'smol-toml';
 
@@ -114,15 +114,19 @@ export function stripUntouchedArenaGatesFromToml(
   }
 }
 
-export function stripArenaGovernedGpDefaults(cfg: GpMineConfig): GpMineConfig {
+export function stripArenaGovernedGpDefaults(cfg: GpMineConfig, periods: PeriodGateConfig = {}): GpMineConfig {
   const { min_ic_periods: _fitPeriods, ...fitness } = cfg.fitness;
   const {
     min_ic_periods: _qgPeriods,
+    min_positive_year_ratio: _positiveYear,
+    max_single_year_pnl_share: _yearShare,
+    min_positive_month_ratio: _positiveMonth,
+    max_single_month_pnl_share: _monthShare,
     min_rank_ic_mean: _qgIc,
     min_rank_ic_ann_ir: _qgIr,
     ...quality_gate
   } = cfg.quality_gate;
-  return { ...cfg, fitness, quality_gate };
+  return { ...cfg, fitness, quality_gate: { ...quality_gate, ...periods } };
 }
 
 export function formatEvalHorizonTag(icHorizon: number | undefined): string {

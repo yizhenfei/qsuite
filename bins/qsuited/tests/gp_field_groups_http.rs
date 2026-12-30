@@ -340,7 +340,7 @@ async fn gp_field_groups_accept_canonical_and_legacy_names_reject_unsupported_wi
         cfg_5d.space.field_groups,
         vec![GpFieldGroup::PriceVolume, GpFieldGroup::FinancialReport]
     );
-    assert_eq!(cfg_5d.quality_gate.min_ic_periods, 40);
+    assert_eq!(cfg_5d.quality_gate.min_ic_periods, Some(40));
     assert!((cfg_5d.quality_gate.min_rank_ic_mean - 0.03).abs() < 1e-12);
     assert!((cfg_5d.quality_gate.min_rank_ic_ann_ir - 1.5).abs() < 1e-12);
 }

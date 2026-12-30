@@ -694,6 +694,7 @@ fn execute_cn_a(
 
     let ids: Vec<i64> = compiled.iter().map(|(c, _)| c.factor_id).collect();
     let cache = store.load_cn_a_import_cache(
+        arena,
         &ids,
         &eval_config_hash,
         &meta.fp_config_hash,
@@ -857,7 +858,7 @@ fn execute_cn_a(
     }
     check_import_stop(store, run_id, Some(stop))?;
 
-    // Gate 1: 100% aligned with LLM/GP mining (14 checks + arena tighten, auto_flip_sign = false).
+    // Gate 1: 100% aligned with LLM/GP mining (arena thresholds, auto_flip_sign = false).
     let mut quality_gate = QualityGateConfig {
         auto_flip_sign: false,
         ..QualityGateConfig::default()
@@ -876,6 +877,8 @@ fn execute_cn_a(
                 "coverage_ratio": verdict.coverage_ratio,
                 "positive_period_ratio": verdict.positive_period_ratio,
                 "max_single_period_share": verdict.max_single_period_share,
+                "positive_month_ratio": verdict.positive_month_ratio,
+                "max_single_month_pnl_share": verdict.max_single_month_pnl_share,
             });
             if !style_failures.is_empty() {
                 detail["style_failures"] = serde_json::json!(style_failures);

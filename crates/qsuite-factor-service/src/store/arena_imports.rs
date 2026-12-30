@@ -498,6 +498,18 @@ pub(crate) fn select_arena_import_candidates_in(
     })
 }
 
+/// Old cache entries omit the monthly series. Re-evaluate these only when the
+/// target arena needs it, using the same predicate for preview and execution.
+fn monthly_cache_filter(arena: &MiningArenaRecord) -> &'static str {
+    if arena.min_positive_month_ratio.flatten().is_some()
+        || arena.max_single_month_pnl_share.flatten().is_some()
+    {
+        "AND json_array_length(detail_json, '$.monthly_breakdown') > 0"
+    } else {
+        ""
+    }
+}
+
 fn count_cached_evals_in(
     db: &Connection,
     arena: &MiningArenaRecord,
@@ -507,13 +519,14 @@ fn count_cached_evals_in(
     if ids.is_empty() {
         return Ok(0);
     }
+    let monthly = monthly_cache_filter(arena);
     let mut hits = 0usize;
     for chunk in ids.chunks(500) {
         let placeholders = vec!["?"; chunk.len()].join(", ");
         if let Some(hash) = eval_config_hash {
             let sql = format!(
                 "SELECT COUNT(DISTINCT factor_id) FROM factor_evals
-                 WHERE eval_config_hash = ?1 AND factor_id IN ({placeholders})"
+                 WHERE eval_config_hash = ?1 AND factor_id IN ({placeholders}) {monthly}"
             );
             let count: i64 = db.query_row(
                 &sql,
@@ -532,7 +545,7 @@ fn count_cached_evals_in(
                    AND min_list_days = ?8 AND ic_horizon = ?9
                    AND start_date = ?10 AND end_date = ?11
                    AND param_overrides_json = '{{}}'
-                   AND factor_id IN ({placeholders})"
+                   AND factor_id IN ({placeholders}) {monthly}"
             );
             let ic_h = i64::from(arena.ic_horizon);
             let min_list = i64::from(arena.min_list_days);
@@ -709,6 +722,7 @@ fn reconstruct_cn_a_report(r: &rusqlite::Row<'_>) -> Result<(i64, i64, FactorEva
             intended_buy_amt: 0.0,
         },
         yearly_breakdown: detail.yearly_breakdown,
+        monthly_breakdown: detail.monthly_breakdown,
         quantiles: detail.quantiles,
         daily: Vec::new(),
         ic_series: Vec::new(),
@@ -1067,6 +1081,7 @@ impl FactorService {
 
     pub fn load_cn_a_import_cache(
         &self,
+        arena: &MiningArenaRecord,
         ids: &[i64],
         eval_config_hash: &str,
         fp_config_hash: &str,
@@ -1078,6 +1093,7 @@ impl FactorService {
         let Some(conn) = self.open_ro_if_exists()? else {
             return Ok(HashMap::new());
         };
+        let monthly = monthly_cache_filter(arena);
         let mut fp_set = HashSet::new();
         let mut out = HashMap::new();
         for chunk in ids.chunks(500) {
@@ -1107,7 +1123,7 @@ impl FactorService {
                 "SELECT e.*, f.expr_hash
                  FROM factor_evals e
                  JOIN factors f ON f.id = e.factor_id
-                 WHERE e.eval_config_hash = ?1 AND e.factor_id IN ({placeholders})"
+                 WHERE e.eval_config_hash = ?1 AND e.factor_id IN ({placeholders}) {monthly}"
             );
             let mut stmt = conn.prepare(&sql)?;
             let mut rows = stmt.query(rusqlite::params_from_iter(

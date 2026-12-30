@@ -130,6 +130,7 @@ fn make_eval_report(factor: &FactorRecord, hash: &str, fee_bps: f64) -> FactorEv
             rank_ic_5d: Some(0.045),
             ..Default::default()
         }),
+        monthly_breakdown: Vec::new(),
         yearly_breakdown: Vec::<YearlyMetrics>::new(),
         quantiles: None,
         daily: Vec::new(),

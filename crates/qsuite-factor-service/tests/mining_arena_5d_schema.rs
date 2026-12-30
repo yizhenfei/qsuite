@@ -120,6 +120,7 @@ fn sample_report(
             fitness: Some(0.6),
         },
         constraints: ConstraintStats::default(),
+        monthly_breakdown: Vec::new(),
         yearly_breakdown: Vec::new(),
         quantiles: None,
         daily: Vec::new(),
@@ -166,7 +167,7 @@ fn v37_to_v38_upgrade_preserves_existing_arenas_as_1d_defaults() {
     // Legacy 1d arena leaves QualityGateConfig::default() min_ic_periods & RankIC untouched.
     let mut qg = QualityGateConfig::default();
     detail.arena.tighten_quality_gate(&mut qg);
-    assert_eq!(qg.min_ic_periods, 200);
+    assert_eq!(qg.min_ic_periods, Some(200));
     assert_eq!(qg.min_rank_ic_mean, 0.015);
     assert_eq!(qg.min_rank_ic_ann_ir, 1.00);
     assert_eq!(qg.max_two_sided_turnover, Some(0.80));
@@ -454,7 +455,7 @@ fn tighten_quality_gate_and_gp_config_scale_5d_periods_and_baseline_merge() {
     // 1. Default job config gets 5d scaled periods (200->40), arena baseline 0.009 (<0.015), and 1.531.
     let mut qg = QualityGateConfig::default();
     arena5.tighten_quality_gate(&mut qg);
-    assert_eq!(qg.min_ic_periods, 40);
+    assert_eq!(qg.min_ic_periods, Some(40));
     assert_eq!(qg.min_rank_ic_mean, 0.009);
     assert_eq!(qg.min_rank_ic_ann_ir, 1.531);
     assert_eq!(qg.max_two_sided_turnover, Some(0.25));
@@ -470,7 +471,7 @@ fn tighten_quality_gate_and_gp_config_scale_5d_periods_and_baseline_merge() {
     let mut relaxed = QualityGateConfig {
         min_rank_ic_mean: 0.005,
         min_rank_ic_ann_ir: 1.10,
-        min_ic_periods: 80,
+        min_ic_periods: Some(80),
         ..QualityGateConfig::default()
     };
     arena5.tighten_quality_gate_with_explicit(
@@ -479,11 +480,12 @@ fn tighten_quality_gate_and_gp_config_scale_5d_periods_and_baseline_merge() {
             min_rank_ic_mean: true,
             min_rank_ic_ann_ir: true,
             min_ic_periods: true,
+            ..Default::default()
         },
     );
     assert_eq!(relaxed.min_rank_ic_mean, 0.009);
     assert_eq!(relaxed.min_rank_ic_ann_ir, 1.531);
-    assert_eq!(relaxed.min_ic_periods, 80);
+    assert_eq!(relaxed.min_ic_periods, Some(80));
 
     // 3. Explicit tighter caller setting (even when equal to old default 0.015) is preserved.
     let mut tighter = QualityGateConfig::default();
@@ -493,16 +495,17 @@ fn tighten_quality_gate_and_gp_config_scale_5d_periods_and_baseline_merge() {
             min_rank_ic_mean: true,
             min_rank_ic_ann_ir: false,
             min_ic_periods: true,
+            ..Default::default()
         },
     );
     assert_eq!(tighter.min_rank_ic_mean, 0.015);
     assert_eq!(tighter.min_rank_ic_ann_ir, 1.531);
-    assert_eq!(tighter.min_ic_periods, 200);
+    assert_eq!(tighter.min_ic_periods, Some(200));
 
     // 4. GP config scales both quality_gate.min_ic_periods (200->40) and fitness.min_ic_periods (120->24).
     let mut gp = GpMineConfig::default();
     arena5.tighten_gp_config(&mut gp);
-    assert_eq!(gp.quality_gate.min_ic_periods, 40);
+    assert_eq!(gp.quality_gate.min_ic_periods, Some(40));
     assert_eq!(gp.quality_gate.min_rank_ic_mean, 0.009);
     assert_eq!(gp.quality_gate.min_rank_ic_ann_ir, 1.531);
     assert_eq!(gp.fitness.min_ic_periods, 24);
@@ -886,18 +889,18 @@ fn enforce_floors_never_relaxes_explicit_defaults() {
 
     // Execution-time floor enforcement MUST keep explicit default values intact.
     let mut qg = QualityGateConfig::default();
-    assert_eq!(qg.min_ic_periods, 200);
+    assert_eq!(qg.min_ic_periods, Some(200));
     assert_eq!(qg.min_rank_ic_mean, 0.015);
     assert_eq!(qg.min_rank_ic_ann_ir, 1.00);
     arena.enforce_quality_gate_floors(&mut qg);
-    assert_eq!(qg.min_ic_periods, 200);
+    assert_eq!(qg.min_ic_periods, Some(200));
     assert_eq!(qg.min_rank_ic_mean, 0.015);
     assert_eq!(qg.min_rank_ic_ann_ir, 1.00);
 
     let mut gp = GpMineConfig::default();
     assert_eq!(gp.fitness.min_ic_periods, 120);
     arena.enforce_gp_floors(&mut gp);
-    assert_eq!(gp.quality_gate.min_ic_periods, 200);
+    assert_eq!(gp.quality_gate.min_ic_periods, Some(200));
     assert_eq!(gp.quality_gate.min_rank_ic_mean, 0.015);
     assert_eq!(gp.quality_gate.min_rank_ic_ann_ir, 1.00);
     assert_eq!(gp.fitness.min_ic_periods, 120);

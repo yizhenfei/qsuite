@@ -1,5 +1,6 @@
 use crate::*;
 mod arena_intake;
+mod period_gates;
 use arena_intake::{ArenaSelection, ImportSnapshot};
 #[derive(Subcommand)]
 pub enum Factor {
@@ -1074,6 +1075,8 @@ pub enum MiningArena {
         min_rank_ic_ann_ir: Option<serde_json::Number>,
         #[command(flatten)]
         style: ops::StyleGateArgs,
+        #[command(flatten)]
+        periods: period_gates::PeriodGateArgs,
     },
     /// Update an existing mining arena, including admission gates or status (admin-only).
     ///
@@ -1134,6 +1137,8 @@ pub enum MiningArena {
         min_rank_ic_ann_ir: Option<serde_json::Number>,
         #[command(flatten)]
         style: ops::StyleGateArgs,
+        #[command(flatten)]
+        periods: period_gates::PeriodGateArgs,
         #[arg(long)]
         clear_min_rank_ic_ann_ir: bool,
         #[arg(long, conflicts_with = "min_corr_vol")]
@@ -1286,28 +1291,32 @@ impl MiningArena {
                 min_rank_ic,
                 min_rank_ic_ann_ir,
                 style,
+                periods,
             } => c.post(
                 "mining-arenas",
-                style.apply(compact(json!({
-                    "name": name,
-                    "description": description,
-                    "market": market.map(|m| m.as_str()),
-                    "bar_interval": bar_interval,
-                    "fee_bps": fee_bps,
-                    "universe": universe,
-                    "benchmark": benchmark,
-                    "min_list_days": min_list_days,
-                    "neutralize": neutralize.map(|n| n.as_str()),
-                    "exec_price": exec_price.map(|e| e.as_str()),
-                    "start_date": start_date,
-                    "end_date": end_date,
-                    "ic_horizon": ic_horizon.map(enums::ArenaIcHorizonArg::as_days),
-                    "max_two_sided_turnover": max_turnover,
-                    "min_margin_bps": min_margin_bps,
-                    "min_rank_autocorr_1d": min_rank_autocorr,
-                    "min_rank_ic": min_rank_ic,
-                    "min_rank_ic_ann_ir": min_rank_ic_ann_ir,
-                }))),
+                periods.apply(
+                    style.apply(compact(json!({
+                        "name": name,
+                        "description": description,
+                        "market": market.map(|m| m.as_str()),
+                        "bar_interval": bar_interval,
+                        "fee_bps": fee_bps,
+                        "universe": universe,
+                        "benchmark": benchmark,
+                        "min_list_days": min_list_days,
+                        "neutralize": neutralize.map(|n| n.as_str()),
+                        "exec_price": exec_price.map(|e| e.as_str()),
+                        "start_date": start_date,
+                        "end_date": end_date,
+                        "ic_horizon": ic_horizon.map(enums::ArenaIcHorizonArg::as_days),
+                        "max_two_sided_turnover": max_turnover,
+                        "min_margin_bps": min_margin_bps,
+                        "min_rank_autocorr_1d": min_rank_autocorr,
+                        "min_rank_ic": min_rank_ic,
+                        "min_rank_ic_ann_ir": min_rank_ic_ann_ir,
+                    }))),
+                    true,
+                ),
             ),
             Self::Update {
                 target,
@@ -1334,6 +1343,7 @@ impl MiningArena {
                 clear_min_rank_ic,
                 min_rank_ic_ann_ir,
                 style,
+                periods,
                 clear_min_rank_ic_ann_ir,
                 clear_min_corr_vol,
                 clear_min_corr_size,
@@ -1393,7 +1403,7 @@ impl MiningArena {
                 }
                 c.put(
                     &format!("mining-arenas/{}", encode(&target)),
-                    style.apply(body),
+                    periods.apply(style.apply(body), false),
                 )
             }
             Self::Archive { target } => c.put(
@@ -3222,12 +3232,13 @@ mod tests {
             let cli_arena =
                 Cli::try_parse_from(["qsuite", "mining-arena", "factors", "4", "--sort", sort_str])
                     .unwrap();
-            match cli_arena.command {
-                Command::MiningArena(MiningArena::Factors { sort, .. }) => {
-                    assert_eq!(sort.unwrap().as_str(), sort_str);
-                }
-                _ => panic!("expected mining-arena factors command"),
-            }
+            let Command::MiningArena(arena) = cli_arena.command else {
+                panic!("expected mining-arena command");
+            };
+            let MiningArena::Factors { sort, .. } = *arena else {
+                panic!("expected mining-arena factors command");
+            };
+            assert_eq!(sort.unwrap().as_str(), sort_str);
         }
 
         // Factor-set create & preview help text includes the study.fee_bps > 0 round_trip_cost_bps hint.

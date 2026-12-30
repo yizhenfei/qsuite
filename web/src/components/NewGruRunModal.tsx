@@ -1,3 +1,5 @@
+import { PeriodGateFields } from './PeriodGateFields';
+import { parsePeriodGates, periodGateInputs } from './periodGates';
 import { useCallback, useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
 import { ApiRequestError, api } from '../api/client';
@@ -143,6 +145,7 @@ export default function NewGruRunModal({
     setSelectedSet(next);
     setScope(setTrainingScope(scope, next?.spec.scope_universe));
   }
+  const [periods, setPeriods] = useState(() => periodGateInputs());
   const [mine, setMine] = useState(isRangeMode);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
@@ -195,6 +198,11 @@ export default function NewGruRunModal({
     try {
       const payload = buildRequest(new FormData(event.currentTarget), mine, isRangeMode, selectedSet?.id ?? null,
         supportsScope(study) ? scope : {});
+      if (payload.mode === 'mine' && targetRange?.market === 'cn_a') {
+        const limits = parsePeriodGates(periods, targetRange);
+        if (!limits.ok) return;
+        if (Object.keys(limits.value).length) payload.mine_config.quality_gate = limits.value;
+      }
       const created = isRangeMode
         ? await api.startArenaGruRun(targetRange!.id, payload)
         : await api.startStudyGruCombine(study!.id, payload);
@@ -216,7 +224,7 @@ export default function NewGruRunModal({
         <div className="dialog-body form-stack">
           {isRangeMode && !range && (
             <label>目标挖掘靶场 *
-              <select value={targetRange!.id} onChange={(e) => setSelectedRangeId(Number(e.target.value))}>
+              <select value={targetRange!.id} onChange={(e) => { setSelectedRangeId(Number(e.target.value)); setPeriods({}); }}>
                 {activeRanges.map((r) => (
                   <option key={r.id} value={r.id}>
                     {r.name}（{r.universe} · {r.start_date} ~ {r.end_date}）
@@ -349,6 +357,9 @@ export default function NewGruRunModal({
               </>}
             </div>
           </div>
+          {mine && targetRange?.market === 'cn_a' && (
+            <PeriodGateFields values={periods} onChange={setPeriods} arena={targetRange} />
+          )}
           <ErrorText message={error} />
         </div>
         <div className="dialog-footer">

@@ -27,7 +27,8 @@ mod universe;
 pub use config::*;
 pub use dedup::*;
 pub use metrics::{
-    IcPeriodRow, IcSummary, PortfolioMetrics, QuantileBucketMetrics, QuantileSummary, YearlyMetrics,
+    IcPeriodRow, IcSummary, MonthlyMetrics, PortfolioMetrics, QuantileBucketMetrics,
+    QuantileSummary, YearlyMetrics, monthly_breakdown,
 };
 pub use time_series::{
     TimeSeriesDailyRow, TimeSeriesEvalConfig, TimeSeriesEvalMetrics, TimeSeriesEvalReport,
@@ -542,6 +543,7 @@ fn build_report(
         portfolio: metrics::portfolio_with_ann(&sim.daily, config.booksize, true, ann),
         constraints: sim.constraints,
         yearly_breakdown: metrics::yearly_with_ann(&sim.daily, config.booksize, ann),
+        monthly_breakdown: monthly_breakdown(&sim.daily),
         quantiles,
         daily: sim.daily,
         ic_series: sim.ic,

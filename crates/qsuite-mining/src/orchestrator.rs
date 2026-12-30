@@ -2775,7 +2775,9 @@ impl<'a> MineOrchestrator<'a> {
                             }
                             let mut detail = json!({
                                 "failures": verdict.failures,
-                                "coverage_ratio": verdict.coverage_ratio
+                                "coverage_ratio": verdict.coverage_ratio,
+                                "positive_month_ratio": verdict.positive_month_ratio,
+                                "max_single_month_pnl_share": verdict.max_single_month_pnl_share,
                             });
                             if !style_failures.is_empty() {
                                 detail["style_failures"] = json!(style_failures);

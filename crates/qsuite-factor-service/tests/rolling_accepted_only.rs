@@ -102,6 +102,7 @@ fn eval_report(expr_hash: &str, start: &str, end: &str) -> FactorEvalReport {
         },
         constraints: ConstraintStats::default(),
         research: Some(ResearchMetrics::default()),
+        monthly_breakdown: Vec::new(),
         yearly_breakdown: Vec::new(),
         quantiles: None,
         daily: Vec::new(),

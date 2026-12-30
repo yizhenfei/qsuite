@@ -2426,12 +2426,7 @@ interface GruMineInput {
     extra_factors?: never[];
   };
   eval?: Partial<{ truncation: number; decay: number; booksize: number; ic_horizon: number; quantiles: boolean }>;
-  quality_gate?: Partial<{
-    auto_flip_sign: boolean; min_coverage_ratio: number; min_ic_periods: number; max_limit_up_blocked_ratio: number;
-    min_rank_ic_mean: number; min_rank_ic_ann_ir: number; min_rank_ic_t_stat: number; min_monotonicity_corr: number;
-    min_ir: number; min_fitness: number; min_margin_bps: number; max_two_sided_turnover: number | null;
-    min_positive_year_ratio: number; max_single_year_pnl_share: number;
-  }>;
+  quality_gate?: Partial<QualityGateConfig>;
   dedup_gate?: Partial<{
     max_abs_rank_corr: number; coarse_margin: number; sample_days: number; low_coverage_fallback: number;
     allow_replace: boolean; replace_min_fitness_gain: number; replace_max_turnover_ratio: number;
@@ -2539,7 +2534,19 @@ export interface RejectLlmMiningProposalInput {
 }
 export type MiningArenaFactorOrigin = 'llm' | 'gru' | 'gp' | 'import';
 
-export interface MiningArenaRecord extends StyleGateConfig {
+export interface PeriodGateConfig {
+  min_ic_periods?: number | null;
+  min_positive_year_ratio?: number | null;
+  max_single_year_pnl_share?: number | null;
+  min_positive_month_ratio?: number | null;
+  max_single_month_pnl_share?: number | null;
+}
+
+export type PeriodGateUpdate = {
+  [K in keyof PeriodGateConfig]?: PeriodGateConfig[K] | 'inherit';
+};
+
+export interface MiningArenaRecord extends StyleGateConfig, PeriodGateConfig {
   id: number;
   market: MarketDomain;
   bar_interval: string;
@@ -2564,7 +2571,7 @@ export interface MiningArenaRecord extends StyleGateConfig {
   updated_at: string;
 }
 
-export interface CreateMiningArenaInput extends StyleGateConfig {
+export interface CreateMiningArenaInput extends StyleGateConfig, PeriodGateConfig {
   market: MarketDomain;
   bar_interval: string;
   fee_bps: number;
@@ -2585,7 +2592,7 @@ export interface CreateMiningArenaInput extends StyleGateConfig {
   min_rank_ic_ann_ir?: number | null;
 }
 
-export interface UpdateMiningArenaInput extends StyleGateConfig {
+export interface UpdateMiningArenaInput extends StyleGateConfig, PeriodGateUpdate {
   bar_interval?: string;
   fee_bps?: number;
   name?: string;
@@ -2842,12 +2849,13 @@ export type QualityFailure =
   | 'low_rank_autocorr'
   | 'unstable_periods'
   | 'single_period_concentration'
+  | 'unstable_months'
+  | 'single_month_concentration'
   | 'style_exposure';
 
-export interface QualityGateConfig {
+export interface QualityGateConfig extends PeriodGateConfig {
   auto_flip_sign: boolean;
   min_coverage_ratio: number;
-  min_ic_periods?: number;
   max_limit_up_blocked_ratio: number;
   min_rank_ic_mean?: number;
   min_rank_ic_ann_ir?: number;
@@ -2858,8 +2866,6 @@ export interface QualityGateConfig {
   min_margin_bps: number;
   max_two_sided_turnover: number | null;
   min_rank_autocorr_1d?: number | null;
-  min_positive_year_ratio: number;
-  max_single_year_pnl_share: number;
 }
 
 export interface DedupGateConfig {

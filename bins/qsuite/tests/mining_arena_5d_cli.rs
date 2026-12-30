@@ -1,3 +1,5 @@
+#[path = "mining_arena_5d_cli/period_gates.rs"]
+mod period_gates;
 #[path = "mining_arena_5d_cli/style_gate.rs"]
 mod style_gate;
 use serde_json::{Value, json};

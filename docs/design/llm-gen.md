@@ -160,7 +160,7 @@ max_params = 6
 auto_flip_sign = true
 # 1. 有效性与可交易底线
 min_coverage_ratio = 0.70          # avg_pool_count / 股票池日均有效总数
-min_ic_periods = 200               # 有效 IC 统计期数
+min_ic_periods = 200               # 显式值不随主周期折算，false 关闭
 max_limit_up_blocked_ratio = 0.05  # 涨停拒买阻塞比例上限
 # 2. 信号预测力与显著性
 min_rank_ic_mean = 0.020
@@ -172,9 +172,11 @@ min_ir = 1.00
 min_fitness = 1.00
 min_margin_bps = 5.0               # 单次换手边际收益（覆盖交易成本底线）
 max_two_sided_turnover = 1.20      # 可选上限，防止极端高频噪声
-# 4. 分年度稳健性（基于 detail_json 分年统计）
+# 4. 自然年和自然月稳定性，false 关闭，省略则继承靶场
 min_positive_year_ratio = 0.75     # 正超额年份占比
 max_single_year_pnl_share = 0.50   # 单年最大超额贡献占比上限
+# min_positive_month_ratio = 0.60  # 正超额月份占比下限
+# max_single_month_pnl_share = 0.40 # 单月正超额贡献占比上限
 
 [style_gate]                       # 可选，省略时继承站点和靶场限制
 min_corr_vol = -0.15

@@ -1,3 +1,4 @@
+import { qualityDiagnostics } from './ConsoleUI';
 import { useCallback, useMemo, useState } from 'react';
 import { api } from '../api/client';
 import type { GruMiningAttemptRecord, GruMiningRunRecord, GruTrainConfig } from '../api/types';
@@ -113,7 +114,11 @@ export default function GruRunDrawer({
                     <tr key={a.id} className={factor ? 'clickable-row' : undefined} onClick={() => factor && select(factor)}>
                       <td className="mono">{a.trial_index + 1}</td>
                       <td>{candidate(a)}</td>
-                      <td>{factor ? <button className="text-button green">已采纳 #{factor}</button> : outcomes[a.outcome]}</td>
+                      <td>
+                        {factor ? <button className="text-button green">已采纳 #{factor}</button> : outcomes[a.outcome]}
+                        {a.outcome === 'quality_failed' && qualityDiagnostics(a.diagnostic_json).map(reason =>
+                          <div className="muted" key={reason}>{reason}</div>)}
+                      </td>
                       <td className="numeric mono">{(a.elapsed_ms / 1000).toFixed(2)}</td>
                     </tr>
                   );

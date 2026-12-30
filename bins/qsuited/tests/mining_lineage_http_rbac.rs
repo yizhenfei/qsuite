@@ -130,6 +130,7 @@ fn eval_report(expr_hash: &str, ir: f64) -> FactorEvalReport {
             rank_ic_20d: Some(0.03),
             ..Default::default()
         }),
+        monthly_breakdown: Vec::new(),
         yearly_breakdown: Vec::new(),
         daily: Vec::new(),
         ic_series: Vec::new(),

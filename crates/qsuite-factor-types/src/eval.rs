@@ -420,6 +420,14 @@ pub struct YearlyMetrics {
     pub metrics: PortfolioMetrics,
 }
 
+/// Calendar-month P&L retained even when daily observations are omitted.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct MonthlyMetrics {
+    pub year: i32,
+    pub month: u8,
+    pub excess_pnl: f64,
+}
+
 fn deserialize_yearly_portfolio<'de, D>(deserializer: D) -> Result<PortfolioMetrics, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -658,8 +666,12 @@ pub struct FactorEvalReport {
     pub portfolio: PortfolioMetrics,
     pub constraints: ConstraintStats,
     pub yearly_breakdown: Vec<YearlyMetrics>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub monthly_breakdown: Vec<MonthlyMetrics>,
     pub quantiles: Option<QuantileSummary>,
+    #[serde(default)]
     pub daily: Vec<DailyEvalRow>,
+    #[serde(default)]
     pub ic_series: Vec<IcPeriodRow>,
 }
 impl SignalHealthSummary {

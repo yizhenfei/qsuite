@@ -408,6 +408,8 @@ impl KernelBackend for RealDedupGpBackend<'_, '_> {
                                     passed: true,
                                     coverage_ratio: 0.95,
                                     positive_period_ratio: 0.85,
+                                    positive_month_ratio: None,
+                                    max_single_month_pnl_share: None,
                                     max_single_period_share: 0.25,
                                     failures: Vec::new(),
                                 },
@@ -1811,8 +1813,8 @@ fn gp_window_probe_skips_illegal_ts_sma_variant_without_aborting_valid_windows_o
     cfg.evolution.generations = 1;
     cfg.evolution.elitism_count = 2;
     cfg.quality_gate.min_rank_ic_mean = 0.35;
-    cfg.quality_gate.min_positive_year_ratio = 0.0;
-    cfg.quality_gate.max_single_year_pnl_share = 1.0;
+    cfg.quality_gate.min_positive_year_ratio = Some(0.0);
+    cfg.quality_gate.max_single_year_pnl_share = Some(1.0);
     cfg.quality_gate.min_coverage_ratio = 0.0;
     cfg.quality_gate.min_rank_autocorr_1d = None;
     cfg.window_probe = WindowProbeConfig {
@@ -1916,6 +1918,8 @@ fn gp_window_probe_skips_illegal_ts_sma_variant_without_aborting_valid_windows_o
                                     passed: false,
                                     coverage_ratio: 0.95,
                                     positive_period_ratio: 0.80,
+                                    positive_month_ratio: None,
+                                    max_single_month_pnl_share: None,
                                     max_single_period_share: 0.25,
                                     failures: vec![
                                         qsuite_worker_proto::QualityFailure::LowRankIcIr,

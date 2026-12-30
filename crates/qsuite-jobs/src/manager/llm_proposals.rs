@@ -1361,34 +1361,9 @@ fn synthesize_targeted_mine_config(
             .or_insert_with(|| toml::Value::Table(toml::Table::new()))
             .as_table_mut()
             .ok_or_else(|| JobsError::Invalid("quality_gate must be a table".into()))?;
-        if !effective_auto_flip {
-            quality.insert("auto_flip_sign".into(), toml::Value::Boolean(false));
-        }
-        quality.insert(
-            "min_ic_periods".into(),
-            toml::Value::Integer(base_config.quality_gate.min_ic_periods as i64),
-        );
-        quality.insert(
-            "min_rank_ic_mean".into(),
-            toml::Value::Float(base_config.quality_gate.min_rank_ic_mean),
-        );
-        quality.insert(
-            "min_rank_ic_ann_ir".into(),
-            toml::Value::Float(base_config.quality_gate.min_rank_ic_ann_ir),
-        );
-        if let Some(turnover) = effective_turnover {
-            quality.insert(
-                "max_two_sided_turnover".into(),
-                toml::Value::Float(turnover),
-            );
-        }
-        quality.insert(
-            "min_margin_bps".into(),
-            toml::Value::Float(base_config.quality_gate.min_margin_bps),
-        );
-        if let Some(floor) = base_config.quality_gate.min_rank_autocorr_1d {
-            quality.insert("min_rank_autocorr_1d".into(), toml::Value::Float(floor));
-        }
+        base_config.quality_gate.auto_flip_sign = effective_auto_flip;
+        base_config.quality_gate.max_two_sided_turnover = effective_turnover;
+        *quality = super::quality_gate_table(&base_config.quality_gate)?;
     }
 
     let market = arena

@@ -1,3 +1,4 @@
+import { parsePeriodGates } from './periodGates';
 import { useState } from 'react';
 import type { FormEvent } from 'react';
 import { api } from '../api/client';
@@ -116,6 +117,10 @@ export default function NewJobModal({
 
   function switchMode(next: ConfigMode) {
     if (next === mode) return;
+    if (next === 'toml') {
+      const periods = parsePeriodGates(form.periods, targetRange);
+      if (!periods.ok) return setError(periods.error);
+    }
     if (mode === 'toml' && next === 'ui' && manualToml !== undefined) {
       const parsed = parseTomlToForm(manualToml, activeConfig);
       if (parsed.error) {
@@ -163,6 +168,8 @@ export default function NewJobModal({
 
     let configToml: string;
     if (mode === 'ui') {
+      const periods = parsePeriodGates(form.periods, targetRange);
+      if (!periods.ok) return setError(periods.error);
       const validationError = validateForm(form, selectedModel);
       if (validationError) return setError(validationError);
       configToml = buildTomlFromForm(form, activeConfig, selectedModel, targetRange, explicitGates);
@@ -170,6 +177,8 @@ export default function NewJobModal({
       if (!toml.trim()) return setError('请输入 TOML 配置');
       const parsed = parseTomlToForm(toml, activeConfig);
       if (parsed.error) return setError(parsed.error);
+      const periods = parsePeriodGates(parsed.form.periods, targetRange);
+      if (!periods.ok) return setError(periods.error);
       configToml = toml;
     }
 
@@ -217,6 +226,7 @@ export default function NewJobModal({
                   setOverrides((current) => {
                     const next = { ...current };
                     delete next.icHorizon;
+                    delete next.periods;
                     delete next.minRankIc;
                     delete next.maxTurnover;
                     return next;
