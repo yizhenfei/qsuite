@@ -63,7 +63,7 @@ function RangeOverview({
         ['股票池', labels.universe(r.universe)],
         ['基准指数', labels.benchmark(r.benchmark)],
         ['中性化方式', neutralizeLabel(r.neutralize)],
-        ['成交价口径', execPriceLabel(r.exec_price)],
+        ['成交价口径', execPriceLabel(r.exec_price, r.market)],
       ];
 
   const gateEntries: [string, string][] = [];

@@ -1,5 +1,5 @@
 import { api } from '../api/client';
-import type { MiningBenchmark, MiningUniverse } from '../api/types';
+import type { MarketDomain, MiningBenchmark, MiningUniverse } from '../api/types';
 import {
   isStockOnlyNeutralize,
   neutralizeLabel,
@@ -15,6 +15,11 @@ const names: Record<string, string> = {
   open: '次日开盘价', vwap: '日内均价',
 };
 
+const cryptoExecPriceNames: Record<string, string> = {
+  open: '下根 K 线开盘价',
+  vwap: '柱内均价',
+};
+
 export { isStockOnlyNeutralize, neutralizeLabel, neutralizeOptions };
 
 export function universeLabel(id: string, list?: MiningUniverse[]) {
@@ -24,7 +29,8 @@ export function universeLabel(id: string, list?: MiningUniverse[]) {
 }
 export const benchmarkLabel = (id: string, list?: MiningBenchmark[]) =>
   list?.find((entry) => entry.id === id)?.name || names[id] || id;
-export const execPriceLabel = (id: string) => names[id] ?? id;
+export const execPriceLabel = (id: string, market?: MarketDomain) =>
+  (market === 'crypto' ? cryptoExecPriceNames[id] : undefined) ?? names[id] ?? id;
 
 export function useStudyLabels() {
   const universes = useQuery(api.miningUniverses);

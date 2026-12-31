@@ -216,7 +216,7 @@ export default function MiningArenaModal({
                 <span>周期 {existing.arena.bar_interval}</span>
                 <span>手续费 {existing.arena.fee_bps} bps</span>
                 {!isCrypto && <span>中性化 {neutralizeLabel(existing.arena.neutralize)}</span>}
-                <span>成交价 {execPriceLabel(existing.arena.exec_price)}</span>
+                <span>成交价 {execPriceLabel(existing.arena.exec_price, existing.arena.market)}</span>
                 <span>窗口 {existing.arena.start_date} ~ {existing.arena.end_date}</span>
                 {!isCrypto && (existing.arena.ic_horizon ?? 1) !== 1 && (
                   <span>主准入周期 {existing.arena.ic_horizon}d</span>
@@ -303,7 +303,7 @@ export default function MiningArenaModal({
                 </label>
                 <label>成交价口径
                   <select value={execPrice} onChange={(e) => setExecPrice(e.target.value)}>
-                    {execPriceOptions.map((p) => <option key={p} value={p}>{execPriceLabel(p)}</option>)}
+                    {execPriceOptions.map((p) => <option key={p} value={p}>{execPriceLabel(p, market)}</option>)}
                   </select>
                 </label>
               </div>

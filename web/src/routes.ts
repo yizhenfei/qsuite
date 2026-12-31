@@ -1,4 +1,4 @@
-import type { EventStatus, FactorStatus, StudyStatus } from './api/types';
+import type { EventStatus, FactorSortOrder, FactorStatus, StudySortField, StudyStatus } from './api/types';
 
 export type JobTab = 'running' | 'queued' | 'ended';
 export type FactorTab = 'all' | FactorStatus;
@@ -55,10 +55,19 @@ export type MiningArenaRoute = {
   subview: MiningArenaSubview;
 };
 
+export type StudiesRoute = {
+  view: 'studies';
+  status: StudyFilter;
+  q?: string;
+  universe?: string;
+  sort?: StudySortField;
+  order?: FactorSortOrder;
+  page?: number;
+};
 export type AppRoute =
   | { view: 'strategies'; status: StrategyFilter }
   | { view: 'strategy'; strategyId: number }
-  | { view: 'studies'; status: StudyFilter }
+  | StudiesRoute
   | StudyRoute
   | FactorLibraryRoute
   | MiningArenaRoute
@@ -111,7 +120,26 @@ export function parseRoute(pathname: string, search = ''): AppRoute {
           factorTab: 'all',
         };
       }
-      return { view: 'studies', status: sub === 'completed' || sub === 'voided' || sub === 'all' ? sub : 'active' };
+      const status: StudyFilter = sub === 'completed' || sub === 'voided' || sub === 'all' ? sub : 'active';
+      const q = params.get('q')?.trim() || undefined;
+      const universe = params.get('universe')?.trim() || undefined;
+      const rawSort = params.get('sort');
+      const sort: StudySortField | undefined =
+        rawSort === 'updated_at' || rawSort === 'id' || rawSort === 'factors' ? rawSort : undefined;
+      const rawOrder = params.get('order');
+      const order: FactorSortOrder | undefined =
+        rawOrder === 'asc' || rawOrder === 'desc' ? rawOrder : undefined;
+      const parsedPage = parsePositiveId(params.get('page') ?? undefined);
+      const page = parsedPage && parsedPage > 1 ? parsedPage : undefined;
+      return {
+        view: 'studies',
+        status,
+        ...(q ? { q } : {}),
+        ...(universe ? { universe } : {}),
+        ...(sort && sort !== 'updated_at' ? { sort } : {}),
+        ...(order && order !== 'desc' ? { order } : {}),
+        ...(page ? { page } : {}),
+      };
     }
     case 'factor-library': {
       if (sub === 'arenas') {
@@ -183,8 +211,17 @@ export function routePath(route: AppRoute): string {
   switch (route.view) {
     case 'strategies': return route.status === 'all' ? '/strategies' : '/strategies/' + route.status;
     case 'strategy': return '/strategies/' + route.strategyId;
-    case 'studies':
-      return route.status === 'active' ? '/studies' : `/studies/${route.status}`;
+    case 'studies': {
+      const base = route.status === 'active' ? '/studies' : `/studies/${route.status}`;
+      const query = new URLSearchParams();
+      if (route.q?.trim()) query.set('q', route.q.trim());
+      if (route.universe?.trim()) query.set('universe', route.universe.trim());
+      if (route.sort && route.sort !== 'updated_at') query.set('sort', route.sort);
+      if (route.order && route.order !== 'desc') query.set('order', route.order);
+      if (route.page && route.page > 1) query.set('page', String(route.page));
+      const qs = query.toString();
+      return qs ? `${base}?${qs}` : base;
+    }
     case 'study':
       return `/studies/${route.studyId}${route.subview ? '/' + route.subview : ''}`;
     case 'factor-library': {

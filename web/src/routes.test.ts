@@ -32,6 +32,27 @@ test('parseRoute and routePath round-trip core console views', () => {
     const path = routePath(route);
     assert.deepEqual(parseRoute(path), route, `round-trip failed for ${path}`);
   }
+
+  const filteredStudies = {
+    view: 'studies' as const,
+    status: 'all' as const,
+    q: '中证500',
+    universe: '000905.SH',
+    sort: 'factors' as const,
+    order: 'asc' as const,
+    page: 2,
+  };
+  const studiesUrl = routePath(filteredStudies);
+  const [studiesPath, studiesSearch = ''] = studiesUrl.split('?');
+  assert.deepEqual(parseRoute(studiesPath, studiesSearch), filteredStudies);
+  assert.equal(
+    routePath({ view: 'studies', status: 'active', sort: 'updated_at', order: 'desc', page: 1 }),
+    '/studies',
+  );
+  assert.deepEqual(
+    parseRoute('/studies', 'sort=updated_at&order=desc&page=1'),
+    { view: 'studies', status: 'active' },
+  );
 });
 
 test('parseRoute handles study subviews, legacy aliases, and invalid IDs', () => {
