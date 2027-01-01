@@ -100,7 +100,17 @@ export default function App() {
   const [loggingOut, setLoggingOut] = useState(false);
 
   const navigate = useCallback((next: AppRoute, options?: { replace?: boolean }) => {
-    const target = routePath(next);
+    let target = routePath(next);
+    if (next.view === 'studies' || next.view === 'strategies' || next.view === 'factor-library') {
+      const currentMarket = new URLSearchParams(window.location.search).get('market');
+      if (currentMarket === 'cn_a' || currentMarket === 'crypto') {
+        const url = new URL(target, window.location.origin);
+        if (!url.searchParams.has('market')) {
+          url.searchParams.set('market', currentMarket);
+          target = `${url.pathname}${url.search}`;
+        }
+      }
+    }
     const current = window.location.pathname + window.location.search;
     if (current !== target) {
       window.history[options?.replace ? 'replaceState' : 'pushState'](null, '', target);
@@ -115,7 +125,7 @@ export default function App() {
     if (current !== target) {
       window.history[options?.replace ? 'replaceState' : 'pushState'](null, '', target);
     }
-    setRoute(parseRoute(url.pathname));
+    setRoute(parseRoute(url.pathname, url.search));
   }, []);
 
   useEffect(() => {
@@ -330,8 +340,9 @@ export default function App() {
       </header>
       <main className="console">
         <ErrorText message={status.error && `服务状态 · ${status.error}`} retry={status.retry} />
-        {route.view === 'studies' && <StudiesView market={market} status={route.status}
-          onStatusChange={(status) => navigate({ view: 'studies', status })}
+        {route.view === 'studies' && <StudiesView market={market} route={route}
+          authRole={auth.enabled ? auth.role : 'admin'}
+          onRouteChange={(next, options) => navigate(next, options)}
           onOpen={(studyId) => navigate({ view: 'study', studyId, jobTab: 'running', factorTab: 'all' })} />}
         {route.view === 'strategies' && <StrategiesView market={market} status={route.status}
           onStatusChange={(status) => navigate({ view: 'strategies', status })}

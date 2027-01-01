@@ -359,6 +359,29 @@ fn has_table(db: &Connection, name: &str) -> Result<bool> {
         .exists([name])?)
 }
 
+const COMBO_COUNT_SQL: &str =
+    "SELECT count(*) FROM study_factors sf JOIN factors f ON f.id=sf.factor_id
+     WHERE sf.study_id=?1 AND sf.status='accepted' AND f.kind IN ('lgbm','linear','gru')";
+const BACKTEST_RUN_COUNT_SQL: &str = "SELECT count(*) FROM backtest_runs WHERE study_id=?1";
+const ACTIVE_TASK_COUNT_SQL: &str = "SELECT count(*) FROM tasks
+     WHERE study_id=?1 AND status IN ('queued','running','pausing','paused','cancelling')";
+const EXTRA_BACKTEST_TASK_SQL: &str = "SELECT count(*) FROM backtest_tasks bt
+     INNER JOIN tasks t ON t.task_id=bt.task_id
+     WHERE bt.study_id=?1 AND (t.study_id IS NULL OR t.study_id<>?1)
+       AND t.status IN ('queued','running','pausing','paused','cancelling')";
+
+fn count_for_study(db: &Connection, sql: &str, id: i64) -> Result<usize> {
+    Ok(db.query_row(sql, [id], |r| r.get(0))?)
+}
+
+fn count_if_table(db: &Connection, table: &str, sql: &str, id: i64) -> Result<usize> {
+    if has_table(db, table)? {
+        count_for_study(db, sql, id)
+    } else {
+        Ok(0)
+    }
+}
+
 fn is_draft(db: &Connection, s: &StudyRecord) -> Result<bool> {
     if s.current_segment_seq != 1 || s.status != StudyStatus::Active {
         return Ok(false);
@@ -412,11 +435,20 @@ fn item(db: &Connection, id: i64) -> Result<StudyListItem> {
         ],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
+    let accepted_combo_count = count_for_study(db, COMBO_COUNT_SQL, id)?;
+    let backtest_run_count = count_if_table(db, "backtest_runs", BACKTEST_RUN_COUNT_SQL, id)?;
+    let mut active_task_count = count_if_table(db, "tasks", ACTIVE_TASK_COUNT_SQL, id)?;
+    if has_table(db, "backtest_tasks")? && has_table(db, "tasks")? {
+        active_task_count += count_for_study(db, EXTRA_BACKTEST_TASK_SQL, id)?;
+    }
     Ok(StudyListItem {
         study,
         accepted_expr_count,
         evaluated_expr_count,
         total_factor_count,
+        accepted_combo_count,
+        backtest_run_count,
+        active_task_count,
     })
 }
 
@@ -606,6 +638,7 @@ impl FactorService {
             accepted_expr_count,
             evaluated_expr_count,
             total_factor_count,
+            ..
         } = item(tx, resolve_id(tx, Some(target))?)?;
         let accepted_lgbm_count: usize = tx.query_row(
             "SELECT count(*) FROM study_factors sf JOIN factors f ON f.id=sf.factor_id

@@ -8,6 +8,8 @@ mod expressions;
 mod long_tail;
 #[path = "distributed_cluster/remote_worker.rs"]
 mod remote_worker;
+#[path = "distributed_cluster/rolling_reuse.rs"]
+mod rolling_reuse;
 use common::*;
 use expressions::add_expressions;
 use qsuite_factor_service::FactorService;

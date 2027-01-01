@@ -82,12 +82,12 @@ function Overview({ detail, canSync, syncBusy, hasActiveSync, onSync, onVoid, on
     ['交易标的', cryptoInstrumentLabel(study.universe)],
     ['K 线周期', barIntervalLabel(study.bar_interval)],
     ['基准标的', cryptoInstrumentLabel(study.benchmark)],
-    ['成交价口径', labels.exec_price(study.exec_price)],
+    ['成交价口径', labels.exec_price(study.exec_price, 'crypto')],
   ] : [
     ['股票池', labels.universe(study.universe)],
     ['基准指数', labels.benchmark(study.benchmark)],
     ['中性化方式', labels.neutralize(study.neutralize)],
-    ['成交价口径', labels.exec_price(study.exec_price)],
+    ['成交价口径', labels.exec_price(study.exec_price, 'cn_a')],
   ];
   return <section className="view" aria-label="概览">
     {canSync && (

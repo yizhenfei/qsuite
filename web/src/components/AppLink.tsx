@@ -18,11 +18,13 @@ export function useNavigate() {
 export function AppLink({
   href,
   className,
+  title,
   stopPropagation = false,
   children,
 }: {
   href: string;
   className?: string;
+  title?: string;
   stopPropagation?: boolean;
   children: ReactNode;
 }) {
@@ -47,7 +49,7 @@ export function AppLink({
   }
 
   return (
-    <a className={className} href={href} onClick={handleClick}>
+    <a className={className} href={href} title={title} onClick={handleClick}>
       {children}
     </a>
   );
