@@ -3,6 +3,7 @@ use qsuite_factor_types::eval::Top5Screen;
 use rolling_eval::WindowEvaluation;
 
 mod prefetch_yield_tests;
+mod prefix_tests;
 
 struct Worker {
     full: RollingMockBackend,

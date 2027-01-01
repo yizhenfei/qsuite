@@ -2,6 +2,7 @@ use super::*;
 use qsuite_storage::tasks::TaskStore;
 
 mod adjacent_prefetch_tests;
+mod demand_tests;
 mod publication_tests;
 
 const NOW: &str = "2024-02-07T00:00:00Z";
@@ -708,7 +709,13 @@ fn changed_watermark_invalidates_only_the_affected_suffix() {
     assert_eq!(detail.slices[2].factor_ids, [1, 2, 5]);
     assert_eq!(detail.slices[2].replaced_count, 1);
     assert!(build.backend.inner.evaluated_ids.is_empty());
-    assert_eq!(build.backend.comparisons.first().unwrap().0, "2024-01-30");
+    // Eligibility changed in the suffix, but every required coefficient was
+    // already compared on the same snapshot before the restart.
+    assert_ne!(
+        state.completed[2].input_digest,
+        saved.completed[2].input_digest
+    );
+    assert!(build.backend.comparisons.is_empty());
 }
 
 #[test]

@@ -1,4 +1,6 @@
 use super::*;
+mod priority;
+use priority::{BATCH, Deferred, ScreenOrder};
 use qsuite_factor_types::eval::Top5Screen;
 use std::{
     path::PathBuf,
@@ -171,6 +173,7 @@ struct Gate {
     min_net: Option<f64>,
     cost_bps: f64,
     ann: f64,
+    order: Option<ScreenOrder>,
 }
 
 impl Gate {
@@ -192,6 +195,7 @@ impl Gate {
             min_net,
             cost_bps: spec.effective_round_trip_cost_bps(study_fee_bps),
             ann,
+            order: ScreenOrder::for_spec(spec, horizon),
         })
     }
 
@@ -286,7 +290,33 @@ pub(super) struct WindowEvaluation<'a> {
 }
 
 type StageProgress<'a> = dyn FnMut(&str, usize, usize) -> Result<()> + 'a;
-pub(super) type Ranking = (Vec<FactorSetItemSummary>, EvaluationStats);
+
+pub(super) struct Ranking<'a> {
+    pub items: Vec<FactorSetItemSummary>,
+    pub stats: EvaluationStats,
+    pub partial_end: Option<usize>,
+    pending: VecDeque<Deferred<'a>>,
+    gate: Option<Gate>,
+    previous: HashSet<i64>,
+    required_count: usize,
+}
+
+impl Ranking<'_> {
+    pub(super) fn record(&self, backend: &dyn KernelBackend, candidates: usize) {
+        if qsuite_worker_proto::observe::enabled() {
+            self.stats.record(
+                backend.observation(),
+                self.gate.as_ref(),
+                candidates,
+                self.required_count,
+            );
+        }
+    }
+
+    pub(super) fn deferred(&self) -> usize {
+        self.pending.len()
+    }
+}
 
 struct Missing<'a> {
     // Ordered candidates still eligible for a full report, including those
@@ -294,6 +324,7 @@ struct Missing<'a> {
     reports: Vec<&'a Candidate>,
     screens: Vec<&'a Candidate>,
     screen_total: usize,
+    bounds: HashMap<i64, f64>,
 }
 
 pub(super) struct WindowProbe<'a> {
@@ -326,6 +357,7 @@ impl<'a> WindowEvaluation<'a> {
             reports: self.compiled.iter().filter(|c| !cached(c.id)).collect(),
             screens: Vec::new(),
             screen_total: 0,
+            bounds: HashMap::new(),
         };
         if work.reports.is_empty() {
             return Ok(work);
@@ -352,7 +384,7 @@ impl<'a> WindowEvaluation<'a> {
                 return true;
             }
             if let Some(screen) = screens.get(&c.id) {
-                return screen.expr_hash != c.hash || !gate.rejects(screen);
+                return screen.expr_hash != c.hash || gate.accepts(screen, &mut work.bounds);
             }
             work.screens.push(c);
             true
@@ -365,12 +397,11 @@ impl<'a> WindowEvaluation<'a> {
         Ok(work)
     }
 
-    fn evaluate_missing(
+    fn screen_missing(
         &self,
         backend: &mut dyn KernelBackend,
         gate: Option<&Gate>,
         work: &mut Missing<'_>,
-        cached: usize,
         progress: &mut StageProgress<'_>,
         stats: &mut EvaluationStats,
     ) -> Result<()> {
@@ -425,7 +456,7 @@ impl<'a> WindowEvaluation<'a> {
                     rejected.extend(
                         out.items
                             .iter()
-                            .filter(|s| gate.rejects(s))
+                            .filter(|s| !gate.accepts(s, &mut work.bounds))
                             .map(|s| s.factor_id),
                     );
                     let left = total - range.end;
@@ -433,10 +464,6 @@ impl<'a> WindowEvaluation<'a> {
                 },
             )?;
             work.reports.retain(|c| !rejected.contains(&c.id));
-        }
-        if !work.reports.is_empty() {
-            check_stop(self.stop)?;
-            self.evaluate_full(backend, &work.reports, cached, progress, stats)?;
         }
         Ok(())
     }
@@ -458,7 +485,11 @@ impl<'a> WindowEvaluation<'a> {
         stats: &mut EvaluationStats,
     ) -> Result<()> {
         let total = pending.len();
-        stats.evaluated = total;
+        if total == 0 {
+            return Ok(());
+        }
+        check_stop(self.stop)?;
+        stats.evaluated += total;
         let prep = self.prepared;
         let supply = SupplyClear(backend, ComputeKind::EvalSeeds);
         supply.0.report_supply(supply.1, total, total);
@@ -557,10 +588,29 @@ impl<'a> WindowEvaluation<'a> {
             &required,
             &mut stats,
         )?;
-        self.evaluate_missing(
+        self.screen_missing(
             backend,
             gate.as_ref(),
             &mut missing,
+            &mut |_, _, _| Ok(()),
+            &mut stats,
+        )?;
+        if gate.as_ref().is_some_and(|g| g.order.is_some()) {
+            let pending = missing.defer();
+            // Count earlier prefetch hits against the same budget. A second
+            // task must not speculatively evaluate the next batch as well.
+            let used = cached.iter().filter(|id| !required.contains(*id)).count();
+            missing.reports.retain(|c| required.contains(&c.id));
+            missing.reports.extend(
+                pending
+                    .into_iter()
+                    .take(BATCH.saturating_sub(used))
+                    .map(|job| job.candidate),
+            );
+        }
+        self.evaluate_full(
+            backend,
+            &missing.reports,
             cached.len(),
             &mut |_, _, _| Ok(()),
             &mut stats,
@@ -589,9 +639,13 @@ impl<'a> WindowEvaluation<'a> {
         required: &HashSet<i64>,
         previous: &[i64],
         mut progress: impl FnMut(&str, usize, usize) -> Result<()>,
-    ) -> Result<Ranking> {
+    ) -> Result<(Vec<FactorSetItemSummary>, EvaluationStats)> {
         let probe = self.probe(required, previous, &mut progress)?;
-        self.finish(backend, probe, progress)
+        let mut ranking = self.finish(backend, probe, &mut progress)?;
+        while ranking.partial_end.is_some() {
+            self.extend(backend, &mut ranking, &mut progress)?;
+        }
+        Ok((ranking.items, ranking.stats))
     }
 
     pub(super) fn probe(
@@ -659,86 +713,206 @@ impl<'a> WindowEvaluation<'a> {
         backend: &mut dyn KernelBackend,
         probe: WindowProbe<'a>,
         mut progress: impl FnMut(&str, usize, usize) -> Result<()>,
-    ) -> Result<Ranking> {
+    ) -> Result<Ranking<'a>> {
         let WindowProbe {
             fill,
             mut reports,
             mut missing,
             gate,
-            previous: prev_set,
+            previous,
             required_count,
             mut stats,
         } = probe;
-        let hash = &self.prepared.eval_config_hash;
-        let study_fee_bps = self.prepared.eval.fee_bps;
-        self.evaluate_missing(
+        self.screen_missing(
             backend,
             gate.as_ref(),
             &mut missing,
+            &mut progress,
+            &mut stats,
+        )?;
+        let mut pending = missing.defer();
+        // Complete all incumbents/forced members before the first decision.
+        // A warm prefix can already fill the set without any new challenger.
+        if reports.len() + missing.reports.len() < self.spec.max_factors.unwrap_or_default() {
+            missing.reports.extend(
+                pending
+                    .drain(..BATCH.min(pending.len()))
+                    .map(|job| job.candidate),
+            );
+        }
+        self.evaluate_full(
+            backend,
+            &missing.reports,
             reports.len(),
             &mut progress,
             &mut stats,
         )?;
         if !missing.reports.is_empty() {
-            // Read back only the newly written rows, using the same stored
-            // representation and rounding as historical reports.
-            let written: Vec<_> = missing.reports.iter().map(|c| c.id).collect();
-            let more = timed(&mut stats.read, || {
-                self.store.load_window_evals_by_hash(hash, &written)
-            })?;
-            stats.reads += 1;
-            if more.len() != written.len() {
-                return Err(invalid("incomplete rolling evaluation cache"));
-            }
-            reports.extend(more);
+            let ids: Vec<_> = missing.reports.iter().map(|c| c.id).collect();
+            reports.extend(self.read_reports(&ids, &mut stats)?);
         }
         drop(fill);
+        let mut ranking = Ranking {
+            items: Vec::new(),
+            stats,
+            pending,
+            partial_end: None,
+            gate,
+            previous,
+            required_count,
+        };
+        self.append(&mut ranking, reports)?;
+        Ok(ranking)
+    }
+
+    // Each batch shares the normal registration with other foreground and
+    // prefetch owners. Never retain that registration during correlation.
+    pub(super) fn extend(
+        &self,
+        backend: &mut dyn KernelBackend,
+        ranking: &mut Ranking<'_>,
+        mut progress: impl FnMut(&str, usize, usize) -> Result<()>,
+    ) -> Result<()> {
+        check_stop(self.stop)?;
+        let started = Instant::now();
+        let stats = &mut ranking.stats;
+        let io = stats.read + stats.write;
+        let key = self.key(ranking.gate.as_ref());
+        let fill = match key.try_start(None) {
+            Some(guard) => guard,
+            None => timed(&mut stats.wait, || {
+                key.wait(self.stop, || progress("等待同窗评测", 0, 0))
+            })?,
+        };
+        // A warm window may have only one new leader ahead of a sufficient
+        // cached prefix. Try that small group first. The cutoff only sizes
+        // this request: exclusions and correlations can still require more.
+        let batch = BATCH.min(ranking.pending.len());
+        let count = self
+            .spec
+            .max_factors
+            .and_then(|cap| cap.checked_sub(1))
+            .and_then(|last| ranking.items.get(last))
+            .and_then(|item| self.score(item))
+            .map(|cutoff| {
+                ranking
+                    .pending
+                    .iter()
+                    .take(batch)
+                    .take_while(|job| job.upper >= cutoff)
+                    .count()
+            })
+            .filter(|&n| n > 0)
+            .unwrap_or(batch);
+        let jobs: Vec<_> = ranking.pending.drain(..count).collect();
+        let ids: Vec<_> = jobs.iter().map(|job| job.candidate.id).collect();
+        // Another owner may have finished a different prefix while we were selecting.
+        let cached = timed(&mut stats.read, || {
+            self.store
+                .cached_window_eval_ids(&self.prepared.eval_config_hash, &ids)
+        })?;
+        stats.reads += 1;
+        stats.full_hits += cached.len();
+        let missing: Vec<_> = jobs
+            .iter()
+            .map(|job| job.candidate)
+            .filter(|c| !cached.contains(&c.id))
+            .collect();
+        self.evaluate_full(
+            backend,
+            &missing,
+            stats.evaluated + stats.full_hits,
+            &mut progress,
+            stats,
+        )?;
+        let reports = self.read_reports(&ids, stats)?;
+        drop(fill);
+        let read_write = (stats.read + stats.write).saturating_sub(io);
+        for job in &jobs {
+            if self
+                .score(&reports[&job.candidate.id])
+                .is_some_and(|score| score > job.upper)
+            {
+                return Err(invalid("full rolling score exceeds initial screen bound"));
+            }
+        }
+        self.append(ranking, reports)?;
+        ranking.stats.evaluation_and_ranking += started.elapsed().saturating_sub(read_write);
+        Ok(())
+    }
+
+    // Always rank the stored representation, including its JSON round trip.
+    fn read_reports(
+        &self,
+        ids: &[i64],
+        stats: &mut EvaluationStats,
+    ) -> Result<HashMap<i64, FactorSetItemSummary>> {
+        let reports = timed(&mut stats.read, || {
+            self.store
+                .load_window_evals_by_hash(&self.prepared.eval_config_hash, ids)
+        })?;
+        stats.reads += 1;
+        if reports.len() != ids.len() {
+            return Err(invalid("incomplete rolling evaluation cache"));
+        }
+        Ok(reports)
+    }
+
+    fn score(&self, item: &FactorSetItemSummary) -> Option<f64> {
+        self.spec.sort_by.score_with_ann(
+            item,
+            self.spec
+                .effective_round_trip_cost_bps(self.prepared.eval.fee_bps),
+            self.ann,
+            self.spec.rolling.as_ref()?.eval_horizon,
+        )
+    }
+
+    fn append(
+        &self,
+        ranking: &mut Ranking<'_>,
+        reports: HashMap<i64, FactorSetItemSummary>,
+    ) -> Result<()> {
         let spec = self.spec;
         let rolling = spec
             .rolling
             .as_ref()
             .ok_or_else(|| invalid("missing rolling spec"))?;
+        let study_fee_bps = self.prepared.eval.fee_bps;
+        let prev_set = &ranking.previous;
         let allow_soft_retain =
             rolling_select::retain_goal(spec.max_factors, rolling.max_replacements, prev_set.len())
                 > 0;
         let included: HashSet<_> = spec.include_ids.iter().copied().collect();
-        let mut items: Vec<_> = reports
-            .into_values()
-            .filter(|item| {
-                !spec.exclude_ids.contains(&item.factor_id)
-                    && (included.contains(&item.factor_id)
-                        || rolling_select::passes_challenger_gate(
+        ranking.items.extend(reports.into_values().filter(|item| {
+            !spec.exclude_ids.contains(&item.factor_id)
+                && (included.contains(&item.factor_id)
+                    || rolling_select::passes_challenger_gate(item, spec, self.ann, study_fee_bps)
+                    || (allow_soft_retain
+                        && prev_set.contains(&item.factor_id)
+                        && rolling_select::passes_incumbent_retain_gate(
                             item,
                             spec,
+                            rolling,
                             self.ann,
                             study_fee_bps,
-                        )
-                        || (allow_soft_retain
-                            && prev_set.contains(&item.factor_id)
-                            && rolling_select::passes_incumbent_retain_gate(
-                                item,
-                                spec,
-                                rolling,
-                                self.ann,
-                                study_fee_bps,
-                            )))
-            })
-            .collect();
+                        )))
+        }));
+        // Only the undecided suffix can change relative order. All incumbents
+        // were evaluated up front and keep their relative order for Retain.
+        let frozen = ranking.partial_end.unwrap_or_default();
         sort_factor_set_items_with_ann(
-            &mut items,
+            &mut ranking.items[frozen..],
             spec.sort_by,
             spec.effective_round_trip_cost_bps(study_fee_bps),
             self.ann,
             rolling.eval_horizon,
         );
-        if qsuite_worker_proto::observe::enabled() {
-            stats.record(
-                backend.observation(),
-                gate.as_ref(),
-                self.compiled.len(),
-                required_count,
-            );
-        }
-        Ok((items, stats))
+        ranking.partial_end = ranking.pending.front().map(|job| {
+            frozen
+                + ranking.items[frozen..]
+                    .partition_point(|item| self.score(item).is_some_and(|score| score > job.upper))
+        });
+        Ok(())
     }
 }

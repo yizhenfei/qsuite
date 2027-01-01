@@ -1,7 +1,7 @@
 use super::*;
 use qsuite_worker_proto::observe;
 use rolling_eval::WindowEvaluation;
-use rolling_select::{Selection, changes};
+use rolling_select::{Selection, SelectionStep, changes};
 use serde_json::json;
 use std::time::Duration;
 
@@ -91,14 +91,13 @@ impl Progress<'_> {
     }
 
     fn evaluation(&mut self, label: &str, done: usize, total: usize) -> Result<()> {
-        // On recovery, cached evaluation rows are read before continuing the
-        // selection pass. Don't replace a later stage with cache-read counters.
-        if self.state.position.is_some()
-            || (done > 0
-                && done < total
-                && self
-                    .last_display
-                    .is_some_and(|t| t.elapsed() < Duration::from_secs(1)))
+        // Only waits and actual batches reach this callback. A fill may now
+        // follow a committed wave. Update the display without moving its cursor.
+        if done > 0
+            && done < total
+            && self
+                .last_display
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(1))
         {
             return Ok(());
         }
@@ -106,7 +105,8 @@ impl Progress<'_> {
         if total == 0 {
             return self.save(label, false);
         }
-        self.last_display = Some(Instant::now());
+        // Always show the start of a new batch, even if its cached prefix is nonzero.
+        self.last_display = (done < total).then(Instant::now);
         self.save(&format!("{label} {done}/{total} 个因子"), false)
     }
 
@@ -401,83 +401,95 @@ impl Plan<'_> {
         })?;
         let needs_compute = probe.needs_compute();
         let rank = |backend: &mut dyn KernelBackend, progress: &mut Progress<'_>| -> Result<_> {
-            let (ranked, mut stats) = evaluation.finish(backend, probe, |stage, done, total| {
+            let mut ranking = evaluation.finish(backend, probe, |stage, done, total| {
                 progress.evaluation(stage, done, total)
             })?;
+            let stats = &mut ranking.stats;
             stats.evaluation_and_ranking =
                 started.elapsed().saturating_sub(stats.read + stats.write);
-            Ok((ranked, stats))
+            Ok(ranking)
         };
         let select = |backend: &mut dyn KernelBackend,
                       progress: &mut Progress<'_>,
-                      (ranked, stats): rolling_eval::Ranking| {
-            let expressions = compiled.iter().map(|c| (c.id, c.expr.as_str())).collect();
+                      mut ranking: rolling_eval::Ranking<'_>| {
+            let mut correlations =
+                rolling_corr::WindowCorrelations::new(self.store, prepared, compiled);
             let position = progress.state.position.clone();
             let saved_ids = progress.current()?.selected.clone();
-            if position.is_none() {
-                progress.save(&format!("筛选 {} 个候选", ranked.len()), false)?;
-            }
-            let selection = Selection {
-                spec: self.spec,
-                rolling: self.rolling,
-                ann,
-                study_fee_bps: self.study.fee_bps,
-                previous,
-                ranked: &ranked,
-            };
+            let mut resume = position.as_ref().map(|p| (p, saved_ids.as_slice()));
+            let mut continuation = None;
             let mut correlation = Duration::ZERO;
             let mut waves = 0;
             let wave_index = std::cell::Cell::new(0usize);
             let kept_checked = std::cell::Cell::new(false);
             let peer_checked = std::cell::Cell::new(false);
             let mut foreground = parent.span("foreground");
-            let (selected, shortfalls) = selection.select(
-                position.as_ref().map(|p| (p, saved_ids.as_slice())),
-                |wave, kept, limit| {
-                    let started = Instant::now();
-                    backend.set_observation(observe::Scope {
-                        wave: Some(wave_index.get()),
-                        comparison: Some(if kept.is_empty() { "peer" } else { "kept" }),
-                        ..parent
-                    });
-                    let result = rolling_corr::compare_wave(
-                        backend,
-                        prepared,
-                        &expressions,
-                        wave,
-                        kept,
-                        limit,
-                        self.stop,
-                    )?;
-                    if kept.is_empty() {
-                        peer_checked.set(true);
-                    } else {
-                        kept_checked.set(true);
+            let (selected, shortfalls) = loop {
+                let ranked = &ranking.items;
+                if progress.state.position.is_none() {
+                    progress.save(&format!("筛选 {} 个候选", ranked.len()), false)?;
+                }
+                let selection = Selection {
+                    spec: self.spec,
+                    rolling: self.rolling,
+                    ann,
+                    study_fee_bps: self.study.fee_bps,
+                    previous,
+                    ranked,
+                };
+                let step = selection.select_prefix(
+                    ranking.partial_end,
+                    resume.take(),
+                    continuation.take(),
+                    |wave, kept, limit| {
+                        let started = Instant::now();
+                        backend.set_observation(observe::Scope {
+                            wave: Some(wave_index.get()),
+                            comparison: Some(if kept.is_empty() { "peer" } else { "kept" }),
+                            ..parent
+                        });
+                        let result = correlations.compare(backend, wave, kept, limit, self.stop)?;
+                        if kept.is_empty() {
+                            peer_checked.set(true);
+                        } else {
+                            kept_checked.set(true);
+                        }
+                        correlation += started.elapsed();
+                        Ok(result)
+                    },
+                    |cursor, ids| {
+                        check_stop(self.stop)?;
+                        waves += usize::from(self.spec.max_abs_rank_corr.is_some());
+                        progress.scope.wave = Some(wave_index.get());
+                        let kept = kept_checked.replace(false);
+                        let peer = peer_checked.replace(false);
+                        observe::event("wave_decided", || {
+                            json!({
+                                "scope": progress.scope, "kept_checked": kept,
+                                "peer_checked": peer, "selected": ids.len()
+                            })
+                        });
+                        wave_index.set(wave_index.get().saturating_add(1));
+                        progress.wave(cursor, ids, ranked.len())
+                    },
+                )?;
+                progress.scope = parent;
+                backend.set_observation(parent);
+                match step {
+                    SelectionStep::Complete(ids, shortfalls) => break (ids, shortfalls),
+                    SelectionStep::Extend(next) => {
+                        continuation = Some(next);
+                        evaluation.extend(backend, &mut ranking, |stage, done, total| {
+                            progress.evaluation(stage, done, total)
+                        })?;
                     }
-                    correlation += started.elapsed();
-                    Ok(result)
-                },
-                |cursor, ids| {
-                    check_stop(self.stop)?;
-                    waves += usize::from(self.spec.max_abs_rank_corr.is_some());
-                    progress.scope.wave = Some(wave_index.get());
-                    let kept = kept_checked.replace(false);
-                    let peer = peer_checked.replace(false);
-                    observe::event("wave_decided", || {
-                        json!({
-                            "scope": progress.scope, "kept_checked": kept,
-                            "peer_checked": peer, "selected": ids.len()
-                        })
-                    });
-                    wave_index.set(wave_index.get().saturating_add(1));
-                    progress.wave(cursor, ids, ranked.len())
-                },
-            )?;
+                }
+            };
+            ranking.record(backend, compiled.len());
+            let stats = &ranking.stats;
             let count = selected.len();
             // Persist the ordered boundary as soon as selection finishes,
             // even if the independent fill for the next window is still running.
-            progress.scope = parent;
-            backend.set_observation(parent);
             progress.complete_window(selected, shortfalls)?;
             foreground.status = "completed";
             drop(foreground);
@@ -489,9 +501,13 @@ impl Plan<'_> {
                 compilation_reused,
                 screened = stats.screened,
                 evaluated = stats.evaluated,
-                qualified = ranked.len(),
+                qualified = ranking.items.len(),
+                deferred = ranking.deferred(),
                 selected = count,
                 waves,
+                correlation_hits = correlations.hits,
+                correlation_pairs = correlations.computed,
+                correlation_blocks = correlations.blocks,
                 evaluation_and_ranking_ms = stats.evaluation_and_ranking.as_millis(),
                 same_window_wait_ms = stats.wait.as_millis(),
                 cache_read_ms = stats.read.as_millis(),
@@ -511,7 +527,8 @@ impl Plan<'_> {
             })
         } else {
             let ready = rank(backend, progress)?;
-            let next = next.filter(|_| self.spec.max_abs_rank_corr.is_some() && ready.0.len() > 1);
+            let next =
+                next.filter(|_| self.spec.max_abs_rank_corr.is_some() && ready.items.len() > 1);
             self.with_next(backend, parent, next, ann, |backend| {
                 select(backend, progress, ready)
             })

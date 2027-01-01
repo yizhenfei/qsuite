@@ -1,4 +1,5 @@
 use super::*;
+mod prefix_tests;
 use rolling_select::{Selection, changes};
 
 type Correlation = fn(i64, i64) -> Option<f64>;

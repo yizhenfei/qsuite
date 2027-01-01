@@ -580,6 +580,13 @@ pub struct Top5Screen {
     pub one_sided_turnover: Option<f64>,
 }
 
+/// Signed mean of daily rank correlations. No overlapping days is a cacheable result.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CachedRankCorrelation {
+    pub mean_rank_corr: Option<f64>,
+    pub overlap_days: usize,
+}
+
 /// Additional, segment-local research metrics. An absent summary identifies a legacy evaluation.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
