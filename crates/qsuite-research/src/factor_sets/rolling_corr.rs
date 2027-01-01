@@ -1,5 +1,7 @@
 use super::*;
 use qsuite_worker_proto::observe;
+mod cache;
+pub(super) use cache::WindowCorrelations;
 #[cfg(test)]
 mod observation_tests;
 
@@ -44,6 +46,24 @@ pub(super) struct WaveConflicts {
 }
 
 impl WaveConflicts {
+    fn record(
+        &mut self,
+        left: i64,
+        right: i64,
+        value: Option<f64>,
+        limit: f64,
+        against_kept: bool,
+    ) {
+        if left == right || !value.is_some_and(|corr| corr.abs() > limit) {
+            return;
+        }
+        if against_kept {
+            self.against_kept.insert(left);
+        } else {
+            self.within_wave.insert(corr_pair_key(left, right));
+        }
+    }
+
     pub(super) fn conflicts(&self, id: i64, added: &[i64]) -> bool {
         self.against_kept.contains(&id)
             || added
@@ -52,13 +72,13 @@ impl WaveConflicts {
     }
 }
 
-struct CorrBlock<'a> {
-    queries: &'a [i64],
-    targets: &'a [i64],
+struct CorrBlock {
+    queries: Vec<i64>,
+    targets: Vec<i64>,
     against_kept: bool,
 }
 
-impl CorrBlock<'_> {
+impl CorrBlock {
     fn units(&self) -> usize {
         let n = self.queries.len();
         if self.targets.is_empty() {
@@ -68,12 +88,24 @@ impl CorrBlock<'_> {
         }
     }
 
+    // CorrMatrix preserves row order within a block, including the diagonal.
+    fn pairs(&self) -> impl Iterator<Item = (i64, i64)> + '_ {
+        self.queries.iter().enumerate().flat_map(|(i, &left)| {
+            let row = if self.targets.is_empty() {
+                &self.queries[i..]
+            } else {
+                &self.targets
+            };
+            row.iter().map(move |&right| (left, right))
+        })
+    }
+
     fn consume(
         &self,
         response: ComputeResponse,
         limit: f64,
         conflicts: &mut WaveConflicts,
-    ) -> std::result::Result<(), ProtoError> {
+    ) -> std::result::Result<Vec<SignedCorrPair>, ProtoError> {
         let ComputeResponse::EvalGru(out) = response else {
             return Err(ProtoError::Invalid(
                 "expected EvalGru for rolling correlation",
@@ -87,16 +119,7 @@ impl CorrBlock<'_> {
                 "rolling correlation pair count mismatch",
             ));
         }
-        // CorrMatrix preserves row order within a block, including the diagonal.
-        let expected = self.queries.iter().enumerate().flat_map(|(i, &left)| {
-            let row = if self.targets.is_empty() {
-                &self.queries[i..]
-            } else {
-                self.targets
-            };
-            row.iter().map(move |&right| (left, right))
-        });
-        for (pair, (left, right)) in pairs.into_iter().zip(expected) {
+        for (pair, (left, right)) in pairs.iter().zip(self.pairs()) {
             if (pair.left_id, pair.right_id) != (left, right) {
                 return Err(ProtoError::Invalid("unexpected rolling correlation pair"));
             }
@@ -111,20 +134,14 @@ impl CorrBlock<'_> {
             if !(-1.0..=1.0).contains(&corr) || (left == right && corr != 1.0) {
                 return Err(ProtoError::Invalid("invalid rolling correlation value"));
             }
-            if left != right && corr.abs() > limit {
-                if self.against_kept {
-                    conflicts.against_kept.insert(left);
-                } else {
-                    conflicts.within_wave.insert(corr_pair_key(left, right));
-                }
-            }
+            conflicts.record(left, right, Some(corr), limit, self.against_kept);
         }
-        Ok(())
+        Ok(pairs)
     }
 }
 
 struct CorrSource<'a> {
-    blocks: &'a [CorrBlock<'a>],
+    blocks: &'a [CorrBlock],
     eval: &'a EvalConfig,
     expressions: &'a HashMap<i64, &'a str>,
 }
@@ -177,27 +194,27 @@ impl OrderedRequestSource for CorrSource<'_> {
             eval: self.eval.clone(),
             fp: FingerprintConfig::default(),
             task: GruEvalTask::CorrMatrix {
-                queries: sources(block.queries)?,
-                targets: sources(block.targets)?,
+                queries: sources(&block.queries)?,
+                targets: sources(&block.targets)?,
             },
             blobs: Vec::new(),
         }))
     }
 }
 
-fn kept_blocks<'a>(wave: &'a [i64], kept: &'a [i64]) -> Vec<CorrBlock<'a>> {
+fn kept_blocks(wave: &[i64], kept: &[i64]) -> Vec<CorrBlock> {
     wave.chunks(QUERY_CHUNK)
         .flat_map(|queries| {
             kept.chunks(TARGET_CHUNK).map(move |targets| CorrBlock {
-                queries,
-                targets,
+                queries: queries.to_vec(),
+                targets: targets.to_vec(),
                 against_kept: true,
             })
         })
         .collect()
 }
 
-fn peer_blocks(mut wave: &[i64]) -> Vec<CorrBlock<'_>> {
+fn peer_blocks(mut wave: &[i64]) -> Vec<CorrBlock> {
     let mut blocks = Vec::new();
     while !wave.is_empty() {
         let (queries, rest) = wave.split_at(QUERY_CHUNK.min(wave.len()));
@@ -205,15 +222,15 @@ fn peer_blocks(mut wave: &[i64]) -> Vec<CorrBlock<'_>> {
         // belongs to the earlier query chunk, never to its reverse.
         if queries.len() > 1 {
             blocks.push(CorrBlock {
-                queries,
-                targets: &[],
+                queries: queries.to_vec(),
+                targets: Vec::new(),
                 against_kept: false,
             });
         }
         for targets in rest.chunks(TARGET_CHUNK) {
             blocks.push(CorrBlock {
-                queries,
-                targets,
+                queries: queries.to_vec(),
+                targets: targets.to_vec(),
                 against_kept: false,
             });
         }
@@ -224,6 +241,7 @@ fn peer_blocks(mut wave: &[i64]) -> Vec<CorrBlock<'_>> {
 
 /// A nonempty target list requests only the cross product. With no targets,
 /// compare the surviving candidates with one another, as in CorrMatrix.
+#[cfg(test)]
 pub(super) fn compare_wave(
     backend: &mut dyn KernelBackend,
     prepared: &PrepareSeedEvalOutput,
@@ -238,22 +256,25 @@ pub(super) fn compare_wave(
     } else {
         kept_blocks(wave, kept)
     };
-    compare_blocks(backend, prepared, expressions, &blocks, limit, stop)
+    compare_blocks(backend, prepared, expressions, &blocks, limit, stop).map(|(c, _)| c)
 }
 
 fn compare_blocks(
     backend: &mut dyn KernelBackend,
     prepared: &PrepareSeedEvalOutput,
     expressions: &HashMap<i64, &str>,
-    blocks: &[CorrBlock<'_>],
+    blocks: &[CorrBlock],
     limit: f64,
     stop: Option<&AtomicBool>,
-) -> Result<WaveConflicts> {
+) -> Result<(WaveConflicts, Vec<SignedCorrPair>)> {
     let mut timing = observe::now().map(|start| WaveTiming {
         scope: backend.observation(),
         start,
         expected: blocks.len(),
-        kept: blocks.first().is_some_and(|b| b.against_kept),
+        kept: blocks.first().map_or_else(
+            || backend.observation().comparison == Some("kept"),
+            |b| b.against_kept,
+        ),
         valid: 0,
         previous: None,
         last: None,
@@ -266,7 +287,7 @@ fn compare_blocks(
         if let Some(t) = &mut timing {
             t.status = "skipped";
         }
-        return Ok(conflicts);
+        return Ok((conflicts, Vec::new()));
     }
     let mut source = CorrSource {
         blocks,
@@ -276,6 +297,7 @@ fn compare_blocks(
     let mut seen = vec![false; blocks.len()];
     // The cluster debits this forecast as each ordered item is enqueued.
     let units = blocks.iter().map(CorrBlock::units).sum::<usize>();
+    let mut validated = Vec::with_capacity(units);
     let supply = SupplyClear(backend, source.kind());
     supply.0.report_supply(supply.1, units, units);
     let local_stop = AtomicBool::new(false);
@@ -300,7 +322,8 @@ fn compare_blocks(
                     "invalid or duplicate rolling correlation block",
                 ));
             }
-            blocks[i].consume(response, limit, &mut conflicts)?;
+            let pairs = blocks[i].consume(response, limit, &mut conflicts)?;
+            validated.extend(pairs.into_iter().filter(|p| p.left_id != p.right_id));
             seen[i] = true;
             if let Some(t) = &mut timing
                 && let Some(at) = observe::now()
@@ -324,11 +347,12 @@ fn compare_blocks(
     if let Some(t) = &mut timing {
         t.status = "complete";
     }
-    Ok(conflicts)
+    Ok((conflicts, validated))
 }
 
 #[cfg(test)]
 mod tests {
+    mod reuse_tests;
     use super::*;
 
     fn prepared() -> PrepareSeedEvalOutput {
@@ -491,7 +515,7 @@ mod tests {
         let expressions = raw.iter().map(|(id, expr)| (*id, expr.as_str())).collect();
         let mut blocks = peer_blocks(wave);
         blocks.extend(kept_blocks(wave, kept));
-        compare_blocks(mock, &prepared(), &expressions, &blocks, 0.8, stop)
+        compare_blocks(mock, &prepared(), &expressions, &blocks, 0.8, stop).map(|(c, _)| c)
     }
 
     #[test]

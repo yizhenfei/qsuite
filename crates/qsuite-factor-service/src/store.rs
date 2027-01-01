@@ -9,6 +9,7 @@ use std::{
 };
 
 mod recovery;
+mod rolling_rank_corr;
 mod scope;
 mod study;
 use recovery::resumed_snapshot_in;
@@ -380,6 +381,13 @@ pub const FACTOR_MIGRATIONS: &[Migration] = &[
         version: 46,
         name: "factor_cne5_evals",
         sql: include_str!("schema_v46.sql"),
+    },
+    Migration {
+        disable_foreign_keys: false,
+        namespace: NAMESPACE,
+        version: 47,
+        name: "rolling_rank_corr_cache",
+        sql: include_str!("schema_v47.sql"),
     },
 ];
 
