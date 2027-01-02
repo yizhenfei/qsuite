@@ -1,6 +1,9 @@
-import { useCallback, useState } from 'react';
+import { useCallback, useMemo, useState } from 'react';
 import type { FormEvent } from 'react';
 import { api } from '../api/client';
+import type { Cne5Progress } from '../api/cne5Screening';
+import { Cne5Fields, Cne5Status } from './Cne5Screening';
+import { clearCne5, cne5Error, setScreen, supportsCne5, usesCne5 } from './cne5Filters';
 import type { FactorSetFilterSpec as Spec, FactorSetItemSummary, StudyFactorSetDetail, StudyFactorSetRecord, StudyRecord } from '../api/types';
 import { Dialog, ErrorText, errorMessage, useQuery } from './ui';
 import { metric, percent } from './FactorDrawer';
@@ -90,9 +93,14 @@ export default function NewFactorSetModal({ study, sets, existingNames, evaluate
   initialSpec?: Spec; parentSetId?: number;
   canCombine: boolean; onClose: () => void; onSaved: (detail: StudyFactorSetDetail, startCombine: boolean) => void;
 }) {
-  const [spec, setSpec] = useState<Spec>(() => ({
+  const stock = supportsCne5(study);
+  const [screenEdited, setScreenEdited] = useState(false);
+  const [progress, setProgress] = useState<Cne5Progress>();
+  const [spec, setSpec] = useState<Spec>(() => setScreen({
     parent_set_id: parentSetId, ...initialSpec, exclude_ids: undefined, parent_snapshot_version: undefined,
-  }));
+  }, stock));
+  const requestSpec = useMemo(() => setScreen(spec, stock), [spec, stock]);
+  const screenError = cne5Error(requestSpec);
   const [mode, setMode] = useState(() => screeningMode(initialSpec));
   const segment = study.segments.find(s => s.seq === study.current_segment_seq)!;
   const universes = useQuery(api.miningUniverses, { enabled: supportsScope(study) });
@@ -103,17 +111,23 @@ export default function NewFactorSetModal({ study, sets, existingNames, evaluate
   const reeval = mode !== 'static';
   const isAsyncBuild = reeval || max_abs_rank_corr != null;
   const windowError = screeningError(spec, mode, segment);
-  const ready = !windowError && (!combine_op || secondary_set_id != null)
+  const ready = !screenError && !windowError && (!combine_op || secondary_set_id != null)
     && (max_abs_rank_corr == null || (max_abs_rank_corr > 0 && max_abs_rank_corr <= 1));
+  const previewEnabled = ready && !reeval && !screenEdited;
   const query = useQuery(useCallback(async (signal: AbortSignal) => {
+    setProgress(undefined);
     await new Promise<void>(resolve => {
       const timer = window.setTimeout(resolve, 200);
       signal.addEventListener('abort', () => { clearTimeout(timer); resolve(); }, { once: true });
     });
     signal.throwIfAborted();
-    return api.previewStudyFactorSet(study.id, spec, signal);
-  }, [study.id, spec]), { enabled: ready && !reeval });
-  const preview = reeval ? undefined : query.data;
+    try {
+      return await api.previewStudyFactorSet(study.id, requestSpec, signal, setProgress);
+    } finally {
+      if (!signal.aborted) setProgress(undefined);
+    }
+  }, [study.id, requestSpec]), { enabled: previewEnabled });
+  const preview = previewEnabled && !progress ? query.data : undefined;
   const selectedItems = preview?.items.filter(f => !excluded.has(f.factor_id)) ?? [];
   const excludedVisibleCount = preview ? preview.items.length - selectedItems.length : 0;
   const count = !preview ? 0
@@ -136,9 +150,20 @@ export default function NewFactorSetModal({ study, sets, existingNames, evaluate
   const canStartCombine = canCombine && count >= 2 && (spec.max_factors == null || spec.max_factors >= 2);
   const patch = (changes: Spec) => setSpec({ ...spec, ...changes });
   const canSubmit = !busy && ready && (reeval || count > 0);
+  const priority = <label>{max_abs_rank_corr != null ? '簇代表保留优先级' : '入选优先级'}
+    <select value={spec.sort_by ?? 'fitness'} onChange={e => {
+      patch({ sort_by: e.target.value as Spec['sort_by'] });
+      setScreenEdited(false);
+    }}>
+      {Object.entries(priorities).map(([key, label]) =>
+        (stock || key !== 'pure_rank_ic_ann_ir_5d') && <option key={key} value={key}>{label}</option>)}
+    </select>
+  </label>;
 
   function changeMode(next: ScreeningMode, updated = spec) {
     setMode(next);
+    setScreenEdited(false);
+    setProgress(undefined);
     setSpec(setScreeningMode(updated, next));
   }
 
@@ -153,10 +178,11 @@ export default function NewFactorSetModal({ study, sets, existingNames, evaluate
     try {
       const detail = await api.createStudyFactorSet(study.id, {
         name, description: String(form.get('description')).trim() || null, source_kind: 'derived',
-        spec: { ...spec, include_ids: spec.include_ids?.filter(id => !excluded.has(id)), exclude_ids: Array.from(excluded) },
-      });
+        spec: { ...requestSpec, include_ids: spec.include_ids?.filter(id => !excluded.has(id)), exclude_ids: Array.from(excluded) },
+      }, setProgress);
       onSaved(detail, start && detail.status === 'ready' && detail.factor_count >= 2);
     } catch (cause) {
+      setProgress(undefined);
       setError(errorMessage(cause));
       setBusy(false);
     }
@@ -164,7 +190,7 @@ export default function NewFactorSetModal({ study, sets, existingNames, evaluate
 
   return <Dialog wide title={initialSpec ? '按原规则重算派生' : '新建 / 派生因子集'} busy={busy} onClose={onClose}>
     <form className="dialog-form combine-form" onSubmit={save}>
-      <fieldset className="dialog-body form-stack" disabled={busy}>
+      <div className="dialog-body"><fieldset className="form-stack" disabled={busy}>
         <div className="field-grid two">
           <label>因子集名称（留空自动命名）<input name="name" placeholder={defaultName} /></label>
           <label>说明备注（选填）<input name="description" /></label>
@@ -189,7 +215,7 @@ export default function NewFactorSetModal({ study, sets, existingNames, evaluate
               if (value && mode === 'static') changeMode(combine_op ? 'window' : 'rolling', updated);
               else setSpec(updated);
             }} />}
-          {(supportsScope(study) || reeval) && <label>筛选方式
+          {(stock || reeval) && <label>筛选方式
             <select value={mode} onChange={e => changeMode(e.target.value as ScreeningMode)}>
               <option value="static" disabled={!!spec.scope_universe}>直接使用课题指标</option>
               <option value="rolling" disabled={!!combine_op}>滚动筛选</option>
@@ -221,6 +247,7 @@ export default function NewFactorSetModal({ study, sets, existingNames, evaluate
         <div className="toolbar-actions">{presets.map(([label, rules]) =>
           <button type="button" className="button" key={label} onClick={() => {
             setSpec(presetSpec(spec, rules));
+            setScreenEdited(false);
             setExcluded(new Set());
           }}>{label}</button>)}</div>
         <div className="field-grid four">
@@ -235,21 +262,29 @@ export default function NewFactorSetModal({ study, sets, existingNames, evaluate
               }} /></label>;
           })}
           {spec.min_two_sided_turnover != null && <span className="muted">原规则双边换手下限 {percent(spec.min_two_sided_turnover)}</span>}
-          {(reeval || spec.max_factors != null) && <label>{rolling ? '单片因子上限' : '因子数上限'}
+          {(reeval || usesCne5(requestSpec) || spec.max_factors != null) && <label>{rolling ? '单片因子上限' : '因子数上限'}
             <input type="number" min="1" placeholder="不限" value={spec.max_factors ?? ''}
               onChange={e => patch({ max_factors: e.target.value ? e.target.valueAsNumber : undefined })} />
           </label>}
-          {isAsyncBuild && (
-            <label>{max_abs_rank_corr != null ? '簇代表保留优先级' : '入选优先级'}<select value={spec.sort_by ?? 'fitness'}
-              onChange={e => patch({ sort_by: e.target.value as Spec['sort_by'] })}>
-              {Object.entries(priorities).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
-            </select></label>
-          )}
+          {!stock && isAsyncBuild && priority}
         </div>
-        {!reeval && <ErrorText message={query.error} retry={query.retry} />}
-        {!ready
+        {stock && <Cne5Fields value={spec} sort={priority} error={screenError}
+          onChange={changes => {
+            patch(changes);
+            if (!reeval && !changes.cne5_ret_kind) setScreenEdited(true);
+          }}
+          onReset={() => { setSpec(clearCne5(spec)); setScreenEdited(false); }}
+          action={!reeval && <button type="button" className="button primary"
+            disabled={!ready || (previewEnabled && query.loading)}
+            onClick={() => screenEdited ? setScreenEdited(false) : query.retry()}>更新预览</button>} />}
+        {previewEnabled && <ErrorText message={query.error} retry={query.retry} />}
+        {stock && (previewEnabled || busy) &&
+          <Cne5Status progress={progress} coverage={preview?.cne5_coverage} selected={count} />}
+        {!screenError && (!ready
           ? <span className="muted">{windowError ?? (combine_op && secondary_set_id == null ? '请选择目标因子集' : '请输入有效的最大截面秩相关 (0 ~ 1)')}</span>
-          : !reeval && query.loading && <span className="muted">正在预览…</span>}
+          : !reeval && !progress && (screenEdited || query.loading) && <span className="muted">
+            {screenEdited ? '筛选条件已修改，请更新预览。' : '正在预览…'}
+          </span>)}
         {preview && <>
           <dl className="combine-contract" aria-live="polite">
             <div><dt className="muted">基底因子</dt><dd>{preview.source_count} 项</dd></div>
@@ -270,9 +305,9 @@ export default function NewFactorSetModal({ study, sets, existingNames, evaluate
               候选共 <span className="mono">{count}</span> 项，预览表格仅展示排序前 <span className="mono">{preview.items.length}</span> 项
             </span>
           )}
-          <MemberTable items={preview.items} excluded={excluded} onToggle={id => setExcluded(toggleId(excluded, id))} />
+          <MemberTable showCne5={stock && !!preview.cne5_coverage} items={preview.items} excluded={excluded} onToggle={id => setExcluded(toggleId(excluded, id))} />
         </>}
-      </fieldset>
+      </fieldset></div>
       <footer className="dialog-footer study-footer">
         <ErrorText message={error} />
         <button type="button" className="button muted" disabled={busy} onClick={onClose}>取消</button>
@@ -285,7 +320,7 @@ export default function NewFactorSetModal({ study, sets, existingNames, evaluate
             保存因子集（候选 {count} 项）
           </button>
           {canStartCombine && (
-            <button type="submit" value="combine" className="button primary" disabled={busy}>保存并发起合成 →</button>
+            <button type="submit" value="combine" className="button primary" disabled={!canSubmit}>保存并发起合成 →</button>
           )}
         </>}
       </footer>

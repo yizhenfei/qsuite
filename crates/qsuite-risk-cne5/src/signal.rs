@@ -117,64 +117,57 @@ fn dot(x: &[f64], y: &[f64]) -> f64 {
 #[derive(Default)]
 struct Center {
     x: Style,
-    y: f64,
     count: usize,
 }
 
 impl Center {
-    fn add(&mut self, x: &Style, y: f64) {
+    fn add(&mut self, x: &Style) {
         self.count += 1;
-        self.y += y;
         for (sum, value) in self.x.iter_mut().zip(x) {
             *sum += value;
         }
     }
 
     fn normalize(&mut self) {
-        self.y /= self.count as f64;
         for x in &mut self.x {
             *x /= self.count as f64;
         }
     }
 
-    fn intercept(&self, gamma: &Style) -> f64 {
-        self.y - dot(&self.x, gamma)
+    fn centered(&self, x: &Style) -> Style {
+        std::array::from_fn(|j| x[j] - self.x[j])
     }
 }
 
 #[derive(Default)]
-struct NormalEquations {
-    gram: [Style; 10],
-    rhs: Style,
+struct Gram([Style; 10]);
+
+struct Cholesky {
+    l: [Style; 10],
+    ridge: bool,
 }
 
-impl NormalEquations {
-    fn add(&mut self, x: &Style, y: f64, center: &Center, count: usize) {
-        let dx: Style = std::array::from_fn(|j| x[j] - center.x[j]);
-        let dy = y - center.y;
+impl Gram {
+    fn add(&mut self, dx: &Style, count: usize) {
         for (i, &xi) in dx.iter().enumerate() {
             let xi = xi * count as f64;
-            self.rhs[i] += xi * dy;
-            for (entry, xj) in self.gram[i][..=i].iter_mut().zip(&dx) {
+            for (entry, xj) in self.0[i][..=i].iter_mut().zip(dx) {
                 *entry += xi * xj;
             }
         }
     }
 
-    fn solve(&self) -> Option<(Style, bool)> {
-        self.cholesky(0.0)
-            .map(|beta| (beta, false))
-            .or_else(|| self.cholesky(RIDGE).map(|beta| (beta, true)))
+    fn decompose(&self) -> Option<Cholesky> {
+        self.cholesky(0.0).or_else(|| self.cholesky(RIDGE))
     }
 
-    fn cholesky(&self, damping: f64) -> Option<Style> {
+    fn cholesky(&self, damping: f64) -> Option<Cholesky> {
         let mut l = [[0.0; 10]; 10];
-        let mut beta = self.rhs;
         for i in 0..10 {
             for j in 0..i {
-                l[i][j] = (self.gram[i][j] - dot(&l[i][..j], &l[j][..j])) / l[j][j];
+                l[i][j] = (self.0[i][j] - dot(&l[i][..j], &l[j][..j])) / l[j][j];
             }
-            let diagonal = self.gram[i][i];
+            let diagonal = self.0[i][i];
             let pivot = diagonal - dot(&l[i][..i], &l[i][..i]) + damping;
             // A repeated column can leave a small positive pivot by roundoff.
             let tolerance = if damping > 0.0 {
@@ -186,6 +179,18 @@ impl NormalEquations {
                 return None;
             }
             l[i][i] = pivot.sqrt();
+        }
+        Some(Cholesky {
+            l,
+            ridge: damping > 0.0,
+        })
+    }
+}
+
+impl Cholesky {
+    fn solve(&self, mut beta: Style) -> Option<Style> {
+        let l = &self.l;
+        for i in 0..10 {
             beta[i] = (beta[i] - dot(&l[i][..i], &beta[..i])) / l[i][i];
         }
         for i in (0..10).rev() {
@@ -196,73 +201,138 @@ impl NormalEquations {
     }
 }
 
+/// Reusable FWL and intercept-only designs for exactly one aligned stock sample.
+/// Factor-specific missing observations require separate projections.
+pub struct Projection<'a> {
+    style: &'a [Style],
+    centered: Vec<Style>,
+    groups: Vec<usize>,
+    centers: Vec<(u32, Center)>,
+    market: Center,
+    within: Cholesky,
+    overall: Cholesky,
+}
+
+impl<'a> Projection<'a> {
+    pub fn new(style: &'a [Style], sectors: &[u32]) -> Option<Self> {
+        if style.len() < 100
+            || style.len() != sectors.len()
+            || !style.iter().flatten().all(|x| x.is_finite())
+        {
+            return None;
+        }
+        let codes = effective_sectors(sectors);
+        let mut centers = BTreeMap::<u32, Center>::new();
+        let mut market = Center::default();
+        for (x, &code) in style.iter().zip(&codes) {
+            centers.entry(code).or_default().add(x);
+            market.add(x);
+        }
+        for center in centers.values_mut() {
+            center.normalize();
+        }
+        market.normalize();
+        let indices: BTreeMap<_, _> = centers
+            .keys()
+            .enumerate()
+            .map(|(i, &code)| (code, i))
+            .collect();
+        let groups: Vec<_> = codes.iter().map(|code| indices[code]).collect();
+        let centers: Vec<_> = centers.into_iter().collect();
+        let mut gram = Gram::default();
+        let centered = style
+            .iter()
+            .zip(&groups)
+            .map(|(x, &group)| {
+                let dx = centers[group].1.centered(x);
+                gram.add(&dx, 1);
+                dx
+            })
+            .collect();
+        let within = gram.decompose()?;
+
+        // Global centered cross-products = within + between. Use the undamped
+        // Gram matrix and visit sectors in code order for both systems.
+        for (_, center) in &centers {
+            gram.add(&market.centered(&center.x), center.count);
+        }
+        let overall = gram.decompose()?;
+        Some(Self {
+            style,
+            centered,
+            groups,
+            centers,
+            market,
+            within,
+            overall,
+        })
+    }
+
+    pub fn fit(&self, signal: &[f64]) -> Option<Fit> {
+        if signal.len() != self.style.len() || !signal.iter().all(|x| x.is_finite()) {
+            return None;
+        }
+        let mut y = winsorize(signal);
+        standardize(&mut y)?;
+        let mut means = vec![0.; self.centers.len()];
+        let mut market = 0.;
+        for (&s, &group) in y.iter().zip(&self.groups) {
+            means[group] += s;
+            market += s;
+        }
+        market /= self.market.count as f64;
+        for (mean, (_, center)) in means.iter_mut().zip(&self.centers) {
+            *mean /= center.count as f64;
+        }
+
+        let mut rhs = [0.; 10];
+        for ((dx, &s), &group) in self.centered.iter().zip(&y).zip(&self.groups) {
+            let dy = s - means[group];
+            for (r, xi) in rhs.iter_mut().zip(dx) {
+                *r += xi * dy;
+            }
+        }
+        let gamma = self.within.solve(rhs)?;
+        for (&mean, (_, center)) in means.iter().zip(&self.centers) {
+            let dx = self.market.centered(&center.x);
+            for (r, xi) in rhs.iter_mut().zip(dx) {
+                *r += xi * center.count as f64 * (mean - market);
+            }
+        }
+        let beta = self.overall.solve(rhs)?;
+        let intercept = market - dot(&self.market.x, &beta);
+        let mut residual = Vec::with_capacity(y.len());
+        let mut style_sse = 0.0;
+        for (i, &s) in y.iter().enumerate() {
+            residual.push(s - means[self.groups[i]] - dot(&self.centered[i], &gamma));
+            style_sse += (s - intercept - dot(&self.style[i], &beta)).powi(2);
+        }
+        let total = dot(&y, &y);
+        let r2_total = 1.0 - dot(&residual, &residual) / total;
+        let r2_style = 1.0 - style_sse / total;
+        if !r2_total.is_finite() || !r2_style.is_finite() {
+            return None;
+        }
+        Some(Fit {
+            gamma,
+            industry: self
+                .centers
+                .iter()
+                .zip(means)
+                .map(|((code, c), mean)| (*code, mean - dot(&c.x, &gamma)))
+                .collect(),
+            residual,
+            r2_total,
+            r2_style,
+            ridge: self.within.ridge || self.overall.ridge,
+        })
+    }
+}
+
 /// Fit a prefiltered cross section. All rows must be finite and aligned so
 /// callers can reuse the same stock indices for residuals and forward returns.
 pub fn fit(signal: &[f64], style: &[[f64; 10]], sectors: &[u32]) -> Option<Fit> {
-    if signal.len() < 100
-        || signal.len() != style.len()
-        || signal.len() != sectors.len()
-        || !signal
-            .iter()
-            .chain(style.iter().flatten())
-            .all(|x| x.is_finite())
-    {
-        return None;
-    }
-    let mut y = winsorize(signal);
-    standardize(&mut y)?;
-    let groups = effective_sectors(sectors);
-    let mut centers = BTreeMap::<u32, Center>::new();
-    let mut market = Center::default();
-    let rows = style.iter().zip(&y).zip(&groups);
-    for ((x, &s), &code) in rows.clone() {
-        centers.entry(code).or_default().add(x, s);
-        market.add(x, s);
-    }
-    for center in centers.values_mut() {
-        center.normalize();
-    }
-    market.normalize();
-
-    // FWL projects out the sector dummies.
-    let mut equations = NormalEquations::default();
-    for ((x, &s), code) in rows.clone() {
-        equations.add(x, s, &centers[code], 1);
-    }
-    let (gamma, ridge) = equations.solve()?;
-
-    // Global centered cross-products = within + between. Add one weighted
-    // row per sector to the undamped system for the intercept-only controls.
-    for center in centers.values() {
-        equations.add(&center.x, center.y, &market, center.count);
-    }
-    let (beta, style_ridge) = equations.solve()?;
-    let intercept = market.intercept(&beta);
-    let mut residual = Vec::with_capacity(y.len());
-    let mut style_sse = 0.0;
-    for ((x, &s), code) in rows {
-        let center = &centers[code];
-        let dx: Style = std::array::from_fn(|j| x[j] - center.x[j]);
-        residual.push(s - center.y - dot(&dx, &gamma));
-        style_sse += (s - intercept - dot(x, &beta)).powi(2);
-    }
-    let total = dot(&y, &y);
-    let r2_total = 1.0 - dot(&residual, &residual) / total;
-    let r2_style = 1.0 - style_sse / total;
-    if !r2_total.is_finite() || !r2_style.is_finite() {
-        return None;
-    }
-    Some(Fit {
-        gamma,
-        industry: centers
-            .into_iter()
-            .map(|(code, c)| (code, c.intercept(&gamma)))
-            .collect(),
-        residual,
-        r2_total,
-        r2_style,
-        ridge: ridge || style_ridge,
-    })
+    Projection::new(style, sectors)?.fit(signal)
 }
 
 /// Daily Fama–MacBeth slope with an intercept. Standardize equally on the

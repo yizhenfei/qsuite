@@ -637,6 +637,15 @@ impl FactorService {
         query: &ListFactorsQuery,
         include_metadata: bool,
     ) -> Result<FactorPage> {
+        query
+            .cne5
+            .validate(query.sort.requires_cne5())
+            .map_err(|e| FactorServiceError::InvalidInput(e.into()))?;
+        if query.uses_cne5() && query.study_id.is_none() {
+            return Err(FactorServiceError::InvalidInput(
+                "CNE5 screening requires a stock study".into(),
+            ));
+        }
         query.research.validate()?;
         let meta_filters = normalize_factor_filters(query)?;
         let (effective_kinds, single_kind) = resolve_effective_kinds(query)?;
@@ -663,7 +672,10 @@ impl FactorService {
             return Ok(FactorPage::default());
         }
         let study = load_study(&tx, query.study_id)?;
-        if let Some(seq) = query.segment_seq {
+        let segment = query
+            .segment_seq
+            .or_else(|| query.uses_cne5().then_some(study.current_segment_seq));
+        if let Some(seq) = segment {
             check_seq(&study, seq)?;
         }
         let max_end = study.current_segment().and_then(|s| s.end_date.as_deref());
@@ -722,6 +734,7 @@ impl FactorService {
             values.push(rusqlite::types::Value::Real(bound.limit));
         }
         let order = match query.sort {
+            field if field.requires_cne5() => "f.id".to_owned(),
             FactorSortField::Id => format!("f.id {direction}"),
             FactorSortField::Ir => format!("e.ir {direction} NULLS LAST, f.id"),
             FactorSortField::Fitness => format!("e.fitness {direction} NULLS LAST, f.id"),
@@ -749,11 +762,6 @@ impl FactorService {
                 "json_extract(e.detail_json, '$.research.{field}') {direction} NULLS LAST, f.id"
             ),
         };
-        let sql = format!(
-            "SELECT f.id AS listed_id,e.* {conditions}
-             ORDER BY {order}
-             LIMIT ? OFFSET ?"
-        );
         let filters: [&dyn rusqlite::ToSql; 10] = [
             &query.universe,
             &query.status.map(|status| status.to_string()),
@@ -763,21 +771,97 @@ impl FactorService {
             &query.query.as_deref().and_then(like_pattern),
             &study.id,
             &study.current_segment_seq,
-            &query.segment_seq,
+            &segment,
             &max_end,
         ];
+        let mut page = FactorPage::default();
+        let mut offset = i64::try_from(query.offset).unwrap_or(i64::MAX);
+        let limit = i64::try_from(query.limit).unwrap_or(i64::MAX);
+        let mut projected = None;
+        let mut page_order = order.clone();
+        if query.uses_cne5() {
+            cne5::screening::validate(&study, &query.cne5, query.sort.requires_cne5())?;
+            let mut ids = tx
+                .prepare(&format!("SELECT f.id {conditions} ORDER BY {order}"))?
+                .query_map(
+                    rusqlite::params_from_iter(
+                        filters
+                            .into_iter()
+                            .chain(values.iter().map(|v| v as &dyn rusqlite::ToSql)),
+                    ),
+                    |r| r.get::<_, i64>(0),
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let kind = query.cne5.effective_ret_kind();
+            let metrics = cne5::screening::load(
+                &tx,
+                &study,
+                segment.unwrap_or(study.current_segment_seq),
+                kind,
+                self.cne5_window.as_ref(),
+                &ids,
+            )?;
+            let candidate_count = ids.len();
+            let mut invalid_count = 0;
+            ids.retain(|id| {
+                let m = metrics.get(id);
+                if !query.cne5.available(m, false)
+                    || (query.sort.requires_cne5()
+                        && m.and_then(|m| query.sort.cne5_value(m)).is_none())
+                {
+                    invalid_count += 1;
+                    return false;
+                }
+                query.cne5.matches(m, false)
+            });
+            if query.sort.requires_cne5() {
+                let score = |id: &i64| metrics.get(id).and_then(|m| query.sort.cne5_value(m));
+                ids.sort_unstable_by(|a, b| {
+                    let cmp = score(a)
+                        .partial_cmp(&score(b))
+                        .unwrap_or(std::cmp::Ordering::Equal);
+                    (if direction == "ASC" {
+                        cmp
+                    } else {
+                        cmp.reverse()
+                    })
+                    .then(a.cmp(b))
+                });
+            }
+            page.total = ids.len();
+            page.cne5_coverage = Some(Cne5Coverage {
+                ret_kind: kind,
+                candidate_count,
+                evaluated_count: candidate_count,
+                missing_count: 0,
+                invalid_count,
+            });
+            let visible = &ids[query.offset.min(ids.len())
+                ..ids.len().min(query.offset.saturating_add(query.limit))];
+            // Hydrate only the selected page, retaining the order computed above.
+            let arg = filters.len() + values.len() + 1;
+            conditions.push_str(&format!(
+                " AND f.id IN (SELECT value FROM json_each(?{arg}))"
+            ));
+            page_order = format!("(SELECT key FROM json_each(?{arg}) WHERE value=f.id)");
+            values.push(rusqlite::types::Value::Text(serde_json::to_string(
+                visible,
+            )?));
+            offset = 0;
+            projected = Some(metrics);
+        }
+        let sql = format!(
+            "SELECT f.id AS listed_id,e.* {conditions} ORDER BY {page_order} LIMIT ? OFFSET ?"
+        );
         let bindings = || {
             filters
                 .into_iter()
                 .chain(values.iter().map(|v| v as &dyn rusqlite::ToSql))
         };
-        let offset = i64::try_from(query.offset).unwrap_or(i64::MAX);
-        let limit = i64::try_from(query.limit).unwrap_or(i64::MAX);
         let mut stmt = tx.prepare(&sql)?;
         let mut rows = stmt.query(rusqlite::params_from_iter(
             bindings().chain([&limit as &dyn rusqlite::ToSql, &offset]),
         ))?;
-        let mut page = FactorPage::default();
         while let Some(row) = rows.next()? {
             let listed_id: i64 = row.get("listed_id")?;
             let eval = row
@@ -785,6 +869,7 @@ impl FactorService {
                 .map(|_| FactorEvalSummary::from_row(row))
                 .transpose()?;
             page.items.push(FactorListItem {
+                cne5: projected.as_ref().and_then(|m| m.get(&listed_id).copied()),
                 factor: record(&tx, study.id, listed_id)?,
                 segment_history: segment_evals(&tx, &study, listed_id)?,
                 curation: curation::lookup(&tx, listed_id)?,
@@ -796,11 +881,13 @@ impl FactorService {
             });
         }
         if include_metadata {
-            page.total = tx.query_row(
-                &format!("SELECT count(*) {conditions}"),
-                rusqlite::params_from_iter(bindings()),
-                |row| row.get(0),
-            )?;
+            if !query.uses_cne5() {
+                page.total = tx.query_row(
+                    &format!("SELECT count(*) {conditions}"),
+                    rusqlite::params_from_iter(bindings()),
+                    |row| row.get(0),
+                )?;
+            }
             page.universes = tx
                 .prepare(
                     "SELECT DISTINCT e.universe
@@ -1120,6 +1207,11 @@ impl FactorService {
     }
 
     pub fn list_global_factors_page(&self, query: &ListFactorsQuery) -> Result<FactorPage> {
+        if query.uses_cne5() || query.cne5.cne5_ret_kind.is_some() {
+            return Err(FactorServiceError::InvalidInput(
+                "CNE5 screening requires a stock study".into(),
+            ));
+        }
         query.research.validate()?;
         let meta_filters = normalize_factor_filters(query)?;
         let (effective_kinds, single_kind) = resolve_effective_kinds(query)?;
@@ -1426,6 +1518,7 @@ impl FactorService {
                 None => global_record(&tx, listed_id)?,
             };
             page.items.push(FactorListItem {
+                cne5: None,
                 factor,
                 eval,
                 segment_history: Vec::new(),

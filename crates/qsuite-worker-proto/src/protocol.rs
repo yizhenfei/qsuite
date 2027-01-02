@@ -329,6 +329,7 @@ pub enum ComputeKind {
     RunCryptoCombine,
     RunCryptoGru,
     RunCryptoBacktest,
+    ScreenCne5,
 }
 
 pub use qsuite_backtest_types::{CompilerDiagnostic, WorkerTargetAbi, strategy_sdk_fingerprint};
@@ -367,6 +368,7 @@ impl WorkerCapabilities {
             PrepareSeedEval,
             EvalSeeds,
             ScreenTop5,
+            ScreenCne5,
             ComputeFingerprints,
             EvalCandidates,
             EvalGpBatch,
@@ -496,6 +498,7 @@ impl ComputeRequest {
             Self::PrepareSeedEval(_) => ComputeKind::PrepareSeedEval,
             Self::EvalSeeds(_) => ComputeKind::EvalSeeds,
             Self::ScreenTop5(_) => ComputeKind::ScreenTop5,
+            Self::ScreenCne5(_) => ComputeKind::ScreenCne5,
             Self::ComputeFingerprints(_) => ComputeKind::ComputeFingerprints,
             Self::EvalCandidates(_) => ComputeKind::EvalCandidates,
             Self::EvalGpBatch(_) => ComputeKind::EvalGpBatch,
@@ -556,6 +559,7 @@ impl ComputeRequest {
             Self::CurateInspect(b) => b.items.len(),
             Self::EvalSeeds(b) => b.items.len(),
             Self::ScreenTop5(b) => b.items.len(),
+            Self::ScreenCne5(b) => b.items.len(),
             Self::EvalCandidates(b) => b.items.len(),
             Self::EvalGpBatch(b) => b.items.len(),
             Self::ComputeFingerprints(b) | Self::RefreshFingerprints(b) => b.items.len(),
@@ -728,6 +732,7 @@ impl ComputeResponse {
             Self::CurationInspected(b) => b.items.len() as u64,
             Self::SeedsEvaluated(b) => b.items.len() as u64,
             Self::Top5Screened(b) => b.items.len() as u64,
+            Self::Cne5Screened(b) => b.items.len() as u64,
             Self::CandidatesEvaluated(b) => b.items.len() as u64,
             Self::GpBatchEvaluated(b) => b.items.len() as u64,
             Self::FingerprintsComputed(b) | Self::FingerprintsRefreshed(b) => {
@@ -1293,6 +1298,7 @@ pub enum ComputeRequest {
     PrepareSeedEval(PrepareSeedEvalRequest),
     EvalSeeds(EvalSeedBatch),
     ScreenTop5(ScreenTop5Batch),
+    ScreenCne5(ScreenCne5Batch),
     ComputeFingerprints(ComputeFingerprintsBatch),
     EvalCandidates(EvalCandidatesBatch),
     EvalGpBatch(EvalGpBatchRequest),
@@ -1327,6 +1333,7 @@ pub enum ComputeResponse {
     SeedEvalPrepared(PrepareSeedEvalOutput),
     SeedsEvaluated(EvalSeedOutput),
     Top5Screened(ScreenTop5Output),
+    Cne5Screened(ScreenCne5Output),
     FingerprintsComputed(ComputeFingerprintsOutput),
     CandidatesEvaluated(EvalCandidatesOutput),
     GpBatchEvaluated(EvalGpBatchOutput),
@@ -1688,6 +1695,7 @@ impl WorkerToMaster {
             match response {
                 ComputeResponse::GpBatchEvaluated(out) => out.validate_metrics()?,
                 ComputeResponse::Top5Screened(out) => out.validate_metrics()?,
+                ComputeResponse::Cne5Screened(out) => out.validate_metrics()?,
                 _ => {}
             }
         }
@@ -1942,14 +1950,87 @@ impl ScreenTop5Batch {
         if !matches!(self.horizon, 1 | 5 | 10 | 20) {
             return Err(ProtoError::Invalid("invalid Top 5% horizon"));
         }
-        let mut ids = std::collections::HashSet::with_capacity(self.items.len());
-        if self.items.is_empty()
-            || self
-                .items
-                .iter()
-                .any(|(id, expr)| *id <= 0 || expr.trim().is_empty() || !ids.insert(*id))
-        {
+        if !valid_screen_inputs(&self.items) {
             return Err(ProtoError::Invalid("invalid or duplicate Top 5% input"));
+        }
+        Ok(())
+    }
+}
+
+fn valid_screen_inputs(items: &[(i64, String)]) -> bool {
+    let mut ids = std::collections::HashSet::with_capacity(items.len());
+    !items.is_empty()
+        && items
+            .iter()
+            .all(|(id, expr)| *id > 0 && !expr.trim().is_empty() && ids.insert(*id))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScreenCne5Batch {
+    pub eval: EvalConfig,
+    pub warmup_days: usize,
+    pub ret_kind: qsuite_core::cne5::Cne5ReturnKind,
+    pub items: Vec<(i64, String)>,
+}
+impl ScreenCne5Batch {
+    /// Bound the number of materialized signal matrices per worker.
+    pub const MAX_ITEMS: usize = 16;
+
+    pub fn private_memory_bytes(
+        &self,
+        days: u64,
+        securities: u64,
+        exposure_bytes: u64,
+        items: usize,
+    ) -> u64 {
+        // Signal matrices, workspace for the expression being evaluated,
+        // then a single annual exposure partition and its decoder.
+        let matrices = items.min(Self::MAX_ITEMS) as u64 + 4;
+        days.saturating_add(self.warmup_days as u64)
+            .saturating_add(1)
+            .saturating_mul(securities)
+            .saturating_mul(8 * matrices)
+            .saturating_add(exposure_bytes.max(264 << 20))
+    }
+
+    /// Return the bounded window end used for the diagnostic snapshot.
+    pub fn validate(&self) -> Result<TradeDate, ProtoError> {
+        let end = self
+            .eval
+            .end
+            .ok_or(ProtoError::Invalid("missing CNE5 screen end date"))?;
+        if end < self.eval.start
+            || self.eval.universe == UniverseSpec::AllEtf
+            || !self.eval.param_overrides.is_empty()
+            || !valid_screen_inputs(&self.items)
+        {
+            return Err(ProtoError::Invalid("invalid CNE5 screen window or inputs"));
+        }
+        Ok(end)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScreenCne5Output {
+    pub eval_config_hash: String,
+    pub ret_kind: qsuite_core::cne5::Cne5ReturnKind,
+    pub cne5_spec_hash: String,
+    pub items: Vec<(i64, String, qsuite_factor_types::cne5::Cne5Metrics)>,
+}
+impl ScreenCne5Output {
+    pub fn validate_metrics(&self) -> Result<(), ProtoError> {
+        if self.items.iter().any(|(_, _, m)| {
+            [
+                m.r2_total_mean,
+                m.r2_style_mean,
+                m.pure_rank_ic_ann_ir_5d,
+                m.ic_retention_5d,
+            ]
+            .into_iter()
+            .flatten()
+            .any(|v| !v.is_finite())
+        }) {
+            return Err(ProtoError::Invalid("non-finite CNE5 metric"));
         }
         Ok(())
     }

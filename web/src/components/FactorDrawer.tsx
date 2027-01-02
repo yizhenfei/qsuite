@@ -1,6 +1,7 @@
 import { useCallback, useState } from 'react';
 import type { FormEvent, ReactNode } from 'react';
 import { api } from '../api/client';
+import { supportsCne5 } from './cne5Filters';
 import type {
   CurationAssetScope, CurationOverride, CurationVerdict, FactorCurationRecord,
   FactorEvalWithDetail, FactorFullDetail, FactorKind, FactorArenaMembership, FactorRecord,
@@ -719,8 +720,7 @@ export default function FactorDrawer({
   const needsStudy = !isGlobal && market !== 'crypto' && study?.id !== studyId;
   const context = useQuery(readStudy, { enabled: needsStudy });
   const current = study?.id === studyId ? study : context.data?.study;
-  const stockStudy = current && current.id === studyId && market !== 'crypto' && current.market === 'cn_a'
-    && current.universe !== 'all-etf' ? current : undefined;
+  const stockStudy = current && current.id === studyId && market !== 'crypto' && supportsCne5(current) ? current : undefined;
   const effectiveCanEditStatus = !isGlobal && canEditStatus;
   const readFactor = useCallback((signal: AbortSignal) => api.factor(id, signal, studyId), [id, studyId]);
   const detail = useQuery(readFactor);

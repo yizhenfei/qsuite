@@ -394,7 +394,7 @@ fn cold(kind: ComputeKind) -> (&'static str, f64) {
         RunCombine | RunCryptoCombine => ("fold_seed", 15.),
         EvalSingleFactor | EvalCombine | EvalCryptoFactor => ("segment", 3.),
         ExactDedup | CurateScreen => ("comparison", 0.001),
-        EvalCandidates | EvalSeeds => ("factor", 0.5),
+        EvalCandidates | EvalSeeds | ScreenCne5 => ("factor", 0.5),
         ScreenTop5 => ("factor", 0.15),
         EvalGpBatch => ("factor", 0.15),
         ComputeFingerprints | RefreshFingerprints | CurateInspect => ("factor", 0.2),
@@ -988,6 +988,22 @@ fn node_budget(
     }
 }
 
+fn cne5_chunk_memory_mb(
+    batch: &ComputeBatch,
+    req: &ScreenCne5Batch,
+    sec_hint: usize,
+    items: usize,
+) -> u64 {
+    let sec = if batch.market.securities == 0 {
+        sec_hint
+    } else {
+        batch.market.securities
+    };
+    let days = estimate_trading_days(req.eval.start, req.eval.end, batch.market.latest);
+    req.private_memory_bytes(days, sec as u64, 0, items)
+        .div_ceil(1 << 20)
+}
+
 fn demand_for_batch(
     batch: &ComputeBatch,
     chunk: Option<&Chunk>,
@@ -996,6 +1012,19 @@ fn demand_for_batch(
     safe_limit_bytes: u64,
 ) -> Result<ResourceDemand, ProtoError> {
     let min_scratch = chunk.map_or(0, |c| c.min_scratch_bytes);
+    // Fresh CNE5 work is divisible down to one expression. Check this minimum
+    // before picking a node, then reserve exactly the slice that fits there.
+    if let ComputeRequest::ScreenCne5(req) = &batch.input.payload
+        && batch.explicit_demand.is_none()
+        && !batch.input.is_ordered()
+    {
+        let items = chunk.map_or(1, |c| c.range.len());
+        return Ok(ResourceDemand {
+            memory_mb: cne5_chunk_memory_mb(batch, req, sec_hint, items),
+            scratch_bytes: min_scratch,
+            ..Default::default()
+        });
+    }
     let idx = chunk.map_or(batch.cursor, |c| c.range.start);
     demand_for_batch_at(batch, idx, min_scratch, sec_hint, threads, safe_limit_bytes)
 }
@@ -1111,6 +1140,17 @@ fn request_demand(
             combine_slots: 0,
             exact: false,
         },
+        ComputeRequest::ScreenCne5(r) => {
+            let days = estimate_trading_days(r.eval.start, r.eval.end, latest);
+            ResourceDemand {
+                memory_mb: r
+                    .private_memory_bytes(days, sec_hint as u64, 0, r.items.len())
+                    .div_ceil(MIB),
+                scratch_bytes: min_scratch,
+                combine_slots: 0,
+                exact: false,
+            }
+        }
         ComputeRequest::PortfolioCne5(r) => ResourceDemand {
             memory_mb: r.memory_bytes().div_ceil(MIB),
             scratch_bytes: min_scratch,
@@ -2412,6 +2452,8 @@ impl ComputeScheduler {
             for &(&id, &(gap, queue)) in &candidates {
                 let n = &nodes[&id];
                 let threads = n.effective_threads();
+                let (_, budget) = idle_feasible.iter().find(|(wid, _)| *wid == id).unwrap();
+                let mut demand = budget.demand;
                 let (end, units, estimate) = if let Some(c) = c {
                     let units = b.input.units(c.range.clone());
                     (c.range.end, units, c.estimate)
@@ -2428,7 +2470,25 @@ impl ComputeScheduler {
                     } else {
                         share
                     };
-                    let end = b.input.end(b.cursor, target.min(share))?;
+                    let mut end = b.input.end(b.cursor, target.min(share))?;
+                    if let ComputeRequest::ScreenCne5(req) = &b.input.payload
+                        && b.explicit_demand.is_none()
+                    {
+                        let available = budget.current_mem_avail_mb.min(budget.idle_mem_limit_mb);
+                        while end > b.cursor + 1 {
+                            let mb = cne5_chunk_memory_mb(
+                                b,
+                                req,
+                                self.security_count_hint,
+                                end - b.cursor,
+                            );
+                            if mb <= available {
+                                demand.memory_mb = mb;
+                                break;
+                            }
+                            end -= 1;
+                        }
+                    }
                     let units = gru_batch_units(b).unwrap_or_else(|| b.input.units(b.cursor..end));
                     (end, units, units as f64 * unit)
                 };
@@ -2467,6 +2527,7 @@ impl ComputeScheduler {
                         || match gru_batch_units(b) {
                             Some(_) if open_ended_gru_uses_gpu => 1,
                             Some(_) => threads,
+                            None if b.input.kind() == ComputeKind::ScreenCne5 => 1,
                             None => b.input.max_parallelism,
                         },
                         |s| s.max_parallelism,
@@ -2488,12 +2549,7 @@ impl ComputeScheduler {
                             end,
                             estimate,
                             finish,
-                            demand: idle_feasible
-                                .iter()
-                                .find(|(wid, _)| *wid == id)
-                                .unwrap()
-                                .1
-                                .demand,
+                            demand,
                         },
                         queue,
                         fetch,
@@ -2659,7 +2715,7 @@ impl ComputeScheduler {
             ComputeKind::RunGruTrain | ComputeKind::RunCryptoGru
         );
         let open_ended_cpu_gru = !gru_uses_gpu && gru_batch_units(b).is_some();
-        let threads = if training && gru_uses_gpu {
+        let threads = if (training && gru_uses_gpu) || item_kind == ComputeKind::ScreenCne5 {
             1
         } else if open_ended_cpu_gru {
             n.effective_threads().max(1)
@@ -2683,6 +2739,7 @@ impl ComputeScheduler {
                     | ComputeKind::MarketStats
                     | ComputeKind::EvalSingleFactor
                     | ComputeKind::EvalFactorCne5
+                    | ComputeKind::ScreenCne5
                     | ComputeKind::CompileStrategy
                     | ComputeKind::PrepareCombine
                     | ComputeKind::FinalizeCombine
@@ -2698,6 +2755,7 @@ impl ComputeScheduler {
                     | ComputeRequest::ComputeMarketStats(_)
                     | ComputeRequest::EvalSingleFactor(_)
                     | ComputeRequest::EvalFactorCne5(_)
+                    | ComputeRequest::ScreenCne5(_)
                     | ComputeRequest::CompileStrategy(_)
                     | ComputeRequest::PrepareCombine(_)
                     | ComputeRequest::FinalizeCombine(_)
@@ -2750,6 +2808,7 @@ impl ComputeScheduler {
             | ComputeKind::RunBacktest
             | ComputeKind::ExportFactorScores
             | ComputeKind::EvalFactorCne5
+            | ComputeKind::ScreenCne5
             | ComputeKind::PortfolioCne5
             | ComputeKind::MarketStats => (3600., 86400.),
             ComputeKind::RankCorrelation => (

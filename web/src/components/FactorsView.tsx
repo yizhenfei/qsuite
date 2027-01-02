@@ -1,6 +1,9 @@
 import { useCallback, useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
 import { api } from '../api/client';
+import type { Cne5Progress } from '../api/cne5Screening';
+import { Cne5Cells, Cne5Fields, Cne5Status } from './Cne5Screening';
+import { cne5Columns, cne5Error, isCne5Sort, listScreen, supportsCne5, type Cne5Values } from './cne5Filters';
 import type {
   FactorPage,
   FactorQuery,
@@ -45,6 +48,7 @@ const studyColumns: { label: string; numeric?: boolean; sort?: FactorSort; defau
   { label: '来源' },
   { label: '更新时间', sort: 'updated_at', defaultOrder: 'desc' },
 ];
+const screenedColumns = [...studyColumns.slice(0, 2), ...cne5Columns, ...studyColumns.slice(2)];
 const studyCryptoColumns: typeof studyColumns = [
   { label: 'ID', numeric: true, sort: 'id', defaultOrder: 'asc' },
   { label: '因子名称 / 描述' },
@@ -196,6 +200,12 @@ export default function FactorsView({
     order: 'desc',
     offset: 0,
   }));
+  const [screen, setScreen] = useState<Cne5Values>({});
+  const [progress, setProgress] = useState<Cne5Progress>();
+  const screenError = cne5Error(screen);
+  const canScreen = supportsCne5(study) && filters.segment_seq != null;
+  const screened = canScreen && (!!filters.filter || isCne5Sort(filters.sort));
+  const screenEdited = canScreen && listScreen(screen, filters.sort).filter !== filters.filter;
   const [search, setSearch] = useState('');
   const [selected, setSelected] = useState<number>();
   const [creating, setCreating] = useState(false);
@@ -221,16 +231,28 @@ export default function FactorsView({
   const rangesQuery = useQuery(readRanges, { enabled: isGlobal });
   const ranges = rangesQuery.data?.items.map((item) => item.arena) ?? [];
 
-  const readFactors = useCallback(
-    (signal: AbortSignal) => api.factors(
-      isGlobal
-        ? { ...filters, kinds: filters.kind ? undefined : 'expr,gru', market: effectiveMarket, limit: pageSize }
-        : { ...filters, kinds: filters.kind ? undefined : 'expr,gru', study_id: study!.id, limit: pageSize },
-      signal,
-    ),
-    [filters, isGlobal, effectiveMarket, study?.id, study?.current_segment_seq],
-  );
-  const { data, error, loading, retry } = useQuery(readFactors, { refresh: revision + refreshKey });
+  const readFactors = useCallback((signal: AbortSignal) => {
+    const scope = isGlobal ? { market: effectiveMarket } : { study_id: study!.id };
+    const params = { ...filters, ...scope, kinds: filters.kind ? undefined : 'expr,gru', limit: pageSize };
+    if (!screened) return api.factors(params, signal);
+    setProgress(undefined);
+    return api.factors(params, signal, setProgress).finally(() => {
+      if (!signal.aborted) setProgress(undefined);
+    });
+  }, [filters, isGlobal, screened, effectiveMarket, study?.id, study?.current_segment_seq]);
+  const query = useQuery(readFactors, { refresh: revision + refreshKey });
+  const { error, loading, retry } = query;
+  const data = screened && progress ? undefined : query.data;
+
+  function applyScreen(sort = filters.sort, order = filters.order, values = screen) {
+    if (cne5Error(values)) return;
+    changeFilters({ ...listScreen(values, sort), sort, order });
+  }
+
+  function resetScreen(segment_seq: number | undefined) {
+    setScreen({});
+    changeFilters({ segment_seq, sort: 'fitness', order: 'desc', filter: undefined, cne5_ret_kind: undefined });
+  }
 
   function changeFilters(changes: FactorQuery) {
     setFilters((current) => ({ ...current, ...changes, offset: 0 }));
@@ -240,6 +262,7 @@ export default function FactorsView({
     setFilters((current) => ({
       ...current,
       sort,
+      cne5_ret_kind: current.filter || isCne5Sort(sort) ? current.cne5_ret_kind : undefined,
       order: current.sort === sort ? (current.order === 'desc' ? 'asc' : 'desc') : defaultOrder,
       offset: 0,
     }));
@@ -300,7 +323,7 @@ export default function FactorsView({
             ? [{ label: s.name + ' 净夏普', numeric: true }, { label: s.name + ' 年化净收益', numeric: true }]
             : [{ label: s.name + ' IR', numeric: true }, { label: s.name + ' 年化超额', numeric: true }]),
         ]
-      : (isCrypto ? studyCryptoColumns : studyColumns);
+      : isCrypto ? studyCryptoColumns : screened ? screenedColumns : studyColumns;
   const items = data?.items ?? [];
 
   function changePage(next: number) {
@@ -339,7 +362,7 @@ export default function FactorsView({
           </div>
         )}
         <div className="toolbar-actions">
-          <span className="muted" aria-live="polite">符合条件 <span className="mono">{data?.total ?? '—'}</span> 项</span>
+          {!screened && <span className="muted" aria-live="polite">符合条件 <span className="mono">{data?.total ?? '—'}</span> 项</span>}
           {isGlobal && (
             <button type="button" className="button primary" onClick={() => setCreating(true)}>新建单因子</button>
           )}
@@ -390,7 +413,11 @@ export default function FactorsView({
               <option value="gru">纯行情 GRU</option>
             </select>
             <select aria-label="样本段" value={filters.segment_seq ?? 'compare'}
-              onChange={(event) => changeFilters({ segment_seq: event.target.value === 'compare' ? undefined : Number(event.target.value) })}>
+              onChange={e => {
+                const seq = e.target.value === 'compare' ? undefined : Number(e.target.value);
+                if (seq == null && screened) resetScreen(undefined);
+                else changeFilters({ segment_seq: seq });
+              }}>
               {unlocked.map((s) => <option key={s.seq} value={s.seq}>{s.name}</option>)}
               {unlocked.length > 1 && <option value="compare">跨段对比</option>}
             </select>
@@ -406,6 +433,27 @@ export default function FactorsView({
         )}
       </div>
 
+      {canScreen && <form className="cne5-list" onSubmit={event => { event.preventDefault(); applyScreen(); }}>
+        <Cne5Fields value={screen} error={screenError} onReset={() => resetScreen(filters.segment_seq)}
+          onChange={patch => {
+            const next = { ...screen, ...patch };
+            setScreen(next);
+            if (patch.cne5_ret_kind && screened) applyScreen(filters.sort, filters.order, next);
+          }}
+          sort={<label>排序
+            <select value={filters.sort} onChange={e => {
+              const column = screenedColumns.find(c => c.sort === e.target.value);
+              if (column?.sort) applyScreen(column.sort, column.defaultOrder);
+            }}>
+              {screenedColumns.map(c => c.sort && <option key={c.sort} value={c.sort}>
+                {c.label} {(c.sort === filters.sort ? filters.order : c.defaultOrder) === 'asc' ? '↑' : '↓'}
+              </option>)}
+            </select>
+          </label>}
+          action={<button type="submit" className="button primary" disabled={!!screenError}>应用筛选</button>} />
+      </form>}
+      {screenEdited && !screenError && <span className="muted" role="status">条件已修改，点击“应用筛选”更新列表。</span>}
+      {screened && <Cne5Status progress={progress} coverage={data?.cne5_coverage} selected={data?.total} />}
       <ErrorText message={error && `因子列表 · ${error}`} retry={retry} />
       <div className="surface table-scroll" aria-busy={loading}>
         <table className="data-table factor-table" aria-label="因子列表">
@@ -430,9 +478,9 @@ export default function FactorsView({
           })}</tr></thead>
           <tbody>
             {!items.length && <tr><td colSpan={visibleColumns.length}><Empty>
-              {loading ? '正在加载因子…' : error ? '因子列表暂不可用' : '暂无匹配的因子'}
+              {screened && progress ? '等待诊断完成…' : loading ? '正在加载因子…' : error ? '因子列表暂不可用' : '暂无匹配的因子'}
             </Empty></td></tr>}
-            {items.map(({ factor, eval: evaluation, segment_history }) => (
+            {items.map(({ factor, eval: evaluation, segment_history, cne5 }) => (
               <tr key={factor.id} className={`clickable-row ${selected === factor.id ? 'factor-row-selected' : ''}`}
                 onClick={() => setSelected(factor.id)}>
                 <td className="numeric mono muted">#{factor.id}</td>
@@ -441,6 +489,7 @@ export default function FactorsView({
                     onClick={(event) => { event.stopPropagation(); setSelected(factor.id); }}>{factorName(factor.name)}</button>
                   {factor.description && <div className="muted truncate" title={factor.description}>{factor.description}</div>}
                 </td>
+                {screened && <Cne5Cells values={cne5} />}
                 <td><FactorKindPill kind={factor.kind} /></td>
                 {isGlobal ? (
                   <>

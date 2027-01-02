@@ -3,6 +3,8 @@ import { api } from '../api/client';
 import type { FactorSetItemSummary, StudyFactorSetDetail, StudyRecord } from '../api/types';
 import { neutralizeLabel } from '../neutralize';
 import { formatFactorSetLineage, formatFactorSetRules } from './combine';
+import { Cne5Cells, Cne5Headers, Cne5Status } from './Cne5Screening';
+import { cne5Columns, supportsCne5 } from './cne5Filters';
 import { factorName, metric, percent } from './FactorDrawer';
 import {
   computeSliceDiffs,
@@ -194,6 +196,9 @@ export default function RollingFactorSetPanel({
     (safeMemberPage + 1) * MEMBER_PAGE_SIZE,
   );
   const showChangeCol = hasPrev && effectiveDiffMode === 'selected';
+  const diagnosis = supportsCne5(study) ? loadedDetail?.slice.cne5 ?? activeSlice?.cne5 : undefined;
+  // Only the selected members have diagnostics for this window.
+  const showCne5 = !!diagnosis && effectiveDiffMode !== 'dropped';
 
   const unionRows = useMemo(() => {
     const term = unionSearch.trim().toLowerCase();
@@ -422,6 +427,8 @@ export default function RollingFactorSetPanel({
               </div>
             </div>
 
+            {diagnosis && <Cne5Status coverage={diagnosis.coverage} summary={diagnosis.summary}
+              selected={activeSlice.factor_ids.length} />}
             <ErrorText message={sliceQuery.error} retry={sliceQuery.retry} />
 
             <div className="slice-controls">
@@ -464,6 +471,7 @@ export default function RollingFactorSetPanel({
                     <th>#ID</th>
                     <th>公式因子名称</th>
                     {showChangeCol && <th>变动</th>}
+                    {showCne5 && <Cne5Headers />}
                     <th className="numeric">窗口 IR</th>
                     <th className="numeric">Fitness</th>
                     <th className="numeric">|RankIC|</th>
@@ -491,6 +499,7 @@ export default function RollingFactorSetPanel({
                             {status === 'added' ? '新入' : '留存'}
                           </td>
                         )}
+                        {showCne5 && <Cne5Cells values={diagnosis.members[item.factor_id]} />}
                         <td className="numeric mono">{metric(item.ir)}</td>
                         <td className="numeric mono">{metric(item.fitness)}</td>
                         <td className="numeric mono">{metric(item.rank_ic_mean == null ? null : Math.abs(item.rank_ic_mean), 4)}</td>
@@ -509,7 +518,7 @@ export default function RollingFactorSetPanel({
                     );
                   })}
                   {!visibleMembers.length && (
-                    <tr><td colSpan={showChangeCol ? 9 : 8}><Empty>暂无匹配的公式因子</Empty></td></tr>
+                    <tr><td colSpan={(showChangeCol ? 9 : 8) + (showCne5 ? cne5Columns.length : 0)}><Empty>暂无匹配的公式因子</Empty></td></tr>
                   )}
                 </tbody>
               </table>

@@ -4,6 +4,7 @@ import type { FactorSetItemSummary, StudyFactorSetRecord } from '../api/types';
 import { dateLabel, Empty, Pagination } from './ui';
 import { formatFactorSetLineage, formatFactorSetRules } from './combine';
 import { factorName, metric, percent } from './FactorDrawer';
+import { Cne5Cells, Cne5Headers } from './Cne5Screening';
 import { isRollingFactorSet } from './rollingFactorSet';
 
 function useRows<T>(rows: T[], size: number, match: (row: T) => string, label: string, initialRow = 0) {
@@ -112,7 +113,8 @@ export function SetTable({ sets, selected, highlightTaskId, onOpen, actions }: {
   </>;
 }
 
-export function MemberTable({ items, excluded, onToggle, onOpen }: {
+export function MemberTable({ items, excluded, onToggle, onOpen, showCne5 }: {
+  showCne5?: boolean;
   items: FactorSetItemSummary[]; excluded?: Set<number>; onToggle?: (id: number) => void; onOpen?: (id: number) => void;
 }) {
   const { visible, input, pagination } = useRows(items, onToggle ? 8 : 20,
@@ -122,6 +124,7 @@ export function MemberTable({ items, excluded, onToggle, onOpen }: {
     <div className="surface table-scroll">
       <table className="data-table compact factor-table">
         <thead><tr>{onToggle && <th />}<th>#ID</th><th>公式因子名称</th>
+          {showCne5 && <Cne5Headers />}
           <th className="numeric">单因子 IR</th><th className="numeric">Fitness</th>
           {onOpen && <th className="numeric">|RankIC|</th>}
           <th className="numeric">双边换手</th><th className="numeric">日秩自相关</th>
@@ -133,6 +136,7 @@ export function MemberTable({ items, excluded, onToggle, onOpen }: {
           <td className="mono">#{f.factor_id}</td>
           <td className="factor-name">{onOpen ? <button type="button" className="text-button mono"
             onClick={() => onOpen(f.factor_id)}>{factorName(f.name)}</button> : <span className="mono">{factorName(f.name)}</span>}</td>
+          {showCne5 && <Cne5Cells values={f.cne5} />}
           <td className="numeric mono">{metric(f.ir)}</td><td className="numeric mono">{metric(f.fitness)}</td>
           {onOpen && <td className="numeric mono">{metric(f.rank_ic_mean == null ? null : Math.abs(f.rank_ic_mean), 4)}</td>}
           <td className="numeric mono">{percent(f.two_sided_turnover)}</td><td className="numeric mono">{metric(f.rank_autocorr_1d)}</td>

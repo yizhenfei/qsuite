@@ -1,5 +1,7 @@
 #[path = "factor_cne5/coverage.rs"]
 mod coverage;
+#[path = "factor_cne5/screen.rs"]
+mod screen;
 
 use qsuite_core::{
     Board, CALENDAR_START_DATE, DailyBar, Decimal, IndexConstituent, IndexDailyBar, RiskStatus,
@@ -28,8 +30,24 @@ const EXPR: &str = "[params]\nw=2\n[steps]\noutput='cs_rank(ts_delta(close,w))'"
 const N: u32 = 120;
 
 fn snapshot(path: &std::path::Path, model: bool) -> (DataStore, Vec<TradeDate>) {
+    snapshot_at(
+        path,
+        model,
+        TradeDate::from_ymd(2024, 1, 2).unwrap(),
+        N,
+        false,
+    )
+}
+
+fn snapshot_at(
+    path: &std::path::Path,
+    model: bool,
+    first: TradeDate,
+    scope_size: u32,
+    change_future: bool,
+) -> (DataStore, Vec<TradeDate>) {
     let store = DataStore::new(path);
-    let first = TradeDate::from_ymd(2024, 1, 2).unwrap().days_since_epoch();
+    let first = first.days_since_epoch();
     let dates: Vec<_> = (0..37)
         .map(|d| TradeDate::from_days_since_epoch(first + d).unwrap())
         .collect();
@@ -42,10 +60,17 @@ fn snapshot(path: &std::path::Path, model: bool) -> (DataStore, Vec<TradeDate>) 
     for i in 0..N {
         let id: SecurityId = format!("60{i:04}.SH").parse().unwrap();
         securities.push(SecurityInfo::stock(id, Board::Main, "Test", dates[0], None).unwrap());
-        members.push(IndexConstituent::new(index, id, dates[0], None).unwrap());
+        if i < scope_size {
+            members.push(IndexConstituent::new(index, id, dates[0], None).unwrap());
+        }
         for (t, &date) in dates.iter().enumerate() {
-            let open = 100 + i + (t as u32 * (i + 1)) % 19;
-            let close = open + (i + t as u32) % 7;
+            let market_t = if change_future && t > 31 {
+                dates.len() + t
+            } else {
+                t
+            };
+            let open = 100 + i + (market_t as u32 * (i + 1)) % 19;
+            let close = open + (i + market_t as u32) % 7;
             bars.entry(date.year()).or_default().push(DailyBar {
                 security_id: id,
                 trade_date: date,
@@ -66,7 +91,7 @@ fn snapshot(path: &std::path::Path, model: bool) -> (DataStore, Vec<TradeDate>) 
                 security_id: id,
                 trade_date: date,
                 styles: std::array::from_fn(|k| {
-                    ((((k + 1) * (i as usize + 17) + t * 5) % 23) as i32 % 7 - 3) as f32
+                    ((((k + 1) * (i as usize + 17) + market_t * 5) % 23) as i32 % 7 - 3) as f32
                 }),
                 sector_code: SECTOR_CODES[i as usize % 4],
                 in_est_universe: true,
@@ -137,7 +162,17 @@ fn snapshot(path: &std::path::Path, model: bool) -> (DataStore, Vec<TradeDate>) 
         }
         m.tables.cne5_exposure = Some(PartitionedTableManifest {
             row_count: exposures.len() as u64,
-            partitions: vec![session.stage_cne5_year(2024, &exposures).unwrap()],
+            partitions: bars
+                .keys()
+                .map(|&year| {
+                    let rows: Vec<_> = exposures
+                        .iter()
+                        .filter(|r| r.trade_date.year() == year)
+                        .copied()
+                        .collect();
+                    session.stage_cne5_year(year, &rows).unwrap()
+                })
+                .collect(),
             latest_trade_date: Some(dates.last().unwrap().to_string()),
         });
         m.tables.cne5_factor_return = Some(session.stage_cne5_returns(&factors).unwrap());

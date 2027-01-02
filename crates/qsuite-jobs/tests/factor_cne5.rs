@@ -289,6 +289,8 @@ async fn study_diagnostics_pin_inputs_and_publish_only_completed_curves() {
                 &TaskActor::Admin,
                 &sid,
                 Cne5Backfill {
+                    ret_kind: None,
+                    factor_ids: None,
                     segment: 1,
                     scope: None,
                     limit: Some(1),
@@ -312,6 +314,8 @@ async fn study_diagnostics_pin_inputs_and_publish_only_completed_curves() {
             &TaskActor::Admin,
             &sid,
             Cne5Backfill {
+                ret_kind: None,
+                factor_ids: None,
                 segment: 1,
                 scope: Some(scope),
                 after: Some(after),

@@ -59,6 +59,8 @@ pub enum JobsError {
     NotFoundOwned(String),
     #[error("{0}")]
     Conflict(String),
+    #[error("CNE5 diagnostics pending")]
+    Cne5Pending(qsuite_factor_service::Cne5Pending),
     #[error("{0}")]
     External(String),
     #[error(transparent)]
@@ -94,6 +96,7 @@ impl From<qsuite_factor_service::FactorServiceError> for JobsError {
     fn from(error: qsuite_factor_service::FactorServiceError) -> Self {
         use qsuite_factor_service::FactorServiceError::*;
         match error {
+            Cne5Pending(pending) => Self::Cne5Pending(pending),
             MarketLockTimeout(msg) => Self::External(msg),
             Conflict(msg) | Interrupted(msg) | StudyBoundaryViolation(msg) => Self::Conflict(msg),
             StudyNotFound(_) => Self::NotFound("study"),

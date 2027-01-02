@@ -1,3 +1,4 @@
+mod cne5_screen;
 mod quota;
 mod rolling;
 mod rolling_corr;
@@ -848,7 +849,7 @@ fn execute_exact_orthogonal(
     drop(supply);
     check_stop(stop)?;
     let shortfalls = tracker.shortfalls();
-    if !store.complete_factor_set_build(
+    if !store.complete_factor_set_build_with_cne5(
         task_id,
         plan.run_epoch,
         plan.study.id,
@@ -857,6 +858,7 @@ fn execute_exact_orthogonal(
         &kept,
         eval_config_hash_anchor,
         &shortfalls,
+        plan.cne5.as_ref(),
     )? {
         return Ok(None);
     }
@@ -898,12 +900,7 @@ fn evaluate_pit_window_candidates(
 ) -> Result<PitWindowSelection> {
     let explicit_includes: HashSet<i64> = plan.valid_include_ids.iter().copied().collect();
     let compiled = compile_candidates_skipping_legacy(&plan.candidates, &explicit_includes, stop)?;
-    let mut compiled_by_id = HashMap::with_capacity(compiled.len());
-    let mut ordered_all = Vec::with_capacity(compiled.len());
-    for c in compiled {
-        compiled_by_id.insert(c.id, (c.expr, c.warmup));
-        ordered_all.push(c.id);
-    }
+    let ordered_all: Vec<_> = compiled.iter().map(|c| c.id).collect();
     let mut eval_map = store.load_window_evals_by_hash(&prepared.eval_config_hash, &ordered_all)?;
     let fp_map = if need_fingerprints {
         store.factor_set_fingerprints(&prepared.fp_config_hash, &ordered_all)?
@@ -912,15 +909,15 @@ fn evaluate_pit_window_candidates(
     };
     let mut jobs = Vec::new();
     let mut warmup_days = 0usize;
-    for &fid in &ordered_all {
+    for c in &compiled {
+        let fid = c.id;
         let need_eval = !eval_map.contains_key(&fid);
         let need_fp = need_fingerprints && !fp_map.contains_key(&fid);
         if need_eval || need_fp {
-            let (ref expr, w) = compiled_by_id[&fid];
-            warmup_days = warmup_days.max(w);
+            warmup_days = warmup_days.max(c.warmup);
             jobs.push(EvalSeedItem {
                 factor_id: fid,
-                expr_toml: expr.clone(),
+                expr_toml: c.expr.clone(),
                 need_eval,
                 need_fingerprint: need_fp,
             });
@@ -997,7 +994,7 @@ fn evaluate_pit_window_candidates(
     }
 
     let excluded: HashSet<_> = plan.spec.exclude_ids.iter().copied().collect();
-    let included: HashSet<_> = plan.valid_include_ids.iter().copied().collect();
+    let included = explicit_includes;
     let ann = qsuite_factor_types::eval::annualization_periods(
         plan.study
             .market_domain()
@@ -1037,6 +1034,22 @@ fn evaluate_pit_window_candidates(
                 items.push(item.clone());
             }
         }
+    }
+    if plan.spec.uses_cne5() {
+        store.check_factor_set_dispatch(plan)?;
+        cne5_screen::evaluate(
+            backend, &plan.spec, prepared, &compiled, &mut items, stop, progress,
+        )?;
+        let mut coverage = cne5_screen::Coverage::default();
+        items.retain(|item| {
+            coverage.passes(&plan.spec, item, included.contains(&item.factor_id), false)
+        });
+        // Legacy fingerprint mode adds explicit includes back after folding.
+        // An include without the requested sort key cannot be restored there.
+        let selection = coverage.selection(&plan.spec, items.iter());
+        plan.valid_include_ids
+            .retain(|id| selection.members.contains_key(id));
+        plan.cne5 = Some(selection);
     }
     sort_factor_set_items_with_ann(
         &mut items,
@@ -1152,7 +1165,7 @@ pub(super) fn execute(
         )?;
         if plan.spec.max_abs_rank_corr.is_none() {
             check_stop(stop)?;
-            if !store.complete_factor_set_build(
+            if !store.complete_factor_set_build_with_cne5(
                 task_id,
                 plan.run_epoch,
                 plan.study.id,
@@ -1161,6 +1174,7 @@ pub(super) fn execute(
                 &direct_items,
                 Some(&prepared.eval_config_hash),
                 &direct_shortfalls,
+                plan.cne5.as_ref(),
             )? {
                 return Ok(None);
             }
@@ -1467,7 +1481,7 @@ pub(super) fn execute(
         items.truncate(max_f);
     }
     check_stop(stop)?;
-    if !store.complete_factor_set_build(
+    if !store.complete_factor_set_build_with_cne5(
         task_id,
         plan.run_epoch,
         plan.study.id,
@@ -1476,6 +1490,7 @@ pub(super) fn execute(
         &items,
         eval_hash_anchor.as_deref(),
         &shortfalls,
+        plan.cne5.as_ref(),
     )? {
         return Ok(None);
     }
@@ -1860,6 +1875,7 @@ mod rolling_tests {
 
     fn mk_item(factor_id: i64, custom_head_ann_excess: f64) -> FactorSetItemSummary {
         FactorSetItemSummary {
+            cne5: None,
             research: ResearchMetrics {
                 custom_head_ann_excess: Some(custom_head_ann_excess),
                 custom_head_one_sided_turnover: Some(0.1),
@@ -1908,6 +1924,7 @@ mod rolling_tests {
         assert_eq!(seg1[2], (2, cal[10], cal[19], cal[23]));
         // Cross-segment continuation keeps phase relative to last effective_date (cal[23] + 5 = cal[28]).
         let prev = vec![FactorSetSliceRecord {
+            cne5: None,
             set_id: 1,
             segment_seq: 1,
             slice_seq: 2,

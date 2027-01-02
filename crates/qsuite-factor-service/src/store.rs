@@ -54,6 +54,7 @@ pub struct FactorService {
     blobs_dir: Option<PathBuf>,
     combine_calendar: Option<std::sync::Arc<dyn CombineCalendarSource>>,
     factor_set_clock: Option<factor_sets::BuildClock>,
+    cne5_window: Option<Cne5Window>,
 }
 
 type Result<T> = std::result::Result<T, FactorServiceError>;
@@ -388,6 +389,13 @@ pub const FACTOR_MIGRATIONS: &[Migration] = &[
         version: 47,
         name: "rolling_rank_corr_cache",
         sql: include_str!("schema_v47.sql"),
+    },
+    Migration {
+        disable_foreign_keys: false,
+        namespace: NAMESPACE,
+        version: 48,
+        name: "cne5_screening",
+        sql: include_str!("schema_v48.sql"),
     },
 ];
 
@@ -1150,6 +1158,7 @@ impl FactorService {
             blobs_dir: None,
             combine_calendar: None,
             factor_set_clock: None,
+            cne5_window: None,
             pool,
         }
     }

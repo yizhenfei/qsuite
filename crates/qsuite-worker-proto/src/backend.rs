@@ -55,6 +55,7 @@ pub fn request_stream_len(req: &ComputeRequest) -> Option<usize> {
     match req {
         ComputeRequest::EvalSeeds(b) => Some(b.items.len()),
         ComputeRequest::ScreenTop5(b) => Some(b.items.len()),
+        ComputeRequest::ScreenCne5(b) => Some(b.items.len()),
         ComputeRequest::CurateInspect(b) => Some(b.items.len()),
         ComputeRequest::ComputeFingerprints(b) | ComputeRequest::RefreshFingerprints(b) => {
             Some(b.items.len())
@@ -78,6 +79,12 @@ pub fn slice_request_range(req: &ComputeRequest, range: Range<usize>) -> Compute
             eval: b.eval.clone(),
             warmup_days: b.warmup_days,
             horizon: b.horizon,
+            items: b.items[range].to_vec(),
+        }),
+        ScreenCne5(b) => ScreenCne5(ScreenCne5Batch {
+            eval: b.eval.clone(),
+            warmup_days: b.warmup_days,
+            ret_kind: b.ret_kind,
             items: b.items[range].to_vec(),
         }),
         CurateInspect(b) => CurateInspect(CurateInspectBatch {
@@ -727,8 +734,14 @@ pub trait KernelBackend: AsKernelBackend {
                 req,
                 max_chunk_items,
             } => {
-                if let ComputeRequest::ScreenTop5(b) = &req {
-                    b.validate()?;
+                let mut stride = max_chunk_items.unwrap_or(256).max(1);
+                match &req {
+                    ComputeRequest::ScreenTop5(b) => b.validate()?,
+                    ComputeRequest::ScreenCne5(b) => {
+                        b.validate()?;
+                        stride = stride.min(ScreenCne5Batch::MAX_ITEMS);
+                    }
+                    _ => {}
                 }
                 let len = request_stream_len(&req);
                 let Some(total @ 1..) = len else {
@@ -736,7 +749,6 @@ pub trait KernelBackend: AsKernelBackend {
                     let _ = on_chunk(self.as_kernel_backend(), 0..len.unwrap_or(1), out)?;
                     return Ok(());
                 };
-                let stride = max_chunk_items.unwrap_or(256).max(1);
                 for start in (0..total).step_by(stride) {
                     let range = start..start.saturating_add(stride).min(total);
                     let results = exec_slice(self.as_kernel_backend(), &req, range, stop)?;
@@ -979,6 +991,10 @@ pub fn split_compute_request(req: ComputeRequest, weights: &[usize]) -> Vec<Comp
             .into_iter()
             .map(|items| ScreenTop5(ScreenTop5Batch { items, ..r.clone() }))
             .collect(),
+        ScreenCne5(mut r) => chunks(weights, std::mem::take(&mut r.items), |_, _| false)
+            .into_iter()
+            .map(|items| ScreenCne5(ScreenCne5Batch { items, ..r.clone() }))
+            .collect(),
         other => vec![other],
     }
 }
@@ -1123,6 +1139,26 @@ pub fn merge_compute_responses(
                 return Err(mismatch());
             }
             Ok(Top5Screened(out))
+        }
+        Cne5Screened(mut out) => {
+            for resp in responses {
+                let Cne5Screened(o) = resp else {
+                    return Err(mismatch());
+                };
+                if out.eval_config_hash != o.eval_config_hash
+                    || out.ret_kind != o.ret_kind
+                    || out.cne5_spec_hash != o.cne5_spec_hash
+                {
+                    return Err(mismatch());
+                }
+                out.items.extend(o.items);
+            }
+            let mut ids = std::collections::HashSet::with_capacity(out.items.len());
+            if out.items.iter().any(|(id, _, _)| !ids.insert(*id)) {
+                return Err(mismatch());
+            }
+            out.validate_metrics()?;
+            Ok(Cne5Screened(out))
         }
         SeedsEvaluated(mut out) => {
             for resp in responses {

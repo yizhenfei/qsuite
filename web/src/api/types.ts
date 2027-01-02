@@ -30,7 +30,30 @@ export type FieldGroup =
   | 'crypto_orderflow'
   | 'crypto_perp'
   | 'crypto_sentiment';
+export type Cne5Sort = 'r2_total' | 'r2_style' | 'pure_rank_ic_ann_ir_5d' | 'ic_retention_5d';
+export interface Cne5Thresholds {
+  max_r2_total?: number;
+  max_r2_style?: number;
+  min_pure_rank_ic_ann_ir_5d?: number;
+  min_abs_pure_rank_ic_ann_ir_5d?: number;
+}
+export interface Cne5Metrics {
+  r2_total_mean: number | null;
+  r2_style_mean: number | null;
+  pure_rank_ic_ann_ir_5d: number | null;
+  ic_retention_5d: number | null;
+}
+export interface Cne5Coverage {
+  ret_kind: 'o2o' | 'c2c';
+  candidate_count: number;
+  evaluated_count: number;
+  missing_count: number;
+  invalid_count: number;
+}
+export type Cne5Summary = Record<Exclude<keyof Cne5Metrics, 'ic_retention_5d'>,
+  { mean: number; p25: number; p50: number; p75: number } | null>;
 export type FactorSort =
+  | Cne5Sort
   | 'id'
   | 'ir'
   | 'fitness'
@@ -47,6 +70,8 @@ export type StudySignalRole = 'models' | 'factors';
 export type StudySortField = 'updated_at' | 'id' | 'factors';
 
 export interface FactorQuery {
+  filter?: string;
+  cne5_ret_kind?: 'o2o' | 'c2c';
   study_id?: number;
   segment_seq?: number;
   market?: MarketDomain;
@@ -265,6 +290,7 @@ export interface FactorEvalWithDetail extends FactorEvalSummary {
 }
 
 export interface FactorListItem {
+  cne5?: Cne5Metrics;
   segment_history?: FactorSegmentEval[];
   factor: FactorRecord;
   eval: FactorEvalSummary | null;
@@ -273,6 +299,7 @@ export interface FactorListItem {
 }
 
 export interface FactorPage {
+  cne5_coverage?: Cne5Coverage;
   items: FactorListItem[];
   total: number;
   universes: string[];
@@ -416,6 +443,7 @@ export type FactorSetSourceKind = 'seed_import' | 'derived' | 'model_prune' | 'm
 export type FactorSetStatus = 'queued' | 'running' | 'ready' | 'cancelled' | 'failed';
 export type FactorSetCombineOp = 'union' | 'intersect' | 'subtract';
 export type FactorSetPriority =
+  | 'pure_rank_ic_ann_ir_5d'
   | 'fitness'
   | 'ir'
   | 'abs_rank_ic_ir'
@@ -449,6 +477,7 @@ export interface FieldGroupQuotaShortfall {
 }
 
 export interface FactorSetSliceRecord {
+  cne5?: { coverage: Cne5Coverage; members: Record<string, Cne5Metrics>; summary: Cne5Summary };
   set_id: number;
   segment_seq: number;
   slice_seq: number;
@@ -464,7 +493,8 @@ export interface FactorSetSliceRecord {
   created_at: string;
 }
 
-export interface FactorSetFilterSpec {
+export interface FactorSetFilterSpec extends Cne5Thresholds {
+  cne5_ret_kind?: 'o2o' | 'c2c';
   scope_universe?: string | null;
   accepted_only?: boolean;
   parent_set_id?: number | null;
@@ -512,6 +542,7 @@ export interface FactorSetFilterSpec {
 }
 
 export interface FactorSetItemSummary {
+  cne5?: Cne5Metrics;
   factor_id: number;
   name: string | null;
   description: string | null;
@@ -531,6 +562,7 @@ export interface FactorSetItemSummary {
 }
 
 export interface FactorSetPreview {
+  cne5_coverage?: Cne5Coverage;
   source_count: number;
   metric_passed_count: number;
   corr_folded_count: number;
@@ -589,6 +621,8 @@ export interface StudyFactorSetPage {
 }
 
 export interface StudyFactorSetDetail extends StudyFactorSetRecord {
+  cne5_summary?: Cne5Summary;
+  cne5_coverage?: Cne5Coverage;
   factor_ids: number[];
   unattached_ids?: number[];
   field_group_counts?: Partial<Record<FieldGroup, number>>;

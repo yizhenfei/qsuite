@@ -1309,6 +1309,11 @@ impl FactorService {
         target: &str,
         query: &ListMiningArenaFactorsQuery,
     ) -> Result<MiningArenaFactorPage> {
+        if query.sort.requires_cne5() {
+            return Err(FactorServiceError::InvalidInput(
+                "CNE5 sorting requires a stock study".into(),
+            ));
+        }
         let Some(mut conn) = self.open_ro_if_exists()? else {
             return Ok(MiningArenaFactorPage::default());
         };

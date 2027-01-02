@@ -2383,6 +2383,7 @@ fn rolling_factor_set_combine_and_holdout_continuation_e2e() {
             set_id,
             2,
             &[FactorSetSliceRecord {
+                cne5: None,
                 set_id,
                 segment_seq: 2,
                 slice_seq: next_seq,
@@ -3147,6 +3148,7 @@ fn gru_rolling_continuation_combo_with_slice_extension_and_standalone_e2e() {
             set_id,
             2,
             &[FactorSetSliceRecord {
+                cne5: None,
                 set_id,
                 segment_seq: 2,
                 slice_seq: next_slice_seq,
@@ -3225,6 +3227,7 @@ fn gru_rolling_continuation_combo_with_slice_extension_and_standalone_e2e() {
     // Verify study GRU slice resolver maps valid IDs, deduplicates, and rejects unknown IDs.
     let (wire_s, gru_s) = crate::gru::resolve_study_gru_slices(
         vec![FactorSetSliceRecord {
+            cne5: None,
             set_id,
             segment_seq: 1,
             slice_seq: 0,
@@ -3247,6 +3250,7 @@ fn gru_rolling_continuation_combo_with_slice_extension_and_standalone_e2e() {
     assert!(
         crate::gru::resolve_study_gru_slices(
             vec![FactorSetSliceRecord {
+                cne5: None,
                 set_id,
                 segment_seq: 1,
                 slice_seq: 1,
@@ -3965,6 +3969,7 @@ fn segment_eval_allows_cross_study_static_factor_set_and_rejects_cross_study_rol
             rolling_set_id,
             1,
             &[FactorSetSliceRecord {
+                cne5: None,
                 set_id: rolling_set_id,
                 segment_seq: 1,
                 slice_seq: 0,

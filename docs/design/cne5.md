@@ -6,7 +6,7 @@
 
 ## 适用范围与职责
 
-仅支持 `cn_a` 股票研究。请求先检查市场和资产类型，拒绝 `crypto` 与 `all-etf`。股票策略可持有 ETF 和国债期货，这些持仓单独归因。沿用现有财报，不引入一致预期、风险协方差预测或新的策略 SDK 接口。GP、LLM 和准入筛选维持现有口径。
+仅支持 `cn_a` 股票研究。请求先检查市场和资产类型，拒绝 `crypto` 与 `all-etf`。股票策略可持有 ETF 和国债期货，这些持仓单独归因。沿用现有财报，不引入一致预期、风险协方差预测或新的策略 SDK 接口。GP、LLM 与靶场准入维持现有口径。股票课题可在[因子筛选与滚动选片](cne5-screening.md)中按解释度和纯 ICIR 选取成员。
 
 | 环节 | 输入与输出 | 执行者 |
 | --- | --- | --- |
@@ -145,7 +145,7 @@ R² 使用含截距 WLS 的中心化定义，分母是收益相对于当日加�
 | --- | --- | --- |
 | `qsuite factor cne5 <ID> [--study S] [--segment N] [--ret-kind o2o\|c2c] [--no-wait\|--wait] [--json]` | `POST /factors/{id}/cne5` | 命中直接返回，未命中默认等待终态 |
 | `qsuite factor cne5-show <ID> [--study S] [--segment N] [--ret-kind o2o\|c2c] [--daily] [--json]` | `GET /factors/{id}/cne5?segment=N&ret_kind=o2o&daily=false` | 默认只查摘要，按需解码曲线 |
-| `qsuite factor cne5-backfill --study S --segment N [--scope accepted\|factor-set:<ID>] [--after ID] [--limit 50] [--apply] [--json]` | `POST /factors/cne5-backfill` | 默认预览入池因子，单页 1–100 个，仅 apply 派发 |
+| `qsuite factor cne5-backfill --study S --segment N [--ret-kind o2o\|c2c] [--scope accepted\|factor-set:<ID>] [--after ID] [--limit 50] [--apply] [--json]` | `POST /factors/cne5-backfill` | 默认预览入池因子，单页 1–100 个，仅 apply 派发 |
 | `qsuite backtest report <target> --cne5 [--benchmark <INDEX\|none>] [--monthly] [--format table\|markdown\|json]` | `GET /backtests/report/{exp_target}?cne5=true&benchmark=...` | 默认策略基准，显式 none 使用绝对收益 |
 
 因子抽屉增加“风格与纯 Alpha”。无结果时仅显示提示与执行按钮，有结果时展示载荷、解释度、IC 对照与逐日曲线。回测详情的“CNE5 归因”按需加载，支持切换基准、期间和明细。预览中的示例数值不进入业务代码。
@@ -161,7 +161,7 @@ qsuite factor cne5-backfill --study alpha --segment 1 --scope factor-set:8 --lim
 qsuite factor cne5-backfill --study alpha --segment 1 --scope factor-set:8 --limit 50 --apply --json
 ```
 
-补算默认仅预览，返回 `scanned`、`cached`、`missing_ids` 和 `next_after`。指定 `--apply` 后为当页缺失的开盘口径结果创建或复用任务。若 `next_after` 有值，将它传给下一页的 `--after`。扫描结束后可用相同条件重新预览剩余缺失项。
+补算默认仅预览，返回 `scanned`、`cached`、`missing_ids` 和 `next_after`。指定 `--apply` 后为当页缺失的诊断创建或复用任务。默认使用开盘口径，传 `--ret-kind c2c` 改用收盘口径。若 `next_after` 有值，将它传给下一页的 `--after`。扫描结束后可用相同条件重新预览剩余缺失项。
 
 ## 5. 验收与回退
 
@@ -172,6 +172,6 @@ qsuite factor cne5-backfill --study alpha --segment 1 --scope factor-set:8 --lim
 | 回测 | 覆盖纯股票、IF/IC/IM 空头、国债期货、ETF、无基准、跨年、相位组、跨块 CSV 与损坏归档。独立校验每项预期值和基差方向，逐日与各期间七项合计误差 ≤ 1e−10 |
 | 工程 | 静态守卫覆盖 SQLite 依赖、薄客户端、定点运算及唯一写口。新增测试按主题独立建文件，执行 `./scripts/qa-check.sh all` 和提交后的增量覆盖率检查 |
 
-控制面和计算节点同时支持诊断和归因协议时，从 56 升至 57，若分次发布，每次新增请求均递增版本。基线变动后重新核对协议和迁移序号。
+协议 57 引入信号诊断与持仓归因，协议 58 增加按选片窗口批量计算的 `ScreenCne5`。控制面与计算节点须使用相同协议。
 
 回退按消费者到生产者的顺序关闭归因入口、诊断触发和离线构建。保留 CAS 存活集扫描和两张表的读取能力。旧程序的 `ManifestTables` 拒绝未知字段，降级前须切换到兼容的行情与归档清单，并保留历史文件。新模型版本使用独立版本号和摘要。

@@ -13,6 +13,25 @@ qsuite factor --study 3 list --segment 1 --sort rank_ic_5d --order desc --filter
 - `top5_ann_excess` 和 `top10_ann_excess` 是每日调仓年化超额。后缀 `_5d` 表示五个交易日调仓一次，例如 `top5_one_sided_turnover_5d` 是每次调仓平均单边换手，考虑持仓权重漂移。超额基准为同步调仓的全池等权组合，未计交易成本。
 - `q1_spread_share` 要求启用五分组且头尾价差为正。`corr_size`、`corr_liq`、`corr_vol` 只统计有效配对至少 30 个且两侧均有变化的日期。成交额和波动率还需要段内完整的 20 日窗口。
 
+## 按 CNE5 风格暴露和纯 ICIR 筛选
+
+在已解锁的股票课题样本段中，把行业和风格的总解释度限制在 20% 以内，要求 5 日纯 ICIR 的绝对值至少为 1.5，然后按有符号的纯 ICIR 降序排列。
+
+在控制台的课题因子列表中选择单个样本段，找到「风格与纯 Alpha」。在「总解释度上限」填 `0.20`，在「5 日纯 ICIR 绝对值下限」填 `1.5`，选择「5 日纯 ICIR ↓」。切换排序会立即查询，只修改数值时点击「应用筛选」。列表会显示诊断进度，补算完成后再展示排名。切换到跨段对比会清除已应用的 CNE5 条件。
+
+新建或派生因子集时，在同名区域填写阈值，选择「按 5 日纯 ICIR 优先」。直接使用课题指标时，修改阈值后点击「更新预览」，核对候选并保存。指定日期区间或滚动筛选时，点击「提交后台建集」。在滚动集合的「时间分片」中选择生效日，查看当期入选成员的指标和分布摘要。
+
+CLI 可用以下命令查询同一组条件。
+
+```bash
+qsuite factor --study 3 list --segment 1 --filter 'max_r2_total=0.20,min_abs_pure_ic_ir_5d=1.5' --sort pure_rank_ic_ann_ir_5d --order desc --json
+qsuite factor-set --study 3 preview --filter '{"max_r2_total":0.20,"min_abs_pure_rank_ic_ann_ir_5d":1.5,"sort_by":"pure_rank_ic_ann_ir_5d"}' --json
+```
+
+列表和静态因子集默认使用当前段与开盘到开盘收益。改用收盘到收盘时，列表传 `--cne5-ret-kind c2c`，建集规格填 `"cne5_ret_kind":"c2c"`。首次查询会等待缺失诊断补算，进度写入标准错误。只读用户遇到缺口时需由研究员或管理员完成补算。若行情快照缺少配套风险表，数据维护者需先运行 `qdata build --only cne5`。
+
+结果的 `cne5_coverage.invalid_count` 表示已计算但缺少本次所需指标的候选数。历史区间或滚动建集直接创建，完成后通过 `factor-set show` 查看[窗口指标与分布](../design/cne5-screening.md)。
+
 ## 预览因子集
 
 ```bash
