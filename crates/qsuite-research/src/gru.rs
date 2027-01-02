@@ -63,6 +63,30 @@ pub struct RunConfig {
     pub description: Option<String>,
 }
 
+impl RunConfig {
+    pub fn feature_neutralize(
+        &self,
+    ) -> Option<&qsuite_factor_types::combine::FeatureNeutralizeConfig> {
+        self.train
+            .as_ref()
+            .and_then(|c| c.feature_neutralize.as_ref())
+            .or_else(|| self.mine.as_ref()?.walk_forward.feature_neutralize.as_ref())
+    }
+
+    pub fn candidates(&self) -> Result<Vec<GruMineCandidate>> {
+        match (&self.train, &self.mine) {
+            (Some(train), None) => Ok(vec![GruMineCandidate {
+                trial_index: 0,
+                train_config: train.clone(),
+            }]),
+            (None, Some(mine)) => expand_gru_candidates(mine).map_err(invalid),
+            _ => Err(invalid(
+                "expected exactly one GRU training or mining configuration",
+            )),
+        }
+    }
+}
+
 pub(crate) fn inputs(extras: &[GruExtraFactorSnapshot]) -> Vec<WireCombineInputFactor> {
     extras
         .iter()
@@ -492,6 +516,9 @@ fn run_trials(
 ) -> Result<Status> {
     let (scope, enforce_arena_ic_horizon) = match (run.mining_arena_id, run.study_id) {
         (Some(arena_id), None) => {
+            if cfg.feature_neutralize().is_some() {
+                return Err(invalid("feature_neutralize requires a study GRU combine"));
+            }
             let range = store.get_mining_arena(&arena_id.to_string())?.arena;
             if range.status != MiningArenaStatus::Active {
                 return Err(FactorServiceError::Conflict(format!(
@@ -532,6 +559,17 @@ fn run_trials(
         }
         (None, Some(study_id)) => {
             let study = store.resolve_study(Some(&study_id.to_string()))?;
+            if let Some(feature) = cfg.feature_neutralize() {
+                if study.market != "cn_a" {
+                    return Err(invalid(format!(
+                        "feature_neutralize is not supported on market {}",
+                        study.market
+                    )));
+                }
+                feature
+                    .validate_universe(&study.universe)
+                    .map_err(invalid)?;
+            }
             if !study.is_phase_active(PhaseKind::FactorCombine)
                 || run
                     .segment_seq
@@ -558,29 +596,18 @@ fn run_trials(
             ));
         }
     };
-    let (candidates, target, fp) = match (&cfg.train, &cfg.mine) {
-        (Some(train_config), None) => (
-            vec![GruMineCandidate {
-                trial_index: 0,
-                train_config: train_config.clone(),
-            }],
-            1,
-            FingerprintConfig::default(),
-        ),
-        (None, Some(mine)) => (
-            expand_gru_candidates(mine).map_err(invalid)?,
+    let candidates = cfg.candidates()?;
+    let (target, fp) = if let Some(mine) = &cfg.mine {
+        (
             mine.search.max_accepted,
             FingerprintConfig {
                 sample_days: mine.dedup_gate.sample_days,
                 low_coverage_fallback: mine.dedup_gate.low_coverage_fallback,
                 coarse_margin: mine.dedup_gate.coarse_margin,
             },
-        ),
-        _ => {
-            return Err(invalid(
-                "expected exactly one GRU training or mining configuration",
-            ));
-        }
+        )
+    } else {
+        (1, FingerprintConfig::default())
     };
     if candidates.len() != run.trials_total {
         return Err(invalid("GRU trial count mismatch"));
@@ -615,6 +642,9 @@ fn run_trials(
     } else {
         (Vec::new(), None)
     };
+    if cfg.feature_neutralize().is_some_and(|f| f.is_cne5()) {
+        store.bind_gru_observations(run.id, &manifest_id, &cfg.eval, &candidates, &records)?;
+    }
     let (wire_slices, gru_slices) = resolve_study_gru_slices(records, &cfg.extra_factors)?;
     let extra_hashes = cfg
         .extra_factors
@@ -700,13 +730,28 @@ fn run_trials(
         DevicePreference::Metal => Some(qsuite_factor_types::gru::GruBackendCapability::Metal),
         _ => None,
     };
-    let gru_demand_spec = qsuite_worker_proto::ComputeDemandSpec {
+    let mut gru_demand_spec = qsuite_worker_proto::ComputeDemandSpec {
+        feature_millis_per_unit: None,
         kind: ComputeKind::RunGruTrain,
         requires_lightgbm: false,
         required_gru_backend,
         required_target_abi: None,
         min_memory_mb: 0,
     };
+    let days = qsuite_worker_proto::estimate_trading_days(eval.start, eval.end, None);
+    let forecast = non_dup_indices.iter().fold(
+        qsuite_worker_proto::FeatureDemand::default(),
+        |sum, &idx| {
+            sum.merge(qsuite_worker_proto::FeatureDemand::gru(
+                &trials[idx].candidate.train_config,
+                ctx.cfg.extra_factors.len(),
+                &ctx.wire_slices,
+                days,
+                5000,
+            ))
+        },
+    );
+    forecast.apply(&mut gru_demand_spec, units);
     let supply_par = if matches!(
         ctx.cfg.device,
         DevicePreference::Cuda | DevicePreference::Metal
@@ -832,9 +877,29 @@ fn run_trials(
                     }
                     let restored_units = per_shard_done.iter().sum::<usize>().min(total_units);
                     let remaining_units = total_units.saturating_sub(restored_units);
+                    let cfg = &trial.candidate.train_config;
+                    let mut demand = gru_demand_spec.clone();
+                    demand.min_memory_mb = 0;
+                    let shards = pending_indices.iter().fold(
+                        qsuite_worker_proto::FeatureDemand::default(),
+                        |sum, &idx| {
+                            let days = shard_ranges[idx]
+                                .len()
+                                .saturating_mul(cfg.retrain_every)
+                                .min(prep.obs_days);
+                            sum.merge(qsuite_worker_proto::FeatureDemand::gru(
+                                cfg,
+                                ctx.cfg.extra_factors.len(),
+                                &ctx.wire_slices,
+                                days as u64,
+                                prep.securities_count as u64,
+                            ))
+                        },
+                    );
+                    shards.apply(&mut demand, remaining_units);
                     backend.report_supply_spec(
                         "gru_train",
-                        gru_demand_spec.clone(),
+                        demand,
                         remaining_units,
                         remaining_units.max(pending_indices.len()),
                     );

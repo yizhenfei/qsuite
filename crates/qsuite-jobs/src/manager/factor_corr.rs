@@ -499,7 +499,8 @@ fn execute_factor_corr_blocks(
         .map(|(_, b)| b.len() as u64)
         .max()
         .unwrap_or(0);
-    let demand = ComputeDemandSpec {
+    let mut demand = ComputeDemandSpec {
+        feature_millis_per_unit: None,
         kind: ComputeKind::RankCorrelation,
         requires_lightgbm: any_lgbm,
         required_gru_backend: None,
@@ -508,6 +509,20 @@ fn execute_factor_corr_blocks(
             .saturating_add(64 * 1024 * 1024)
             .div_ceil(1024 * 1024),
     };
+    let days = qsuite_worker_proto::estimate_trading_days(eval.start, eval.end, None);
+    let forecast = q_blocks
+        .iter()
+        .chain(t_blocks)
+        .flat_map(|(block, _)| block)
+        .fold(
+            qsuite_worker_proto::FeatureDemand::default(),
+            |sum, (_, source)| {
+                sum.merge(qsuite_worker_proto::FeatureDemand::source(
+                    source, days, 5000,
+                ))
+            },
+        );
+    forecast.apply(&mut demand, total_units);
     let supply = CorrSupplyGuard {
         backend,
         demand: demand.clone(),
@@ -1194,6 +1209,7 @@ mod tests {
                     extra_factors: vec![],
                     model_blob_sha256: cont_sha.clone(),
                     folds: vec![GruFoldSummary {
+                        feature_neutralize: None,
                         fold_index: 0,
                         slice_seq: None,
                         train_start: dates[0],

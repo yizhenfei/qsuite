@@ -500,7 +500,7 @@ CREATE INDEX idx_gp_mining_elites_run ON gp_mining_elites(run_id, outcome, elite
 
 ## 5. `qworker` 算力协议与控制面调度/计费
 
-### 5.1 协议扩展（现行 `PROTOCOL_VERSION = 58`）
+### 5.1 协议扩展（现行 `PROTOCOL_VERSION = 59`）
 
 - 新增枚举变体：`ComputeKind::EvalGpBatch`、`ComputeRequest::EvalGpBatch(EvalGpBatchRequest)`、`ComputeResponse::GpBatchEvaluated(EvalGpBatchOutput)`、`WorkloadId::GpRun(i64)`。
 - 归档模型通过 `GruEvalTask::Fingerprints` 传入因子源，`EvalGruResponse::Fingerprints(ComputeFingerprintsOutput)` 返回与表达式相同的指纹结果。模型权重和压缩指纹都走帧尾附件。
@@ -744,7 +744,7 @@ max_corr_vol = 0.30
 - `crates/qsuite-storage`：`TaskKind::Gp` 序列化/反序列化与 `tasks` 过滤测试；
 - `crates/qsuite-factor-types`：`src/gp.rs` 契约校验、`MiningRangeFactorOrigin::Gp`、`FactorSource::Gp`；
 - `crates/qsuite-factor-store`：`schema_v26.sql` 无损迁移（保留 `v22/v23/v24/v25` 全部列、索引、`sqlite_sequence` 与触发器）、`store/gp.rs`、`mining_ranges.rs` 统计查询；
-- `crates/qsuite-worker-proto`：`PROTOCOL_VERSION = 58`、`ComputeKind::EvalGpBatch`、`blobs` 帧尾校验；
+- `crates/qsuite-worker-proto`：`PROTOCOL_VERSION = 59`、`ComputeKind::EvalGpBatch`、`blobs` 帧尾校验；
 - `bins/qworker`：`EvalGpBatch` 执行器、零 `qsuite-gp` / 零 SQLite 依赖；
 - `crates/qsuite-gp`：零浮点账本违规（`unsafe_code = "forbid"`），仅依赖 `qsuite-core` / `qsuite-factor` / `qsuite-factor-types` / `rand` / `rand_chacha`；
 - `crates/qsuite-research` / `crates/qsuite-jobs`：`WorkloadId::GpRun`、断点恢复、`SupplyForecast`、`add_task_core_secs_in`、`wait_reason` 清零、RBAC `can_read_task_kind` / `can_cancel_task` 放行 `TaskKind::Gp` 给 `research` 与 `admin`；

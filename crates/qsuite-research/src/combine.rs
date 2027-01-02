@@ -230,6 +230,11 @@ pub fn evaluate_archived_lgbm_factor(
     factor: &FactorRecord,
 ) -> Result<FactorEvalReport> {
     spec.require_verified_inputs()?;
+    if let Some(feature) = &spec.combine_config.feature_neutralize {
+        feature
+            .validate_universe(&config.universe.to_string())
+            .map_err(invalid)?;
+    }
     if let Some(pn) = &spec.combine_config.post_neutralize {
         pn.validate_for_universe(&config.universe)
             .map_err(invalid)?;
@@ -249,6 +254,7 @@ pub fn evaluate_archived_lgbm_factor(
         sampling: spec.combine_config.sampling(),
         signal_ema_halflife: spec.combine_config.signal_ema_halflife,
         post_neutralize: spec.combine_config.post_neutralize.clone(),
+        feature_neutralize: spec.combine_config.feature_neutralize.clone(),
         winsor_clip_sigma: spec.combine_config.effective_winsor_clip_sigma(),
         ts_norm_window: (!ts_cols.is_empty())
             .then(|| spec.combine_config.resolved_ts_norm_window()),
@@ -521,7 +527,10 @@ pub(super) fn execute_study_combine_run_with_backend(
             let total_folds = prepared.total_folds;
             let shard_count = shard_ranges.len();
             let total_units = total_folds.max(1).saturating_mul(seeds_count);
-            let demand_spec = ComputeDemandSpec::for_kind(ComputeKind::RunCombine);
+            let mut demand_spec = ComputeDemandSpec::for_kind(ComputeKind::RunCombine);
+            if single_req.combine_config.feature_neutralize.is_some() {
+                demand_spec.requires_lightgbm = !single_req.combine_config.is_linear();
+            }
             let ckpt_state = store.load_shard_checkpoint(run_id)?;
             let run_epoch = ckpt_state.as_ref().map(|s| s.run_epoch);
             let snapshot_ref = ckpt_state.as_ref().and_then(|s| s.snapshot_ref.as_deref());
@@ -591,6 +600,20 @@ pub(super) fn execute_study_combine_run_with_backend(
                 Err(e) => return Err(e),
             }
             if !pending_indices.is_empty() {
+                let forecast = pending_indices.iter().fold(
+                    qsuite_worker_proto::FeatureDemand::default(),
+                    |sum, &idx| {
+                        let days = shard_ranges[idx]
+                            .len()
+                            .saturating_mul(single_req.combine_config.retrain_every)
+                            .min(prepared.obs_days);
+                        sum.merge(
+                            single_req
+                                .feature_demand(days as u64, prepared.securities_count as u64),
+                        )
+                    },
+                );
+                forecast.apply(&mut demand_spec, remaining_units);
                 let mut source = CombineShardSource {
                     segment_start: single_req.segment_start,
                     segment_end: single_req.segment_end,
@@ -960,6 +983,7 @@ fn meta_combine_eval_request(
         sampling,
         signal_ema_halflife,
         post_neutralize,
+        feature_neutralize,
         winsor_clip_sigma,
         leg_sources,
         model_sha256,
@@ -981,6 +1005,7 @@ fn meta_combine_eval_request(
         sampling,
         signal_ema_halflife,
         post_neutralize,
+        feature_neutralize,
         winsor_clip_sigma,
         ts_norm_window: None,
         ts_zscore_col_indices: Vec::new(),
@@ -1044,6 +1069,11 @@ pub fn lgbm_eval_request_for_model(
     eval_template: EvalConfig,
     blobs_dir: &Path,
 ) -> Result<ComputeRequest> {
+    if let Some(feature) = &combine_config.feature_neutralize {
+        feature
+            .validate_universe(&eval_template.universe.to_string())
+            .map_err(invalid)?;
+    }
     if let Some(pn) = &combine_config.post_neutralize {
         pn.validate_for_universe(&eval_template.universe)
             .map_err(invalid)?;
@@ -1088,6 +1118,7 @@ pub fn lgbm_eval_request_for_model(
         sampling: combine_config.sampling(),
         signal_ema_halflife: combine_config.signal_ema_halflife,
         post_neutralize: combine_config.post_neutralize.clone(),
+        feature_neutralize: combine_config.feature_neutralize.clone(),
         winsor_clip_sigma: combine_config.effective_winsor_clip_sigma(),
         ts_norm_window,
         ts_zscore_col_indices,
@@ -1495,7 +1526,14 @@ fn ensure_segment_continuation_model_depth(
         leg_sources: req_leg_sources,
         blobs: req_blobs,
     });
-    let res = backend.execute_request_with_progress(req, stop, None);
+    let demand = ComputeDemandSpec::from_request(&req, 64);
+    let res = if demand.feature_millis_per_unit.is_some() {
+        backend.report_supply_spec("combine", demand.clone(), req.estimated_units(), 1);
+        let guard = CombineSupplyClear(backend, demand);
+        guard.0.execute_request_with_progress(req, stop, None)
+    } else {
+        backend.execute_request_with_progress(req, stop, None)
+    };
     let ComputeResponse::CombineCompleted(out) = res.map_err(combine_error)? else {
         return Err(invalid("expected CombineCompleted for continuation"));
     };
@@ -1556,8 +1594,9 @@ pub(crate) fn ensure_segment_gru_continuation_model(
     if let Some(existing) = store.get_segment_gru_model(factor.id, study.id, segment_seq)? {
         return Ok(existing);
     }
-    let scoped = spec.gru_config.scope_universe.is_some();
-    let (slice_records, wire_slices) = if scoped {
+    let frozen_plan =
+        spec.gru_config.scope_universe.is_some() || spec.gru_config.feature_neutralize.is_some();
+    let (slice_records, wire_slices) = if frozen_plan {
         let records = match store.gru_continuation_plan(study, factor.id, segment_seq, spec)? {
             Some(plan) => crate::factor_sets::extend_combine_slices(
                 store,
@@ -1663,16 +1702,9 @@ pub(crate) fn ensure_segment_gru_continuation_model(
         factor_set_slices: wire_slices.clone(),
         fold_index_offset: fold_offset,
     };
-    let demand_spec = ComputeDemandSpec {
-        kind: ComputeKind::RunGruTrain,
-        requires_lightgbm: false,
-        required_gru_backend: None,
-        required_target_abi: None,
-        min_memory_mb: 0,
-    };
-    let units = ComputeRequest::RunGruTrain(single_req.clone())
-        .estimated_units()
-        .max(1);
+    let request = ComputeRequest::RunGruTrain(single_req.clone());
+    let demand_spec = ComputeDemandSpec::from_request(&request, 0);
+    let units = request.estimated_units().max(1);
     backend.report_supply_spec("gru_continuation", demand_spec.clone(), units, units);
     let previous = backend.observation();
     let scope = qsuite_worker_proto::observe::Scope {
@@ -1899,7 +1931,7 @@ pub(crate) fn ensure_segment_gru_continuation_model(
         oos_predicted_cells: prev_cells.saturating_add(out.oos_predicted_cells),
         created_at: String::new(),
     };
-    if scoped {
+    if frozen_plan {
         store.save_segment_gru_with_slices(&rec, &slice_records)?;
     } else {
         store.save_segment_gru_model(&rec)?;

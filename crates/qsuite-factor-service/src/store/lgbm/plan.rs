@@ -21,7 +21,13 @@ pub(super) struct FrozenPlan {
     key_version: u8,
     pub key: String,
     source: Source,
-    folds: Option<Vec<TrainingFold>>,
+    pub(super) folds: Option<Vec<TrainingFold>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) feature_neutralize: Option<qsuite_factor_types::combine::FeatureNeutralizeConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    feature_neutralize_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) cne5_observation_digest: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -520,6 +526,13 @@ impl Inputs<'_> {
             }
         }
         Ok(FrozenPlan {
+            feature_neutralize: self.config.feature_neutralize.clone(),
+            feature_neutralize_version: self
+                .config
+                .feature_neutralize
+                .as_ref()
+                .map(|_| qsuite_factor_types::combine::FEATURE_NEUTRALIZE_VERSION.into()),
+            cne5_observation_digest: None,
             scope: TrainingScope::from_config(
                 self.config,
                 &study.benchmark,
@@ -543,9 +556,13 @@ impl Inputs<'_> {
             .as_deref()
             .map(serde_json::from_str::<FrozenPlan>)
             .transpose()?;
+        let revision = saved
+            .as_ref()
+            .and_then(|p| p.cne5_observation_digest.clone());
         let legacy = saved.is_none();
         let prior_key = saved.as_ref().is_some_and(|p| p.key_version == 0);
         let (source, saved_key) = if let Some(plan) = saved {
+            plan.check_feature(self.config)?;
             if plan.scope
                 != TrainingScope::from_config(
                     self.config,
@@ -557,8 +574,8 @@ impl Inputs<'_> {
                 return Err(missing("与原模型一致的 scope_universe 与预测设置"));
             }
             (plan.source, plan.folds.map(|_| plan.key))
-        } else if self.config.scope_universe.is_some() {
-            return Err(missing("子池任务的冻结计划"));
+        } else if self.config.scope_universe.is_some() || self.config.feature_neutralize.is_some() {
+            return Err(missing("子池或 feature_neutralize 任务的冻结计划"));
         } else {
             let sid = run
                 .factor_set_id
@@ -569,7 +586,8 @@ impl Inputs<'_> {
             check_snapshot(p)?;
         }
         super::runs::validate_frozen_inputs(db, run, slices(&source), self.study)?;
-        let plan = self.resolve(source, Conflict)?;
+        let mut plan = self.resolve(source, Conflict)?;
+        plan.cne5_observation_digest = revision;
         if legacy
             && run.done_folds > 0
             && run.total_folds > 0
@@ -591,17 +609,34 @@ impl Inputs<'_> {
 }
 
 impl FrozenPlan {
+    pub(super) fn check_feature(&self, config: &CombineConfig) -> Result<()> {
+        if self.feature_neutralize != config.feature_neutralize
+            || self.feature_neutralize_version.as_deref()
+                != config
+                    .feature_neutralize
+                    .as_ref()
+                    .map(|_| qsuite_factor_types::combine::FEATURE_NEUTRALIZE_VERSION)
+        {
+            return Err(missing("匹配的 feature_neutralize 配置或算法版本"));
+        }
+        Ok(())
+    }
+
     // Before first binding the calendar is a preview for admission only.
     // Freeze the publication independently of the live set immediately.
     pub(super) fn pending(mut self) -> Self {
         self.folds = None;
+        self.cne5_observation_digest = None;
         self
     }
 
     // Keep the execution data revision in the global identity. A study's
     // admission key stays independent of the fee and the current manifest.
     pub fn model_hash(&self, snapshot: &str) -> Result<String> {
-        let bytes = serde_json::to_vec(&("combine_model_v1", snapshot, &self.key))?;
+        let mut bytes = serde_json::to_vec(&("combine_model_v1", snapshot, &self.key))?;
+        if let Some(revision) = &self.cne5_observation_digest {
+            bytes.extend(serde_json::to_vec(&("cne5_observation_digest", revision))?);
+        }
         Ok(format!("{:x}", Sha256::digest(bytes)))
     }
 
@@ -908,6 +943,7 @@ fn model_source(db: &Connection, study: &StudyRecord, id: i64) -> Result<Source>
     if let Some(raw) = raw {
         let plan = serde_json::from_str::<FrozenPlan>(&raw)?;
         let spec = load_spec(db, study.id, id)?;
+        plan.check_feature(&spec.combine_config)?;
         if plan.scope
             != TrainingScope::from_config(
                 &spec.combine_config,

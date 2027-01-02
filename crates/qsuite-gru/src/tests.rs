@@ -15,6 +15,7 @@ use qsuite_factor::{FactorSpec, UniverseMask, check_factor};
 use qsuite_store::DataStore;
 
 use crate::{train::section_loss, *};
+mod feature_neutralize;
 mod observation;
 mod scope_universe;
 
@@ -1566,6 +1567,7 @@ fn p0_parallel_fold_and_seed_training_is_bit_exact_with_recursive_extra_and_filt
     let extra = [FactorSpec::parse_toml("[steps]\noutput = 'ts_sma(close, 3, 1)'").unwrap()];
     let cfg = GruTrainConfig {
         scope_universe: None,
+        feature_neutralize: None,
         window_mode: WindowMode::Rolling,
         train_window: 5,
         valid_window: 2,
@@ -2127,6 +2129,7 @@ fn p2_sharded_gru_train_and_finalize_is_bit_exact_with_recursive_extra_and_filte
     let extra = vec![FactorSpec::parse_toml("[steps]\noutput = 'ts_sma(close, 3, 1)'").unwrap()];
     let cfg = GruTrainConfig {
         scope_universe: None,
+        feature_neutralize: None,
         window_mode: WindowMode::Rolling,
         train_window: 5,
         valid_window: 2,

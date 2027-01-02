@@ -106,7 +106,7 @@ use crate::{
     GruModel, GruModelEntry, GruSeedSummary, GruSlice, GruTrainConfig, LabelMode, TsGruFoldSummary,
     TsGruModelEntry,
     features::{
-        FoldTensorCache, PredictDaySection, RollingFeatureWindow, feature_fields,
+        FoldTensorCache, PredictDaySection, RollingFeatureWindow, feature_fields_for_config,
         pack_cached_days_tfb, pack_predict_days_tfb,
     },
     model::clip_gradients,
@@ -615,7 +615,7 @@ pub fn run_gru_train_observed(
         true,
     );
     let mut request =
-        eval_config.data_request(warmup, feature_fields(config.feature_set, &extras))?;
+        eval_config.data_request(warmup, feature_fields_for_config(config, &extras))?;
     request
         .sim_context
         .as_mut()
@@ -723,7 +723,7 @@ pub fn run_gru_shard_observed(
     let warmup = total_warmup(config, &extras)?;
     let mut emitter = ProgressEmitter::new(on_progress);
     let mut request =
-        eval_config.data_request(warmup, feature_fields(config.feature_set, &extras))?;
+        eval_config.data_request(warmup, feature_fields_for_config(config, &extras))?;
     request
         .sim_context
         .as_mut()
@@ -942,6 +942,7 @@ struct FoldWork {
     train_samples: usize,
     valid_samples: usize,
     pool_summary: Option<qsuite_factor_types::combine::PoolSummary>,
+    feature_neutralize: Option<qsuite_combine::FeatureNeutralizeSummary>,
     cache: Arc<FoldTensorCache>,
     pred_batches: Vec<PredictDaySection>,
 }
@@ -1018,7 +1019,7 @@ fn build_fold_cache(
 
 enum FoldMsg {
     Progress(GruTrainProgress, bool),
-    Done(Result<FoldOutput, GruError>),
+    Done(Box<Result<FoldOutput, GruError>>),
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1225,6 +1226,7 @@ fn execute_fold_work(
         pred_samples,
         summary: GruFoldSummary {
             pool: work.pool_summary,
+            feature_neutralize: work.feature_neutralize,
             fold_index: work.fold_index,
             slice_seq: work.slice_seq,
             train_start: work.train_start,
@@ -1408,7 +1410,7 @@ fn run_fold_range(
     let oos_feature_start = first_obs_idx
         .min(oos_start)
         .saturating_sub(config.seq_len.saturating_sub(1));
-    let any_depends_on_start = {
+    let any_depends_on_start = config.feature_neutralize.is_none() && {
         let probe = RollingFeatureWindow::new_for_range(
             panel,
             ctx.mask(),
@@ -1435,6 +1437,15 @@ fn run_fold_range(
         0,
         train_start_row,
         pool.as_ref(),
+        stop,
+    )?;
+    train_window.plan_training(
+        ctx.0,
+        extras,
+        &scheduled[fold_range.clone()],
+        slices,
+        feature_start,
+        oos_feature_start,
         stop,
     )?;
     let mut oos_window = needs_oos_window
@@ -1471,6 +1482,10 @@ fn run_fold_range(
         Vec::new()
     };
     let mut labels_built_until = first_label_row;
+    // Filtered label ranks depend on eligibility under this fold's active
+    // channels. Gaps that were never projected must not be cached as invalid.
+    let mut label_slices =
+        (filtered && config.feature_neutralize.is_some()).then(|| vec![None; label_rows]);
     let mut label_section = Vec::with_capacity(n);
     let max_label_row = (ctx.price_history.len() / n).saturating_sub(1 + config.label_horizon);
     let mut eligible_buf = if filtered { vec![false; n] } else { Vec::new() };
@@ -1539,11 +1554,26 @@ fn run_fold_range(
             train_req_end.max(pred_req_end)
         };
         train_window.advance_to(window_end, feature_threads, stop)?;
-        if train_end_rel > labels_built_until {
+        let labels_start = if label_slices.is_some() {
+            fold.train.start
+        } else {
+            labels_built_until
+        };
+        if train_end_rel > labels_start {
             let new_until = train_end_rel.min(label_rows);
-            for row in labels_built_until..new_until {
+            for row in labels_start..new_until {
                 if row >= max_label_row {
                     break;
+                }
+                if let Some(previous) = label_slices.as_mut() {
+                    if previous[row] == Some(*slice_idx)
+                        || !(fold.train.contains(&row)
+                            || fold.valid.as_ref().is_some_and(|days| days.contains(&row)))
+                    {
+                        continue;
+                    }
+                    previous[row] = Some(*slice_idx);
+                    labels[row * n..(row + 1) * n].fill(f32::NAN);
                 }
                 let day = feature_start + row;
                 let has_eligible = if let Some(pool) = &pool {
@@ -1647,6 +1677,7 @@ fn run_fold_range(
             train_samples,
             valid_samples,
             pool_summary,
+            feature_neutralize: train_window.take_summary()?,
             cache,
             pred_batches,
         })
@@ -1727,7 +1758,7 @@ fn run_fold_range(
                         if res.is_err() {
                             abort.store(true, Ordering::Release);
                         }
-                        if msg_tx.send(FoldMsg::Done(res)).is_err() {
+                        if msg_tx.send(FoldMsg::Done(Box::new(res))).is_err() {
                             break;
                         }
                     }
@@ -1742,7 +1773,7 @@ fn run_fold_range(
                         FoldMsg::Progress(p, force) => emitter.emit(p, force),
                         FoldMsg::Done(res) => {
                             in_flight = in_flight.saturating_sub(1);
-                            match res {
+                            match *res {
                                 Ok(out) => {
                                     pending.insert(out.fold_index, out);
                                 }
@@ -1766,7 +1797,7 @@ fn run_fold_range(
                         FoldMsg::Progress(p, force) => emitter.emit(p, force),
                         FoldMsg::Done(res) => {
                             in_flight = in_flight.saturating_sub(1);
-                            match res {
+                            match *res {
                                 Ok(out) => {
                                     pending.insert(out.fold_index, out);
                                 }
@@ -1807,7 +1838,7 @@ fn run_fold_range(
                     FoldMsg::Progress(p, force) => emitter.emit(p, force),
                     FoldMsg::Done(res) => {
                         in_flight = in_flight.saturating_sub(1);
-                        match res {
+                        match *res {
                             Ok(out) => {
                                 pending.insert(out.fold_index, out);
                             }
@@ -1833,6 +1864,11 @@ fn run_fold_range(
         }
     }
 
+    if let Some(probe) = probe
+        && let Some(log) = train_window.work_log()
+    {
+        let _ = probe.projection.set(log);
+    }
     Ok(GruShardOutput {
         fold_start: fold_range.start,
         fold_end: fold_range.end,
@@ -2282,6 +2318,11 @@ pub fn train_crypto_gru_with_options(
     options: GruRuntimeOptions,
     stop: &AtomicBool,
 ) -> Result<TsGruTrainOutput, GruError> {
+    if config.feature_neutralize.is_some() {
+        return Err(GruError::InvalidConfig(
+            "feature_neutralize is unsupported for crypto GRU".into(),
+        ));
+    }
     if config.scope_universe.is_some() {
         return Err(GruError::InvalidConfig(
             "scope_universe is unsupported for crypto GRU".into(),
@@ -2894,7 +2935,7 @@ pub fn predict_gru_signals_cancellable(
         engine,
         eval_config,
         warmup,
-        feature_fields(config.feature_set, &extras),
+        feature_fields_for_config(config, &extras),
     )?;
     predict_gru_signals_on_view(ctx.0, ctx.obs_dates(), &extras, config, fold_models, stop)
 }
@@ -2923,7 +2964,7 @@ pub fn predict_gru_signals_for_backtest(
         benchmark: eval.benchmark,
         min_list_days: eval.min_list_days,
         warmup_days: gru_inference_warmup(config, extras.iter().map(|e| e.warmup_days)),
-        fields: feature_fields(config.feature_set, &extras),
+        fields: feature_fields_for_config(config, &extras),
         sim_context: None,
     })?;
     predict_gru_signals_on_view_for_backtest(view, &extras, config, models, Some(1), stop, None)
@@ -3060,13 +3101,15 @@ pub fn predict_gru_signals_on_view_with_threads(
         .min(panel.eval_start_idx)
         .saturating_sub(config.seq_len.saturating_sub(1));
     let pool = view.sample_pool_from(config.walk_forward().sampling(), false, oos_feature_start)?;
-    let mut window = RollingFeatureWindow::new(
+    let mut window = RollingFeatureWindow::new_for_range(
         panel,
         mask,
         extras,
         config,
         oos_feature_start,
+        oos_feature_start,
         pool.as_ref(),
+        stop,
     )?;
     let device = resolve_device(config.gru.device)?;
     folds.sort_by_key(|(range, _)| range.0);
@@ -3090,6 +3133,15 @@ pub fn predict_gru_signals_on_view_with_threads(
         grouped.entry(index).or_default().push((offset, day));
     }
     let active: Vec<(usize, Vec<(usize, usize)>)> = grouped.into_iter().collect();
+    window.plan_inference(
+        view,
+        active.iter().map(|(idx, entries)| {
+            (
+                folds[*idx].1[0].active_extra_indices.as_deref(),
+                entries.as_slice(),
+            )
+        }),
+    )?;
     let total_active = active.len();
     let seq_lookback = config.seq_len.saturating_sub(1);
     for (done, (fold_idx, day_entries)) in active.iter().enumerate() {

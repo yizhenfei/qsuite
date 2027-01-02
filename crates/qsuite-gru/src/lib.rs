@@ -7,7 +7,8 @@ pub mod train;
 
 pub use error::GruError;
 pub use features::{
-    FeatureGrid, SequenceBatch, TsFeatureGrid, feature_fields, required_warmup_days,
+    FeatureGrid, SequenceBatch, TsFeatureGrid, feature_fields, feature_fields_for_config,
+    required_warmup_days,
 };
 pub use model::{GruInferenceView, GruModel, resolve_device};
 pub use train::*;

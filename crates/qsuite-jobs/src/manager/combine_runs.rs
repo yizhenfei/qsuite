@@ -20,6 +20,21 @@ impl CombineCalendarSource for CombineCalendar {
         self.0.current_manifest_id().ok().flatten()
     }
 
+    fn cne5_observation_digest(
+        &self,
+        snapshot: &str,
+        dates: &[TradeDate],
+    ) -> std::result::Result<String, String> {
+        let (_, market) = self
+            .0
+            .open_snapshot(Some(snapshot))
+            .map_err(|e| e.to_string())?;
+        market
+            .read_manifest()
+            .map_err(|e| e.to_string())?
+            .cne5_observation_digest(dates)
+    }
+
     fn trading_dates(&self, snapshot: Option<&str>) -> Option<Vec<TradeDate>> {
         // Read both metadata tables from one manifest. Never substitute the
         // current calendar for one pinned by a recovering task.

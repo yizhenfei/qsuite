@@ -1,5 +1,7 @@
 #[path = "factor_cne5/coverage.rs"]
 mod coverage;
+#[path = "factor_cne5/feature_observations.rs"]
+mod feature_observations;
 #[path = "factor_cne5/screen.rs"]
 mod screen;
 
@@ -368,6 +370,7 @@ fn automatic_combine_retains_oos_matrix_and_absent_model_only_warns() {
             sampling: None,
             signal_ema_halflife: None,
             post_neutralize: None,
+            feature_neutralize: None,
             winsor_clip_sigma: Some(3.0),
             train_universe: UniverseSpec::AllStock,
             train_benchmark: req.eval.benchmark.unwrap(),

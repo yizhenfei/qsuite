@@ -1,6 +1,7 @@
 //! Paired offline CNE5 snapshots. An input update makes an old pair unavailable
 //! for readers while retaining the immutable partitions for incremental builds.
 mod codec;
+mod observations;
 pub use codec::*;
 
 use std::collections::BTreeMap;

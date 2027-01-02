@@ -4,6 +4,8 @@ mod backtest;
 mod backtest_cache;
 mod cne5;
 mod combine;
+mod feature;
+pub use feature::{FeatureDemand, feature_workspace_bytes};
 mod corr_pair;
 #[cfg(test)]
 mod observation_tests;
@@ -825,7 +827,6 @@ impl ComputeKernel {
         safe_limit_bytes: u64,
         data: &DataEngine,
     ) -> Result<u64, ProtoError> {
-        const SPILL_CAP_BYTES: u64 = 512 * 1024 * 1024;
         let (securities, latest, cne5_rows) = match request {
             ComputeRequest::EvalGru(r) => match &r.task {
                 GruEvalTask::CorrPairSpill { .. } => {
@@ -923,16 +924,7 @@ impl ComputeKernel {
             }
             ComputeRequest::EvalCombine(r) => {
                 let days = trading_days(r.segment_start, r.segment_end);
-                if !r.leg_sources.is_empty() {
-                    estimate_meta_combine_bytes(&r.leg_sources, days, sec, r.sampling.is_some())
-                } else {
-                    let features = r.inputs.len().max(1) as u64;
-                    days.saturating_mul(sec)
-                        .saturating_mul(features)
-                        .saturating_mul(4)
-                        .min(SPILL_CAP_BYTES)
-                        .saturating_add(sample_bytes(r.sampling.is_some(), days, sec))
-                }
+                r.estimate_private_bytes(days, sec)
             }
             ComputeRequest::EvalGpBatch(r) => {
                 let days =
@@ -962,6 +954,12 @@ impl ComputeKernel {
                     .min(gru_cap);
                 let cache_budget = fold_bytes.min(gru_cap);
                 grid.saturating_add(cache_budget)
+                    .saturating_add(feature_workspace_bytes(
+                        r.gru_config.feature_neutralize.as_ref(),
+                        days.saturating_add(r.gru_config.seq_len.saturating_sub(1) as u64),
+                        sec,
+                        features,
+                    ))
                     .saturating_add(sample_bytes(
                         r.gru_config.sample_filter.is_some()
                             || r.gru_config.scope_universe.is_some(),
@@ -988,6 +986,12 @@ impl ComputeKernel {
                     .min(gru_cap);
                 let cache_budget = fold_bytes.min(gru_cap);
                 grid.saturating_add(cache_budget)
+                    .saturating_add(feature_workspace_bytes(
+                        r.gru_config.feature_neutralize.as_ref(),
+                        days.saturating_add(r.gru_config.seq_len.saturating_sub(1) as u64),
+                        sec,
+                        features,
+                    ))
                     .saturating_add(sample_bytes(
                         r.gru_config.sample_filter.is_some()
                             || r.gru_config.scope_universe.is_some(),
@@ -2745,7 +2749,12 @@ impl RunCombineRequest {
                 self.combine_config.sample_filter.is_some(),
             );
             return CombineResourceEstimate {
-                private_bytes,
+                private_bytes: private_bytes.saturating_add(feature_workspace_bytes(
+                    self.combine_config.feature_neutralize.as_ref(),
+                    days,
+                    securities as u64,
+                    legs.len() as u64,
+                )),
                 scratch_bytes: 0,
                 combine_slots: 1,
             };
@@ -2753,6 +2762,7 @@ impl RunCombineRequest {
         estimate_combine_resources(
             &self.combine_config,
             self.inputs.len(),
+            self.extra_inputs.len(),
             segment_days,
             securities,
             safe_limit_bytes,
@@ -2771,6 +2781,7 @@ impl RunCombineShardRequest {
         estimate_combine_resources(
             &self.combine_config,
             self.inputs.len(),
+            self.extra_inputs.len(),
             days,
             securities,
             safe_limit_bytes,
@@ -2781,6 +2792,7 @@ impl RunCombineShardRequest {
 fn estimate_combine_resources(
     config: &qsuite_combine::CombineConfig,
     inputs: usize,
+    extras: usize,
     segment_days: u64,
     securities: usize,
     safe_limit_bytes: u64,
@@ -2808,7 +2820,16 @@ fn estimate_combine_resources(
         .and_then(|bytes| combine_scratch_required_bytes(bytes, cap))
         .unwrap_or(u64::MAX);
     CombineResourceEstimate {
-        private_bytes: grid.saturating_add(train).saturating_add(samples),
+        private_bytes: grid
+            .saturating_add(train)
+            .saturating_add(samples)
+            .saturating_add(feature_workspace_bytes(
+                config.feature_neutralize.as_ref(),
+                days,
+                securities as u64,
+                features.saturating_add(extras) as u64,
+            ))
+            .saturating_add(feature::training_history_bytes(config, securities as u64)),
         scratch_bytes,
         combine_slots: 1,
     }
@@ -2899,6 +2920,19 @@ fn checked_add(a: u64, b: u64, label: &'static str) -> Result<u64, ProtoError> {
 }
 
 fn estimate_source_recompute_bytes(
+    source: &WireFactorSource,
+    days: u64,
+    securities: u64,
+) -> Result<u64, ProtoError> {
+    let base = estimate_source_base_bytes(source, days, securities)?;
+    checked_add(
+        base,
+        source.own_feature_bytes(days, securities),
+        "feature_neutralize",
+    )
+}
+
+fn estimate_source_base_bytes(
     source: &WireFactorSource,
     days: u64,
     securities: u64,
@@ -3247,7 +3281,9 @@ fn factor_signal_memory_parts(source: &WireFactorSource, eval_days: u64, sec: u6
     };
     (
         retained_signals,
-        signal_gen.saturating_add(sample_bytes(filtered, eval_days, sec)),
+        signal_gen
+            .saturating_add(sample_bytes(filtered, eval_days, sec))
+            .saturating_add(source.own_feature_bytes(eval_days, sec)),
     )
 }
 
@@ -3833,6 +3869,7 @@ mod broker_tests {
             sampling: None,
             signal_ema_halflife: None,
             post_neutralize: None,
+            feature_neutralize: None,
             winsor_clip_sigma: None,
             train_universe: qsuite_eval::UniverseSpec::AllStock,
             train_benchmark: "000300.SH".parse().unwrap(),

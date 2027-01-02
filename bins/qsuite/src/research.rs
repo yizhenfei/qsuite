@@ -2289,6 +2289,7 @@ const COMBINE_CONFIG_KEYS: &[&str] = &[
     "label_horizon",
     "label_mode",
     "preprocess",
+    "feature_neutralize",
     "label_neutralize",
     "sample_weight_mode",
     "ensemble_seeds",
@@ -2607,7 +2608,7 @@ impl<'a> StrictJsonParser<'a> {
     }
 }
 
-fn parse_json_strict(raw: &str) -> std::result::Result<Value, String> {
+pub(crate) fn parse_json_strict(raw: &str) -> std::result::Result<Value, String> {
     StrictJsonParser::new(raw).parse_document()
 }
 
@@ -2827,6 +2828,9 @@ fn export_scores(
         "out_path": out.display().to_string(),
     }))
 }
+
+#[cfg(test)]
+mod feature_neutralize;
 
 #[cfg(test)]
 mod tests {

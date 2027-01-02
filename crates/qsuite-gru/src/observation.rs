@@ -7,15 +7,20 @@ use std::sync::{
 #[derive(Default)]
 pub struct TrainObservation {
     pub(crate) device: OnceLock<&'static str>,
+    pub(crate) projection: OnceLock<String>,
     pub(crate) plan: OnceLock<Value>,
     pub(crate) folds: Concurrency,
     pub(crate) seeds: Concurrency,
 }
 impl TrainObservation {
     pub fn snapshot(&self) -> Value {
-        json!({"device":self.device.get(),"plan":self.plan.get(),
+        let mut value = json!({"device":self.device.get(),"plan":self.plan.get(),
             "fold_peak":self.folds.peak.load(Relaxed),"seed_peak":self.seeds.peak.load(Relaxed),
-            "fold_starts":self.folds.starts.load(Relaxed),"seed_starts":self.seeds.starts.load(Relaxed)})
+            "fold_starts":self.folds.starts.load(Relaxed),"seed_starts":self.seeds.starts.load(Relaxed)});
+        if let Some(log) = self.projection.get() {
+            value["feature_neutralize"] = json!(log);
+        }
+        value
     }
 }
 #[derive(Default)]

@@ -338,6 +338,8 @@ pub enum FactorSourceSpec {
         model_kind: CombineModelKind,
         preprocess: FeaturePreprocess,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        feature_neutralize: Option<crate::combine::FeatureNeutralizeConfig>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         sampling: Option<Sampling>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         signal_ema_halflife: Option<f64>,

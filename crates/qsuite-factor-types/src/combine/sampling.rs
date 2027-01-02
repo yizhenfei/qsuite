@@ -1,4 +1,4 @@
-use super::{CombineTypeError, FeaturePreprocess, PostNeutralizeConfig};
+use super::{CombineTypeError, FeatureNeutralizeConfig, FeaturePreprocess, PostNeutralizeConfig};
 use qsuite_core::{Decimal, OwnershipType, parse_decimal_flexible};
 use serde::{Deserialize, Serialize};
 
@@ -150,6 +150,7 @@ impl Sampling {
 #[derive(Clone, Debug)]
 pub struct Projection {
     pub preprocess: FeaturePreprocess,
+    pub feature_neutralize: Option<FeatureNeutralizeConfig>,
     pub sampling: Option<Sampling>,
     pub signal_ema_halflife: Option<f64>,
     pub post_neutralize: Option<PostNeutralizeConfig>,
@@ -161,6 +162,7 @@ impl From<FeaturePreprocess> for Projection {
     fn from(preprocess: FeaturePreprocess) -> Self {
         Self {
             preprocess,
+            feature_neutralize: None,
             sampling: None,
             signal_ema_halflife: None,
             post_neutralize: None,

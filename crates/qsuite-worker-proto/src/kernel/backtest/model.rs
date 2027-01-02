@@ -71,6 +71,7 @@ impl ModelContext<'_> {
                 sampling,
                 signal_ema_halflife,
                 post_neutralize,
+                feature_neutralize,
                 winsor_clip_sigma,
                 train_universe,
                 train_benchmark,
@@ -92,6 +93,7 @@ impl ModelContext<'_> {
                     sampling: sampling.as_ref(),
                     signal_ema_halflife: *signal_ema_halflife,
                     post_neutralize: post_neutralize.as_ref(),
+                    feature_neutralize: feature_neutralize.as_ref(),
                     winsor_clip_sigma: *winsor_clip_sigma,
                     train_universe,
                     train_benchmark: *train_benchmark,
@@ -117,6 +119,7 @@ impl ModelContext<'_> {
                         sampling.as_ref(),
                         *signal_ema_halflife,
                         post_neutralize.as_ref(),
+                        feature_neutralize.as_ref(),
                         *winsor_clip_sigma,
                         train_universe,
                         *train_benchmark,
@@ -210,6 +213,7 @@ impl ModelContext<'_> {
                                 fields: qsuite_combine::combine_fields_for_projection(
                                     &[],
                                     post_neutralize.as_ref(),
+                                    feature_neutralize.as_ref(),
                                 ),
                                 sim_context: None,
                             })?;
@@ -221,6 +225,7 @@ impl ModelContext<'_> {
                                     sampling: sampling.clone(),
                                     signal_ema_halflife: *signal_ema_halflife,
                                     post_neutralize: post_neutralize.clone(),
+                                    feature_neutralize: feature_neutralize.clone(),
                                     winsor_clip_sigma: *winsor_clip_sigma,
                                     ts_norm_window: *ts_norm_window,
                                     ts_zscore_col_indices: ts_zscore_col_indices.clone(),
@@ -245,6 +250,7 @@ impl ModelContext<'_> {
                 // window reach the first prediction fold. Only the decoded
                 // model can establish a safe history anchor below.
                 let align = sampling.as_ref().is_none_or(|s| s.scope_universe.is_none())
+                    && !feature_neutralize.as_ref().is_some_and(|f| f.is_cne5())
                     && signal_ema_halflife.is_none()
                     && checked.iter().all(CheckedFactor::is_start_date_invariant);
                 let window = if align { self.aligned } else { self.exact };
@@ -328,6 +334,7 @@ impl ModelContext<'_> {
                             fields: qsuite_combine::combine_fields_for_projection(
                                 &checked,
                                 post_neutralize.as_ref(),
+                                feature_neutralize.as_ref(),
                             ),
                             sim_context: None,
                         })?;
@@ -345,6 +352,7 @@ impl ModelContext<'_> {
                                 sampling: sampling.clone(),
                                 signal_ema_halflife: *signal_ema_halflife,
                                 post_neutralize: post_neutralize.clone(),
+                                feature_neutralize: feature_neutralize.clone(),
                                 winsor_clip_sigma: *winsor_clip_sigma,
                                 ts_norm_window: *ts_norm_window,
                                 ts_zscore_col_indices: ts_zscore_col_indices.clone(),
@@ -373,6 +381,7 @@ impl ModelContext<'_> {
                 model_sha256,
                 model_blob,
             } => {
+                source.validate_combine_projection()?;
                 let model_bytes = model_blob.bytes(self.attachments)?;
                 verify_blob_sha256(model_bytes, model_sha256)?;
                 let gru_backend = qsuite_gru::probe_gru_backend();
@@ -399,6 +408,10 @@ impl ModelContext<'_> {
                     .collect::<Result<Vec<_>, _>>()?;
                 let extras = qsuite_gru::check_gru_extras(&extra_specs)?;
                 let align = gru_config.scope_universe.is_none()
+                    && !gru_config
+                        .feature_neutralize
+                        .as_ref()
+                        .is_some_and(|f| f.is_cne5())
                     && extras.iter().all(CheckedFactor::is_start_date_invariant);
                 let (sig_start, sig_end) = if align { self.aligned } else { self.exact };
                 key.start_date = sig_start;
@@ -422,7 +435,7 @@ impl ModelContext<'_> {
                         benchmark: Some(*train_benchmark),
                         min_list_days: *train_min_list_days,
                         warmup_days: warmup,
-                        fields: qsuite_gru::feature_fields(gru_config.feature_set, &extras),
+                        fields: qsuite_gru::feature_fields_for_config(gru_config, &extras),
                         sim_context: None,
                     })?;
                     self.verify_view(view)?;

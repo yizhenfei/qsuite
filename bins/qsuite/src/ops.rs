@@ -30,7 +30,7 @@ pub struct TaskEventsPage {
 #[derive(Subcommand)]
 pub enum Gru {
     Start {
-        /// JSON request file. Set scope_universe and predict_scope under gru_config for training or mine_config.walk_forward for search.
+        /// JSON request file. Set feature_neutralize, scope_universe and predict_scope under gru_config for training or mine_config.walk_forward for search.
         #[arg(long)]
         config: PathBuf,
         #[arg(long)]
@@ -54,6 +54,21 @@ pub enum Gru {
     },
 }
 
+fn gru_start_payload(config: &Path, factor_set: Option<i64>) -> Result<Value> {
+    let raw = fs::read_to_string(config)?;
+    let mut body = research::parse_json_strict(&raw).map_err(CliError::invalid_argument)?;
+    let obj = body
+        .as_object_mut()
+        .ok_or_else(|| CliError::invalid_argument("--config must contain a JSON object"))?;
+    if let Some(fs_id) = factor_set {
+        obj.insert("factor_set_id".into(), json!(fs_id));
+    }
+    Ok(body)
+}
+
+#[cfg(test)]
+mod feature_neutralize;
+
 impl Gru {
     pub fn run(self, c: &Client) -> Result<Value> {
         let path = format!("{}/gru-combines", c.cfg.study_path(None)?);
@@ -68,14 +83,7 @@ impl Gru {
                 no_wait,
                 wait: _,
             } => {
-                let raw = fs::read_to_string(&config)?;
-                let mut body: Value = serde_json::from_str(&raw)?;
-                let obj = body.as_object_mut().ok_or_else(|| {
-                    CliError::invalid_argument("--config must contain a JSON object")
-                })?;
-                if let Some(fs_id) = factor_set {
-                    obj.insert("factor_set_id".into(), json!(fs_id));
-                }
+                let body = gru_start_payload(&config, factor_set)?;
                 let run = c.post(&path, body)?;
                 if no_wait {
                     return Ok(run);

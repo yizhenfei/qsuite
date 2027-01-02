@@ -9,8 +9,8 @@ use qsuite_factor_types::{
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(super) struct TrainingFold {
-    train: [TradeDate; 2],
-    valid: Option<[TradeDate; 2]>,
+    pub train: [TradeDate; 2],
+    pub valid: Option<[TradeDate; 2]>,
     pub pred: [TradeDate; 2],
     // A reference into this plan's own immutable publication, never a live FK.
     pub slice_seq: Option<usize>,
@@ -96,9 +96,9 @@ impl FactorService {
     pub(super) fn combine_execution_dates(
         &self,
         run: &StudyCombineRunRecord,
-    ) -> Result<Option<Vec<TradeDate>>> {
+    ) -> Result<(Option<String>, Option<Vec<TradeDate>>)> {
         let Some(source) = &self.combine_calendar else {
-            return Ok(None);
+            return Ok((None, None));
         };
         let snapshot: Option<String> = self
             .initialized_reader()?
@@ -109,6 +109,7 @@ impl FactorService {
             )
             .optional()?
             .flatten();
-        Ok(source.trading_dates(snapshot.as_deref()))
+        let dates = source.trading_dates(snapshot.as_deref());
+        Ok((snapshot, dates))
     }
 }

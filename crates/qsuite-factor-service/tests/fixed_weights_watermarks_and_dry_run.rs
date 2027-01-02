@@ -251,6 +251,7 @@ fn gru_and_meta_combine_inherit_parent_discovery_watermark() {
         },
     ];
     let folds = vec![GruFoldSummary {
+        feature_neutralize: None,
         fold_index: 0,
         train_start: "2020-01-02".parse().unwrap(),
         train_end: "2020-03-02".parse().unwrap(),
@@ -334,6 +335,7 @@ fn gru_and_meta_combine_inherit_parent_discovery_watermark() {
         combine_config: fw_cfg,
         eval: make_eval_report(&meta_hash, "meta_eval_1", 15.0),
         folds: vec![FoldSummary {
+            feature_neutralize: None,
             fold_index: 0,
             train_start: "2020-01-02".parse().unwrap(),
             train_end: "2020-01-02".parse().unwrap(),
@@ -668,6 +670,7 @@ fn fixed_weights_validated_inputs_crypto_cycle_and_error_branches() {
             combine_config: cfg,
             eval: make_eval_report(hash, &format!("ev_{name}"), 15.0),
             folds: vec![FoldSummary {
+                feature_neutralize: None,
                 fold_index: 0,
                 train_start: "2020-01-02".parse().unwrap(),
                 train_end: "2020-01-02".parse().unwrap(),
@@ -844,6 +847,7 @@ fn fixed_weights_retry_missing_leg_and_fee_update_boundaries() {
         combine_config: m1_cfg,
         eval: make_eval_report(&m1_hash, "ev_rf_m1", 15.0),
         folds: vec![FoldSummary {
+            feature_neutralize: None,
             fold_index: 0,
             train_start: "2020-01-02".parse().unwrap(),
             train_end: "2020-01-02".parse().unwrap(),

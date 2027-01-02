@@ -719,7 +719,7 @@ fn linear_row_and_precomputed_engine_error_branches() {
         &mut engine,
         &eval,
         0,
-        qsuite_combine::combine_fields_for_projection(&[], None),
+        qsuite_combine::combine_fields_for_projection(&[], None, None),
     )
     .unwrap();
     let empty_sig = BTreeMap::new();
@@ -771,6 +771,7 @@ fn linear_row_and_precomputed_engine_error_branches() {
         preprocess: FeaturePreprocess::CsZscore,
         sampling: None,
         signal_ema_halflife: None,
+        feature_neutralize: None,
         post_neutralize: None,
         winsor_clip_sigma: Some(3.0),
         ts_norm_window: None,
@@ -1065,7 +1066,7 @@ fn scaled_weights_exact_canonical_dedup_and_bit_exact_compute() {
         &mut engine,
         &eval,
         0,
-        qsuite_combine::combine_fields_for_projection(&[], None),
+        qsuite_combine::combine_fields_for_projection(&[], None, None),
     )
     .unwrap();
     for (id_a, id_b, w_a1, w_b1, w_a2, w_b2) in [

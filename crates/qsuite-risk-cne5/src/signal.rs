@@ -6,10 +6,11 @@
 
 use std::collections::BTreeMap;
 
+use crate::linalg::{Cholesky, Style, dot};
+
 const EPS: f64 = 1e-12;
 const RIDGE: f64 = 1e-10;
 const MIN_GROUP: usize = 3;
-type Style = [f64; 10];
 
 #[derive(Debug)]
 pub struct Fit {
@@ -110,10 +111,6 @@ fn effective_sectors(sectors: &[u32]) -> Vec<u32> {
     groups
 }
 
-fn dot(x: &[f64], y: &[f64]) -> f64 {
-    x.iter().zip(y).map(|(a, b)| a * b).sum()
-}
-
 #[derive(Default)]
 struct Center {
     x: Style,
@@ -142,11 +139,6 @@ impl Center {
 #[derive(Default)]
 struct Gram([Style; 10]);
 
-struct Cholesky {
-    l: [Style; 10],
-    ridge: bool,
-}
-
 impl Gram {
     fn add(&mut self, dx: &Style, count: usize) {
         for (i, &xi) in dx.iter().enumerate() {
@@ -162,42 +154,7 @@ impl Gram {
     }
 
     fn cholesky(&self, damping: f64) -> Option<Cholesky> {
-        let mut l = [[0.0; 10]; 10];
-        for i in 0..10 {
-            for j in 0..i {
-                l[i][j] = (self.0[i][j] - dot(&l[i][..j], &l[j][..j])) / l[j][j];
-            }
-            let diagonal = self.0[i][i];
-            let pivot = diagonal - dot(&l[i][..i], &l[i][..i]) + damping;
-            // A repeated column can leave a small positive pivot by roundoff.
-            let tolerance = if damping > 0.0 {
-                EPS
-            } else {
-                EPS.max(32.0 * f64::EPSILON * diagonal)
-            };
-            if !pivot.is_finite() || pivot <= tolerance {
-                return None;
-            }
-            l[i][i] = pivot.sqrt();
-        }
-        Some(Cholesky {
-            l,
-            ridge: damping > 0.0,
-        })
-    }
-}
-
-impl Cholesky {
-    fn solve(&self, mut beta: Style) -> Option<Style> {
-        let l = &self.l;
-        for i in 0..10 {
-            beta[i] = (beta[i] - dot(&l[i][..i], &beta[..i])) / l[i][i];
-        }
-        for i in (0..10).rev() {
-            let tail = (i + 1..10).map(|j| l[j][i] * beta[j]).sum::<f64>();
-            beta[i] = (beta[i] - tail) / l[i][i];
-        }
-        beta.iter().all(|v| v.is_finite()).then_some(beta)
+        Cholesky::factor(&self.0, 10, damping, EPS)
     }
 }
 

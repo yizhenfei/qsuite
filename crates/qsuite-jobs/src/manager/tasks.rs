@@ -2223,8 +2223,13 @@ impl TaskManager {
             let sql=match old.kind{
                 TaskKind::Gru=>{
                     tx.execute("UPDATE tasks SET progress_unit='试验', progress_total=?2 WHERE task_id=?1",params![new, old.progress_total])?;
-                    if tx.execute("INSERT INTO gru_mining_runs(task_id,mining_arena_id,study_id,segment_seq,config_hash,config_toml,trials_total,total_accepted)
-                          SELECT ?1,mining_arena_id,study_id,segment_seq,config_hash,config_toml,trials_total,0 FROM gru_mining_runs WHERE task_id=?3",params![new,stamp,id])?!=1{return Err(conflict(id))}
+                    // Keep the frozen selection and projection. The new task checks
+                    // observations against its own binding before any training.
+                    if tx.execute("INSERT INTO gru_mining_runs(task_id,mining_arena_id,study_id,segment_seq,config_hash,config_toml,trials_total,total_accepted,training_plan_json)
+                          SELECT ?1,mining_arena_id,study_id,segment_seq,config_hash,config_toml,trials_total,0,
+                            CASE WHEN json_type(training_plan_json,'$.cne5_observation_digest') IS NULL THEN training_plan_json
+                                 ELSE json_remove(training_plan_json,'$.cne5_observation_digest') END
+                          FROM gru_mining_runs WHERE task_id=?2",params![new,id])?!=1{return Err(conflict(id))}
                     let committed_attempts: i64 = tx.query_row(
                         "SELECT COUNT(*) FROM gru_mining_attempts WHERE run_id=?1",
                         [id],

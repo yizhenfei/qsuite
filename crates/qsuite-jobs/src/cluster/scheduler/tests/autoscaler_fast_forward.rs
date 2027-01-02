@@ -1165,6 +1165,7 @@ async fn fast_forward_contending_partially_running_slice_three_node_and_no_conte
                 run_epoch: 1,
                 stage: "eval_seeds".into(),
                 spec: crate::cluster::ComputeDemandSpec {
+                    feature_millis_per_unit: None,
                     kind: ComputeKind::EvalSeeds,
                     min_memory_mb: 98,
                     requires_lightgbm: true,

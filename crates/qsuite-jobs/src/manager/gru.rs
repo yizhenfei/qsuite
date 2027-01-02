@@ -161,6 +161,19 @@ fn normalize_gru_factor_name(raw: Option<String>) -> Result<Option<String>> {
 }
 
 impl StartGruRun {
+    fn feature(&self) -> Option<&qsuite_factor_types::combine::FeatureNeutralizeConfig> {
+        self.gru_config
+            .as_ref()
+            .and_then(|c| c.feature_neutralize.as_ref())
+            .or_else(|| {
+                self.mine_config
+                    .as_ref()?
+                    .walk_forward
+                    .feature_neutralize
+                    .as_ref()
+            })
+    }
+
     fn requested_scope(&self) -> Option<&str> {
         self.gru_config
             .as_ref()
@@ -180,6 +193,11 @@ impl StartGruRun {
         arena_target: &str,
         submitted_by: Option<&str>,
     ) -> Result<Run> {
+        if self.feature().is_some() {
+            return Err(invalid(
+                "feature_neutralize is only supported for study GRU combines",
+            ));
+        }
         if self.requested_scope().is_some() {
             return Err(invalid(
                 "scope_universe is only supported for study GRU combines",
@@ -323,6 +341,28 @@ impl StartGruRun {
         study_target: &str,
         submitted_by: Option<&str>,
     ) -> Result<Run> {
+        if let Some(feature) = self.feature() {
+            let study = m.factor_service().resolve_study(Some(study_target))?;
+            if study.market != "cn_a" {
+                return Err(invalid(format!(
+                    "feature_neutralize is not supported on market {}",
+                    study.market
+                )));
+            }
+            feature
+                .validate_universe(&study.universe)
+                .map_err(invalid)?;
+        }
+        // Pin and load only manifest/calendar metadata before taking the write lock.
+        // Report a missing snapshot after validating the full request.
+        let has_feature = self.feature().is_some();
+        let metadata = self.feature().filter(|f| f.is_cne5()).map(|_| {
+            let (snapshot, market) = m.inner.combine_calendar.0.open_snapshot(None)?;
+            let manifest = market.read_manifest()?;
+            let calendar = market.read_trading_calendar()?;
+            let latest = manifest.latest_trade_date()?;
+            Ok::<_, qsuite_store::StoreError>((snapshot, manifest, calendar, latest))
+        });
         let requested = self.requested_scope().map(str::to_owned);
         let name = normalize_gru_factor_name(self.name)?;
         m.validate_model_scope(study_target, self.factor_set_id, requested.as_deref())?;
@@ -348,10 +388,13 @@ impl StartGruRun {
                 Some(factor_set_id),
                 requested.as_deref(),
             )?;
-            if !study.is_phase_active(PhaseKind::FactorCombine) {
-                return Err(JobsError::Conflict(
-                    "study requires an active factor_combine phase".into(),
-                ));
+            let require_phase = || if study.is_phase_active(PhaseKind::FactorCombine) {
+                Ok(())
+            } else {
+                Err(JobsError::Conflict("study requires an active factor_combine phase".into()))
+            };
+            if !has_feature {
+                require_phase()?;
             }
             let segment = study
                 .current_segment()
@@ -430,7 +473,28 @@ impl StartGruRun {
                 description: self.description,
             };
             let raw = toml::to_string(&config).map_err(invalid)?;
-            let hash = format!("{:x}", Sha256::digest(raw.as_bytes()));
+            let feature = config.feature_neutralize();
+            if feature.is_some() {
+                require_phase()?;
+            }
+            let mut hash = Sha256::new();
+            hash.update(raw.as_bytes());
+            if feature.is_some() {
+                hash.update(qsuite_factor_types::combine::FEATURE_NEUTRALIZE_VERSION);
+            }
+            let hash = format!("{:x}", hash.finalize());
+            if let Some(metadata) = metadata {
+                let (snapshot, manifest, calendar, latest) = metadata.map_err(|e| JobsError::Conflict(format!("feature_neutralize: {e}. Rebuild and publish CNE5.")))?;
+                let candidates = config.candidates().map_err(invalid)?;
+                let dates = calendar.dates();
+                let dates = &dates[..dates.partition_point(|d| *d <= latest)];
+                let slices = FactorService::gru_feature_slices_in(tx, factor_set_id)?;
+                let required = FactorService::gru_feature_dates(&config.eval, &candidates, &slices, dates)?;
+                manifest.cne5_observation_digest(&required).map_err(|e| JobsError::Conflict(format!("feature_neutralize: snapshot {snapshot}: {e}. Rebuild and publish CNE5.")))?;
+                if required.is_empty() {
+                    return Err(JobsError::Conflict(format!("feature_neutralize: snapshot {snapshot} has no CNE5 observation dates for these folds")));
+                }
+            }
             let run = FactorService::create_gru_mining_run_with_submitter_in(
                 tx,
                 CreateGruMiningRunInput {
@@ -448,13 +512,14 @@ impl StartGruRun {
                 (_, Some(mine)) => mine.train_config([0; 9]).walk_forward().sampling(),
                 _ => None,
             };
-            if let Some(policy) = policy.filter(|p| p.scope_universe.is_some()) {
-                FactorService::freeze_gru_plan_in(
+            if feature.is_some() || policy.as_ref().is_some_and(|p| p.scope_universe.is_some()) {
+                FactorService::freeze_gru_training_plan_in(
                     tx,
                     &study,
                     run.id,
                     factor_set_id,
                     policy,
+                    feature,
                     &config.extra_factors,
                 )?;
                 return Ok(FactorService::get_gru_mining_run_in(tx, run.id)?);
@@ -1154,6 +1219,7 @@ mod tests {
                 extra_factors: vec![],
             },
             walk_forward: qsuite_factor_types::gru::GruWalkForwardConfig {
+                feature_neutralize: None,
                 scope_universe: None,
                 predict_scope: None,
                 window_mode: qsuite_factor_types::combine::WindowMode::Rolling,

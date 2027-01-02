@@ -106,6 +106,7 @@ pub(super) struct CombineSource<'a> {
     pub sampling: Option<&'a qsuite_combine::Sampling>,
     pub signal_ema_halflife: Option<f64>,
     pub post_neutralize: Option<&'a qsuite_factor_types::combine::PostNeutralizeConfig>,
+    pub feature_neutralize: Option<&'a qsuite_factor_types::combine::FeatureNeutralizeConfig>,
     pub winsor_clip_sigma: Option<f64>,
     pub train_universe: &'a UniverseSpec,
     pub train_benchmark: SecurityId,
@@ -136,6 +137,7 @@ impl CombineSource<'_> {
             }
         }
         h.update([u8::from(self.post_neutralize.is_some())]);
+        crate::feed_feature_identity(&mut h, self.feature_neutralize);
         if let Some(pn) = self.post_neutralize {
             feed_json(&mut h, &pn.style);
             h.update((pn.lookback_days as u64).to_le_bytes());
@@ -258,6 +260,7 @@ impl BacktestSignalKey {
         sampling: Option<&qsuite_combine::Sampling>,
         signal_ema_halflife: Option<f64>,
         post_neutralize: Option<&qsuite_factor_types::combine::PostNeutralizeConfig>,
+        feature_neutralize: Option<&qsuite_factor_types::combine::FeatureNeutralizeConfig>,
         winsor_clip_sigma: Option<f64>,
         train_universe: &UniverseSpec,
         train_benchmark: SecurityId,
@@ -276,6 +279,7 @@ impl BacktestSignalKey {
             sampling,
             signal_ema_halflife,
             post_neutralize,
+            feature_neutralize,
             winsor_clip_sigma,
             train_universe,
             train_benchmark,
@@ -309,6 +313,7 @@ impl BacktestSignalKey {
         sampling: Option<&qsuite_combine::Sampling>,
         signal_ema_halflife: Option<f64>,
         post_neutralize: Option<&qsuite_factor_types::combine::PostNeutralizeConfig>,
+        feature_neutralize: Option<&qsuite_factor_types::combine::FeatureNeutralizeConfig>,
         winsor_clip_sigma: Option<f64>,
         train_universe: &UniverseSpec,
         train_benchmark: SecurityId,
@@ -322,6 +327,7 @@ impl BacktestSignalKey {
             sampling,
             signal_ema_halflife,
             post_neutralize,
+            feature_neutralize,
             winsor_clip_sigma,
             train_universe,
             train_benchmark,
@@ -380,6 +386,7 @@ impl BacktestSignalKey {
         };
         let mut h = Sha256::new();
         feed_bytes(&mut h, b"gru:v4");
+        crate::feed_feature_identity(&mut h, gru_config.feature_neutralize.as_ref());
         feed_bytes(&mut h, spec_hash.as_bytes());
         feed_json(&mut h, train_universe);
         feed_bytes(&mut h, train_benchmark.to_string().as_bytes());
@@ -2435,6 +2442,7 @@ mod tests {
                 None,
                 Some(3.0),
                 None,
+                None,
                 sigma,
                 &UniverseSpec::AllStock,
                 bench,
@@ -2463,6 +2471,7 @@ mod tests {
             FeaturePreprocess::CsZscore,
             None,
             Some(3.0),
+            None,
             None,
             None,
             &UniverseSpec::AllStock,
@@ -2497,6 +2506,7 @@ mod tests {
                     None,
                     Some(&pn),
                     None,
+                    None,
                     &UniverseSpec::AllStock,
                     bench,
                     60,
@@ -2515,6 +2525,7 @@ mod tests {
             end,
             qsuite_factor_types::combine::CombineModelKind::Linear,
             FeaturePreprocess::CsZscore,
+            None,
             None,
             None,
             None,
@@ -2580,6 +2591,7 @@ mod tests {
                 qsuite_factor_types::combine::CombineModelKind::Linear,
                 FeaturePreprocess::CsZscore,
                 Some(&sampling),
+                None,
                 None,
                 None,
                 None,

@@ -630,6 +630,15 @@ impl DataStore {
         self.with_read_lock(operation)
     }
 
+    /// Borrow an immutable snapshot for repeated lookups without copying its
+    /// partition metadata and daily revision maps.
+    pub(crate) fn manifest_view(&self) -> Result<std::borrow::Cow<'_, Manifest>, StoreError> {
+        match &self.pinned_manifest {
+            Some(pinned) => Ok(std::borrow::Cow::Borrowed(&pinned.1)),
+            None => self.read_manifest().map(std::borrow::Cow::Owned),
+        }
+    }
+
     /// Lock-free read and header validation of `manifest.json` (or the pinned immutable manifest).
     pub fn read_manifest(&self) -> Result<Manifest, StoreError> {
         if let Some(pinned) = &self.pinned_manifest {

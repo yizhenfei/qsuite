@@ -20,6 +20,7 @@ fn scope_universe_versions_include_projection_and_nested_legs_even_for_equal_blo
         .sampling(),
         signal_ema_halflife: None,
         post_neutralize: None,
+        feature_neutralize: None,
         winsor_clip_sigma: None,
         train_universe: scope.unwrap_or("all-stock").parse().unwrap(),
         train_benchmark: "000300.SH".parse().unwrap(),

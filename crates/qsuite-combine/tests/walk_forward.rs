@@ -1436,6 +1436,7 @@ fn v2_rolling_slices_lookup_linear_split_monotone_and_predict_parity() {
             preprocess: FeaturePreprocess::None,
             sampling: None,
             signal_ema_halflife: None,
+            feature_neutralize: None,
             post_neutralize: None,
             winsor_clip_sigma: None,
             ts_norm_window: Some(12),
@@ -1957,13 +1958,14 @@ fn assert_post_neutralize_model_parity(style: qsuite_combine::PostNeutralizeStyl
             cfg.post_neutralize.as_ref(),
         );
         assert_eq!(warmup, pn_default.warmup_days());
-        let fields = combine_fields_for_projection(&checked, cfg.post_neutralize.as_ref());
+        let fields = combine_fields_for_projection(&checked, cfg.post_neutralize.as_ref(), None);
         let mut eng = DataEngine::new(store.clone());
         let ctx = EvalContext::prepare(&mut eng, &eval, warmup, fields).unwrap();
         let proj = Projection {
             preprocess: cfg.effective_preprocess(),
             sampling: cfg.sampling(),
             signal_ema_halflife: cfg.signal_ema_halflife,
+            feature_neutralize: cfg.feature_neutralize.clone(),
             post_neutralize: cfg.post_neutralize.clone(),
             winsor_clip_sigma: cfg.effective_winsor_clip_sigma(),
             ts_zscore_col_indices: Vec::new(),
@@ -2291,7 +2293,7 @@ fn short_history_post_neutralize_unifies_prepare_single_sharded_and_replay() {
 
     // Replay verifies first OOS day (19 prior days < 20) has 0/48 changed and last day has 48/48 changed.
     let warmup = combine_inference_warmup_for_projection(&checked, &[], None, Some(&pn));
-    let fields = combine_fields_for_projection(&checked, Some(&pn));
+    let fields = combine_fields_for_projection(&checked, Some(&pn), None);
     let mut eng = DataEngine::new(store.clone());
     let ctx = EvalContext::prepare(&mut eng, &eval_eq, warmup, fields).unwrap();
     assert_eq!(ctx.panel().eval_start_idx, 19);
@@ -2466,7 +2468,7 @@ fn short_history_post_neutralize_unifies_prepare_single_sharded_and_replay() {
         &mut reng,
         &eval_ridge,
         warmup,
-        combine_fields_for_projection(&checked, Some(&pn)),
+        combine_fields_for_projection(&checked, Some(&pn), None),
     )
     .unwrap();
     let rbase_sig = predict_on_view_with_progress(
@@ -2625,7 +2627,7 @@ fn predict_on_view_rejects_invalid_post_neutralize() {
         &mut eng,
         &eval,
         20,
-        combine_fields_for_projection(&checked, Some(&valid_pn)),
+        combine_fields_for_projection(&checked, Some(&valid_pn), None),
     )
     .unwrap();
 

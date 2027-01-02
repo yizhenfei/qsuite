@@ -48,6 +48,7 @@ fn pack_wire_factor_source_depth(
             sampling,
             signal_ema_halflife,
             post_neutralize,
+            feature_neutralize,
             winsor_clip_sigma,
             train_universe,
             train_benchmark,
@@ -64,6 +65,7 @@ fn pack_wire_factor_source_depth(
                 || [signal_ema_halflife, winsor_clip_sigma]
                     .into_iter()
                     .any(|v| v.is_some_and(|x| !x.is_finite() || x <= 0.0))
+                || crate::invalid_feature(feature_neutralize.as_ref(), &train_universe)
                 || post_neutralize
                     .as_ref()
                     .is_some_and(|p| p.validate_for_universe(&train_universe).is_err())
@@ -93,6 +95,7 @@ fn pack_wire_factor_source_depth(
                 sampling,
                 signal_ema_halflife,
                 post_neutralize,
+                feature_neutralize,
                 winsor_clip_sigma,
                 train_universe,
                 train_benchmark,
@@ -116,6 +119,9 @@ fn pack_wire_factor_source_depth(
             model_blob_sha256,
             ..
         } => {
+            if crate::invalid_feature(gru_config.feature_neutralize.as_ref(), &train_universe) {
+                return Err(ProtoError::Invalid("invalid GRU feature_neutralize"));
+            }
             let model_sha256 = model_blob_sha256.into_inner();
             let model_blob = attachments.attach_from_blobs_dir(blobs_dir, &model_sha256)?;
             let extra_factors = extra_factors
@@ -299,6 +305,7 @@ mod tests {
                 sampling: Default::default(),
                 signal_ema_halflife: None,
                 post_neutralize: None,
+                feature_neutralize: None,
                 winsor_clip_sigma: None,
                 train_universe: qsuite_factor_types::eval::UniverseSpec::AllStock,
                 train_benchmark: "000300.SH".parse().unwrap(),
@@ -326,6 +333,7 @@ mod tests {
                 sampling: Default::default(),
                 signal_ema_halflife: None,
                 post_neutralize: None,
+                feature_neutralize: None,
                 winsor_clip_sigma: None,
                 train_universe: qsuite_factor_types::eval::UniverseSpec::AllStock,
                 train_benchmark: "000300.SH".parse().unwrap(),
@@ -395,6 +403,7 @@ mod tests {
                     preprocess: qsuite_factor_types::combine::FeaturePreprocess::None,
                     sampling: Default::default(),
                     signal_ema_halflife: None,
+                    feature_neutralize: None,
                     post_neutralize: Some(bad_pn),
                     winsor_clip_sigma: None,
                     train_universe: qsuite_factor_types::eval::UniverseSpec::AllStock,

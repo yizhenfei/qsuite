@@ -405,7 +405,17 @@ export interface PostNeutralizeConfig {
   controls?: PostNeutralizeControls;
 }
 
-export interface CombineConfig extends SampleOptions {
+export type Cne5Style = 'size' | 'beta' | 'momentum' | 'resvol' | 'nlsize' | 'bp'
+  | 'liquidity' | 'ey' | 'growth' | 'leverage';
+export type FeatureNeutralizeConfig =
+  | { mode: 'sector_size'; controls?: null; cne5_styles?: null }
+  | { mode: 'cne5'; controls?: 'sector' | 'none' | null; cne5_styles?: Cne5Style[] | null };
+
+export interface TrainingOptions extends SampleOptions {
+  feature_neutralize?: FeatureNeutralizeConfig | null;
+}
+
+export interface CombineConfig extends TrainingOptions {
   window_mode: WindowMode;
   train_window: number;
   valid_window: number;
@@ -2375,7 +2385,7 @@ export type GruFeature = 'price_volume_std' | 'ohlcv_basic' | 'none';
 export type GruLoss = 'ic_loss' | 'mse' | 'huber';
 type GruWalkForward = Pick<CombineConfig,
   'window_mode' | 'train_window' | 'valid_window' | 'retrain_every' | 'embargo_days'
-  | 'label_mode' | 'preprocess' | 'scope_universe' | 'predict_scope'>;
+  | 'label_mode' | 'preprocess' | 'feature_neutralize' | 'scope_universe' | 'predict_scope'>;
 
 interface GruHyperParams {
   hidden_size: number;

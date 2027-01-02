@@ -762,6 +762,7 @@ mod tests {
             sampling: None,
             signal_ema_halflife: None,
             post_neutralize: None,
+            feature_neutralize: None,
             winsor_clip_sigma: None,
             train_universe: UniverseSpec::AllStock,
             train_benchmark: sec,
@@ -893,6 +894,8 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod feature_neutralize;
 #[cfg(test)]
 mod fixed_weights_tests;
 #[cfg(test)]

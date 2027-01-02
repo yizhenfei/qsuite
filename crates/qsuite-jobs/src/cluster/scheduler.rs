@@ -1124,8 +1124,26 @@ fn request_demand(
                 exact: false,
             }
         }
+        ComputeRequest::EvalCombine(r) => {
+            let days = estimate_trading_days(r.segment_start, r.segment_end, latest);
+            let sec = sec_hint as u64;
+            let enabled = r.feature_neutralize.is_some()
+                || r.leg_sources.iter().any(|s| s.feature_bytes(days, sec) > 0);
+            ResourceDemand {
+                memory_mb: if enabled {
+                    r.estimate_private_bytes(days, sec).div_ceil(MIB)
+                } else {
+                    0
+                },
+                scratch_bytes: min_scratch,
+                ..Default::default()
+            }
+        }
         ComputeRequest::ExportFactorScores(r) => {
-            let mem_bytes = (r.blobs.len() as u64).saturating_add(64 * MIB);
+            let days = estimate_trading_days(r.window_start, Some(r.window_end), latest);
+            let mem_bytes = (r.blobs.len() as u64)
+                .saturating_add(64 * MIB)
+                .saturating_add(r.source.feature_bytes(days, sec_hint as u64));
             ResourceDemand {
                 memory_mb: mem_bytes.div_ceil(MIB),
                 scratch_bytes: min_scratch,
@@ -1135,7 +1153,15 @@ fn request_demand(
         }
         ComputeRequest::EvalFactorCne5(r) => ResourceDemand {
             // Signal workspace and model attachment, plus one rolling year of exposures.
-            memory_mb: 64 + 200 + (r.blobs.len() as u64).div_ceil(MIB),
+            memory_mb: 64
+                + 200
+                + (r.blobs.len() as u64).div_ceil(MIB)
+                + r.source
+                    .feature_bytes(
+                        estimate_trading_days(r.eval.start, r.eval.end, latest),
+                        sec_hint as u64,
+                    )
+                    .div_ceil(MIB),
             scratch_bytes: min_scratch,
             combine_slots: 0,
             exact: false,
@@ -1194,6 +1220,14 @@ fn request_demand(
                 .saturating_mul(16);
             ResourceDemand {
                 memory_mb: autograd
+                    .saturating_add(qsuite_worker_proto::feature_workspace_bytes(
+                        r.gru_config.feature_neutralize.as_ref(),
+                        estimate_trading_days(r.eval.start, r.eval.end, latest)
+                            .saturating_add(r.gru_config.required_history_days() as u64)
+                            .saturating_add(r.gru_config.seq_len.saturating_sub(1) as u64),
+                        sec_hint as u64,
+                        features,
+                    ))
                     .saturating_add(qsuite_worker_proto::gru_scope_pool_bytes(
                         &r.gru_config,
                         &r.eval,
@@ -1220,6 +1254,14 @@ fn request_demand(
                 .saturating_mul(16);
             ResourceDemand {
                 memory_mb: autograd
+                    .saturating_add(qsuite_worker_proto::feature_workspace_bytes(
+                        r.gru_config.feature_neutralize.as_ref(),
+                        estimate_trading_days(r.eval.start, r.eval.end, latest)
+                            .saturating_add(r.gru_config.required_history_days() as u64)
+                            .saturating_add(r.gru_config.seq_len.saturating_sub(1) as u64),
+                        sec_hint as u64,
+                        features,
+                    ))
                     .saturating_add(qsuite_worker_proto::gru_scope_pool_bytes(
                         &r.gru_config,
                         &r.eval,
@@ -3574,7 +3616,9 @@ impl ComputeScheduler {
                 && f.max_parallelism > 0
                 && !self.market_waits.contains_key(&(f.task_id, f.run_epoch))
         }) {
-            let w = f.units as f64 * self.unit(f.spec.kind);
+            let w = f.units as f64
+                * (self.unit(f.spec.kind)
+                    + f.spec.feature_millis_per_unit.unwrap_or(0) as f64 / 1000.0);
             s.work.push(DemandSlice {
                 task_id: Some(f.task_id),
                 kind: f.spec.kind,
