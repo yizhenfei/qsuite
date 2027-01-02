@@ -329,6 +329,7 @@ fn missing_bindings_and_damaged_archives_fail_closed() {
         [1, 2, 4]
     );
     let new = FactorSetSliceRecord {
+        cne5: None,
         segment_seq: 2,
         slice_seq: 1,
         window_start: "2024-11-01".into(),

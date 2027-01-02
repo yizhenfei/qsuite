@@ -195,6 +195,7 @@ pub(super) fn rebuild_snapshot_children_in(
                 study.clone(),
                 &input,
                 submitted_by,
+                None,
             )?);
         }
     }

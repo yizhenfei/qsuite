@@ -399,7 +399,7 @@ impl Plan<'_> {
         let probe = evaluation.probe(required, previous, |stage, done, total| {
             progress.evaluation(stage, done, total)
         })?;
-        let needs_compute = probe.needs_compute();
+        let needs_compute = probe.needs_compute() || self.spec.uses_cne5();
         let rank = |backend: &mut dyn KernelBackend, progress: &mut Progress<'_>| -> Result<_> {
             let mut ranking = evaluation.finish(backend, probe, |stage, done, total| {
                 progress.evaluation(stage, done, total)
@@ -488,6 +488,11 @@ impl Plan<'_> {
             ranking.record(backend, compiled.len());
             let stats = &ranking.stats;
             let count = selected.len();
+            if self.spec.uses_cne5() {
+                let ids: HashSet<_> = selected.iter().copied().collect();
+                let members = ranking.items.iter().filter(|i| ids.contains(&i.factor_id));
+                progress.current()?.cne5 = Some(ranking.cne5.selection(self.spec, members));
+            }
             // Persist the ordered boundary as soon as selection finishes,
             // even if the independent fill for the next window is still running.
             progress.complete_window(selected, shortfalls)?;
@@ -715,12 +720,27 @@ pub(super) fn build_rolling_slices_with_backend(
             }) {
                 return Err(invalid("invalid rolling checkpoint members"));
             }
+            if idx < tracker.state.completed.len()
+                && spec.uses_cne5()
+                && !saved.selected.is_empty()
+                && saved.cne5.as_ref().is_none_or(|diagnosis| {
+                    diagnosis.coverage.ret_kind != spec.cne5.effective_ret_kind()
+                        || diagnosis.members.len() != saved.selected.len()
+                        || saved
+                            .selected
+                            .iter()
+                            .any(|id| !diagnosis.members.contains_key(id))
+                })
+            {
+                return Err(invalid("invalid CNE5 rolling checkpoint"));
+            }
         }
         if !same_inputs || idx >= tracker.state.completed.len() {
             if !same_inputs {
                 tracker.state.completed.truncate(idx);
                 tracker.state.position = None;
                 tracker.state.current = Some(RollingWindow {
+                    cne5: None,
                     last_candidate_id: candidates.last().map_or(0, |c| c.factor_id),
                     input_digest,
                     eval_config_hash: hash,
@@ -777,8 +797,7 @@ pub(super) fn build_rolling_slices_with_backend(
                     window,
                     hash,
                     &previous,
-                    &done.selected,
-                    &done.quota_shortfalls,
+                    done,
                 ));
                 previous.clone_from(&done.selected);
             }
@@ -804,12 +823,12 @@ fn slice_record(
     window: Window,
     hash: &str,
     previous: &[i64],
-    selected: &[i64],
-    quota_shortfalls: &[FieldGroupQuotaShortfall],
+    done: &RollingWindow,
 ) -> FactorSetSliceRecord {
     let (slice_seq, start, end, effective) = window;
-    let (replaced_count, jaccard_prev) = changes(previous, selected);
+    let (replaced_count, jaccard_prev) = changes(previous, &done.selected);
     FactorSetSliceRecord {
+        cne5: done.cne5.clone(),
         set_id,
         segment_seq,
         slice_seq,
@@ -817,9 +836,9 @@ fn slice_record(
         window_end: end.to_string(),
         effective_date: effective.to_string(),
         eval_config_hash: hash.to_owned(),
-        factor_ids: selected.to_vec(),
+        factor_ids: done.selected.clone(),
         field_group_counts: BTreeMap::new(),
-        quota_shortfalls: quota_shortfalls.to_vec(),
+        quota_shortfalls: done.quota_shortfalls.clone(),
         replaced_count,
         jaccard_prev,
         created_at: String::new(),

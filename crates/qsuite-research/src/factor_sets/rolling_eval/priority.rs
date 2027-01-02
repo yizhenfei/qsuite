@@ -16,6 +16,11 @@ pub(super) enum ScreenOrder {
 impl ScreenOrder {
     pub(super) fn for_spec(spec: &FactorSetFilterSpec, horizon: usize) -> Option<Self> {
         use FactorSetPriority::*;
+        // A CNE5 window records coverage over the entire scalar-qualified
+        // pool. The number of cached full reports must not change that pool.
+        if spec.uses_cne5() {
+            return None;
+        }
         spec.max_factors?;
         match (spec.sort_by, horizon) {
             (Top5AnnExcess, 1)

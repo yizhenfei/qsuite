@@ -85,6 +85,8 @@ fn parse_scope(value: &str) -> std::result::Result<String, String> {
 pub struct Backfill {
     #[arg(long)]
     segment: i32,
+    #[arg(long)]
+    ret_kind: Option<enums::Cne5ReturnKindArg>,
     #[arg(long, default_value = "accepted", value_parser = parse_scope, value_name = "accepted|factor-set:<ID>")]
     scope: String,
     #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(i64).range(0..))]
@@ -103,13 +105,14 @@ impl Backfill {
         let path = format!("{}/factors/cne5-backfill", c.cfg.study_path(None)?);
         c.post(
             &path,
-            json!({
+            compact(json!({
                 "segment": self.segment,
+                "ret_kind": self.ret_kind.map(|kind| kind.as_str()),
                 "scope": self.scope,
                 "after": self.after,
                 "limit": self.limit,
                 "apply": self.apply,
-            }),
+            })),
         )
     }
 }

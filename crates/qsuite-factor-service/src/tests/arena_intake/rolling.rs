@@ -212,6 +212,7 @@ fn publication_rechecks_queued_version_and_rejected_members_before_attaching_win
             1,
             set.set.id,
             &[FactorSetSliceRecord {
+                cne5: None,
                 set_id: set.set.id,
                 segment_seq: 1,
                 slice_seq: 0,

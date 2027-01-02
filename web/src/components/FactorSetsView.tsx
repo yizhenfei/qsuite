@@ -6,6 +6,8 @@ import { Dialog, Empty, ErrorText, errorMessage, useQuery } from './ui';
 import type { Notify } from './ui';
 import { formatFactorSetLineage, formatFactorSetRules, summarizeCycleMix } from './combine';
 import FactorDrawer, { metric, percent } from './FactorDrawer';
+import { Cne5Status } from './Cne5Screening';
+import { supportsCne5 } from './cne5Filters';
 import NewFactorSetModal from './NewFactorSetModal';
 import { FactorSetBuildProgress, MemberTable, SetTable } from './FactorSetTables';
 import RollingFactorSetPanel from './RollingFactorSetPanel';
@@ -263,6 +265,7 @@ function FactorSetDrawer({ study, id, canManageSets, canCombine, notify, onClose
   const isRolling = detail != null && isRollingFactorSet(detail);
   const hasSlices = (detail?.slices?.length ?? 0) > 0;
   const rules = detail ? formatFactorSetRules(detail.spec) : [];
+  const showCne5 = supportsCne5(study) && !!detail?.cne5_coverage;
   const wasBuilding = useRef(false);
 
   useEffect(() => {
@@ -322,7 +325,7 @@ function FactorSetDrawer({ study, id, canManageSets, canCombine, notify, onClose
     }
   }
 
-  return <Dialog drawer wide={isRolling} title={<span className="wrap-anywhere">因子集 #{id} {detail?.name}</span>} busy={busy} onClose={onClose}>
+  return <Dialog drawer wide={isRolling || showCne5} title={<span className="wrap-anywhere">因子集 #{id} {detail?.name}</span>} busy={busy} onClose={onClose}>
     <div className="drawer-body factor-drawer">
       <ErrorText message={query.error} retry={query.retry} />
       {!action && <ErrorText message={error} />}
@@ -369,7 +372,11 @@ function FactorSetDrawer({ study, id, canManageSets, canCombine, notify, onClose
           {!!rules.length && <section className="surface factor-card"><h3>筛选与正交规则</h3>
             <div className="toolbar-actions">{rules.map(rule => <span key={rule}>{rule}</span>)}</div></section>}
           {isReady
-            ? <MemberTable items={detail.items} onOpen={setFactor} />
+            ? <>
+              {showCne5 && <Cne5Status coverage={detail.cne5_coverage} summary={detail.cne5_summary}
+                selected={detail.factor_count} />}
+              <MemberTable items={detail.items} onOpen={setFactor} showCne5={showCne5} />
+            </>
             : <Empty>{isBuilding
                 ? (isRolling ? '正在后台按时间窗口执行滚动筛选与正交去重，完成后自动展示各分片明细…' : '正在后台执行截面秩相关正交去重，完成后自动展示入选因子明细…')
                 : '当前因子集尚未完成构建，点击上方「重试构建」可重新执行。'}</Empty>}

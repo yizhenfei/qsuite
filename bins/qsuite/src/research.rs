@@ -1,6 +1,7 @@
 use crate::*;
 mod arena_intake;
 mod cne5;
+mod cne5_screening;
 mod period_gates;
 use arena_intake::{ArenaSelection, ImportSnapshot};
 #[derive(Subcommand)]
@@ -119,8 +120,12 @@ pub enum Factor {
         job: Option<i64>,
         #[arg(long)]
         verdict: Option<String>,
+        /// Thresholds as JSON or comma-separated key=value pairs (e.g. max_r2_total=0.2,min_abs_pure_ic_ir_5d=1.5).
         #[arg(long)]
         filter: Option<String>,
+        /// Return convention for a CNE5 filter or sort (default o2o).
+        #[arg(long)]
+        cne5_ret_kind: Option<enums::Cne5ReturnKindArg>,
         #[arg(long)]
         order: Option<enums::SortOrderArg>,
         #[arg(long)]
@@ -411,6 +416,7 @@ impl Factor {
                 job,
                 verdict,
                 filter,
+                cne5_ret_kind,
                 order,
                 segment,
                 kind,
@@ -458,7 +464,13 @@ impl Factor {
                     || verdict.is_some()
                     || proposal.is_some()
                     || job.is_some();
-                c.get(&query(
+                let filter = cne5_screening::list_filter(
+                    filter,
+                    sort,
+                    cne5_ret_kind,
+                    !global && c.cfg.study.is_some(),
+                )?;
+                let path = query(
                     "factors",
                     json!({
                         "study_id": if global { None } else { study_id(c)? },
@@ -469,6 +481,7 @@ impl Factor {
                         "verdict": verdict,
                         "segment_seq": segment,
                         "filter": filter,
+                        "cne5_ret_kind": cne5_ret_kind.map(|k| k.as_str()),
                         "order": order.map(|o| o.as_str()),
                         "kind": kind.map(|k| k.as_str()),
                         "signal_role": signal_role,
@@ -482,7 +495,8 @@ impl Factor {
                         "limit": limit,
                         "offset": offset,
                     }),
-                ))
+                );
+                cne5_screening::with_diagnostics(c, || c.get(&path))
             }
             Self::EvalShow { eval_id } => c.get(&format!(
                 "{}/factor-evals/{}",
@@ -1188,7 +1202,7 @@ pub enum MiningArena {
         #[arg(long)]
         q: Option<String>,
         #[arg(long)]
-        sort: Option<enums::FactorSortArg>,
+        sort: Option<enums::ArenaFactorSortArg>,
         #[arg(long)]
         order: Option<enums::SortOrderArg>,
         #[arg(long, value_parser = clap::value_parser!(u32).range(1..=200))]
@@ -1607,7 +1621,7 @@ pub enum FactorSet {
         /// Exclude all members of existing factor sets (comma-separated IDs). Requires --spec.
         #[arg(long, value_delimiter = ',')]
         exclude_set: Vec<i64>,
-        /// Return immediately with task_id and set id without waiting for the build
+        /// Return after any required CNE5 diagnostics, without waiting for the build.
         #[arg(long, conflicts_with = "wait")]
         no_wait: bool,
         /// Explicitly wait for completion (default behavior)
@@ -1622,7 +1636,7 @@ pub enum FactorSet {
     },
     Preview {
         /// Filter JSON or @path.json (@- for stdin). When study.fee_bps > 0, omit round_trip_cost_bps (defaults to 0.0 to avoid double-counting fees); passing 35.0 explicitly adds extra post-hoc cost on top of net returns.
-        #[arg(long, default_value = "{}")]
+        #[arg(long, visible_alias = "spec", default_value = "{}")]
         filter: String,
     },
 }
@@ -1719,8 +1733,10 @@ impl FactorSet {
                 json!({ "archived": false }),
             ),
             Self::Preview { filter } => {
-                let parsed = parse_json_arg(&filter)?;
-                c.post(&format!("{path}/preview"), parsed)
+                let parsed = cne5_screening::set_spec(&filter)?;
+                cne5_screening::with_diagnostics(c, || {
+                    c.post(&format!("{path}/preview"), parsed.clone())
+                })
             }
             Self::Create {
                 name,
@@ -1750,7 +1766,7 @@ impl FactorSet {
                         })
                     }
                     (true, Some(raw_spec)) => {
-                        let mut spec = parse_json_arg(&raw_spec)?;
+                        let mut spec = cne5_screening::set_spec(&raw_spec)?;
                         let obj = spec.as_object_mut().ok_or("--spec must be a JSON object")?;
                         if let Some(flag) = obj.get("exact_orthogonal")
                             && flag.as_bool() != Some(true)
@@ -1794,7 +1810,7 @@ impl FactorSet {
                         return Err("--factors and --spec are mutually exclusive".into());
                     }
                 };
-                let created = c.post(&path, body)?;
+                let created = cne5_screening::with_diagnostics(c, || c.post(&path, body.clone()))?;
                 if !no_wait && matches!(created["status"].as_str(), Some("queued" | "running")) {
                     let set_id = id(&created, "id")?;
                     let polled = if let Some(tid) = created["build_task_id"]

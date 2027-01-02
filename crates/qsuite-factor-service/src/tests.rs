@@ -8471,6 +8471,7 @@ fn net_top5_excess_cost_ranking_and_legacy_eval_v3_deser() {
     assert_eq!(parsed.rank_autocorr_1d, None);
 
     let item = |id: i64, gross10: f64, turn10: f64| FactorSetItemSummary {
+        cne5: None,
         research: qsuite_factor_types::eval::ResearchMetrics {
             top5_ann_excess_10d: Some(gross10),
             top5_ir_10d: Some(1.2),
@@ -9501,6 +9502,7 @@ fn v1_v3_v5_rolling_factor_sets_segment_models_locks_and_v29_to_v30_migration() 
     )
     .unwrap();
     let s0 = FactorSetSliceRecord {
+        cne5: None,
         set_id,
         segment_seq: 1,
         slice_seq: 0,
@@ -9800,6 +9802,7 @@ fn v1_v3_v5_rolling_factor_sets_segment_models_locks_and_v29_to_v30_migration() 
             set_id,
             2,
             &[FactorSetSliceRecord {
+                cne5: None,
                 segment_seq: 2,
                 slice_seq: 1,
                 ..s0.clone()
@@ -9817,6 +9820,7 @@ fn v1_v3_v5_rolling_factor_sets_segment_models_locks_and_v29_to_v30_migration() 
         set_id,
         2,
         &[FactorSetSliceRecord {
+            cne5: None,
             segment_seq: 2,
             slice_seq: 0,
             ..s0
@@ -9828,6 +9832,7 @@ fn v1_v3_v5_rolling_factor_sets_segment_models_locks_and_v29_to_v30_migration() 
     ));
     // Append new segment slice attaching f_after to study_factors as evaluated/seeded.
     let s1 = FactorSetSliceRecord {
+        cne5: None,
         set_id,
         segment_seq: 2,
         slice_seq: 1,
@@ -9941,6 +9946,7 @@ fn v1_v3_v5_rolling_factor_sets_segment_models_locks_and_v29_to_v30_migration() 
     // FactorSortField::{NetTop5Excess5d, NetTop5Excess10d} sorting with custom annualization.
     let mut sort_items = vec![
         FactorSetItemSummary {
+            cne5: None,
             research: qsuite_factor_types::eval::ResearchMetrics {
                 top5_ann_excess_5d: Some(0.20),
                 top5_one_sided_turnover_5d: Some(0.9),
@@ -9967,6 +9973,7 @@ fn v1_v3_v5_rolling_factor_sets_segment_models_locks_and_v29_to_v30_migration() 
             total_slices: 0,
         },
         FactorSetItemSummary {
+            cne5: None,
             research: qsuite_factor_types::eval::ResearchMetrics {
                 top5_ann_excess_5d: Some(0.15),
                 top5_one_sided_turnover_5d: Some(0.05),
@@ -10089,6 +10096,7 @@ fn v1_v3_v5_rolling_factor_sets_segment_models_locks_and_v29_to_v30_migration() 
 #[test]
 fn incumbent_hygiene_checks_all_six_bounds_fail_closed_and_ignores_return_gates() {
     let base = FactorSetItemSummary {
+        cne5: None,
         research: ResearchMetrics {
             coverage: Some(0.8),
             tie_ratio: Some(0.1),
@@ -10150,6 +10158,7 @@ fn incumbent_hygiene_checks_all_six_bounds_fail_closed_and_ignores_return_gates(
     assert!(!passes_factor_set_scalar(&base, &spec));
     // Unconfigured bounds pass even when metrics are missing.
     let empty_item = FactorSetItemSummary {
+        cne5: None,
         research: ResearchMetrics::default(),
         two_sided_turnover: None,
         rank_autocorr_1d: None,
@@ -17417,6 +17426,7 @@ fn closed_study_readonly_hard_lock_and_export_preservation() {
                 fsid,
                 seg_seq,
                 &[FactorSetSliceRecord {
+                    cne5: None,
                     set_id: fsid,
                     segment_seq: seg_seq,
                     slice_seq: 0,
@@ -17571,6 +17581,7 @@ fn cross_study_segment_write_backs_and_enqueue_reject_foreign_or_closed_study() 
 
     // 1. Cross-study append_rolling_factor_set_slices: active study_id + closed study's set_id -> StudyBoundaryViolation, zero mutation.
     let slice = FactorSetSliceRecord {
+        cne5: None,
         set_id: fs_closed.id,
         segment_seq: active.current_segment_seq,
         slice_seq: 0,

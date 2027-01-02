@@ -4,6 +4,7 @@ fn slice(seq: usize, segment: i32, hash: &str, ids: &[i64]) -> FactorSetSliceRec
     let year = 2024 + segment;
     let month = seq + 1;
     FactorSetSliceRecord {
+        cne5: None,
         set_id: 0,
         segment_seq: segment,
         slice_seq: seq,

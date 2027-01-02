@@ -1230,6 +1230,7 @@ fn rolling_v3_recovery_ignores_legacy_rolling_v2_last_candidate_id_truncation_an
     let legacy_progress = RollingBuildProgress {
         plan_digest: legacy_v2_digest.clone(),
         completed: vec![RollingWindow {
+            cne5: None,
             last_candidate_id: f1,
             input_digest: f1_input_digest.clone(),
             eval_config_hash: Some(slice0_hash.clone()),
@@ -1237,6 +1238,7 @@ fn rolling_v3_recovery_ignores_legacy_rolling_v2_last_candidate_id_truncation_an
             quota_shortfalls: Vec::new(),
         }],
         current: Some(RollingWindow {
+            cne5: None,
             last_candidate_id: f1,
             input_digest: f1_input_digest,
             eval_config_hash: Some(format!("hash-{}", calendar[24])),

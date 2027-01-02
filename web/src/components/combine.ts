@@ -1,6 +1,7 @@
 import { api } from '../api/client';
 import type { FactorSetFilterSpec, FactorSetItemSummary, CombineConfig, FactorListItem, LinearMethod, StudyRecord } from '../api/types';
 import { neutralizeLabel } from '../neutralize';
+import { usesCne5 } from './cne5Filters';
 import { formatWatermarkAndSourceTags } from './rollingFactorSet';
 import type { Notify } from './ui';
 
@@ -103,6 +104,7 @@ export function toggleId(ids: Set<number>, id: number) {
 }
 
 export const priorities = {
+  pure_rank_ic_ann_ir_5d: '按 5 日纯 ICIR 优先',
   fitness: '按 Fitness 优先', ir: '按单因子 IR 优先',
   abs_rank_ic_ir: '按 |RankIC IR| 优先', low_turnover: '按低双边换手优先',
   net_top5_excess_5d: '按 5 日多头扣费净超额优先', net_top5_excess_10d: '按 10 日多头扣费净超额优先',
@@ -148,7 +150,14 @@ export function formatFactorSetRules(s: FactorSetFilterSpec): string[] {
   add('自相关 ≤', s.max_autocorr);
   add('正收益年 ≥', s.min_positive_year_ratio, true);
   add('秩相关 ≤', s.max_abs_rank_corr);
-  if (s.max_abs_rank_corr != null || s.rolling != null || s.max_factors != null) {
+  if (usesCne5(s)) {
+    tags.push(s.cne5_ret_kind === 'c2c' ? '收盘至收盘' : '开盘至开盘');
+    add('总解释度 ≤', s.max_r2_total, true);
+    add('纯风格解释度 ≤', s.max_r2_style, true);
+    add('5 日纯 ICIR ≥', s.min_pure_rank_ic_ann_ir_5d);
+    add('5 日纯 ICIR 绝对值 ≥', s.min_abs_pure_rank_ic_ann_ir_5d);
+  }
+  if (s.sort_by === 'pure_rank_ic_ann_ir_5d' || s.max_abs_rank_corr != null || s.rolling != null || s.max_factors != null) {
     tags.push(priorities[s.sort_by ?? 'fitness']);
   }
   if (s.include_ids?.length) tags.push(`指定纳入 ${s.include_ids.length} 项`);

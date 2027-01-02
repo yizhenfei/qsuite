@@ -421,7 +421,7 @@ export default function StudyWorkspaceView({ route, onStudyLoaded, onSubviewChan
           canSync={canSync} syncBusy={syncBusy} onStartSync={() => void startSync(false)}
           onOpenFactorSets={hasScreeningPhase || combineUnlocked ? () => onSubviewChange('screening-sets') : undefined}
           onMutated={refreshSeeds} notify={notify} />
-        : view === 'screening-factors' ? <FactorsView study={study} statusTab={route.factorTab === 'all' ? undefined : route.factorTab}
+        : view === 'screening-factors' ? <FactorsView key={study.id} study={study} statusTab={route.factorTab === 'all' ? undefined : route.factorTab}
           onStatusTabChange={(tab) => onFactorTabChange(tab ?? 'all')}
           onSeed={canSync && !activeSyncRun && !syncBusy ? () => void startSync(true) : undefined}
           refreshKey={seedRevision} notify={notify} onMutated={query.retry} />

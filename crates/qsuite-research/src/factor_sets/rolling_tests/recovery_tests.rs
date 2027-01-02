@@ -2,6 +2,7 @@ use super::*;
 use qsuite_storage::tasks::TaskStore;
 
 mod adjacent_prefetch_tests;
+mod cne5_tests;
 mod demand_tests;
 mod publication_tests;
 
@@ -119,6 +120,10 @@ impl Build {
     }
 
     fn with_ir_gate(min_top5_ir_5d: Option<f64>) -> Self {
+        Self::configured(|_, spec| spec.research.min_top5_ir_5d = min_top5_ir_5d)
+    }
+
+    fn configured(configure: impl FnOnce(&FactorService, &mut FactorSetFilterSpec)) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let store = FactorService::open_pool_default(dir.path().join("factors.db")).unwrap();
         let base = TradeDate::from_ymd(2024, 1, 1).unwrap().days_since_epoch();
@@ -155,6 +160,22 @@ impl Build {
             assert_eq!(add_factor(&store, expr, "2024-01-25"), id);
         }
         assert_eq!(add_factor(&store, "volume", "2024-01-30"), 5);
+        let mut spec = FactorSetFilterSpec {
+            max_factors: Some(3),
+            max_abs_rank_corr: Some(0.7),
+            sort_by: FactorSetPriority::Fitness,
+            rolling: Some(FactorSetRollingSpec {
+                step_bars: 5,
+                window_bars: 20,
+                eval_horizon: 1,
+                head_quantile: 0.1,
+                max_replacements: Some(1),
+                auto_import_global: true,
+                watermark_mode: None,
+            }),
+            ..Default::default()
+        };
+        configure(&store, &mut spec);
         let created = store
             .create_study_factor_set(
                 None,
@@ -165,25 +186,7 @@ impl Build {
                     source_kind: FactorSetSourceKind::Derived,
                     source_model_id: None,
                     factor_ids: None,
-                    spec: FactorSetFilterSpec {
-                        research: ResearchFilter {
-                            min_top5_ir_5d,
-                            ..Default::default()
-                        },
-                        max_factors: Some(3),
-                        max_abs_rank_corr: Some(0.7),
-                        sort_by: FactorSetPriority::Fitness,
-                        rolling: Some(FactorSetRollingSpec {
-                            step_bars: 5,
-                            window_bars: 20,
-                            eval_horizon: 1,
-                            head_quantile: 0.1,
-                            max_replacements: Some(1),
-                            auto_import_global: true,
-                            watermark_mode: None,
-                        }),
-                        ..Default::default()
-                    },
+                    spec,
                 },
             )
             .unwrap();

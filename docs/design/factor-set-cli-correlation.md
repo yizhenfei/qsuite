@@ -10,6 +10,7 @@
 - 父次集必须属于同一课题且就绪。支持 union、intersect、subtract，diff 为 subtract 的输入别名。沿用既有质量、正收益年份、自相关和换手条件，复用多周期评测提供的覆盖、并列、市值、margin_bps 和 rank_ic_5d 投影。扩展 margin 优先级，缺指标不通过对应显式条件，同分按 ID 升序。未接入多周期指标的主线版本禁止静默忽略新条件。
 - `factor-set preview` 和 `POST /api/studies/{target}/factor-sets/preview` 返回粗筛候选。集合运算和标量筛选后应用排除项、补入合规的 `include_ids` 并去重排序。`selected_count`、均值和族系统计覆盖全部候选，`items` 最多展示前 500 项。此时尚未执行数量截取、配额选取或正交去重。
 - 同步静态建集省略 `factor_ids` 或传 `null` 时，按相同规则从全部候选中选择。`max_factors` 为正整数上限，省略或传 `null` 时不限数量。`field_group_quotas` 省略或为 `{}` 均执行该上限。有配额时按[族系配额规则](factor-field-groups-and-quotas.md#42-筛选语义与多归属席位预留贪心求解)选取，保留上限并记录下限缺口。
+- 股票课题可设置 [CNE5 阈值和纯 ICIR 排序](cne5-screening.md)。静态筛选在诊断齐全后排序，PIT 和滚动在选片窗口内计算。合规的 `include_ids` 豁免阈值，参与纯 ICIR 排序仍需有效分值。
 - 规格拒绝未知字段。同步静态建集指定数量上限、启用精算或配置非空配额时，`include_ids` 中不存在和当前课题不可见的因子返回相同的 400 错误，不透露来源、水印或族系信息。
 - HTTP 的 `exact_orthogonal` 缺省或为 `false` 时，先为合规且去重后的 `include_ids` 留位，再按 `sort_by` 补足。`accepted_only` 仍排除未采纳项。必选项超过上限、名单与排除项冲突或结果为空时整单返回 400。精算模式（含 CLI 的 `create --spec`）让纳入项与其他候选按同一顺序竞争。实际成员以创建就绪后的 `factor_ids` 和 `factor_count` 为准。已有集合按原成员读取。
 - 精算模式指定 `max_abs_rank_corr` 时逐个对照已保留成员，绝对相关严格大于门槛才折叠。无有效共同日期不能证明正交，拒绝将这对因子同时纳入。`max_factors` 取满即停，未比较项不计折叠。异步建集保留完整的冻结候选，避免先截断导致折叠后无法补足。

@@ -180,6 +180,7 @@ fn gru_scope_freezes_inputs_through_set_deletion_recovery_and_holdout() {
     assert_eq!(load(2).unwrap().unwrap().slices, slices);
     let mut extended = slices.clone();
     extended.push(FactorSetSliceRecord {
+        cne5: None,
         segment_seq: 2,
         slice_seq: 1,
         effective_date: "2026-03-30".into(),

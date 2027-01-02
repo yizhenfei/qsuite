@@ -95,7 +95,7 @@ fn anchor_view(
     }
     Ok(data.prepare_shared(&cfg.data_request(warmup, fields)?)?)
 }
-fn compile(raw: &str) -> Result<CheckedFactor> {
+pub(super) fn compile(raw: &str) -> Result<CheckedFactor> {
     Ok(check_factor(&FactorSpec::parse_toml(raw)?)?)
 }
 

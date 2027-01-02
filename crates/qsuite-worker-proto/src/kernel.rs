@@ -854,6 +854,7 @@ impl ComputeKernel {
                 self.market_hint(data)?
             }
             ComputeRequest::EvalFactorCne5(_)
+            | ComputeRequest::ScreenCne5(_)
             | ComputeRequest::RunCombine(_)
             | ComputeRequest::RunCombineShard(_)
             | ComputeRequest::EvalCombine(_)
@@ -889,6 +890,12 @@ impl ComputeKernel {
             .saturating_mul(std::mem::size_of::<qsuite_core::cne5::Cne5ExposureRow>() as u64)
             .saturating_add(64 << 20);
         let base = match request {
+            ComputeRequest::ScreenCne5(r) => r.private_memory_bytes(
+                trading_days(r.eval.start, r.eval.end),
+                sec,
+                exposure_bytes,
+                r.items.len(),
+            ),
             ComputeRequest::EvalFactorCne5(r) => {
                 let days = trading_days(r.eval.start, r.eval.end);
                 estimate_source_recompute_bytes(&r.source, days, sec)?
@@ -1601,6 +1608,7 @@ impl KernelSession<'_> {
                 on_progress,
                 probe.and_then(|p| p.rank.clone()),
             )?),
+            ComputeRequest::ScreenCne5(req) => Cne5Screened(self.screen_cne5(req, stop)?),
             ComputeRequest::ComputeFingerprints(req) => {
                 FingerprintsComputed(self.fingerprints(req, false, stop, on_progress)?)
             }

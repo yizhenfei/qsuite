@@ -93,7 +93,22 @@ cli_enum!(FieldGroupArg {
     CryptoSentiment => "crypto_sentiment",
 });
 
-cli_enum!(FactorSortArg {
+// Only study-scoped factors have CNE5 diagnostics. Keep the remaining sort
+// keys in sync between the study and arena commands.
+macro_rules! factor_sorts {
+    ($($common:tt)*) => {
+        cli_enum!(ArenaFactorSortArg { $($common)* });
+        cli_enum!(FactorSortArg {
+            $($common)*
+            R2Total => "r2_total",
+            R2Style => "r2_style",
+            PureRankIcAnnIr5d => "pure_rank_ic_ann_ir_5d",
+            IcRetention5d => "ic_retention_5d",
+        });
+    };
+}
+
+factor_sorts! {
     Id => "id",
     Ir => "ir",
     Fitness => "fitness",
@@ -148,7 +163,7 @@ cli_enum!(FactorSortArg {
     CorrVol => "corr_vol",
     Coverage => "coverage",
     TieRatio => "tie_ratio",
-});
+}
 
 cli_enum!(SortOrderArg {
     Asc => "asc",
@@ -339,6 +354,7 @@ mod tests {
         assert_enum_all_matches_variants::<FieldGroupArg>(FieldGroupArg::ALL);
         assert_eq!(FieldGroupArg::ALL.len(), 13);
         assert_enum_all_matches_variants::<FactorSortArg>(FactorSortArg::ALL);
+        assert_enum_all_matches_variants::<ArenaFactorSortArg>(ArenaFactorSortArg::ALL);
         assert_enum_all_matches_variants::<SortOrderArg>(SortOrderArg::ALL);
         assert_enum_all_matches_variants::<NeutralizeArg>(NeutralizeArg::ALL);
         assert_enum_all_matches_variants::<ExecPriceArg>(ExecPriceArg::ALL);

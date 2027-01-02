@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>QSuite · CNE5 因子筛选</title>
+<style>
+:root{color-scheme:dark;--line:#2e303a;--sub:#a5abb9;--accent:#70aaff;background:#0e0f14;color:#eeeef4;font:14px/1.6 system-ui,"Noto Sans CJK SC",sans-serif}
+*{box-sizing:border-box}body{margin:auto;max-width:1030px;padding:22px}header,nav,.row,.controls{display:flex;align-items:center;gap:12px;flex-wrap:wrap}header,.row{justify-content:space-between}
+header{margin-bottom:26px}strong{letter-spacing:.15em}small,label,footer,.muted{color:var(--sub);font-size:13px}h1{font-size:22px;margin:0 0 10px}h2{font-size:15px;margin:0}nav{border-bottom:1px solid var(--line);margin-bottom:20px}
+button,select,input{background:#1b1d25;color:inherit;font:inherit;border:1px solid #363a46;border-radius:6px;padding:7px 12px;min-height:36px}button,select{cursor:pointer}button:hover,button:focus,select:hover{border-color:var(--accent)}nav button{background:none;border:none;color:var(--sub);border-radius:0}nav button[aria-pressed=true]{color:white;border-bottom:2px solid var(--accent)}input{display:block;width:100%;margin-top:6px;color:white}section{margin:14px 0;border:1px solid var(--line);border-radius:9px;background:#14151b;padding:17px}section.sheet{overflow:auto;padding:0}
+.primary{background:#ebedf2;color:#11141b;font-weight:600}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(165px,1fr));gap:15px;margin:19px 0}table{width:100%;border-collapse:collapse;white-space:nowrap;text-align:right}th{color:var(--sub);font-weight:400;background:#191b22}td,th{padding:13px;border-bottom:1px solid var(--line)}tr:last-child td{border-bottom:none}td{font-variant-numeric:tabular-nums}td:first-child,th:first-child,td:nth-child(2),th:nth-child(2){text-align:left}td:first-child{color:var(--accent)}td:nth-child(5){color:#31ce94}#status{color:#94c1fc}footer{margin-top:24px}label select{color:white} [hidden]{display:none!important}
+</style>
+<header><div><strong>QSUITE</strong>　<span class="muted">研究课题　/　低暴露选股</span></div><select id="market" aria-label="市场"><option>A 股 · 全市场</option><option>ETF</option><option>加密市场</option></select></header>
+<h1>因子研究</h1>
+<nav><button aria-pressed="true">课题因子</button><button aria-pressed="false">构建因子集</button><button aria-pressed="false">切片详情</button></nav>
+<div class="row"><div class="controls"><select id="mode" aria-label="筛选方式" hidden><option>直接使用课题指标</option><option>指定评测区间</option><option>滚动筛选</option></select><b id="scope">样本段 1　·　2018 至 2024</b></div><span id="count"></span></div>
+<section id="filters">
+ <div class="row"><h2>风格与纯 Alpha</h2><label>收益口径　<select id="kind"><option>开盘至开盘</option><option>收盘至收盘</option></select></label></div>
+ <div class="grid">
+ <label>总解释度上限<input type="number" min="0" max="1" step="any" value="0.45" placeholder="0 ~ 1"></label>
+ <label>纯风格解释度上限<input type="number" min="0" max="1" step="any" placeholder="0 ~ 1"></label>
+ <label>5 日纯 ICIR 下限<input type="number" step="any" placeholder="不限"></label>
+ <label>5 日纯 ICIR 绝对值下限<input type="number" step="any" min="0" placeholder="不限"></label>
+ </div>
+ <div class="row"><label>排序　<select id="sort"><option>5 日纯 ICIR ↓</option><option>适应度 ↓</option><option>总解释度 ↑</option><option>纯风格解释度 ↑</option><option>5 日 IC 保留率 ↓</option></select></label>
+ <div class="controls"><button id="clear">重置</button><button id="run" class="primary">应用筛选</button></div></div>
+</section>
+<p id="status" role="status"></p>
+<section class="sheet" id="sheet"><table><thead><tr><th>编号</th><th>因子名称</th><th>总解释度</th><th>纯风格解释度</th><th>5 日纯 ICIR</th><th>5 日 IC 保留率</th></tr></thead><tbody></tbody></table></section>
+<footer>交互原型 · 数据为示例。可切换市场、筛选方式及收益口径，应用筛选可查看自动补算过程。</footer>
+<script>
+const $=s=>document.querySelector(s), inputs=[...document.querySelectorAll('input')], tabs=[...document.querySelectorAll('nav button')];
+const rows=[[131,'量价背离',.17,.09,2.31,.88,1.51],[218,'现金流收益率',.26,.18,1.86,.76,1.7],[392,'短期反转',.34,.23,1.34,.62,1.11],[436,'成交额偏离',.21,.11,-1.82,.82,.71],[565,'波动率偏度',.49,.39,.62,.37,.62]];
+let tab=0,timer;
+function render(wait=false){
+ clearTimeout(timer);
+ const isStock=!$('#market').selectedIndex, asyncMode=tab===1&&$('#mode').selectedIndex>0;
+ tabs.forEach((b,i)=>{b.setAttribute('aria-pressed',tab===i);b.hidden=!isStock&&i===2});
+ $('#mode').hidden=tab!==1; $('#scope').textContent=tab===2?'第 4 片　·　2022-01-04 至 2023-12-29':'样本段 1　·　2018 至 2024';
+ $('#filters').hidden=tab===2||!isStock;$('#sheet').hidden=!isStock||asyncMode||wait;
+ $('#count').textContent='';const status=$('#status');
+ $('#run').textContent=tab===0?'应用筛选':asyncMode?'创建因子集':'更新预览';
+ Array.from($('#sort').options).forEach((o,i)=>o.hidden=tab===1&&i>1);
+ if(!isStock){status.textContent='沿用常规课题筛选。';return}
+ if(asyncMode){status.textContent=wait?'已提交后台建集任务，可在任务中心查看进度。':'提交后在后台按窗口计算，建集完成后查看诊断。';return}
+ if(wait){status.textContent='正在自动补算缺失诊断　3 / 5';timer=setTimeout(render,1000);return}
+ const data=rows.map(r=>{const v=r.slice();if($('#kind').selectedIndex)v[4]*=.85;return v});
+ const [a,b,c,d]=inputs.map(e=>e.value===''?null:e.valueAsNumber),order=[4,6,2,3,5][$('#sort').selectedIndex];
+ const filtered=tab===2?rows.slice(0,3):data.filter(r=>(a==null||r[2]<=a)&&(b==null||r[3]<=b)&&(c==null||r[4]>=c)&&(d==null||Math.abs(r[4])>=d)).sort((x,y)=>(x[order]-y[order])*(order<4?1:-1));
+ $('#count').textContent=filtered.length+' 项';
+ status.textContent=tab===2?'入选 3 项　·　总解释度均值 25.7%　·　5 日纯 ICIR 中位数 1.86':'已诊断 5 / 5　·　符合条件 '+filtered.length+' 项';
+ $('tbody').innerHTML=filtered.map(r=>'<tr>'+r.slice(0,6).map((v,i)=>'<td>'+(i<2?v:i===4?v.toFixed(2):(v*100).toFixed(1)+'%')+'</td>').join('')+'</tr>').join('');
+}
+tabs.forEach((b,i)=>b.onclick=()=>{tab=i;$('#sort').selectedIndex=0;render()});
+$('#run').onclick=()=>{if(inputs.every(e=>e.reportValidity()))render(true)};
+$('#clear').onclick=()=>{inputs.forEach(e=>e.value='');$('#sort').selectedIndex=1;render()};
+$('#mode').onchange=()=>render();$('#market').onchange=()=>{tab=0;render()};$('#kind').onchange=()=>render(true);$('#sort').onchange=()=>render();render()
+</script>
+</html>

@@ -198,7 +198,7 @@ impl Input {
     pub fn with_max_chunk_items(
         payload: ComputeRequest,
         manifest_id: Option<String>,
-        max_chunk_items: Option<usize>,
+        mut max_chunk_items: Option<usize>,
     ) -> Result<Self, ProtoError> {
         use ComputeRequest::*;
         let mut ends = Vec::new();
@@ -211,6 +211,15 @@ impl Input {
             EvalSeeds(b) => offsets(&b.items)?,
             ScreenTop5(b) => {
                 b.validate()?;
+                offsets(&b.items)?
+            }
+            ScreenCne5(b) => {
+                b.validate()?;
+                max_chunk_items = Some(
+                    max_chunk_items
+                        .unwrap_or(usize::MAX)
+                        .min(ScreenCne5Batch::MAX_ITEMS),
+                );
                 offsets(&b.items)?
             }
             EvalGpBatch(b) => offsets(&b.items)?,
@@ -542,15 +551,27 @@ fn validate_pair(
     } else {
         range
     };
+    // The research caller has the prepared snapshot and compiled expression
+    // hashes. Check the wire contract here without compiling factors again.
+    let hash = |s: &str| {
+        s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit()) && s.bytes().any(|c| c != b'0')
+    };
     let valid = match (payload, out) {
+        (ScreenCne5(b), Cne5Screened(o)) => {
+            o.validate_metrics()?;
+            b.ret_kind == o.ret_kind
+                && hash(&o.eval_config_hash)
+                && hash(&o.cne5_spec_hash)
+                && b.items.get(range).is_some_and(|expected| {
+                    !expected.is_empty()
+                        && expected.len() == o.items.len()
+                        && expected
+                            .iter()
+                            .zip(&o.items)
+                            .all(|((id, _), (got, expr_hash, _))| id == got && hash(expr_hash))
+                })
+        }
         (ScreenTop5(b), Top5Screened(o)) => {
-            // The research caller has the prepared snapshot and compiled expression
-            // hashes. Check the wire contract here without compiling factors again.
-            let hash = |s: &str| {
-                s.len() == 64
-                    && s.bytes().all(|c| c.is_ascii_hexdigit())
-                    && s.bytes().any(|c| c != b'0')
-            };
             o.validate_metrics()?;
             b.horizon == o.horizon
                 && hash(&o.eval_config_hash)

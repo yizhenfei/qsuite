@@ -11,6 +11,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::sync::LazyLock;
 
+pub(super) mod screening;
 #[cfg(test)]
 mod tests;
 
@@ -61,12 +62,7 @@ fn load_inputs(
         return Err(InvalidInput("CNE5 requires a cn_a stock study".into()));
     }
     eval::check_seq(study, seq)?;
-    let segment = study
-        .segment(seq)
-        .filter(|s| s.unlocked_at.is_some())
-        .ok_or_else(|| {
-            StudyBoundaryViolation(format!("CNE5 segment {seq} is missing or locked"))
-        })?;
+    let prefix = window_prefix(study, seq)?;
     let expr_hash: String = db
         .prepare_cached(
             "SELECT f.expr_hash FROM study_factors sf JOIN factors f ON f.id=sf.factor_id
@@ -79,9 +75,25 @@ fn load_inputs(
     let locked = (study.phase_segment_seq(PhaseKind::HoldoutAudit) == Some(seq))
         .then(|| eval::load_holdout_locked_settings(db, study.id, factor_id, seq))
         .transpose()?;
-    let mut digest = Sha256::new();
+    Ok(Cne5Inputs {
+        window_hash: hash_source(&prefix, locked.as_ref(), &expr_hash, &source)?,
+        source,
+        locked,
+    })
+}
+
+// All candidates share this prefix of the original JSON tuple. Clone the
+// hash state, retaining the byte representation of Phase 1 archives.
+fn window_prefix(study: &StudyRecord, seq: i32) -> Result<Sha256> {
+    let segment = study
+        .segment(seq)
+        .filter(|s| s.unlocked_at.is_some())
+        .ok_or_else(|| {
+            StudyBoundaryViolation(format!("CNE5 segment {seq} is missing or locked"))
+        })?;
+    let mut bytes = Vec::new();
     serde_json::to_writer(
-        &mut digest,
+        &mut bytes,
         &(
             "factor_cne5_window_v1",
             SPEC_VERSION,
@@ -98,24 +110,38 @@ fn load_inputs(
                 &study.exec_price,
                 study.holdout_policy,
             ),
-            locked.as_ref().map(|s| {
-                (
-                    &s.param_overrides_json,
-                    s.decay,
-                    s.truncation.to_bits(),
-                    s.booksize.to_bits(),
-                    s.ic_horizon,
-                )
-            }),
-            expr_hash,
-            &source,
         ),
     )?;
-    Ok(Cne5Inputs {
-        window_hash: format!("{:x}", digest.finalize()),
-        source,
-        locked,
-    })
+    bytes.pop();
+    bytes.push(b',');
+    let mut digest = Sha256::new();
+    digest.update(bytes);
+    Ok(digest)
+}
+
+fn hash_source(
+    prefix: &Sha256,
+    locked: Option<&HoldoutLockedEvalSettings>,
+    expr_hash: &str,
+    source: &qsuite_factor_types::FactorSourceSpec,
+) -> Result<String> {
+    let mut digest = prefix.clone();
+    let settings = locked.map(|s| {
+        (
+            &s.param_overrides_json,
+            s.decay,
+            s.truncation.to_bits(),
+            s.booksize.to_bits(),
+            s.ic_horizon,
+        )
+    });
+    serde_json::to_writer(&mut digest, &settings)?;
+    digest.update(b",");
+    serde_json::to_writer(&mut digest, expr_hash)?;
+    digest.update(b",");
+    serde_json::to_writer(&mut digest, source)?;
+    digest.update(b"]");
+    Ok(format!("{:x}", digest.finalize()))
 }
 
 impl Cne5Archive {

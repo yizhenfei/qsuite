@@ -14,7 +14,7 @@ use qsuite_core::{
     cne5::{Cne5ExposureRow, Cne5ReturnKind, SPEC_VERSION},
 };
 use qsuite_factor::BuiltinField::AdjClose;
-use qsuite_factor_types::cne5::{Cne5Day, Cne5Extra, Cne5SignalSummary};
+use qsuite_factor_types::cne5::{Cne5Day, Cne5Extra, Cne5Metrics, Cne5SignalSummary};
 use qsuite_risk_cne5::signal;
 use qsuite_store::{DataStore, Manifest};
 use sha2::{Digest, Sha256};
@@ -22,6 +22,20 @@ use std::{
     collections::{BTreeMap, HashMap},
     sync::atomic::{AtomicBool, Ordering},
 };
+
+/// Check the paired risk tables without requiring coverage of any dates
+/// outside an individual PIT or rolling window.
+pub fn check_signal_inputs(m: &Manifest) -> Result<(), String> {
+    if !m.cne5_available() {
+        return Err("CNE5 预计算表 cne5_exposure 或 cne5_factor_return 不可用，请运行 qdata build --only cne5".into());
+    }
+    if m.tables.cne5_input_source.as_ref() != Some(&m.cne5_input_source())
+        || m.tables.cne5_input_digests.is_empty()
+    {
+        return Err("CNE5 信号输入已变化，请运行 qdata build --only cne5".into());
+    }
+    Ok(())
+}
 
 /// Calendar dates, not the available digests, define the required observations.
 /// The curve date is the execution date. The observation precedes an open entry.
@@ -32,14 +46,10 @@ pub fn spec_hash(
     end: TradeDate,
     kind: Cne5ReturnKind,
 ) -> Result<String, String> {
-    if start > end || !m.cne5_available() {
-        return Err("CNE5 预计算表 cne5_exposure 或 cne5_factor_return 不可用，请运行 qdata build --only cne5".into());
+    if start > end {
+        return Err("invalid CNE5 window".into());
     }
-    if m.tables.cne5_input_source.as_ref() != Some(&m.cne5_input_source())
-        || m.tables.cne5_input_digests.is_empty()
-    {
-        return Err("CNE5 信号输入已变化，请运行 qdata build --only cne5".into());
-    }
+    check_signal_inputs(m)?;
     let open = kind == Cne5ReturnKind::O2o;
     // The calendar anchor can precede all stock observations.
     let first = if open {
@@ -161,60 +171,29 @@ impl Series {
         (summary, self.days)
     }
 
-    fn day(&mut self, panel: &Panel, t: usize, values: &[f64], rows: &[Cne5ExposureRow]) {
+    fn day(&mut self, panel: &Panel, t: usize, raw: &[f64], sample: &Sample, fit: signal::Fit) {
         let ctx = panel.ctx;
-        let row = panel.offset + t;
-        let risk = ctx.panel.risk_status.row(row);
-        let trade = ctx.panel.trade_status.row(row);
-        let mask = ctx.sample_mask().row(row);
-        let eligible = |i: usize| {
-            mask[i] && trade[i] == Some(TradeStatus::Trading) && risk[i] == Some(RiskStatus::Normal)
-        };
-        let base_count = mask.iter().filter(|&&member| member).count();
-        let mut indices = Vec::new();
-        let mut raw = Vec::new();
-        let mut styles = Vec::new();
-        let mut industries = Vec::new();
-        let mut weights = Vec::new();
-        let mut specific = Vec::new();
-        for r in rows {
-            let Some(&i) = panel.columns.get(&r.security_id) else {
-                continue;
-            };
-            if !eligible(i) || !values[i].is_finite() {
-                continue;
-            }
-            indices.push(i);
-            raw.push(values[i]);
-            styles.push(r.styles.map(f64::from));
-            industries.push(r.sector_code);
-            weights.push(r.est_weight);
-            specific.push(match panel.kind {
-                Cne5ReturnKind::C2c => r.specific_ret_c2c,
-                Cne5ReturnKind::O2o => r.specific_ret_o2o,
-            });
-        }
-        if base_count > 0 {
-            self.coverage.push(raw.len() as f64 / base_count as f64);
-        }
-        let Some(fit) = signal::fit(&raw, &styles, &industries) else {
-            return;
-        };
+        let indices = &sample.indices;
         let alpha = fit.residual;
         let varying = alpha.iter().any(|v| v.abs() > 1e-12);
-        self.ridge_days += usize::from(fit.ridge);
-        for (series, x) in self.exposure.iter_mut().zip(fit.gamma) {
-            series.push(x);
-        }
-        for (sector, x) in fit.industry {
-            if sector != 0 {
-                self.industries.entry(sector).or_default().push(x);
-            }
-        }
         self.r2.push(fit.r2_total);
         self.r2_style.push(fit.r2_style);
-        let fm = signal::fm_return(&alpha, &weights, &specific);
-        self.fm.extend(fm);
+        let fm = if panel.screening {
+            None
+        } else {
+            self.ridge_days += usize::from(fit.ridge);
+            for (series, x) in self.exposure.iter_mut().zip(fit.gamma) {
+                series.push(x);
+            }
+            for (sector, x) in fit.industry {
+                if sector != 0 {
+                    self.industries.entry(sector).or_default().push(x);
+                }
+            }
+            let fm = signal::fm_return(&alpha, &sample.weights, &sample.specific);
+            self.fm.extend(fm);
+            fm
+        };
         let mut day = Cne5Day {
             date: ctx.eval_dates[t],
             styles: fit.gamma.map(|x| x as f32),
@@ -225,7 +204,8 @@ impl Series {
         };
         let mut rank = RankCorrelation::default();
         for (j, h) in [1, 5, 10].into_iter().enumerate() {
-            if !t.is_multiple_of(h) || t + h >= ctx.eval_dates.len() {
+            if (panel.screening && h != 5) || !t.is_multiple_of(h) || t + h >= ctx.eval_dates.len()
+            {
                 continue;
             }
             let mut x = Vec::new();
@@ -255,8 +235,8 @@ impl Series {
                 day.raw_ic_1d = r.map(|v| v as f32);
                 day.pure_ic_1d = p.map(|v| v as f32);
             }
-            if h == 5 && varying {
-                let mut returns = vec![0.; values.len()];
+            if !panel.screening && h == 5 && varying {
+                let mut returns = vec![0.; ctx.security_count()];
                 for (&k, &v) in valid.iter().zip(&ret) {
                     returns[indices[k]] = v;
                 }
@@ -271,22 +251,105 @@ impl Series {
                     .rebalance(&selected, &returns, mean(&ret).unwrap(), true, 0.);
                 for (col, series) in self.head_styles.iter_mut().enumerate() {
                     series.push(
-                        valid.iter().map(|&k| styles[k][col]).sum::<f64>() / valid.len() as f64,
+                        valid.iter().map(|&k| sample.styles[k][col]).sum::<f64>()
+                            / valid.len() as f64,
                     );
                 }
             }
         }
-        self.days.push(day);
+        if !panel.screening {
+            self.days.push(day);
+        }
     }
+}
+
+#[derive(Default)]
+struct Sample {
+    indices: Vec<usize>,
+    styles: Vec<[f64; 10]>,
+    weights: Vec<f64>,
+    specific: Vec<Option<f64>>,
 }
 
 struct Panel<'a> {
     ctx: &'a EvalContext<'a>,
     kind: Cne5ReturnKind,
     offset: usize,
+    screening: bool,
     columns: HashMap<qsuite_core::SecurityId, usize>,
 }
 impl Panel<'_> {
+    fn analyze_day(
+        &self,
+        t: usize,
+        rows: &[Cne5ExposureRow],
+        signals: &[&[f64]],
+        series: &mut [Series],
+    ) {
+        let row = self.offset + t;
+        let risk = self.ctx.panel.risk_status.row(row);
+        let trade = self.ctx.panel.trade_status.row(row);
+        let mask = self.ctx.sample_mask().row(row);
+        let base_count = mask.iter().filter(|&&member| member).count();
+        let eligible: Vec<_> = rows
+            .iter()
+            .filter_map(|r| {
+                let &i = self.columns.get(&r.security_id)?;
+                (mask[i]
+                    && trade[i] == Some(TradeStatus::Trading)
+                    && risk[i] == Some(RiskStatus::Normal))
+                .then_some((i, r))
+            })
+            .collect();
+        // Missing signals change both industry pooling and the projection.
+        // Group by the complete ordered sample, never by its size alone.
+        let mut groups = HashMap::<Vec<usize>, Vec<usize>>::new();
+        let start = t * self.ctx.security_count();
+        for (j, signal) in signals.iter().enumerate() {
+            let keep: Vec<_> = eligible
+                .iter()
+                .enumerate()
+                .filter_map(|(k, &(i, _))| signal[start + i].is_finite().then_some(k))
+                .collect();
+            if !self.screening && base_count > 0 {
+                series[j]
+                    .coverage
+                    .push(keep.len() as f64 / base_count as f64);
+            }
+            groups.entry(keep).or_default().push(j);
+        }
+        for (keep, members) in groups {
+            let mut sample = Sample::default();
+            let mut industries = Vec::with_capacity(keep.len());
+            for k in keep {
+                let (i, r) = eligible[k];
+                sample.indices.push(i);
+                sample.styles.push(r.styles.map(f64::from));
+                industries.push(r.sector_code);
+                if !self.screening {
+                    sample.weights.push(r.est_weight);
+                    sample.specific.push(match self.kind {
+                        Cne5ReturnKind::C2c => r.specific_ret_c2c,
+                        Cne5ReturnKind::O2o => r.specific_ret_o2o,
+                    });
+                }
+            }
+            let Some(projection) = signal::Projection::new(&sample.styles, &industries) else {
+                continue;
+            };
+            for j in members {
+                let raw: Vec<_> = sample
+                    .indices
+                    .iter()
+                    .map(|&i| signals[j][start + i])
+                    .collect();
+                if let Some(fit) = projection.fit(&raw) {
+                    series[j].day(self, t, &raw, &sample, fit);
+                }
+            }
+        }
+    }
+
     fn outcome(&self, t: usize, h: usize, i: usize) -> Option<f64> {
         match self.kind {
             Cne5ReturnKind::O2o => {
@@ -315,11 +378,43 @@ pub fn analyze(
     signals: &[f64],
     stop: &AtomicBool,
 ) -> Result<(Cne5SignalSummary, Vec<Cne5Day>), EvalError> {
+    let mut series = analyze_batch(store, ctx, config, kind, &[signals], false, stop)?;
+    Ok(series.remove(0).finish(config))
+}
+
+/// Evaluate a window of raw signals sharing an execution grid. The annual
+/// exposure partition is loaded once per batch, with no daily curves retained.
+pub fn screen(
+    store: &DataStore,
+    ctx: &EvalContext<'_>,
+    config: &EvalConfig,
+    kind: Cne5ReturnKind,
+    signals: &[&[f64]],
+    stop: &AtomicBool,
+) -> Result<Vec<Cne5Metrics>, EvalError> {
+    Ok(
+        analyze_batch(store, ctx, config, kind, signals, true, stop)?
+            .into_iter()
+            .map(|s| Cne5Metrics::from(&s.finish(config).0))
+            .collect(),
+    )
+}
+
+fn analyze_batch(
+    store: &DataStore,
+    ctx: &EvalContext<'_>,
+    config: &EvalConfig,
+    kind: Cne5ReturnKind,
+    signals: &[&[f64]],
+    screening: bool,
+    stop: &AtomicBool,
+) -> Result<Vec<Series>, EvalError> {
     let width = ctx.security_count();
     let n = ctx.eval_dates.len().saturating_sub(1);
     if n == 0
         || width == 0
-        || signals.len() != n * width
+        || signals.is_empty()
+        || signals.iter().any(|s| s.len() != n * width)
         || config.universe == crate::UniverseSpec::AllEtf
     {
         return Err(EvalError::InvalidConfig(
@@ -331,6 +426,7 @@ pub fn analyze(
         ctx,
         kind,
         offset,
+        screening,
         columns: ctx
             .securities()
             .iter()
@@ -340,8 +436,8 @@ pub fn analyze(
     };
     let mut active_year = None;
     let mut rows = Vec::new();
-    let mut series = Series::default();
-    for (t, values) in signals.chunks_exact(width).enumerate() {
+    let mut series: Vec<_> = signals.iter().map(|_| Series::default()).collect();
+    for t in 0..n {
         if stop.load(Ordering::Acquire) {
             return Err(EvalError::DataError("CNE5 cancelled".into()));
         }
@@ -359,9 +455,9 @@ pub fn analyze(
         }
         let from = rows.partition_point(|r| r.trade_date < date);
         let to = rows.partition_point(|r| r.trade_date <= date);
-        series.day(&panel, t, values, &rows[from..to]);
+        panel.analyze_day(t, &rows[from..to], signals, &mut series);
     }
-    Ok(series.finish(config))
+    Ok(series)
 }
 
 impl EvalContext<'_> {
