@@ -1,3 +1,4 @@
+mod feature;
 mod plan;
 use super::*;
 use FactorServiceError::InvalidInput;
@@ -9,7 +10,7 @@ const GRU_RUN_SELECT: &str = "SELECT
     r.task_id, r.mining_arena_id, r.study_id, r.segment_seq, r.config_hash, r.config_toml,
     r.trials_total, r.total_accepted,
     CASE WHEN r.training_plan_json IS NOT NULL
-        THEN coalesce(json_extract(r.training_plan_json,'$.selection_scope'),'all-stock')
+        THEN coalesce(json_extract(r.training_plan_json,'$.selection_scope'), json_extract(r.training_plan_json,'$.universe'),'all-stock')
     END AS selection_universe,
     CASE t.status
         WHEN 'pausing' THEN 'running'
@@ -196,6 +197,11 @@ impl FactorService {
         let c = &report.config;
         match (input.mining_arena_id, input.study_id) {
             (Some(arena_id), None) => {
+                if input.gru_config.feature_neutralize.is_some() {
+                    return Err(InvalidInput(
+                        "feature_neutralize requires a study GRU combine".into(),
+                    ));
+                }
                 if input.gru_config.scope_universe.is_some() || training_plan.is_some() {
                     return Err(InvalidInput(
                         "scope_universe requires a study GRU combine".into(),
@@ -321,6 +327,11 @@ impl FactorService {
             }
             (None, Some(study_id)) => {
                 let study = combine_study(tx, study_id, input.segment_seq)?;
+                if let Some(feature) = &input.gru_config.feature_neutralize {
+                    feature
+                        .validate_universe(&study.universe)
+                        .map_err(|e| InvalidInput(e.to_string()))?;
+                }
                 let sid = study.id;
                 let seq = study.current_segment_seq;
                 if input.factor_set_id.is_none() {
@@ -466,6 +477,10 @@ impl FactorService {
         input: CreateGruMiningRunInput<'_>,
         submitted_by: Option<&str>,
     ) -> Result<GruMiningRunRecord> {
+        let config = toml::from_str::<toml::Table>(input.config_toml).ok();
+        if let Some(cfg) = config.as_ref() {
+            feature::validate_stored_feature(tx, input.study_id, cfg)?;
+        }
         let (arena_id, study_id, seq, default_title) = match (input.mining_arena_id, input.study_id)
         {
             (Some(rid), None) => {
@@ -502,7 +517,6 @@ impl FactorService {
                     .into(),
             ));
         }
-        let config = toml::from_str::<toml::Table>(input.config_toml).ok();
         let title = config
             .as_ref()
             .and_then(|cfg| cfg.get("name"))

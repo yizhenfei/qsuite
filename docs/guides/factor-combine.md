@@ -42,6 +42,24 @@ qsuite combine run --factor-set "$SET_ID" --dry-run --json \
 
 预检结果中的 `selection_universe`、`train_universe` 和 `predict_universe` 分别表示选片、训练和预测的股票池。默认 `filtered` 仅输出子池内通过当日样本过滤的股票。`all` 复用子池拟合的变换参数，向母课题的可预测股票输出分数。模型报告可分别查看预测覆盖率和母池覆盖率。参见[分池建集、预测与盲测续滚](../design/factor-set-combine-scope.md)。
 
+## 输入特征中性化
+
+A 股股票组合可以在每日预处理后、模型训练或打分前，逐列扣除行业和指定风格的线性分量。训练、预测、导出、回测和留出审计都使用模型归档的配置。省略 `feature_neutralize` 或传 `null` 即关闭。
+
+```bash
+qsuite combine run --factor-set "$SET_ID" --model-type ic_ir_linear --dry-run --json \
+  --overrides '{"feature_neutralize":{"mode":"sector_size"}}'
+
+qsuite combine run --factor-set "$SET_ID" --model-type ic_ir_linear --dry-run --json \
+  --overrides '{"feature_neutralize":{"mode":"cne5","controls":"sector","cne5_styles":["size","resvol","liquidity","bp","momentum"]}}'
+```
+
+`sector_size` 使用当日申万一级行业和流通市值对数。`cne5` 依赖快照已经发布的 CNE5 暴露，默认去除行业与全部十维风格。`controls=none` 保留全局截距，省去行业控制。风格名、参数限制与缺失规则见[输入特征中性化设计](../design/combine-feature-neutralize.md#字段与默认值)。缺表、数据过期或必需交易日未覆盖时，预检会给出冲突原因。确认快照已更新后重新预检，去掉 `--dry-run` 提交。
+
+每列用自己的有效股票拟合，少于 30 只或残差自由度不足时当日该列缺失。折摘要的 `feature_neutralize` 记录样本外覆盖、缺失和退化情况。纯时序组合、加密市场及 ETF 不支持此设置。课题 GRU 单次训练使用 `gru_config.feature_neutralize`，搜索使用 `mine_config.walk_forward.feature_neutralize`。
+
+输入中性化会改变训练结果。`label_neutralize` 单独控制训练目标，`post_neutralize` 单独处理融合后的输出。输出风格秩相关仍需用评测结果检验。
+
 ## 可选的合成后中性化
 
 对 A 股股票截面，可在每日信号合成后、EMA 平滑前削弱市值和波动率暴露。以下命令预检联合中性化，保留行业均值，移除两个方向各 80% 的行业内线性暴露。

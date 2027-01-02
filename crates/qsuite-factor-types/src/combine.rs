@@ -1,3 +1,7 @@
+mod feature_neutralize;
+mod feature_summary;
+pub use feature_neutralize::*;
+pub use feature_summary::FeatureNeutralizeSummary;
 mod folds;
 pub use folds::*;
 mod sampling;
@@ -1356,6 +1360,7 @@ pub const COMBINE_CONFIG_FIELDS: &[&str] = &[
     "label_horizon",
     "label_mode",
     "preprocess",
+    "feature_neutralize",
     "label_neutralize",
     "sample_weight_mode",
     "ensemble_seeds",
@@ -1385,6 +1390,8 @@ pub struct CombineConfig {
     pub label_horizon: usize,
     pub label_mode: LabelMode,
     pub preprocess: FeaturePreprocess,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feature_neutralize: Option<FeatureNeutralizeConfig>,
     #[serde(default, skip_serializing_if = "is_default_label_neutralize")]
     pub label_neutralize: LabelNeutralize,
     #[serde(default, skip_serializing_if = "is_default_sample_weight_mode")]
@@ -1429,6 +1436,7 @@ impl Default for CombineConfig {
             label_horizon: 5,
             label_mode: LabelMode::CsRank,
             preprocess: FeaturePreprocess::CsZscore,
+            feature_neutralize: None,
             label_neutralize: LabelNeutralize::None,
             sample_weight_mode: SampleWeightMode::Uniform,
             ensemble_seeds: None,
@@ -1582,6 +1590,10 @@ impl CombineConfig {
         if let Some(scope) = &self.scope_universe {
             view["scope_universe"] = serde_json::Value::String(scope.clone());
         }
+        if let Some(feature) = &self.feature_neutralize {
+            view["feature_neutralize"] = serde_json::json!(feature);
+            view["feature_neutralize_version"] = FEATURE_NEUTRALIZE_VERSION.into();
+        }
         if let Some(pn) = &self.post_neutralize {
             view.as_object_mut()
                 .expect("linear hash view is object")
@@ -1662,6 +1674,9 @@ impl CombineConfig {
         if config.valid_window == 0 {
             config.lgbm.early_stopping_rounds = 0;
         }
+        if config.feature_neutralize.is_some() {
+            return serde_json::to_string(&("lgbm", config, FEATURE_NEUTRALIZE_VERSION));
+        }
         serde_json::to_string(&("lgbm", config))
     }
 
@@ -1720,6 +1735,7 @@ impl CombineConfig {
     pub fn projection(&self) -> Projection {
         Projection {
             preprocess: self.effective_preprocess(),
+            feature_neutralize: self.feature_neutralize.clone(),
             sampling: self.sampling(),
             signal_ema_halflife: self.signal_ema_halflife,
             post_neutralize: self.post_neutralize.clone(),
@@ -1754,6 +1770,9 @@ impl CombineConfig {
 
     pub fn validate_for_universe(&self, universe: &UniverseSpec) -> Result<(), CombineTypeError> {
         self.validate()?;
+        if let Some(feature) = &self.feature_neutralize {
+            feature.check_universe(universe)?;
+        }
         if self.scope_universe.is_some() && *universe != UniverseSpec::AllStock {
             return Err(CombineTypeError::InvalidConfig(
                 "scope_universe requires an all-stock parent".into(),
@@ -1766,6 +1785,19 @@ impl CombineConfig {
     }
 
     pub fn validate(&self) -> Result<(), CombineTypeError> {
+        if let Some(feature) = &self.feature_neutralize {
+            feature.validate()?;
+            if self.preprocess == FeaturePreprocess::TsZscore {
+                return Err(CombineTypeError::InvalidConfig(
+                    "feature_neutralize conflicts with preprocess=ts_zscore".into(),
+                ));
+            }
+            if self.label_mode == LabelMode::VolScaledReturn {
+                return Err(CombineTypeError::InvalidConfig(
+                    "feature_neutralize conflicts with label_mode=vol_scaled_return".into(),
+                ));
+            }
+        }
         if !self.is_zero_param_linear() {
             for (value, name) in [
                 (self.train_window, "train_window"),
@@ -1977,6 +2009,8 @@ pub struct CombineFactorMeta {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FoldSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feature_neutralize: Option<FeatureNeutralizeSummary>,
     pub fold_index: usize,
     pub train_start: TradeDate,
     pub train_end: TradeDate,

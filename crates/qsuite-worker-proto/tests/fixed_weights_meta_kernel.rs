@@ -82,7 +82,7 @@ fn synthetic_market() -> (TempDir, DataStore, Vec<TradeDate>) {
 
 #[test]
 fn protocol_v51_heterogeneous_meta_combine_eval_export_corr_and_depth_guard() {
-    assert_eq!(PROTOCOL_VERSION, 58);
+    assert_eq!(PROTOCOL_VERSION, 59);
     let (_dir, store, dates) = synthetic_market();
     #[cfg(feature = "backtest")]
     let manifest_id = qsuite_data_engine::DataEngine::new(store.clone())
@@ -161,6 +161,7 @@ fn protocol_v51_heterogeneous_meta_combine_eval_export_corr_and_depth_guard() {
         sampling: None,
         signal_ema_halflife: None,
         post_neutralize: None,
+        feature_neutralize: None,
         winsor_clip_sigma: Some(3.0),
         train_universe: UniverseSpec::AllStock,
         train_benchmark: bench,
@@ -272,6 +273,7 @@ fn protocol_v51_heterogeneous_meta_combine_eval_export_corr_and_depth_guard() {
         sampling: None,
         signal_ema_halflife: None,
         post_neutralize: None,
+        feature_neutralize: None,
         winsor_clip_sigma: Some(3.0),
         ts_norm_window: None,
         ts_zscore_col_indices: vec![],
@@ -312,6 +314,7 @@ fn protocol_v51_heterogeneous_meta_combine_eval_export_corr_and_depth_guard() {
         sampling: None,
         signal_ema_halflife: None,
         post_neutralize: None,
+        feature_neutralize: None,
         winsor_clip_sigma: Some(3.0),
         train_universe: UniverseSpec::AllStock,
         train_benchmark: bench,
@@ -384,6 +387,7 @@ fn protocol_v51_heterogeneous_meta_combine_eval_export_corr_and_depth_guard() {
             sampling: None,
             signal_ema_halflife: None,
             post_neutralize: None,
+            feature_neutralize: None,
             winsor_clip_sigma: Some(3.0),
             train_universe: UniverseSpec::AllStock,
             train_benchmark: bench,
@@ -495,6 +499,7 @@ fn run_combine_vs_eval_combine_two_layer_ema_bit_exact_parity_and_warmup() {
         sampling: None,
         signal_ema_halflife: Some(2.0),
         post_neutralize: None,
+        feature_neutralize: None,
         winsor_clip_sigma: Some(3.0),
         train_universe: UniverseSpec::AllStock,
         train_benchmark: bench,
@@ -566,6 +571,7 @@ fn run_combine_vs_eval_combine_two_layer_ema_bit_exact_parity_and_warmup() {
             sampling,
             signal_ema_halflife,
             post_neutralize,
+            feature_neutralize,
             winsor_clip_sigma,
             train_universe,
             train_benchmark,
@@ -583,6 +589,7 @@ fn run_combine_vs_eval_combine_two_layer_ema_bit_exact_parity_and_warmup() {
             sampling,
             signal_ema_halflife,
             post_neutralize,
+            feature_neutralize,
             winsor_clip_sigma,
             train_universe,
             train_benchmark,
@@ -609,6 +616,7 @@ fn run_combine_vs_eval_combine_two_layer_ema_bit_exact_parity_and_warmup() {
         sampling: None,
         signal_ema_halflife: Some(2.0),
         post_neutralize: None,
+        feature_neutralize: None,
         winsor_clip_sigma: Some(3.0),
         ts_norm_window: None,
         ts_zscore_col_indices: vec![],
@@ -745,6 +753,7 @@ fn protocol_pack_affinity_rebase_verify_and_eval_memory_coverage() {
         preprocess: FeaturePreprocess::CsZscore,
         sampling: None,
         signal_ema_halflife: Some(2.0),
+        feature_neutralize: None,
         post_neutralize: Some(PostNeutralizeConfig {
             style: PostNeutralizeStyle::Vol,
             lookback_days: 10,
@@ -782,6 +791,7 @@ fn protocol_pack_affinity_rebase_verify_and_eval_memory_coverage() {
         preprocess: FeaturePreprocess::CsZscore,
         sampling: None,
         signal_ema_halflife: Some(2.0),
+        feature_neutralize: None,
         post_neutralize: Some(PostNeutralizeConfig {
             style: PostNeutralizeStyle::Vol,
             lookback_days: 10,
@@ -879,6 +889,7 @@ fn protocol_pack_affinity_rebase_verify_and_eval_memory_coverage() {
         sampling: None,
         signal_ema_halflife: None,
         post_neutralize: None,
+        feature_neutralize: None,
         winsor_clip_sigma: Some(3.0),
         ts_norm_window: None,
         ts_zscore_col_indices: vec![],
@@ -964,6 +975,7 @@ fn protocol_pack_affinity_rebase_verify_and_eval_memory_coverage() {
             sampling: None,
             signal_ema_halflife: None,
             post_neutralize: None,
+            feature_neutralize: None,
             winsor_clip_sigma: Some(3.0),
             train_universe: UniverseSpec::AllStock,
             train_benchmark: bench,
@@ -991,6 +1003,7 @@ fn protocol_pack_affinity_rebase_verify_and_eval_memory_coverage() {
             sampling: None,
             signal_ema_halflife: None,
             post_neutralize: None,
+            feature_neutralize: None,
             winsor_clip_sigma: Some(3.0),
             train_universe: UniverseSpec::AllStock,
             train_benchmark: bench,
@@ -1084,6 +1097,7 @@ fn eval_combine_and_corr_matrix_later_window_ema_extension_and_progress() {
         sampling: None,
         signal_ema_halflife: Some(2.0),
         post_neutralize: None,
+        feature_neutralize: None,
         winsor_clip_sigma: Some(3.0),
         train_universe: UniverseSpec::AllStock,
         train_benchmark: bench,
@@ -1170,6 +1184,7 @@ fn eval_combine_and_corr_matrix_later_window_ema_extension_and_progress() {
         sampling: None,
         signal_ema_halflife: Some(2.0),
         post_neutralize: None,
+        feature_neutralize: None,
         winsor_clip_sigma: Some(3.0),
         train_universe: UniverseSpec::AllStock,
         train_benchmark: bench,
@@ -1197,6 +1212,7 @@ fn eval_combine_and_corr_matrix_later_window_ema_extension_and_progress() {
         sampling: None,
         signal_ema_halflife: Some(2.0),
         post_neutralize: None,
+        feature_neutralize: None,
         winsor_clip_sigma: Some(3.0),
         ts_norm_window: None,
         ts_zscore_col_indices: vec![],

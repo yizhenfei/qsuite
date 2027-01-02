@@ -52,6 +52,11 @@ impl KernelSession<'_> {
         stop: &AtomicBool,
     ) -> Result<qsuite_factor_types::combine::TsCombineReport, ProtoError> {
         check_stop(stop)?;
+        if req.combine_config.feature_neutralize.is_some() {
+            return Err(ProtoError::Invalid(
+                "feature_neutralize is not supported on market crypto",
+            ));
+        }
         let ids = parse_instruments(&req.instruments)?;
         let mut inputs = Vec::with_capacity(req.inputs.len());
         let mut fields = FieldSet::new();
@@ -97,6 +102,11 @@ impl KernelSession<'_> {
         stop: &AtomicBool,
     ) -> Result<RunCryptoGruOutput, ProtoError> {
         check_stop(stop)?;
+        if req.gru_config.feature_neutralize.is_some() {
+            return Err(ProtoError::Invalid(
+                "feature_neutralize is not supported on market crypto",
+            ));
+        }
         let ids = parse_instruments(&req.instruments)?;
         let mut extras = Vec::with_capacity(req.extra_factors.len());
         let mut fields = FieldSet::new();

@@ -146,6 +146,8 @@ pub struct ComputeDemandSpec {
     pub required_target_abi: Option<WorkerTargetAbi>,
     #[serde(default)]
     pub min_memory_mb: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feature_millis_per_unit: Option<u64>,
 }
 
 pub type ComputeDemandSpecKey = (
@@ -169,6 +171,7 @@ impl ComputeDemandSpec {
             required_gru_backend: None,
             required_target_abi: None,
             min_memory_mb: 0,
+            feature_millis_per_unit: None,
         }
     }
 
@@ -192,13 +195,57 @@ impl ComputeDemandSpec {
             ComputeRequest::CompileStrategy(r) => Some(r.target_abi.clone()),
             _ => None,
         };
-        Self {
+        let mut spec = Self {
+            feature_millis_per_unit: None,
             kind: req.kind(),
             requires_lightgbm: req.requires_lightgbm(),
             required_gru_backend,
             required_target_abi,
             min_memory_mb,
+        };
+        let days = |start, end| crate::estimate_trading_days(start, end, None);
+        let demand = match req {
+            ComputeRequest::RunCombine(r) => {
+                r.feature_demand(days(r.segment_start, r.segment_end), 5000)
+            }
+            ComputeRequest::RunGruTrain(r) => crate::FeatureDemand::gru(
+                &r.gru_config,
+                r.extra_factors.len(),
+                &r.factor_set_slices,
+                days(r.eval.start, r.eval.end),
+                5000,
+            ),
+            ComputeRequest::EvalGru(r) => {
+                crate::FeatureDemand::eval_gru(&r.task, days(r.eval.start, r.eval.end), 5000)
+            }
+            ComputeRequest::EvalCombine(r) => {
+                r.feature_demand(days(r.segment_start, r.segment_end), 5000)
+            }
+            ComputeRequest::ExportFactorScores(r) => crate::FeatureDemand::source(
+                &r.source,
+                days(r.window_start, Some(r.window_end)),
+                5000,
+            ),
+            ComputeRequest::EvalFactorCne5(r) => {
+                crate::FeatureDemand::source(&r.source, days(r.eval.start, r.eval.end), 5000)
+            }
+            ComputeRequest::RunBacktest(r) => {
+                r.mounted_factors
+                    .iter()
+                    .fold(crate::FeatureDemand::default(), |sum, f| {
+                        sum.merge(crate::FeatureDemand::source(
+                            &f.source,
+                            days(r.start_date, r.end_date),
+                            5000,
+                        ))
+                    })
+            }
+            _ => crate::FeatureDemand::default(),
+        };
+        if demand.core_millis > 0 {
+            demand.apply(&mut spec, req.estimated_units());
         }
+        spec
     }
 
     pub fn key(&self) -> ComputeDemandSpecKey {
@@ -962,6 +1009,8 @@ pub struct EvalCombineRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub post_neutralize: Option<qsuite_factor_types::combine::PostNeutralizeConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feature_neutralize: Option<qsuite_factor_types::combine::FeatureNeutralizeConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub winsor_clip_sigma: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ts_norm_window: Option<usize>,
@@ -991,6 +1040,10 @@ impl EvalCombineRequest {
             || [self.signal_ema_halflife, self.winsor_clip_sigma]
                 .into_iter()
                 .any(|v| v.is_some_and(|x| !x.is_finite() || x <= 0.0))
+            || invalid_feature(
+                self.feature_neutralize.as_ref(),
+                &self.eval_template.universe,
+            )
             || self.post_neutralize.as_ref().is_some_and(|p| {
                 p.validate_for_universe(&self.eval_template.universe)
                     .is_err()
@@ -2085,6 +2138,8 @@ pub enum WireFactorSource {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         post_neutralize: Option<qsuite_factor_types::combine::PostNeutralizeConfig>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        feature_neutralize: Option<qsuite_factor_types::combine::FeatureNeutralizeConfig>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         winsor_clip_sigma: Option<f64>,
         train_universe: UniverseSpec,
         train_benchmark: SecurityId,
@@ -2102,6 +2157,27 @@ pub enum WireFactorSource {
         model_blob: BlobRef,
     },
 }
+pub(crate) fn invalid_feature(
+    config: Option<&qsuite_factor_types::combine::FeatureNeutralizeConfig>,
+    universe: &UniverseSpec,
+) -> bool {
+    config.is_some_and(|c| c.validate_universe(&universe.to_string()).is_err())
+}
+
+pub(crate) fn feed_feature_identity(
+    h: &mut sha2::Sha256,
+    config: Option<&qsuite_factor_types::combine::FeatureNeutralizeConfig>,
+) {
+    use sha2::Digest;
+    if let Some(c) = config {
+        let extension =
+            serde_json::to_vec(&(qsuite_factor_types::combine::FEATURE_NEUTRALIZE_VERSION, c))
+                .expect("feature_neutralize config");
+        h.update((extension.len() as u64).to_le_bytes());
+        h.update(extension);
+    }
+}
+
 fn check_archived_scope(scope: &str, train: &UniverseSpec) -> Result<(), ProtoError> {
     if matches!(train, UniverseSpec::Index(id) if id.to_string() == scope) {
         Ok(())
@@ -2213,6 +2289,7 @@ impl WireFactorSource {
                 sampling,
                 signal_ema_halflife,
                 post_neutralize,
+                feature_neutralize,
                 winsor_clip_sigma,
                 train_universe,
                 train_benchmark,
@@ -2237,6 +2314,7 @@ impl WireFactorSource {
                     sampling: sampling.clone(),
                     signal_ema_halflife: *signal_ema_halflife,
                     post_neutralize: post_neutralize.clone(),
+                    feature_neutralize: feature_neutralize.clone(),
                     winsor_clip_sigma: *winsor_clip_sigma,
                     train_universe: train_universe.clone(),
                     train_benchmark: *train_benchmark,
@@ -2310,6 +2388,9 @@ impl WireFactorSource {
                 train_universe,
                 ..
             } => {
+                if invalid_feature(gru_config.feature_neutralize.as_ref(), train_universe) {
+                    return Err(ProtoError::Invalid("invalid GRU feature_neutralize"));
+                }
                 if let Some(scope) = gru_config.scope_universe.as_deref() {
                     check_archived_scope(scope, train_universe)?;
                 }
@@ -2320,6 +2401,7 @@ impl WireFactorSource {
             preprocess,
             signal_ema_halflife,
             post_neutralize,
+            feature_neutralize,
             winsor_clip_sigma,
             train_universe,
             leg_sources,
@@ -2330,6 +2412,7 @@ impl WireFactorSource {
                 || [signal_ema_halflife, winsor_clip_sigma]
                     .into_iter()
                     .any(|v| v.is_some_and(|x| !x.is_finite() || x <= 0.0))
+                || invalid_feature(feature_neutralize.as_ref(), train_universe)
                 || post_neutralize
                     .as_ref()
                     .is_some_and(|p| p.validate_for_universe(train_universe).is_err())
@@ -2380,6 +2463,7 @@ impl WireFactorSource {
                 sampling,
                 signal_ema_halflife,
                 post_neutralize,
+                feature_neutralize,
                 winsor_clip_sigma,
                 train_universe,
                 train_benchmark,
@@ -2420,6 +2504,7 @@ impl WireFactorSource {
                         .unwrap_or(u64::MAX)
                         .to_le_bytes(),
                 );
+                feed_feature_identity(h, feature_neutralize.as_ref());
                 if let Some(pn) = post_neutralize {
                     feed(h, b"post_neutralize");
                     feed(h, pn.style.to_string().as_bytes());
@@ -2478,6 +2563,7 @@ impl WireFactorSource {
                 ..
             } => {
                 feed(h, b"gru");
+                feed_feature_identity(h, gru_config.feature_neutralize.as_ref());
                 feed(h, spec_hash.as_bytes());
                 feed(
                     h,
@@ -2775,6 +2861,7 @@ fn signal_affinity_scope(
             sampling,
             signal_ema_halflife,
             post_neutralize,
+            feature_neutralize,
             winsor_clip_sigma,
             train_universe,
             train_benchmark,
@@ -2815,6 +2902,7 @@ fn signal_affinity_scope(
                     .unwrap_or(u64::MAX)
                     .to_le_bytes(),
             );
+            feed_feature_identity(&mut h, feature_neutralize.as_ref());
             if let Some(pn) = post_neutralize {
                 feed(&mut h, b"post_neutralize");
                 feed(&mut h, pn.style.to_string().as_bytes());
@@ -2873,6 +2961,7 @@ fn signal_affinity_scope(
             ..
         } => {
             feed(&mut h, b"gru");
+            feed_feature_identity(&mut h, gru_config.feature_neutralize.as_ref());
             feed(&mut h, spec_hash.as_bytes());
             feed(
                 &mut h,
@@ -3076,6 +3165,7 @@ impl RunBacktestRequest {
                 sampling,
                 signal_ema_halflife,
                 post_neutralize,
+                feature_neutralize,
                 winsor_clip_sigma,
                 train_universe,
                 train_benchmark,
@@ -3103,6 +3193,7 @@ impl RunBacktestRequest {
                     }
                 }
                 h.update([u8::from(post_neutralize.is_some())]);
+                feed_feature_identity(&mut h, feature_neutralize.as_ref());
                 if let Some(pn) = post_neutralize {
                     feed(&mut h, pn.style.to_string().as_bytes());
                     h.update((pn.lookback_days as u64).to_le_bytes());
@@ -3164,6 +3255,7 @@ impl RunBacktestRequest {
                 model_blob: _,
             } => {
                 feed(&mut h, b"gru");
+                feed_feature_identity(&mut h, gru_config.feature_neutralize.as_ref());
                 feed(&mut h, spec_hash.as_bytes());
                 feed(
                     &mut h,
@@ -3634,6 +3726,7 @@ fn gru_device_and_lightgbm_requirements() {
                     sampling: None,
                     signal_ema_halflife: None,
                     post_neutralize: None,
+                    feature_neutralize: None,
                     winsor_clip_sigma: None,
                     train_universe: eval.universe.clone(),
                     train_benchmark: eval.resolved_benchmark(),
@@ -3801,6 +3894,7 @@ fn affinity_model() -> WireBacktestFactor {
             sampling: None,
             signal_ema_halflife: None,
             post_neutralize: None,
+            feature_neutralize: None,
             winsor_clip_sigma: None,
             train_universe: UniverseSpec::AllStock,
             train_benchmark: "000300.SH".parse().unwrap(),
@@ -3914,6 +4008,7 @@ fn model_attachments_omit_inline_payloads_and_hash_content_not_offset() {
         sampling: None,
         signal_ema_halflife: None,
         post_neutralize: None,
+        feature_neutralize: None,
         winsor_clip_sigma: None,
         ts_norm_window: None,
         ts_zscore_col_indices: vec![],
@@ -4016,6 +4111,7 @@ fn model_attachments_omit_inline_payloads_and_hash_content_not_offset() {
                         sampling: None,
                         signal_ema_halflife: None,
                         post_neutralize: None,
+                        feature_neutralize: None,
                         winsor_clip_sigma: None,
                         train_universe: UniverseSpec::AllStock,
                         train_benchmark: "000300.SH".parse().unwrap(),
@@ -4420,6 +4516,7 @@ fn combine_affinity_scope_tracks_winsor_clip_sigma() {
         sampling: None,
         signal_ema_halflife: Some(3.0),
         post_neutralize: None,
+        feature_neutralize: None,
         winsor_clip_sigma: sigma,
         train_universe: UniverseSpec::AllStock,
         train_benchmark: bench,

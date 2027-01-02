@@ -6598,6 +6598,7 @@ fn autoscaler_retry_backoff_transition_and_prefetch_forecast_conservation_bounda
             run_epoch: 1,
             stage: "rank_corr".into(),
             spec: crate::cluster::ComputeDemandSpec {
+                feature_millis_per_unit: None,
                 kind: ComputeKind::RankCorrelation,
                 min_memory_mb: 67,
                 requires_lightgbm: false,

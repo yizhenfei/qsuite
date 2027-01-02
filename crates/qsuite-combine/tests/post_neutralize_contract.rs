@@ -46,7 +46,7 @@ fn post_neutralize_defaults_and_field_dependencies_match_each_target() {
                 continue;
             }
             p.validate().unwrap();
-            let fields = combine_fields_for_projection(&[], Some(&p));
+            let fields = combine_fields_for_projection(&[], Some(&p), None);
             assert_eq!(fields.contains(&AdjClose), style.has_vol());
             assert_eq!(
                 fields.contains(&CircCap),

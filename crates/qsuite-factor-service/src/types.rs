@@ -1504,6 +1504,15 @@ controlled_enum!(StudyCombineRunStatus,"snake_case",Queued=>"queued",Running=>"r
 pub trait CombineCalendarSource: fmt::Debug + Send + Sync {
     fn trading_dates(&self, snapshot: Option<&str>) -> Option<Vec<TradeDate>>;
 
+    fn cne5_observation_digest(
+        &self,
+        snapshot: &str,
+        dates: &[TradeDate],
+    ) -> Result<String, String> {
+        let _ = (snapshot, dates);
+        Err("CNE5 observation metadata unavailable".into())
+    }
+
     fn current_snapshot(&self) -> Option<String> {
         None
     }

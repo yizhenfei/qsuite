@@ -12,6 +12,8 @@ qsuite-core.workspace = true
 qsuite-data-engine.workspace = true
 qsuite-factor.workspace = true
 qsuite-eval.workspace = true
+qsuite-risk-cne5.workspace = true
+qsuite-store.workspace = true
 qsuite-lgbm.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -21,9 +23,6 @@ zstd.workspace = true
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 rustix.workspace = true
-
-[dev-dependencies]
-qsuite-store.workspace = true
 
 [lints]
 workspace = true

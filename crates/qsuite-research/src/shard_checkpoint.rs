@@ -280,7 +280,7 @@ pub fn compute_combine_plan_hash(
     ranges: &[Range<usize>],
     snapshot_ref: Option<&str>,
 ) -> Result<String, qsuite_factor_service::FactorServiceError> {
-    let payload = serde_json::json!({
+    let mut payload = serde_json::json!({
         "segment_start": segment_start.to_string(),
         "segment_end": segment_end.map(|d| d.to_string()),
         "eval_template": eval_template,
@@ -295,6 +295,10 @@ pub fn compute_combine_plan_hash(
         "shard_ranges": ranges.iter().map(|r| (r.start, r.end)).collect::<Vec<_>>(),
         "snapshot_ref": snapshot_ref,
     });
+    if combine_config.feature_neutralize.is_some() {
+        payload["feature_neutralize_version"] =
+            qsuite_factor_types::combine::FEATURE_NEUTRALIZE_VERSION.into();
+    }
     let bytes = serde_json::to_vec(&payload)?;
     Ok(format!("{:x}", Sha256::digest(bytes)))
 }

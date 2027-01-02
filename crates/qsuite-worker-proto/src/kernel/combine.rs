@@ -159,7 +159,7 @@ pub(super) fn compute_wire_source_signals_on_eval(
                 benchmark: Some(*train_benchmark),
                 min_list_days: *train_min_list_days,
                 warmup_days: warmup,
-                fields: qsuite_gru::feature_fields(gru_config.feature_set, &extras),
+                fields: qsuite_gru::feature_fields_for_config(gru_config, &extras),
                 sim_context: None,
             })?;
             check_stop(stop)?;
@@ -179,6 +179,7 @@ pub(super) fn compute_wire_source_signals_on_eval(
             sampling,
             signal_ema_halflife,
             post_neutralize,
+            feature_neutralize,
             winsor_clip_sigma,
             train_universe,
             train_benchmark,
@@ -212,6 +213,7 @@ pub(super) fn compute_wire_source_signals_on_eval(
                 sampling: sampling.clone(),
                 signal_ema_halflife: *signal_ema_halflife,
                 post_neutralize: post_neutralize.clone(),
+                feature_neutralize: feature_neutralize.clone(),
                 winsor_clip_sigma: *winsor_clip_sigma,
                 ts_norm_window: *ts_norm_window,
                 ts_zscore_col_indices: ts_zscore_col_indices.clone(),
@@ -228,7 +230,11 @@ pub(super) fn compute_wire_source_signals_on_eval(
                     *ts_norm_window,
                     post_neutralize.as_ref(),
                 );
-                let fields = combine_fields_for_projection(&checked, post_neutralize.as_ref());
+                let fields = combine_fields_for_projection(
+                    &checked,
+                    post_neutralize.as_ref(),
+                    feature_neutralize.as_ref(),
+                );
                 let mut child = data.fork_admitted_session();
                 let view = child.prepare(&DataRequest {
                     eval_start: pred_start,
@@ -281,7 +287,11 @@ pub(super) fn compute_wire_source_signals_on_eval(
                 }
                 let leg_refs: Vec<&DailySignals> = leg_outputs.iter().collect();
                 let warmup = post_neutralize.as_ref().map_or(0, |p| p.warmup_days());
-                let fields = combine_fields_for_projection(&[], post_neutralize.as_ref());
+                let fields = combine_fields_for_projection(
+                    &[],
+                    post_neutralize.as_ref(),
+                    feature_neutralize.as_ref(),
+                );
                 let mut child = data.fork_admitted_session();
                 let view = child.prepare(&DataRequest {
                     eval_start: pred_start,
@@ -474,8 +484,11 @@ impl KernelSession<'_> {
                     .as_ref()
                     .map_or(0, |p| p.warmup_days()),
             );
-            let fields =
-                combine_fields_for_projection(&[], req.combine_config.post_neutralize.as_ref());
+            let fields = combine_fields_for_projection(
+                &[],
+                req.combine_config.post_neutralize.as_ref(),
+                req.combine_config.feature_neutralize.as_ref(),
+            );
             let mut pred_engine = self.data.fork_admitted_session();
             let ctx = EvalContext::prepare(self.data, &eval, warmup, fields)?;
             let obs_start = ctx.obs_dates().first().copied().unwrap_or(eval.start);
@@ -894,7 +907,11 @@ impl KernelSession<'_> {
         )?;
         if !req.leg_sources.is_empty() {
             let warmup = wire_legs_warmup_days(&req.leg_sources, req.post_neutralize.as_ref())?;
-            let fields = combine_fields_for_projection(&[], req.post_neutralize.as_ref());
+            let fields = combine_fields_for_projection(
+                &[],
+                req.post_neutralize.as_ref(),
+                req.feature_neutralize.as_ref(),
+            );
             check_stop(stop)?;
             let earliest = fold_models.iter().map(|m| m.pred_start).min().unwrap();
             let lease = self
@@ -938,6 +955,7 @@ impl KernelSession<'_> {
                 sampling: req.sampling,
                 signal_ema_halflife: req.signal_ema_halflife,
                 post_neutralize: req.post_neutralize,
+                feature_neutralize: req.feature_neutralize,
                 winsor_clip_sigma: req.winsor_clip_sigma,
                 ts_norm_window: req.ts_norm_window,
                 ts_zscore_col_indices: req.ts_zscore_col_indices,
@@ -1005,7 +1023,11 @@ impl KernelSession<'_> {
             req.ts_norm_window,
             req.post_neutralize.as_ref(),
         );
-        let fields = combine_fields_for_projection(&checked, req.post_neutralize.as_ref());
+        let fields = combine_fields_for_projection(
+            &checked,
+            req.post_neutralize.as_ref(),
+            req.feature_neutralize.as_ref(),
+        );
         check_stop(stop)?;
         let earliest = fold_models.iter().map(|m| m.pred_start).min().unwrap();
         let mut pred_engine = self.data.fork_admitted_session();
@@ -1023,6 +1045,7 @@ impl KernelSession<'_> {
             sampling: req.sampling,
             signal_ema_halflife: req.signal_ema_halflife,
             post_neutralize: req.post_neutralize,
+            feature_neutralize: req.feature_neutralize,
             winsor_clip_sigma: req.winsor_clip_sigma,
             ts_norm_window: req.ts_norm_window,
             ts_zscore_col_indices: req.ts_zscore_col_indices,

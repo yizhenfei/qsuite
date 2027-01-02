@@ -4167,6 +4167,7 @@ fn capability_aware_forecasts_deduct_atomically_reject_stale_seq_and_verify_loca
     let (_dir, c) = cluster();
     let mac = WorkerTargetAbi::for_target("macos", "aarch64");
     let gru_spec = ComputeDemandSpec {
+        feature_millis_per_unit: None,
         kind: ComputeKind::RunGruTrain,
         requires_lightgbm: false,
         required_gru_backend: Some(GruBackendCapability::Cuda),
@@ -4174,6 +4175,7 @@ fn capability_aware_forecasts_deduct_atomically_reject_stale_seq_and_verify_loca
         min_memory_mb: 16384,
     };
     let bt_spec = ComputeDemandSpec {
+        feature_millis_per_unit: None,
         kind: ComputeKind::RunBacktest,
         requires_lightgbm: true,
         required_gru_backend: None,
@@ -4763,6 +4765,7 @@ fn linear_combine_routes_without_lightgbm_and_uses_separate_cost_bucket() {
         sampling: None,
         signal_ema_halflife: None,
         post_neutralize: None,
+        feature_neutralize: None,
         winsor_clip_sigma: None,
         ts_norm_window: None,
         ts_zscore_col_indices: vec![],
@@ -5230,6 +5233,7 @@ fn heavy_mounted_factors() -> Vec<WireBacktestFactor> {
                 sampling: None,
                 signal_ema_halflife: None,
                 post_neutralize: None,
+                feature_neutralize: None,
                 winsor_clip_sigma: None,
                 train_universe: qsuite_eval::UniverseSpec::AllStock,
                 train_benchmark: "000300.SH".parse().unwrap(),

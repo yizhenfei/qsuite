@@ -295,6 +295,7 @@ impl KernelSession<'_> {
                 sampling,
                 signal_ema_halflife,
                 post_neutralize,
+                feature_neutralize,
                 winsor_clip_sigma,
                 train_universe,
                 train_benchmark,
@@ -322,6 +323,7 @@ impl KernelSession<'_> {
                         sampling.as_ref(),
                         signal_ema_halflife,
                         post_neutralize.as_ref(),
+                        feature_neutralize.as_ref(),
                         winsor_clip_sigma,
                         &train_universe,
                         train_benchmark,
@@ -373,6 +375,7 @@ impl KernelSession<'_> {
                         let fields = qsuite_combine::combine_fields_for_projection(
                             &[],
                             post_neutralize.as_ref(),
+                            feature_neutralize.as_ref(),
                         );
                         let view = data.prepare(&DataRequest {
                             eval_start,
@@ -399,6 +402,7 @@ impl KernelSession<'_> {
                                 sampling,
                                 signal_ema_halflife,
                                 post_neutralize,
+                                feature_neutralize,
                                 winsor_clip_sigma,
                                 ts_norm_window,
                                 ts_zscore_col_indices,
@@ -447,6 +451,7 @@ impl KernelSession<'_> {
                         sampling.as_ref(),
                         signal_ema_halflife,
                         post_neutralize.as_ref(),
+                        feature_neutralize.as_ref(),
                         winsor_clip_sigma,
                         &train_universe,
                         train_benchmark,
@@ -477,6 +482,7 @@ impl KernelSession<'_> {
                         let fields = qsuite_combine::combine_fields_for_projection(
                             &unified_checked,
                             post_neutralize.as_ref(),
+                            feature_neutralize.as_ref(),
                         );
                         let earliest = fold_models
                             .iter()
@@ -518,6 +524,7 @@ impl KernelSession<'_> {
                                 sampling,
                                 signal_ema_halflife,
                                 post_neutralize,
+                                feature_neutralize,
                                 winsor_clip_sigma,
                                 ts_norm_window,
                                 ts_zscore_col_indices,
@@ -593,7 +600,7 @@ impl KernelSession<'_> {
                         benchmark: Some(train_benchmark),
                         min_list_days: train_min_list_days,
                         warmup_days: warmup,
-                        fields: qsuite_gru::feature_fields(gru_config.feature_set, &extras),
+                        fields: qsuite_gru::feature_fields_for_config(&gru_config, &extras),
                         sim_context: None,
                     })?;
                     check_stop(stop)?;
@@ -917,6 +924,7 @@ mod tests {
                 sampling: cfg.sampling(),
                 signal_ema_halflife: cfg.signal_ema_halflife,
                 post_neutralize: cfg.post_neutralize.clone(),
+                feature_neutralize: cfg.feature_neutralize.clone(),
                 winsor_clip_sigma: cfg.effective_winsor_clip_sigma(),
                 ts_norm_window: cfg.ts_norm_window,
                 ts_zscore_col_indices: vec![],
@@ -1006,6 +1014,7 @@ mod tests {
                 sampling: cfg.sampling(),
                 signal_ema_halflife: Some(3.0),
                 post_neutralize: cfg.post_neutralize.clone(),
+                feature_neutralize: cfg.feature_neutralize.clone(),
                 winsor_clip_sigma: cfg.effective_winsor_clip_sigma(),
                 ts_norm_window: cfg.ts_norm_window,
                 ts_zscore_col_indices: vec![],
@@ -1046,6 +1055,7 @@ mod tests {
                 sampling: cfg.sampling(),
                 signal_ema_halflife: cfg.signal_ema_halflife,
                 post_neutralize: cfg.post_neutralize.clone(),
+                feature_neutralize: cfg.feature_neutralize.clone(),
                 winsor_clip_sigma: cfg.effective_winsor_clip_sigma(),
                 train_universe: eval.universe.clone(),
                 train_benchmark: eval.resolved_benchmark(),
@@ -1266,6 +1276,7 @@ mod tests {
                 method: LinearMethod::EqualRank,
                 ..Default::default()
             }),
+            feature_neutralize: None,
             post_neutralize: Some(pn.clone()),
             ..Default::default()
         };
@@ -1319,6 +1330,7 @@ mod tests {
                 preprocess: cfg.effective_preprocess(),
                 sampling: cfg.sampling(),
                 signal_ema_halflife: cfg.signal_ema_halflife,
+                feature_neutralize: None,
                 post_neutralize: Some(PostNeutralizeConfig {
                     style: PostNeutralizeStyle::Vol,
                     lookback_days: 20,
@@ -1352,6 +1364,7 @@ mod tests {
                 preprocess: cfg.effective_preprocess(),
                 sampling: cfg.sampling(),
                 signal_ema_halflife: cfg.signal_ema_halflife,
+                feature_neutralize: None,
                 post_neutralize: Some(pn.clone()),
                 winsor_clip_sigma: cfg.effective_winsor_clip_sigma(),
                 ts_norm_window: None,
@@ -1395,6 +1408,7 @@ mod tests {
                 preprocess: cfg.effective_preprocess(),
                 sampling: cfg.sampling(),
                 signal_ema_halflife: cfg.signal_ema_halflife,
+                feature_neutralize: None,
                 post_neutralize: Some(pn.clone()),
                 winsor_clip_sigma: cfg.effective_winsor_clip_sigma(),
                 train_universe: eval.universe.clone(),
@@ -1453,6 +1467,7 @@ mod tests {
         let fields = qsuite_combine::combine_fields_for_projection(
             &unified_checked,
             cfg.post_neutralize.as_ref(),
+            cfg.feature_neutralize.as_ref(),
         );
         let view = engine
             .prepare(&DataRequest {
@@ -1565,6 +1580,7 @@ mod tests {
                 preprocess: cfg.effective_preprocess(),
                 sampling: cfg.sampling(),
                 signal_ema_halflife: cfg.signal_ema_halflife,
+                feature_neutralize: None,
                 post_neutralize: Some(bad_pn.clone()),
                 winsor_clip_sigma: cfg.effective_winsor_clip_sigma(),
                 ts_norm_window: None,
@@ -1600,6 +1616,7 @@ mod tests {
                     preprocess: cfg.effective_preprocess(),
                     sampling: cfg.sampling(),
                     signal_ema_halflife: cfg.signal_ema_halflife,
+                    feature_neutralize: None,
                     post_neutralize: Some(bad_pn.clone()),
                     winsor_clip_sigma: cfg.effective_winsor_clip_sigma(),
                     train_universe: eval.universe.clone(),

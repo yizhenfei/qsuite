@@ -1,5 +1,6 @@
 #![allow(clippy::float_arithmetic, clippy::float_cmp, clippy::float_cmp_const)]
 
+mod feature;
 mod parallel;
 mod window;
 pub use parallel::CombineThreadLease;
@@ -58,8 +59,12 @@ pub fn combine_fields(checked: &[CheckedFactor]) -> FieldSet {
 pub fn combine_fields_for_projection(
     checked: &[CheckedFactor],
     post_neutralize: Option<&PostNeutralizeConfig>,
+    feature_neutralize: Option<&crate::FeatureNeutralizeConfig>,
 ) -> FieldSet {
     let mut fields = combine_fields(checked);
+    if feature_neutralize.is_some_and(|cfg| !cfg.is_cne5()) {
+        fields.insert(BuiltinField::CircCap);
+    }
     if let Some(cfg) = post_neutralize {
         if cfg.style.has_vol() {
             fields.insert(BuiltinField::AdjClose);
@@ -80,7 +85,11 @@ pub fn combine_fields_with_extra(
     extra_checked: &[CheckedFactor],
     config: &CombineConfig,
 ) -> FieldSet {
-    let mut fields = combine_fields_for_projection(checked, config.post_neutralize.as_ref());
+    let mut fields = combine_fields_for_projection(
+        checked,
+        config.post_neutralize.as_ref(),
+        config.feature_neutralize.as_ref(),
+    );
     for c in extra_checked {
         for &f in FieldSet::from_checked(c).iter() {
             fields.insert(f);
@@ -965,7 +974,15 @@ fn score_cell(
     matrix: &[f32],
     sample: usize,
     features: usize,
+    projected: bool,
 ) -> bool {
+    if projected
+        && !matrix[sample * features..(sample + 1) * features]
+            .iter()
+            .any(|x| x.is_finite())
+    {
+        return false;
+    }
     let Some(pool) = pool else { return true };
     if pool.policy.scope_universe.is_none() {
         return pool.predicts(cell);
@@ -1116,7 +1133,12 @@ fn combo_hash(
         ))
     }
     .map_err(|err| CombineError::Data(format!("cannot fingerprint combination: {err}")))?;
-    Ok(format!("{:x}", Sha256::digest(bytes)))
+    let mut digest = Sha256::new();
+    digest.update(bytes);
+    if combine_config.feature_neutralize.is_some() {
+        digest.update(crate::FEATURE_NEUTRALIZE_VERSION);
+    }
+    Ok(format!("{:x}", digest.finalize()))
 }
 
 fn normalize_importance_with_models(
@@ -1977,6 +1999,7 @@ struct FoldDatasetBundle {
 }
 
 struct FoldJob {
+    feature_neutralize: Option<crate::FeatureNeutralizeSummary>,
     fold_index: usize,
     slice_seq: Option<usize>,
     active_indices: Option<Vec<u16>>,
@@ -2156,6 +2179,7 @@ fn execute_fold_job(
             active_input_indices: job.active_indices,
         };
         let fold_summary = FoldSummary {
+            feature_neutralize: job.feature_neutralize,
             fold_index: job.fold_index,
             train_start: job.train_start,
             train_end: job.train_end,
@@ -2375,6 +2399,7 @@ fn execute_fold_job(
         }
     };
     let fold_summary = FoldSummary {
+        feature_neutralize: job.feature_neutralize,
         fold_index: job.fold_index,
         train_start: job.train_start,
         train_end: job.train_end,
@@ -2579,6 +2604,40 @@ fn run_folds_inner(
         true,
         feature_start_idx + shard_start,
     )?;
+    let projector = if let Some(config) = &combine_config.feature_neutralize {
+        let mut work = crate::FeaturePlan::new(total_feature_count);
+        for (fold, slice) in scheduled_pairs {
+            let indices = if let Some((index, _)) = slice {
+                columns
+                    .active_columns(&slices[*index])?
+                    .into_iter()
+                    .map(usize::from)
+                    .collect::<Vec<_>>()
+            } else {
+                (0..total_feature_count).collect()
+            };
+            for interval in std::iter::once(&fold.train).chain(fold.valid.iter()) {
+                work.include(
+                    feature_start_idx + interval.start..feature_start_idx + interval.end,
+                    &indices,
+                    false,
+                )?;
+            }
+            work.include(
+                feature_start_idx + fold.pred.start..feature_start_idx + fold.pred.end,
+                &indices,
+                true,
+            )?;
+        }
+        Some(crate::FeatureProjector::new(
+            Some(ctx.0),
+            panel,
+            config,
+            work,
+        )?)
+    } else {
+        None
+    };
     let mut features = window::Features::new_for_range_with_ts_cols(
         panel,
         ctx.mask(),
@@ -2591,6 +2650,7 @@ fn run_folds_inner(
         pool.as_ref(),
         shard_start,
         Some(first_pred_start),
+        projector,
         &stopped,
     )?
     .with_winsor_clip_sigma(combine_config.effective_winsor_clip_sigma());
@@ -3002,6 +3062,22 @@ fn run_folds_inner(
         {
             vd.x = slice_matrix_cols(&vd.x, valid_samples, total_feature_count, cols);
         }
+        let (train_samples, valid_samples) =
+            if combine_config.feature_neutralize.is_some() && !fold.train.is_empty() {
+                let width = active_indices
+                    .as_ref()
+                    .map_or(total_feature_count, Vec::len);
+                train_data.retain_usable(width, fold_index, "training")?;
+                if let Some(valid) = &mut valid_data {
+                    valid.retain_usable(width, fold_index, "validation")?;
+                }
+                (
+                    train_data.y.len(),
+                    valid_data.as_ref().map_or(0, |v| v.y.len()),
+                )
+            } else {
+                (train_samples, valid_samples)
+            };
         let mut pred_blocks = Vec::new();
         while features.next < fold.pred.end {
             let block = features.advance(fold.pred.end, Some(window), stop_fn)?;
@@ -3027,6 +3103,7 @@ fn run_folds_inner(
                         active_indices
                             .as_ref()
                             .map_or(total_feature_count, Vec::len),
+                        combine_config.feature_neutralize.is_some(),
                     ) {
                         active.push((local, cell % n));
                     }
@@ -3061,6 +3138,11 @@ fn run_folds_inner(
             )
         });
         Ok(FoldJob {
+            feature_neutralize: features
+                .projector
+                .as_mut()
+                .map(crate::FeatureProjector::take_summary)
+                .transpose()?,
             fold_index,
             slice_seq,
             active_indices,
@@ -3113,6 +3195,13 @@ fn run_folds_inner(
         commit_fold,
     )?;
 
+    if let (Some(projector), Some(callback)) = (features.projector.as_ref(), on_progress.as_mut()) {
+        callback(CombineProgressEvent {
+            done_folds: shard_folds,
+            total_folds: shard_folds,
+            line: format!("{}\n", projector.work_log()),
+        });
+    }
     drop(window);
     drop(features);
 
@@ -3302,6 +3391,9 @@ fn validate_replay_projection(
             "ts_zscore is not supported for cross-sectional combine replay".into(),
         ));
     }
+    if let Some(cfg) = &projection.feature_neutralize {
+        cfg.validate_universe(&universe.to_string())?;
+    }
     if let Some(pn) = &projection.post_neutralize {
         pn.validate_for_universe(universe)?;
     }
@@ -3453,7 +3545,11 @@ fn predict_combo_signals_impl(
         ),
         benchmark,
         min_list_days,
-        fields: combine_fields_for_projection(&checked, projection.post_neutralize.as_ref()),
+        fields: combine_fields_for_projection(
+            &checked,
+            projection.post_neutralize.as_ref(),
+            projection.feature_neutralize.as_ref(),
+        ),
         sim_context: None,
     })?;
     let target_first = if extend_for_ema {
@@ -3614,6 +3710,29 @@ pub fn predict_on_view_for_window(
         first
     };
     let pool = view.sample_pool_from(projection.sampling, false, first_model_row)?;
+    let folds: Vec<_> = models
+        .iter()
+        .map(|model| (model.pred_start, model.pred_end))
+        .collect();
+    let projector = if let Some(config) = &projection.feature_neutralize {
+        let mut work = crate::FeaturePlan::new(total_feature_count);
+        for (r, &date) in dates.iter().enumerate() {
+            let indices = models[select_fold_index(&folds, date)]
+                .active_input_indices
+                .as_ref()
+                .map(|v| v.iter().copied().map(usize::from).collect::<Vec<_>>())
+                .unwrap_or_else(|| (0..total_feature_count).collect());
+            work.include(first + r..first + r + 1, &indices, true)?;
+        }
+        Some(crate::FeatureProjector::new(
+            Some(view),
+            panel,
+            config,
+            work,
+        )?)
+    } else {
+        None
+    };
     let mut features = Features::new_with_ts_cols(
         panel,
         mask,
@@ -3624,12 +3743,9 @@ pub fn predict_on_view_for_window(
         projection.preprocess,
         threads,
         pool.as_ref(),
+        projector,
     )?
     .with_winsor_clip_sigma(projection.winsor_clip_sigma);
-    let folds: Vec<_> = models
-        .iter()
-        .map(|model| (model.pred_start, model.pred_end))
-        .collect();
     let is_ensemble = !is_linear && !models[0].members.is_empty();
     let use_unit_rank = is_ensemble || projection.signal_ema_halflife.is_some();
     let n = panel.securities.len();
@@ -3760,6 +3876,7 @@ pub fn predict_on_view_for_window(
                             &matrix,
                             offset + local,
                             local_features,
+                            projection.feature_neutralize.is_some(),
                         ) {
                             active_cols.push(col);
                             for (m_idx, scores) in all_scores.iter().enumerate() {
@@ -3815,8 +3932,25 @@ pub fn predict_precomputed_legs_on_view(
     fold_models: &[FoldModelSnapshot],
     stopped: impl Fn() -> bool + Sync,
 ) -> Result<Signals, CombineError> {
+    predict_legs(
+        view,
+        preprocess.into(),
+        leg_signals,
+        fold_models,
+        stopped,
+        &mut None,
+    )
+}
+
+fn predict_legs(
+    view: &DataView,
+    projection: crate::Projection,
+    leg_signals: &[&Signals],
+    fold_models: &[FoldModelSnapshot],
+    stopped: impl Fn() -> bool + Sync,
+    summary: &mut Option<crate::FeatureNeutralizeSummary>,
+) -> Result<Signals, CombineError> {
     check_stop(&stopped)?;
-    let projection = preprocess.into();
     validate_replay_projection(&projection, &view.universe)?;
     let leg_count = leg_signals.len();
     if leg_count < 2 || fold_models.is_empty() {
@@ -3877,7 +4011,25 @@ pub fn predict_precomputed_legs_on_view(
     let mut active_cols = Vec::with_capacity(n);
     let mut day_cols = Vec::with_capacity(n);
     let mut fused_row = vec![f64::NAN; n];
-    let mut leg_buf = vec![f64::NAN; leg_count * n];
+    let mut projector = if let Some(config) = projection.feature_neutralize.as_ref() {
+        let mut plan = crate::FeaturePlan::new(leg_count);
+        plan.include(
+            first..first + dates.len(),
+            &(0..leg_count).collect::<Vec<_>>(),
+            true,
+        )?;
+        Some(crate::FeatureProjector::new(
+            Some(view),
+            panel,
+            config,
+            plan,
+        )?)
+    } else {
+        None
+    };
+    let mut leg_buf = vec![vec![f64::NAN; n]; leg_count];
+    let mut base = vec![false; n];
+    let reported = vec![true; leg_count];
     let mut section = Vec::with_capacity(n);
     let mut feat_row = vec![f64::NAN; leg_count];
     let mut signals = BTreeMap::new();
@@ -3886,8 +4038,13 @@ pub fn predict_precomputed_legs_on_view(
         check_stop(&stopped)?;
         let abs_row = first + r;
         day_cols.clear();
-        for col in 0..n {
-            if mask.get(abs_row, col) {
+        if projector.is_some() {
+            qsuite_factor::fill_base_investable_row(panel, mask, abs_row, &mut base);
+        } else {
+            base.copy_from_slice(mask.row(abs_row));
+        }
+        for (col, &included) in base.iter().enumerate() {
+            if included {
                 day_cols.push(col);
             }
         }
@@ -3901,7 +4058,9 @@ pub fn predict_precomputed_legs_on_view(
             signals.insert(date, Vec::new());
             continue;
         }
-        leg_buf.fill(f64::NAN);
+        for leg in &mut leg_buf {
+            leg.fill(f64::NAN);
+        }
         let ref_row = pool
             .as_ref()
             .and_then(|p| p.reference())
@@ -3916,7 +4075,7 @@ pub fn predict_precomputed_legs_on_view(
                     continue;
                 }
                 if let Some(&col) = sec_to_col.get(&sec)
-                    && mask.get(abs_row, col)
+                    && base[col]
                 {
                     section.push((col, val));
                 }
@@ -3939,10 +4098,18 @@ pub fn predict_precomputed_legs_on_view(
                     None,
                 );
             }
-            let leg_offset = j * n;
             for &(col, val) in &section {
-                leg_buf[leg_offset + col] = val;
+                leg_buf[j][col] = val;
             }
+        }
+        if let Some(transform) = &mut projector {
+            transform.apply(
+                panel,
+                abs_row,
+                ref_row.unwrap_or(&base),
+                &mut leg_buf,
+                &reported,
+            )?;
         }
         let fold_idx = select_fold_index(&folds, date);
         let linear = models[fold_idx]
@@ -3954,7 +4121,10 @@ pub fn predict_precomputed_legs_on_view(
         for &col in &day_cols {
             if pool.as_ref().is_none_or(|p| p.predicts(abs_row * n + col)) {
                 for j in 0..leg_count {
-                    feat_row[j] = leg_buf[j * n + col];
+                    feat_row[j] = leg_buf[j][col];
+                }
+                if projector.is_some() && !feat_row.iter().any(|v| v.is_finite()) {
+                    continue;
                 }
                 let pred = crate::linear::predict_linear_row_f64(linear, &feat_row);
                 member_rows[0][col] = pred;
@@ -3986,6 +4156,10 @@ pub fn predict_precomputed_legs_on_view(
         }
         signals.insert(date, row_out);
     }
+    *summary = projector
+        .as_mut()
+        .map(crate::FeatureProjector::take_summary)
+        .transpose()?;
     Ok(signals)
 }
 
@@ -4062,12 +4236,14 @@ pub fn run_fixed_weights_with_signals(
         active_input_indices: None,
     };
     let fold_models = vec![snapshot];
-    let signals = predict_precomputed_legs_on_view(
+    let mut feature_neutralize = None;
+    let signals = predict_legs(
         ctx.0,
         combine_config.projection(),
         leg_signals,
         &fold_models,
         &stopped,
+        &mut feature_neutralize,
     )?;
     let oos_predicted_cells: usize = signals.values().map(Vec::len).sum();
     let oos_values = signal_matrix(ctx, signals);
@@ -4103,6 +4279,7 @@ pub fn run_fixed_weights_with_signals(
         .collect();
     finalize_linear_importance(&mut feature_importance, &fold_models);
     let folds = vec![FoldSummary {
+        feature_neutralize,
         fold_index: fold_index_offset,
         train_start: pred_start,
         train_end: pred_start,
@@ -4273,6 +4450,11 @@ fn run_time_series_combine_with_threads(
     if combine_config.scope_universe.is_some() {
         return Err(CombineError::InvalidConfig(
             "scope_universe is not supported for crypto time-series combine".into(),
+        ));
+    }
+    if combine_config.feature_neutralize.is_some() {
+        return Err(CombineError::InvalidConfig(
+            "feature_neutralize is not supported for crypto time-series combine".into(),
         ));
     }
     if combine_config.post_neutralize.is_some() {

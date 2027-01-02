@@ -1047,6 +1047,7 @@ mod tests {
                 extra_factors: vec![],
                 model_blob_sha256: cont_sha.clone(),
                 folds: vec![GruFoldSummary {
+                    feature_neutralize: None,
                     fold_index: 0,
                     slice_seq: None,
                     train_start: dates[0],
@@ -1129,6 +1130,7 @@ mod tests {
                 extra_factors: vec![],
                 model_blob_sha256: lgbm_cont.clone(),
                 folds: vec![qsuite_factor_types::combine::FoldSummary {
+                    feature_neutralize: None,
                     fold_index: 0,
                     train_start: dates[0],
                     train_end: dates[1],
@@ -1207,6 +1209,7 @@ mod tests {
         ));
         let gru_future_id = 703_i64;
         let gru_seg1_folds = serde_json::to_string(&vec![GruFoldSummary {
+            feature_neutralize: None,
             fold_index: 0,
             slice_seq: None,
             train_start: dates[0],
@@ -1304,6 +1307,7 @@ mod tests {
             sampling: None,
             signal_ema_halflife: None,
             post_neutralize: None,
+            feature_neutralize: None,
             winsor_clip_sigma: Some(3.0),
             train_universe: qsuite_eval::UniverseSpec::AllStock,
             train_benchmark: "000300.SH".parse().unwrap(),
@@ -1320,6 +1324,7 @@ mod tests {
                     sampling: None,
                     signal_ema_halflife: None,
                     post_neutralize: None,
+                    feature_neutralize: None,
                     winsor_clip_sigma: Some(3.0),
                     train_universe: qsuite_eval::UniverseSpec::AllStock,
                     train_benchmark: "000300.SH".parse().unwrap(),

@@ -9,7 +9,7 @@ import { combineAutoNamePlaceholder, combineModelKinds, linearLosses, linearMeth
 import type { CombineModalDraft } from './combine';
 import { useStudyLabels } from './studyLabels';
 import { TrainingScope } from './ScopeFields';
-import { setTrainingScope, supportsScope } from './scopeUniverse';
+import { featureNeutralizeLabel, setTrainingScope, supportsScope } from './scopeUniverse';
 import type { LinearMethod, LinearTrainParams } from '../api/types';
 
 export type { CombineModalDraft } from './combine';
@@ -378,6 +378,9 @@ export default function NewCombineModal({ study, draft, onClose, onSubmitted }: 
         {supportsScope(study) && !waiting && <TrainingScope universes={labels.universes} inherited={inherited}
           config={config} change={setConfig} />}
         <Training study={study} config={config} change={next => { setDryRun(undefined); setConfig(next); }} />
+        {config.feature_neutralize && <p className="muted wrap-anywhere">
+          输入特征中性化 · {featureNeutralizeLabel(dryRun?.resolved_config ?? config)}
+        </p>}
       </fieldset>
       {dryRun && <dl className="combine-contract" aria-live="polite">
         <div><dt className="green">试运行通过</dt><dd>{dryRun.factor_count} 项输入</dd></div>

@@ -3,6 +3,8 @@ use crate::{SecurityId, TradeDate};
 use serde::{Deserialize, Serialize};
 
 pub const SPEC_VERSION: &str = "cne5_cn_v1_hist";
+/// Minimum fitting rows per projected feature, shared by both input modes.
+pub const MIN_FEATURE_NEUTRALIZE_SAMPLES: usize = 30;
 pub const STYLE_NAMES: [&str; 10] = [
     "size",
     "beta",
