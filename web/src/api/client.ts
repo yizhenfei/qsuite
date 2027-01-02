@@ -1,3 +1,4 @@
+import { withCne5Diagnostics, type OnCne5Progress } from './cne5Screening';
 import type {
   MarketDomain,
   MiningArenaStatus, MiningArenaFactorStatus, MiningArenaRecord, CreateMiningArenaInput, UpdateMiningArenaInput,
@@ -251,10 +252,10 @@ export const api = {
     params: { status?: string; q?: string; limit?: number; offset?: number },
     signal?: AbortSignal,
   ) => request<StudyFactorSetPage>(`/studies/${studyId}/factor-sets/page${queryString(params)}`, { signal }),
-  previewStudyFactorSet: (studyId: number, spec: FactorSetFilterSpec, signal?: AbortSignal) =>
-    request<FactorSetPreview>(`/studies/${studyId}/factor-sets/preview`, { method: 'POST', body: JSON.stringify(spec), signal }),
-  createStudyFactorSet: (studyId: number, input: CreateStudyFactorSetInput) =>
-    write<StudyFactorSetDetail>(`/studies/${studyId}/factor-sets`, 'POST', input),
+  previewStudyFactorSet: (studyId: number, spec: FactorSetFilterSpec, signal?: AbortSignal, progress?: OnCne5Progress) =>
+    withCne5Diagnostics<FactorSetPreview>(request, studyId, `/studies/${studyId}/factor-sets/preview`, spec, signal, progress),
+  createStudyFactorSet: (studyId: number, input: CreateStudyFactorSetInput, progress?: OnCne5Progress) =>
+    withCne5Diagnostics<StudyFactorSetDetail>(request, studyId, `/studies/${studyId}/factor-sets`, input, undefined, progress),
   studyFactorSet: (studyId: number, setId: number, signal?: AbortSignal) =>
     request<StudyFactorSetDetail>(`/studies/${studyId}/factor-sets/${setId}`, { signal }),
   studyFactorSetSlice: (studyId: number, setId: number, sliceSeq: number, signal?: AbortSignal) =>
@@ -333,8 +334,8 @@ export const api = {
   ) =>
     request<Job[]>(`/jobs${queryString({ status, sort, order, limit, offset, mining_arena_id: miningArenaId, market })}`, { signal }),
   job: (id: number, signal: AbortSignal) => request<JobDetail>(`/jobs/${id}`, { signal }),
-  factors: (params: FactorQuery, signal: AbortSignal) =>
-    request<FactorPage>(`/factors${queryString({ ...params })}`, { signal }),
+  factors: (params: FactorQuery, signal: AbortSignal, progress?: OnCne5Progress) =>
+    withCne5Diagnostics<FactorPage>(request, params.study_id, `/factors${queryString({ ...params })}`, undefined, signal, progress),
   createGlobalFactor: (input: CreateGlobalFactorInput) =>
     write<FactorRecord>('/factors', 'POST', input),
   checkFactor: (input: { toml: string; market?: MarketDomain; mining_arena?: string }) =>

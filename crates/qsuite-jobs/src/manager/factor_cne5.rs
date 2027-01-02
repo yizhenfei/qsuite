@@ -31,6 +31,8 @@ pub struct Cne5Query {
 pub struct Cne5Backfill {
     pub segment: i32,
     pub scope: Option<String>,
+    pub ret_kind: Option<Cne5ReturnKind>,
+    pub factor_ids: Option<Vec<i64>>,
     pub after: Option<i64>,
     pub limit: Option<usize>,
     pub apply: Option<bool>,
@@ -76,14 +78,20 @@ fn check_study(study: &StudyRecord, seq: i32, write: bool) -> Result<()> {
     Ok(())
 }
 
+const MISSING_TABLES: &str =
+    "CNE5 requires cne5_exposure and cne5_factor_return; run qdata build --only cne5";
+
 impl Window {
-    fn load(
+    fn snapshot(
         manager: &JobManager,
-        study: StudyRecord,
-        seq: i32,
-        ret_kind: Cne5ReturnKind,
         manifest_id: Option<&str>,
-    ) -> Result<Option<Self>> {
+    ) -> Result<
+        Option<(
+            crate::cluster::ManifestPin,
+            DataStore,
+            qsuite_store::Manifest,
+        )>,
+    > {
         // Coordinate selection with market GC until a durable checkpoint owns the snapshot.
         let pin = match manifest_id {
             Some(id) => manager.inner.cluster.pin_manifest(id.to_owned()),
@@ -108,6 +116,19 @@ impl Window {
         if !manifest.cne5_available() {
             return Ok(None);
         }
+        Ok(Some((pin, snapshot, manifest)))
+    }
+
+    fn load(
+        manager: &JobManager,
+        study: StudyRecord,
+        seq: i32,
+        ret_kind: Cne5ReturnKind,
+        manifest_id: Option<&str>,
+    ) -> Result<Option<Self>> {
+        let Some((pin, snapshot, manifest)) = Self::snapshot(manager, manifest_id)? else {
+            return Ok(None);
+        };
         let latest = manifest
             .latest_trade_date()
             .map_err(|e| JobsError::External(e.to_string()))?;
@@ -221,12 +242,7 @@ impl Window {
 }
 
 fn require_tables(window: Option<Window>) -> Result<Window> {
-    window.ok_or_else(|| {
-        JobsError::Invalid(
-            "CNE5 requires cne5_exposure and cne5_factor_return; run qdata build --only cne5"
-                .into(),
-        )
-    })
+    window.ok_or_else(|| JobsError::Invalid(MISSING_TABLES.into()))
 }
 
 fn require_writer(actor: &TaskActor) -> Result<()> {
@@ -254,6 +270,31 @@ impl Cne5Backfill {
     }
 
     fn page(&self, db: &Connection, sid: i64, limit: usize) -> Result<Vec<i64>> {
+        if let Some(ids) = &self.factor_ids {
+            if self.scope.is_some() || self.after.is_some() || self.limit.is_some() {
+                return Err(JobsError::Invalid(
+                    "factor_ids cannot be combined with scope, after or limit".into(),
+                ));
+            }
+            if !(1..=100).contains(&ids.len()) || ids.iter().any(|id| *id <= 0) {
+                return Err(JobsError::Invalid(
+                    "factor_ids requires 1..=100 positive IDs".into(),
+                ));
+            }
+            let mut query = db.prepare(
+                "SELECT factor_id FROM study_factors WHERE study_id=?1
+                 AND factor_id IN (SELECT value FROM json_each(?2)) ORDER BY factor_id",
+            )?;
+            let page: Vec<i64> = query
+                .query_map(params![sid, serde_json::to_string(ids)?], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            if page.len() != ids.len() {
+                return Err(JobsError::Invalid(
+                    "factor_ids must be unique members of this study".into(),
+                ));
+            }
+            return Ok(page);
+        }
         let after = self.after.unwrap_or_default();
         if let Some(set) = self.set_id()? {
             let ready:Option<String>=db.query_row("SELECT coalesce((SELECT t.status FROM study_factor_set_tasks fst JOIN tasks t USING(task_id)
@@ -284,6 +325,66 @@ impl Cne5Backfill {
 }
 
 impl JobManager {
+    /// Bind only the requested study window. Ordinary screens never open a risk snapshot.
+    pub fn factor_screening_service(
+        &self,
+        target: Option<&str>,
+        segment: Option<i32>,
+        filter: &qsuite_factor_service::Cne5Filter,
+        sort: bool,
+    ) -> Result<FactorService> {
+        filter
+            .validate(sort)
+            .map_err(|e| JobsError::Invalid(e.into()))?;
+        let store = self.factor_service();
+        if filter.is_empty() && !sort {
+            return Ok(store);
+        }
+        let target =
+            target.ok_or_else(|| JobsError::Invalid("CNE5 screening requires study_id".into()))?;
+        let study = store.resolve_study(Some(target))?;
+        let seq = segment.unwrap_or(study.current_segment_seq);
+        check_study(&study, seq, false)?;
+        let window = Window::load(self, study, seq, filter.effective_ret_kind(), None)
+            .map_err(|e| match e {
+                JobsError::Invalid(msg) => JobsError::Conflict(msg),
+                other => other,
+            })?
+            .ok_or_else(|| JobsError::Conflict(MISSING_TABLES.into()))?;
+        Ok(store.with_cne5_window(qsuite_factor_service::Cne5Window {
+            study_id: window.study.id,
+            segment: seq,
+            ret_kind: window.ret_kind,
+            spec_hash: window.spec_hash,
+            end: window.end,
+        }))
+    }
+
+    pub(super) fn factor_set_screening_service(
+        &self,
+        target: &str,
+        spec: &qsuite_factor_service::FactorSetFilterSpec,
+    ) -> Result<FactorService> {
+        let sort = spec.sort_by.requires_cne5();
+        if !spec.is_rolling() && !spec.is_point_in_time() {
+            return self.factor_screening_service(Some(target), None, &spec.cne5, sort);
+        }
+        spec.cne5
+            .validate(sort)
+            .map_err(|e| JobsError::Invalid(e.into()))?;
+        let store = self.factor_service();
+        if spec.uses_cne5() {
+            let study = store.resolve_study(Some(target))?;
+            check_study(&study, study.current_segment_seq, false)?;
+            // The worker validates each causal window. Later trading sessions
+            // must not affect eligibility for a historical interval.
+            let (_pin, _, manifest) = Window::snapshot(self, None)?
+                .ok_or_else(|| JobsError::Conflict(MISSING_TABLES.into()))?;
+            qsuite_eval::cne5::check_signal_inputs(&manifest).map_err(JobsError::Conflict)?;
+        }
+        Ok(store)
+    }
+
     fn cne5_result(&self, id: i64, entry: Cne5Archive, daily: bool) -> Result<Value> {
         let mut result = json!({"status":"completed","factor_id":id,"study_id":entry.study_id,
             "segment_seq":entry.segment_seq,"start_date":entry.start_date,"end_date":entry.end_date,
@@ -358,7 +459,10 @@ impl JobManager {
         input: Cne5Backfill,
     ) -> Result<Value> {
         require_writer(actor)?;
-        let limit = input.limit.unwrap_or(50);
+        let limit = input
+            .factor_ids
+            .as_ref()
+            .map_or_else(|| input.limit.unwrap_or(50), Vec::len);
         let apply = input.apply.unwrap_or_default();
         if !(1..=100).contains(&limit) || input.after.unwrap_or_default() < 0 {
             return Err(JobsError::Invalid(
@@ -375,7 +479,13 @@ impl JobManager {
         } else {
             None
         };
-        let window = Window::load(self, study, input.segment, Cne5ReturnKind::O2o, None)?;
+        let window = Window::load(
+            self,
+            study,
+            input.segment,
+            input.ret_kind.unwrap_or_default(),
+            None,
+        )?;
         let mut missing = Vec::new();
         let mut pending = Vec::new();
         for &id in page.iter().take(limit) {

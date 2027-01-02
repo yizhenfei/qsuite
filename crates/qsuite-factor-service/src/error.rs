@@ -4,6 +4,7 @@ use std::fmt;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FactorServiceError {
+    Cne5Pending(crate::Cne5Pending),
     Interrupted(String),
     Conflict(String),
     InvalidInput(String),
@@ -41,7 +42,8 @@ pub enum FactorServiceError {
 impl FactorServiceError {
     pub fn exit_code(&self) -> i32 {
         match self {
-            Self::StudyNotFound(_)
+            Self::Cne5Pending(_)
+            | Self::StudyNotFound(_)
             | Self::StudyBoundaryViolation(_)
             | Self::Interrupted(_)
             | Self::Conflict(_)
@@ -63,6 +65,11 @@ impl FactorServiceError {
 impl fmt::Display for FactorServiceError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Cne5Pending(p) => write!(
+                f,
+                "{} CNE5 diagnostics pending in study {} segment {}",
+                p.missing_count, p.study_id, p.segment
+            ),
             Self::StudyNotFound(s) => write!(f, "study {s:?} not found"),
             Self::StudyBoundaryViolation(s)
             | Self::Interrupted(s)

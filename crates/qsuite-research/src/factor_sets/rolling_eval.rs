@@ -293,6 +293,7 @@ type StageProgress<'a> = dyn FnMut(&str, usize, usize) -> Result<()> + 'a;
 
 pub(super) struct Ranking<'a> {
     pub items: Vec<FactorSetItemSummary>,
+    pub cne5: cne5_screen::Coverage,
     pub stats: EvaluationStats,
     pub partial_end: Option<usize>,
     pending: VecDeque<Deferred<'a>>,
@@ -754,6 +755,7 @@ impl<'a> WindowEvaluation<'a> {
         drop(fill);
         let mut ranking = Ranking {
             items: Vec::new(),
+            cne5: cne5_screen::Coverage::default(),
             stats,
             pending,
             partial_end: None,
@@ -761,7 +763,7 @@ impl<'a> WindowEvaluation<'a> {
             previous,
             required_count,
         };
-        self.append(&mut ranking, reports)?;
+        self.append(backend, &mut ranking, reports, &mut progress)?;
         Ok(ranking)
     }
 
@@ -836,7 +838,7 @@ impl<'a> WindowEvaluation<'a> {
                 return Err(invalid("full rolling score exceeds initial screen bound"));
             }
         }
-        self.append(ranking, reports)?;
+        self.append(backend, ranking, reports, &mut progress)?;
         ranking.stats.evaluation_and_ranking += started.elapsed().saturating_sub(read_write);
         Ok(())
     }
@@ -870,8 +872,10 @@ impl<'a> WindowEvaluation<'a> {
 
     fn append(
         &self,
+        backend: &mut dyn KernelBackend,
         ranking: &mut Ranking<'_>,
         reports: HashMap<i64, FactorSetItemSummary>,
+        progress: &mut StageProgress<'_>,
     ) -> Result<()> {
         let spec = self.spec;
         let rolling = spec
@@ -884,20 +888,35 @@ impl<'a> WindowEvaluation<'a> {
             rolling_select::retain_goal(spec.max_factors, rolling.max_replacements, prev_set.len())
                 > 0;
         let included: HashSet<_> = spec.include_ids.iter().copied().collect();
+        let retain = |item: &FactorSetItemSummary| {
+            allow_soft_retain
+                && prev_set.contains(&item.factor_id)
+                && rolling_select::incumbent_candidate(item, spec, rolling, self.ann, study_fee_bps)
+        };
         ranking.items.extend(reports.into_values().filter(|item| {
             !spec.exclude_ids.contains(&item.factor_id)
                 && (included.contains(&item.factor_id)
-                    || rolling_select::passes_challenger_gate(item, spec, self.ann, study_fee_bps)
-                    || (allow_soft_retain
-                        && prev_set.contains(&item.factor_id)
-                        && rolling_select::passes_incumbent_retain_gate(
-                            item,
-                            spec,
-                            rolling,
-                            self.ann,
-                            study_fee_bps,
-                        )))
+                    || rolling_select::challenger_candidate(item, spec, self.ann, study_fee_bps)
+                    || retain(item))
         }));
+        if spec.uses_cne5() {
+            // CNE5 never uses a deferred Top 5% order, so all eligible
+            // incumbents, mandatory members and challengers are present.
+            cne5_screen::evaluate(
+                backend,
+                spec,
+                self.prepared,
+                self.compiled,
+                &mut ranking.items,
+                self.stop,
+                progress,
+            )?;
+            ranking.items.retain(|item| {
+                ranking
+                    .cne5
+                    .passes(spec, item, included.contains(&item.factor_id), retain(item))
+            });
+        }
         // Only the undecided suffix can change relative order. All incumbents
         // were evaluated up front and keep their relative order for Retain.
         let frozen = ranking.partial_end.unwrap_or_default();

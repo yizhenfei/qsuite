@@ -330,6 +330,7 @@ impl Action {
                 a.expressions = Some(r.items.len());
             }
             ComputeRequest::EvalSeeds(r) => a.expressions = Some(r.items.len()),
+            ComputeRequest::ScreenCne5(r) => a.expressions = Some(r.items.len()),
             _ => {}
         }
         a
@@ -341,7 +342,10 @@ fn selected(key: &Key, kind: ComputeKind, every: u64) -> bool {
     if every == 1
         || !matches!(
             kind,
-            ComputeKind::ScreenTop5 | ComputeKind::EvalSeeds | ComputeKind::RankCorrelation
+            ComputeKind::ScreenTop5
+                | ComputeKind::ScreenCne5
+                | ComputeKind::EvalSeeds
+                | ComputeKind::RankCorrelation
         )
     {
         return true;
@@ -447,6 +451,7 @@ impl WorkerSample {
                 | ComputeKind::EvalGru
                 | ComputeKind::EvalCombine
                 | ComputeKind::ScreenTop5
+                | ComputeKind::ScreenCne5
                 | ComputeKind::EvalSeeds
                 | ComputeKind::RankCorrelation
         ) {

@@ -14,7 +14,7 @@ pub(super) fn retain_goal(
     })
 }
 
-pub(super) fn passes_challenger_gate(
+pub(super) fn challenger_candidate(
     item: &FactorSetItemSummary,
     spec: &FactorSetFilterSpec,
     ann: f64,
@@ -26,7 +26,7 @@ pub(super) fn passes_challenger_gate(
             .is_none_or(|min| item.positive_year_ratio.is_some_and(|r| r >= min))
 }
 
-pub(super) fn passes_incumbent_retain_gate(
+pub(super) fn incumbent_candidate(
     item: &FactorSetItemSummary,
     spec: &FactorSetFilterSpec,
     rolling: &FactorSetRollingSpec,
@@ -42,6 +42,29 @@ pub(super) fn passes_incumbent_retain_gate(
             ann,
         )
         .is_some_and(|v| v > 0.0)
+}
+
+pub(super) fn passes_challenger_gate(
+    item: &FactorSetItemSummary,
+    spec: &FactorSetFilterSpec,
+    ann: f64,
+    study_fee_bps: f64,
+) -> bool {
+    challenger_candidate(item, spec, ann, study_fee_bps)
+        && (!spec.uses_cne5()
+            || (spec.cne5_sortable(item) && spec.cne5.matches(item.cne5.as_ref(), false)))
+}
+
+pub(super) fn passes_incumbent_retain_gate(
+    item: &FactorSetItemSummary,
+    spec: &FactorSetFilterSpec,
+    rolling: &FactorSetRollingSpec,
+    ann: f64,
+    study_fee_bps: f64,
+) -> bool {
+    incumbent_candidate(item, spec, rolling, ann, study_fee_bps)
+        && (!spec.uses_cne5()
+            || (spec.cne5_sortable(item) && spec.cne5.matches(item.cne5.as_ref(), true)))
 }
 
 #[derive(Clone, Copy)]
@@ -116,6 +139,9 @@ impl Selection<'_> {
         let cap = self.spec.max_factors.unwrap_or(usize::MAX);
         let mut digest = Sha256::new();
         digest.update(b"hysteresis_v3");
+        if self.spec.uses_cne5() {
+            digest.update(serde_json::to_vec(&(&self.spec.cne5, self.spec.sort_by))?);
+        }
         if let Some(end) = partial_end {
             digest.update(b"partial");
             digest.update((end as u64).to_le_bytes());

@@ -3,6 +3,9 @@ use qsuite_factor_types::{cne5::Cne5Extra, gru::GruTrainConfig};
 use qsuite_storage::blobs::put_blob;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+mod benchmark;
+mod screening_tests;
+
 struct TestDir(PathBuf);
 
 impl TestDir {

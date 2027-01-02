@@ -145,6 +145,7 @@ async fn import_arena_snapshot(
 
 #[derive(Deserialize)]
 struct ListFactorsParams {
+    cne5_ret_kind: Option<qsuite_core::cne5::Cne5ReturnKind>,
     filter: Option<String>,
     missing_research_after: Option<i64>,
     study_id: Option<i64>,
@@ -204,11 +205,34 @@ where
     Ok(out)
 }
 
+// A cold screen returns only the next batch of missing diagnostics. GET
+// remains side-effect-free and no partial ranking or set is published.
+fn screening_response<T: Serialize>(
+    result: qsuite_jobs::Result<T>,
+    status: StatusCode,
+    principal: &AuthPrincipal,
+) -> Result<Response, ApiError> {
+    match result {
+        Ok(data) => Ok((status, Json(data)).into_response()),
+        Err(JobsError::Cne5Pending(pending)) => {
+            if matches!(principal.task_actor(), qsuite_jobs::TaskActor::ReadOnly) {
+                return Err(JobsError::Forbidden(format!(
+                    "read-only actor cannot submit {} missing CNE5 diagnostics",
+                    pending.missing_count
+                ))
+                .into());
+            }
+            Ok((StatusCode::ACCEPTED, Json(json!({"cne5_pending":pending}))).into_response())
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
 async fn list_factors(
     State(manager): State<JobManager>,
     Extension(principal): Extension<AuthPrincipal>,
     ApiQuery(params): ApiQuery<ListFactorsParams>,
-) -> Result<Json<FactorPage>, ApiError> {
+) -> Result<Response, ApiError> {
     let limit = page_limit(params.limit)?;
     if params.study_id.is_some() && (params.job_id.is_some() || params.proposal_id.is_some()) {
         return Err(JobsError::Invalid(
@@ -257,15 +281,18 @@ async fn list_factors(
     }
     let field_groups: Vec<qsuite_factor_service::FieldGroup> =
         parse_csv_enum(params.field_group.as_deref(), "field group")?;
+    let (research, cne5) = params
+        .filter
+        .as_deref()
+        .map(serde_json::from_str::<qsuite_factor_service::ListFactorFilter>)
+        .transpose()
+        .map_err(|e| JobsError::Invalid(format!("invalid factor filter: {e}")))?
+        .unwrap_or_default()
+        .split(params.cne5_ret_kind);
     let query = ListFactorsQuery {
         missing_research_after: params.missing_research_after,
-        research: params
-            .filter
-            .as_deref()
-            .map(serde_json::from_str)
-            .transpose()
-            .map_err(|e| JobsError::Invalid(format!("invalid factor filter: {e}")))?
-            .unwrap_or_default(),
+        research,
+        cne5,
         study_id: params.study_id,
         segment_seq: params.segment_seq,
         market: params
@@ -302,17 +329,25 @@ async fn list_factors(
         offset: params.offset.unwrap_or(0),
         ..Default::default()
     };
-    Ok(Json(
-        blocking(move || {
-            let svc = factor_service(&manager);
-            if query.study_id.is_some() {
-                svc.studies().list_factors_page(&query)
-            } else {
-                svc.registry().list_factors(&query)
-            }
-        })
-        .await?,
-    ))
+    if query.uses_cne5() && query.market.as_ref().is_some_and(|m| m != "cn_a") {
+        return Err(JobsError::Invalid("CNE5 screening requires cn_a stocks".into()).into());
+    }
+    blocking(move || {
+        let target = query.study_id.map(|id| id.to_string());
+        let svc = manager.factor_screening_service(
+            target.as_deref(),
+            query.segment_seq,
+            &query.cne5,
+            query.sort.requires_cne5(),
+        )?;
+        let page: Result<FactorPage, _> = if query.study_id.is_some() {
+            svc.studies().list_factors_page(&query)
+        } else {
+            svc.registry().list_factors(&query)
+        };
+        screening_response(page.map_err(Into::into), StatusCode::OK, &principal)
+    })
+    .await
 }
 
 #[derive(Deserialize, Default)]
@@ -499,21 +534,35 @@ impl Drop for CancelOnDrop {
 
 async fn preview_factor_set(
     State(manager): State<JobManager>,
+    Extension(principal): Extension<AuthPrincipal>,
     ApiPath(target): ApiPath<String>,
     ApiJson(input): ApiJson<FactorSetFilterSpec>,
-) -> Result<Json<FactorSetPreview>, ApiError> {
+) -> Result<Response, ApiError> {
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut guard = CancelOnDrop {
         flag: stop.clone(),
         armed: true,
     };
     let result = blocking(move || {
-        let store = factor_service(&manager);
-        store.preview_study_factor_set_cancellable(Some(&target), &input, Some(&stop))
+        let store = if input.is_point_in_time() || input.is_rolling() {
+            // Let the existing preview validation reject these modes before
+            // attempting to resolve a segment archive.
+            manager.factor_service()
+        } else {
+            manager.factor_screening_service(
+                Some(&target),
+                None,
+                &input.cne5,
+                input.sort_by.requires_cne5(),
+            )?
+        };
+        let result: Result<FactorSetPreview, _> =
+            store.preview_study_factor_set_cancellable(Some(&target), &input, Some(&stop));
+        screening_response(result.map_err(Into::into), StatusCode::OK, &principal)
     })
     .await;
     guard.armed = false;
-    Ok(Json(result?))
+    result
 }
 
 async fn create_factor_set(
@@ -522,18 +571,23 @@ async fn create_factor_set(
     ApiPath(target): ApiPath<String>,
     ApiQuery(query): ApiQuery<WaitQuery>,
     ApiJson(input): ApiJson<CreateStudyFactorSetInput>,
-) -> Result<(StatusCode, Json<StudyFactorSetDetail>), ApiError> {
+) -> Result<Response, ApiError> {
     reject_wait(query.wait)?;
     let mut result = manager
         .create_study_factor_set_for_actor(&principal.task_actor(), target, input)
-        .await?;
-    sanitize_error_opt(&principal, &mut result.set.error_message);
-    let status = if result.set.status == FactorSetStatus::Ready {
+        .await;
+    if let Ok(detail) = &mut result {
+        sanitize_error_opt(&principal, &mut detail.set.error_message);
+    }
+    let status = if result
+        .as_ref()
+        .is_ok_and(|r| r.set.status == FactorSetStatus::Ready)
+    {
         StatusCode::CREATED
     } else {
         StatusCode::ACCEPTED
     };
-    Ok((status, Json(result)))
+    screening_response(result, status, &principal)
 }
 
 async fn cancel_factor_set(

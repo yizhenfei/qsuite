@@ -6,6 +6,7 @@ mod autoscaler_fast_forward;
 mod autoscaler_loopback;
 mod autoscaler_precision;
 mod cancel_pending;
+mod cne5_screen;
 mod combine_demand;
 mod factor_cne5;
 mod forecast_scope;

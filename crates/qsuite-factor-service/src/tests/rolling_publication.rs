@@ -103,6 +103,7 @@ impl Build {
             (2, "2025-02-03", "2025-02-11"),
         ][seq];
         FactorSetSliceRecord {
+            cne5: None,
             set_id: self.set,
             segment_seq,
             slice_seq: seq,
@@ -292,6 +293,7 @@ fn inherited_complete_checkpoint_cannot_publish_after_tightening() {
         current: None,
         position: None,
         completed: vec![RollingWindow {
+            cne5: None,
             last_candidate_id: late,
             input_digest: "inputs".into(),
             eval_config_hash: Some(slice.eval_config_hash.clone()),
@@ -455,6 +457,7 @@ fn cancelled_selection_cannot_be_overwritten_through_a_retry_chain() {
         current: None,
         position: None,
         completed: vec![RollingWindow {
+            cne5: None,
             last_candidate_id: good,
             input_digest: "both".into(),
             eval_config_hash: Some("before".into()),
@@ -492,6 +495,7 @@ fn committed_single_member_retry_keeps_the_publication_even_if_the_spec_would_no
     let late = build.factor("low", Some(LATE));
     let alternative = build.factor("open", Some(END));
     let window = RollingWindow {
+        cne5: None,
         last_candidate_id: alternative,
         input_digest: "before".into(),
         eval_config_hash: Some("window-0".into()),
@@ -499,6 +503,7 @@ fn committed_single_member_retry_keeps_the_publication_even_if_the_spec_would_no
         quota_shortfalls: Vec::new(),
     };
     let empty = RollingWindow {
+        cne5: None,
         selected: Vec::new(),
         eval_config_hash: None,
         ..window.clone()

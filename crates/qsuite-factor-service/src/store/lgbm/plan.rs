@@ -226,6 +226,9 @@ pub(in crate::store) fn selection(db: &Connection, study: &StudyRecord, id: i64)
 // continuation, including checkpoint fingerprints and window details.
 pub(in crate::store) fn effective_rule(spec: &FactorSetFilterSpec) -> Result<FactorSetFilterSpec> {
     let mut spec = spec.clone();
+    if spec.uses_cne5() {
+        spec.cne5.cne5_ret_kind = Some(spec.cne5.effective_ret_kind());
+    }
     // Version numbers are local to a set. Frozen members identify the pool.
     spec.parent_snapshot_version = None;
     let mut seen = BTreeSet::new();

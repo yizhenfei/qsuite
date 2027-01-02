@@ -306,6 +306,7 @@ impl From<JobsError> for ApiError {
                 (StatusCode::NOT_FOUND, "not_found")
             }
             JobsError::Conflict(_)
+            | JobsError::Cne5Pending(_)
             | JobsError::Storage(qsuite_storage::StorageError::TaskConflict(_)) => {
                 (StatusCode::CONFLICT, "conflict")
             }
@@ -344,6 +345,7 @@ impl From<FactorServiceError> for ApiError {
             | FactorServiceError::InvalidStatusTransition(_)
             | FactorServiceError::Factor(_) => (StatusCode::BAD_REQUEST, "invalid_request"),
             FactorServiceError::Interrupted(_)
+            | FactorServiceError::Cne5Pending(_)
             | FactorServiceError::Conflict(_)
             | FactorServiceError::StudyBoundaryViolation(_)
             | FactorServiceError::DuplicateName { .. }

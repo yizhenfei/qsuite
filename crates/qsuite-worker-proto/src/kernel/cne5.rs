@@ -3,11 +3,84 @@ use super::*;
 use qsuite_core::cne5::Cne5ReturnKind;
 use qsuite_eval::{
     EvalError, ExecPriceMode, UniverseSpec,
-    cne5::{analyze, spec_hash},
+    cne5::{analyze, screen, spec_hash},
 };
 use qsuite_risk_cne5::codec::encode_daily;
 
 impl KernelSession<'_> {
+    pub(super) fn screen_cne5(
+        &mut self,
+        req: ScreenCne5Batch,
+        stop: &AtomicBool,
+    ) -> Result<ScreenCne5Output, ProtoError> {
+        let end = req.validate()?;
+        check_stop(stop)?;
+        let pinned = self.data.verify_pinned_manifest()?;
+        let store = self.data.open_pinned_store(pinned.as_str())?;
+        let cne5_spec_hash = spec_hash(
+            &store.read_manifest().map_err(EvalError::from)?,
+            &store.read_trading_calendar().map_err(EvalError::from)?,
+            req.eval.start,
+            end,
+            req.ret_kind,
+        )
+        .map_err(ProtoError::Config)?;
+        let _lease = self.lease_external(1, stop)?;
+        let jobs = req
+            .items
+            .into_iter()
+            .map(|(id, raw)| {
+                check_stop(stop)?;
+                let checked = super::curation::compile(&raw)?;
+                if checked.warmup_days > req.warmup_days {
+                    return Err(ProtoError::Invalid("insufficient CNE5 screen warmup"));
+                }
+                Ok((id, checked))
+            })
+            .collect::<Result<Vec<_>, ProtoError>>()?;
+        let fields = FieldSet::from_batch(jobs.iter().map(|(_, checked)| checked));
+        let mut prices = req.eval.clone();
+        prices.exec_price = ExecPriceMode::Open;
+        let ctx = EvalContext::prepare(self.data, &prices, req.warmup_days, fields)?;
+        let n = ctx.eval_dates.len().saturating_sub(1);
+        let width = ctx.securities().len();
+        let first = ctx.first + usize::from(req.ret_kind == Cne5ReturnKind::C2c);
+        let mut items = Vec::with_capacity(jobs.len());
+        for chunk in jobs.chunks(ScreenCne5Batch::MAX_ITEMS) {
+            let matrices = chunk
+                .iter()
+                .map(|(_, checked)| {
+                    check_stop(stop)?;
+                    Ok(qsuite_factor::evaluate_on_panel(checked, ctx.panel(), ctx.mask())?.values)
+                })
+                .collect::<Result<Vec<_>, ProtoError>>()?;
+            let signals = matrices
+                .iter()
+                .map(|values| {
+                    values
+                        .get(first * width..(first + n) * width)
+                        .ok_or(ProtoError::Invalid("short CNE5 signal matrix"))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let result = screen(&store, &ctx, &prices, req.ret_kind, &signals, stop);
+            check_stop(stop)?;
+            items.extend(
+                chunk
+                    .iter()
+                    .zip(result?)
+                    .map(|((id, checked), metrics)| (*id, checked.expr_hash.clone(), metrics)),
+            );
+        }
+        let out = ScreenCne5Output {
+            eval_config_hash: ctx.base_eval_config_hash(&req.eval),
+            ret_kind: req.ret_kind,
+            cne5_spec_hash,
+            items,
+        };
+        out.validate_metrics()?;
+        Ok(out)
+    }
+
     pub(super) fn eval_factor_cne5(
         &mut self,
         req: EvalFactorCne5Request,

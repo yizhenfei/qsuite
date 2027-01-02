@@ -1,4 +1,5 @@
 #![allow(clippy::float_arithmetic, clippy::float_cmp, clippy::float_cmp_const)]
+use super::cne5::screening;
 use super::*;
 use FactorServiceError::{Conflict, Interrupted, InvalidInput, NotFound, StudyBoundaryViolation};
 use qsuite_core::TradeDate;
@@ -518,6 +519,7 @@ fn validate_explicit_ids(
 }
 
 fn validate(db: &Connection, study: &StudyRecord, s: &FactorSetFilterSpec) -> Result<()> {
+    screening::validate(study, &s.cne5, s.sort_by.requires_cne5())?;
     let sid = study.id;
     FactorService::validate_scope_universe(study, s.scope_universe.as_deref())?;
     if s.scope_universe.is_some() && !s.is_point_in_time() && !s.is_rolling() {
@@ -909,6 +911,7 @@ fn pool(
             factor_id,
             PoolEntry {
                 item: FactorSetItemSummary {
+                    cne5: None,
                     factor_id,
                     name: r.get(1)?,
                     description: r.get(2)?,
@@ -1148,6 +1151,7 @@ fn load_window_evals_by_hash_in(
             out.insert(
                 factor_id,
                 FactorSetItemSummary {
+                    cne5: None,
                     factor_id,
                     name: r.get(1)?,
                     description: r.get(2)?,
@@ -1553,7 +1557,9 @@ fn rank_static_candidates(
     s: &FactorSetFilterSpec,
     all: &Pool,
     excluded: &HashSet<i64>,
-) {
+    db: &Connection,
+    window: Option<&Cne5Window>,
+) -> Result<Option<Cne5Selection>> {
     if !excluded.is_empty() {
         items.retain(|i| !excluded.contains(&i.factor_id));
     }
@@ -1570,7 +1576,9 @@ fn rank_static_candidates(
             }
         }
     }
+    let selection = screening::screen_set(db, study, s, window, items, false)?;
     sort_for_study(items, study, s);
+    Ok(selection)
 }
 
 fn select_static_members(
@@ -1622,11 +1630,17 @@ fn evaluate_set(
     s: &FactorSetFilterSpec,
     all: &Pool,
     stop: Option<&AtomicBool>,
+    window: Option<&Cne5Window>,
 ) -> Result<FactorSetPreview> {
     let (source_count, mut items) = scalar_items(db, study, s, all, stop)?;
     let metric_passed_count = items.len();
     let excluded = expand_excluded_ids(db, s)?;
-    rank_static_candidates(&mut items, study, s, all, &excluded);
+    let cne5 = rank_static_candidates(&mut items, study, s, all, &excluded, db, window)?;
+    let metric_passed_count = if cne5.is_some() {
+        items.len()
+    } else {
+        metric_passed_count
+    };
 
     let selected_count = items.len();
     let field_group_counts = count_field_groups(items.iter().map(|i| i.field_groups.as_slice()));
@@ -1645,6 +1659,7 @@ fn evaluate_set(
         .unwrap_or_else(|| study.neutralize.clone());
     populate_has_fingerprint(db, study, &effective_neutralize, &mut items, stop)?;
     Ok(FactorSetPreview {
+        cne5_coverage: cne5.map(|c| c.coverage),
         source_count,
         metric_passed_count,
         missing_fingerprint_count: 0,
@@ -1765,6 +1780,7 @@ fn records(
                         .optional()?
                     {
                         items.push(FactorSetItemSummary {
+                            cne5: None,
                             factor_id: fid,
                             name,
                             description: desc,
@@ -1912,8 +1928,25 @@ fn records(
         } else {
             Vec::new()
         };
+        let selection: Option<Cne5Selection> =
+            if include_items && set.spec.uses_cne5() && !set.spec.is_rolling() {
+                r.get::<_, Option<String>>("cne5_json")?
+                    .as_deref()
+                    .map(serde_json::from_str)
+                    .transpose()?
+            } else {
+                None
+            };
+        if let Some(c) = &selection {
+            for item in &mut items {
+                item.cne5 = c.members.get(&item.factor_id).copied();
+            }
+            sort_for_study(&mut items, study, &set.spec);
+        }
         let task_id = set.build_task_id;
         result.push(StudyFactorSetDetail {
+            cne5_coverage: selection.as_ref().map(|c| c.coverage),
+            cne5_summary: selection.map(|c| c.summary),
             set,
             task_id,
             factor_ids: items.iter().map(|i| i.factor_id).collect(),
@@ -1991,7 +2024,7 @@ impl FactorService {
         }
         validate(&tx, &study, spec)?;
         let all = pool(&tx, &study, true, None, stop)?;
-        evaluate_set(&tx, &study, spec, &all, stop)
+        evaluate_set(&tx, &study, spec, &all, stop, self.cne5_window.as_ref())
     }
 
     pub fn list_study_factor_sets(&self, study_id: i64) -> Result<Vec<StudyFactorSetRecord>> {
@@ -2119,7 +2152,7 @@ impl FactorService {
             .query_row(
                 "SELECT set_id, segment_seq, slice_seq, window_start, window_end, effective_date,
                         eval_config_hash, factor_ids_json, quota_shortfalls_json,
-                        replaced_count, jaccard_prev, created_at
+                        replaced_count, jaccard_prev, created_at, cne5_json
                  FROM study_factor_set_slices
                  WHERE set_id = ?1 AND slice_seq = ?2",
                 params![set_id, slice_seq as i64],
@@ -2138,6 +2171,7 @@ impl FactorService {
                         r.get::<_, i64>(9)?.max(0) as usize,
                         r.get::<_, Option<f64>>(10)?,
                         r.get::<_, String>(11)?,
+                        r.get::<_, Option<String>>(12)?,
                     ))
                 },
             )
@@ -2151,6 +2185,7 @@ impl FactorService {
                 .filter_map(|fid| fg_map.get(fid).map(Vec::as_slice)),
         );
         let slice = FactorSetSliceRecord {
+            cne5: slice.12.as_deref().map(serde_json::from_str).transpose()?,
             set_id: slice.0,
             segment_seq: slice.1,
             slice_seq: slice.2,
@@ -2236,6 +2271,11 @@ impl FactorService {
             scoped_window_fingerprints(&tx, &slice.eval_config_hash, &mut items)?;
             scoped_window_fingerprints(&tx, &slice.eval_config_hash, &mut dropped_items)?;
         }
+        if let Some(c) = &slice.cne5 {
+            for item in &mut items {
+                item.cne5 = c.members.get(&item.factor_id).copied();
+            }
+        }
         Ok(FactorSetSliceDetail {
             slice,
             scope_universe,
@@ -2265,7 +2305,7 @@ impl FactorService {
             let study = resolve(db, target)?;
             Self::validate_scope_universe(&study, input.spec.scope_universe.as_deref())?;
             ensure_editable(&study)?;
-            Self::create_set_in(db, study, input, submitted_by)
+            Self::create_set_in(db, study, input, submitted_by, self.cne5_window.as_ref())
         })
     }
 
@@ -2274,6 +2314,7 @@ impl FactorService {
         study: StudyRecord,
         input: &CreateStudyFactorSetInput,
         submitted_by: Option<&str>,
+        window: Option<&Cne5Window>,
     ) -> Result<StudyFactorSetDetail> {
         if !study.is_phase_active(PhaseKind::FactorScreening)
             && (input.source_kind != FactorSetSourceKind::ModelPrune || input.spec.is_rolling())
@@ -2314,7 +2355,9 @@ impl FactorService {
                 || effective_neutralize_override(&study, spec).is_some());
         let excluded = expand_excluded_ids(db, spec)?;
         let mut static_shortfalls: Vec<FieldGroupQuotaShortfall> = Vec::new();
-        let ranked_build = spec.exact_orthogonal || !spec.field_group_quotas.is_empty();
+        let mut selection = None;
+        let ranked_build =
+            spec.exact_orthogonal || !spec.field_group_quotas.is_empty() || spec.uses_cne5();
         let (ids, frozen_candidates, metric_passed_count) = if is_rolling && build {
             (BTreeSet::new(), Vec::new(), 0)
         } else if is_pit && build {
@@ -2392,6 +2435,14 @@ impl FactorService {
                     }
                     tracker.record(&entry.item.field_groups);
                 }
+                if spec.uses_cne5() {
+                    let mut explicit = unique_ids
+                        .iter()
+                        .filter_map(|id| all.get(id).map(|entry| entry.item.clone()))
+                        .collect();
+                    selection =
+                        screening::screen_set(db, &study, spec, window, &mut explicit, true)?;
+                }
                 static_shortfalls = tracker.shortfalls();
                 (unique_ids, Vec::new(), 0)
             } else if !build || ranked_build {
@@ -2403,7 +2454,8 @@ impl FactorService {
                     )));
                 }
                 let (_, mut items) = scalar_items(db, &study, spec, &all, None)?;
-                rank_static_candidates(&mut items, &study, spec, &all, &excluded);
+                selection =
+                    rank_static_candidates(&mut items, &study, spec, &all, &excluded, db, window)?;
                 if build {
                     let frozen: Vec<_> = items.iter().map(|i| i.factor_id).collect();
                     let count = frozen.len();
@@ -2480,6 +2532,13 @@ impl FactorService {
             ],
         )?;
         let id = db.last_insert_rowid();
+        if let Some(c) = selection {
+            let json = screening::selected_json(&c, ids.iter().copied())?;
+            db.execute(
+                "UPDATE study_factor_sets SET cne5_json=? WHERE id=?",
+                params![json, id],
+            )?;
+        }
         if build {
             let task_label = if is_rolling {
                 format!("滚动建集 · {name}")
@@ -2693,8 +2752,10 @@ pub const ROLLING_CHECKPOINT_KEY: &str = "rolling";
 pub const ROLLING_STAGE: &str = "滚动切片筛选";
 
 /// A completed empty window is significant even though it publishes no slice.
-#[derive(Debug, Clone, serde::Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, serde::Serialize, Deserialize, PartialEq)]
 pub struct RollingWindow {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cne5: Option<Cne5Selection>,
     pub last_candidate_id: i64,
     pub input_digest: String,
     pub eval_config_hash: Option<String>,
@@ -2719,7 +2780,7 @@ pub struct RollingPosition {
     pub backfill_candidates: Vec<usize>,
 }
 
-#[derive(Debug, Clone, serde::Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, serde::Serialize, Deserialize, PartialEq)]
 pub struct RollingBuildProgress {
     pub plan_digest: String,
     pub completed: Vec<RollingWindow>,
@@ -2729,7 +2790,7 @@ pub struct RollingBuildProgress {
 
 enum SavedProgress {
     Orthogonal(FactorSetProgress),
-    Rolling(RollingBuildProgress),
+    Rolling(Box<RollingBuildProgress>),
 }
 
 pub struct FactorSetFingerprint {
@@ -2738,6 +2799,7 @@ pub struct FactorSetFingerprint {
 }
 
 pub struct FactorSetBuildPlan {
+    pub cne5: Option<Cne5Selection>,
     pub task_id: i64,
     pub run_epoch: i64,
     pub commit_seq: i64,
@@ -2918,13 +2980,14 @@ impl FactorService {
         if spec.is_rolling() && has_segment_slices_in(&tx, set_id, segment_seq)? {
             // A committed build is no longer a candidate for a fresh spec or pool check.
             return Ok(FactorSetBuildPlan {
+                cne5: None,
                 task_id,
                 run_epoch,
                 commit_seq,
                 progress: None,
                 retry_progress: None,
                 rolling_progress: match progress.or(retry_progress) {
-                    Some(SavedProgress::Rolling(p)) => Some(p),
+                    Some(SavedProgress::Rolling(p)) => Some(*p),
                     _ => None,
                 },
                 rolling_published: true,
@@ -2949,7 +3012,7 @@ impl FactorService {
             (Some(SavedProgress::Rolling(p)), _) | (_, Some(SavedProgress::Rolling(p)))
                 if spec.is_rolling() =>
             {
-                (None, None, Some(p))
+                (None, None, Some(*p))
             }
             _ => return Err(InvalidInput("factor set checkpoint kind mismatch".into())),
         };
@@ -2991,7 +3054,7 @@ impl FactorService {
         } else if !spec.is_rolling() {
             let all = pool(&tx, &study, true, None, None)?;
             if !frozen_ids.is_empty() {
-                if spec.exact_orthogonal {
+                if spec.exact_orthogonal || spec.uses_cne5() {
                     for (rank, factor_id) in frozen_ids.into_iter().enumerate() {
                         final_rank.insert(factor_id, rank);
                         if included.contains(&factor_id)
@@ -3058,6 +3121,7 @@ impl FactorService {
             }
         }
         Ok(FactorSetBuildPlan {
+            cne5: None,
             task_id,
             run_epoch,
             commit_seq,
@@ -3336,6 +3400,35 @@ impl FactorService {
         eval_config_hash: Option<&str>,
         quota_shortfalls: &[FieldGroupQuotaShortfall],
     ) -> Result<bool> {
+        self.complete_factor_set_build_with_cne5(
+            task_id,
+            run_epoch,
+            study_id,
+            segment_seq,
+            set_id,
+            items,
+            eval_config_hash,
+            quota_shortfalls,
+            None,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "publish the PIT selection with its original build fences and metrics"
+    )]
+    pub fn complete_factor_set_build_with_cne5(
+        &self,
+        task_id: i64,
+        run_epoch: i64,
+        study_id: i64,
+        segment_seq: i32,
+        set_id: i64,
+        items: &[(i64, usize)],
+        eval_config_hash: Option<&str>,
+        quota_shortfalls: &[FieldGroupQuotaShortfall],
+        cne5: Option<&Cne5Selection>,
+    ) -> Result<bool> {
         let shortfalls_json = serialize_shortfalls_json(quota_shortfalls)?;
         self.write_tx(|db| {
             let current: Option<(String, i64)> = db
@@ -3363,6 +3456,15 @@ impl FactorService {
                 return Err(InvalidInput("expected a non-rolling factor set".into()));
             }
             check_static_build_watermarks(db, task_id, &study, &spec, items)?;
+            if spec.uses_cne5() {
+                let saved: Option<Cne5Selection> = if spec.is_point_in_time() { None } else {
+                    let raw:Option<String>=db.query_row("SELECT cne5_json FROM study_factor_sets WHERE id=?",[set_id],|r|r.get(0))?;
+                    raw.as_deref().map(serde_json::from_str).transpose()?
+                };
+                let selection=cne5.or(saved.as_ref()).ok_or_else(||Conflict("missing CNE5 diagnostics on publication".into()))?;
+                let json=screening::selected_json(selection,items.iter().map(|i|i.0))?;
+                db.execute("UPDATE study_factor_sets SET cne5_json=? WHERE id=?",params![json,set_id])?;
+            }
             db.execute(
                 "DELETE FROM study_factor_set_items WHERE set_id=?",
                 [set_id],
@@ -3792,6 +3894,7 @@ fn load_slice_factor_summaries_in(
             .optional()?
         {
             out.push(FactorSetItemSummary {
+                cne5: None,
                 factor_id: fid,
                 name,
                 description,
@@ -3823,7 +3926,7 @@ pub(super) fn load_factor_set_slices_in(
     let mut stmt = db.prepare_cached(
         "SELECT set_id, segment_seq, slice_seq, window_start, window_end, effective_date,
                 eval_config_hash, factor_ids_json, quota_shortfalls_json,
-                replaced_count, jaccard_prev, created_at
+                replaced_count, jaccard_prev, created_at, cne5_json
          FROM study_factor_set_slices
          WHERE set_id = ?1
          ORDER BY slice_seq ASC",
@@ -3836,6 +3939,11 @@ pub(super) fn load_factor_set_slices_in(
         let factor_ids: Vec<i64> = serde_json::from_str(&raw_ids)?;
         all_ids.extend_from_slice(&factor_ids);
         out.push(FactorSetSliceRecord {
+            cne5: r
+                .get::<_, Option<String>>(12)?
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()?,
             set_id: r.get(0)?,
             segment_seq: r.get(1)?,
             slice_seq: r.get::<_, i64>(2)?.max(0) as usize,
@@ -3873,8 +3981,8 @@ fn insert_slices_in(
         "INSERT INTO study_factor_set_slices(
             set_id, segment_seq, slice_seq, window_start, window_end, effective_date,
             eval_config_hash, factor_ids_json, quota_shortfalls_json,
-            replaced_count, jaccard_prev, created_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            replaced_count, jaccard_prev, created_at, cne5_json
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
     )?;
     for s in slices {
         let created_at = if s.created_at.is_empty() {
@@ -3895,6 +4003,7 @@ fn insert_slices_in(
             s.replaced_count as i64,
             s.jaccard_prev,
             created_at,
+            s.cne5.as_ref().map(serde_json::to_string).transpose()?,
         ])?;
     }
     Ok(())

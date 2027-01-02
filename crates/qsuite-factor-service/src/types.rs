@@ -1,4 +1,7 @@
 use crate::FactorServiceError;
+pub use qsuite_factor_types::cne5::{
+    Cne5Coverage, Cne5Filter, Cne5Metrics, Cne5Selection, Cne5Summary,
+};
 use qsuite_factor_types::combine::{
     CombineConfig, CombineReport, FeatureImportanceRow, FoldSummary,
 };
@@ -283,6 +286,14 @@ macro_rules! research_sorts {
             #[serde(rename = "net_top5_excess_10d", alias = "net_top5_excess10d")]
             NetTop5Excess10d,
             CreatedAt, UpdatedAt,
+            #[serde(rename="r2_total")]
+            R2Total,
+            #[serde(rename="r2_style")]
+            R2Style,
+            #[serde(rename="pure_rank_ic_ann_ir_5d")]
+            PureRankIcAnnIr5d,
+            #[serde(rename="ic_retention_5d")]
+            IcRetention5d,
             $(#[serde(rename = $label)] $variant,)+
         }
 
@@ -296,6 +307,8 @@ macro_rules! research_sorts {
             #[serde(rename = "net_top5_excess_10d", alias = "net_top5_excess10d")]
             NetTop5Excess10d,
             CustomNetHeadExcess,
+            #[serde(rename="pure_rank_ic_ann_ir_5d")]
+            PureRankIcAnnIr5d,
             $(#[serde(rename = $label)] $variant,)+
         }
 
@@ -317,6 +330,7 @@ macro_rules! research_sorts {
             ) -> Option<f64> {
                 match self {
                     Self::Fitness => item.fitness,
+                    Self::PureRankIcAnnIr5d => item.cne5?.pure_rank_ic_ann_ir_5d.filter(|v| v.is_finite()),
                     Self::Ir => item.ir,
                     Self::AbsRankIcIr => item.rank_ic_ir.map(f64::abs),
                     Self::LowTurnover => item.two_sided_turnover,
@@ -395,6 +409,31 @@ research_sorts! {
     TieRatio => tie_ratio = "tie_ratio",
 }
 
+impl FactorSortField {
+    pub fn requires_cne5(self) -> bool {
+        matches!(
+            self,
+            Self::R2Total | Self::R2Style | Self::PureRankIcAnnIr5d | Self::IcRetention5d
+        )
+    }
+    pub fn cne5_value(self, m: &Cne5Metrics) -> Option<f64> {
+        match self {
+            Self::R2Total => m.r2_total_mean,
+            Self::R2Style => m.r2_style_mean,
+            Self::PureRankIcAnnIr5d => m.pure_rank_ic_ann_ir_5d,
+            Self::IcRetention5d => m.ic_retention_5d,
+            _ => None,
+        }
+        .filter(|v| v.is_finite())
+    }
+}
+
+impl FactorSetPriority {
+    pub fn requires_cne5(self) -> bool {
+        self == Self::PureRankIcAnnIr5d
+    }
+}
+
 impl fmt::Display for FactorSortField {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let name = serde_json::to_value(self).map_err(|_| fmt::Error)?;
@@ -431,6 +470,34 @@ macro_rules! research_filters {
                 #[serde(skip_serializing_if = "Option::is_none")]
                 pub $key: Option<f64>,
             )+
+        }
+
+        // Decode the flat query object in one pass to keep duplicate- and
+        // unknown-key rejection, including when arbitrary_precision is enabled.
+        #[derive(Default, Deserialize)]
+        #[serde(default, deny_unknown_fields)]
+        pub struct ListFactorFilter {
+            min_margin_bps: Option<f64>,
+            $($key: Option<f64>,)+
+            max_r2_total: Option<f64>,
+            max_r2_style: Option<f64>,
+            min_pure_rank_ic_ann_ir_5d: Option<f64>,
+            min_abs_pure_rank_ic_ann_ir_5d: Option<f64>,
+        }
+
+        impl ListFactorFilter {
+            pub fn split(self, cne5_ret_kind: Option<qsuite_core::cne5::Cne5ReturnKind>) -> (ResearchFilter,Cne5Filter) {
+                (ResearchFilter {
+                    min_margin_bps: self.min_margin_bps,
+                    $($key:self.$key,)+
+                }, Cne5Filter {
+                    max_r2_total:self.max_r2_total,
+                    max_r2_style:self.max_r2_style,
+                    min_pure_rank_ic_ann_ir_5d:self.min_pure_rank_ic_ann_ir_5d,
+                    min_abs_pure_rank_ic_ann_ir_5d:self.min_abs_pure_rank_ic_ann_ir_5d,
+                    cne5_ret_kind,
+                })
+            }
         }
 
         impl ResearchFilter {
@@ -659,8 +726,27 @@ impl LineageVisibility {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Cne5Pending {
+    pub study_id: i64,
+    pub segment: i32,
+    pub ret_kind: qsuite_core::cne5::Cne5ReturnKind,
+    pub factor_ids: Vec<i64>,
+    pub missing_count: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct Cne5Window {
+    pub study_id: i64,
+    pub segment: i32,
+    pub ret_kind: qsuite_core::cne5::Cne5ReturnKind,
+    pub spec_hash: String,
+    pub end: TradeDate,
+}
+
 #[derive(Debug, Clone)]
 pub struct ListFactorsQuery {
+    pub cne5: Cne5Filter,
     pub research: ResearchFilter,
     pub missing_research_after: Option<i64>,
     pub study_id: Option<i64>,
@@ -687,6 +773,11 @@ pub struct ListFactorsQuery {
     pub limit: usize,
     pub offset: usize,
 }
+impl ListFactorsQuery {
+    pub fn uses_cne5(&self) -> bool {
+        !self.cne5.is_empty() || self.sort.requires_cne5()
+    }
+}
 impl Default for ListFactorsQuery {
     fn default() -> Self {
         Self {
@@ -709,6 +800,7 @@ impl Default for ListFactorsQuery {
             max_discovery_end_date: None,
             since: None,
             query: None,
+            cne5: Cne5Filter::default(),
             research: ResearchFilter::default(),
             missing_research_after: None,
             sort: FactorSortField::Id,
@@ -732,6 +824,8 @@ pub struct StoredEvalDetail {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FactorListItem {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cne5: Option<Cne5Metrics>,
     pub factor: FactorRecord,
     pub eval: Option<FactorEvalSummary>,
     #[serde(default, alias = "segment_evals")]
@@ -757,6 +851,8 @@ pub struct FactorStatusCounts {
 }
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct FactorPage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cne5_coverage: Option<Cne5Coverage>,
     pub items: Vec<FactorListItem>,
     pub total: usize,
     pub universes: Vec<String>,
@@ -1698,6 +1794,8 @@ pub struct FieldGroupQuotaShortfall {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FactorSetSliceRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cne5: Option<Cne5Selection>,
     pub set_id: i64,
     pub segment_seq: i32,
     pub slice_seq: usize,
@@ -1795,6 +1893,8 @@ pub struct CombineRollingPlan {
 #[derive(Debug, Clone, PartialEq, Serialize, Default)]
 pub struct FactorSetFilterSpec {
     #[serde(flatten)]
+    pub cne5: Cne5Filter,
+    #[serde(flatten)]
     pub research: ResearchFilter,
     #[serde(default)]
     pub accepted_only: bool,
@@ -1857,6 +1957,11 @@ pub struct FactorSetFilterSpec {
 }
 
 const FACTOR_SET_SPEC_OWN_FIELDS: &[&str] = &[
+    "max_r2_total",
+    "max_r2_style",
+    "min_pure_rank_ic_ann_ir_5d",
+    "min_abs_pure_rank_ic_ann_ir_5d",
+    "cne5_ret_kind",
     "accepted_only",
     "parent_set_id",
     "parent_snapshot_version",
@@ -1924,6 +2029,15 @@ impl<'de> Deserialize<'de> for FactorSetFilterSpec {
                         return Err(A::Error::custom(format_args!("duplicate field `{key}`")));
                     }
                     match key.as_str() {
+                        "max_r2_total" => spec.cne5.max_r2_total = map.next_value()?,
+                        "max_r2_style" => spec.cne5.max_r2_style = map.next_value()?,
+                        "min_pure_rank_ic_ann_ir_5d" => {
+                            spec.cne5.min_pure_rank_ic_ann_ir_5d = map.next_value()?
+                        }
+                        "min_abs_pure_rank_ic_ann_ir_5d" => {
+                            spec.cne5.min_abs_pure_rank_ic_ann_ir_5d = map.next_value()?
+                        }
+                        "cne5_ret_kind" => spec.cne5.cne5_ret_kind = map.next_value()?,
                         "accepted_only" => spec.accepted_only = next_or_default(&mut map)?,
                         "parent_set_id" => spec.parent_set_id = map.next_value()?,
                         "parent_snapshot_version" => {
@@ -2047,6 +2161,18 @@ impl<'de> Deserialize<'de> for GroupQuotas {
 }
 
 impl FactorSetFilterSpec {
+    pub fn uses_cne5(&self) -> bool {
+        !self.cne5.is_empty() || self.sort_by.requires_cne5()
+    }
+
+    pub fn cne5_sortable(&self, item: &FactorSetItemSummary) -> bool {
+        !self.sort_by.requires_cne5()
+            || item
+                .cne5
+                .and_then(|m| m.pure_rank_ic_ann_ir_5d)
+                .is_some_and(f64::is_finite)
+    }
+
     pub fn is_point_in_time(&self) -> bool {
         self.eval_start.is_some() || self.eval_end.is_some()
     }
@@ -2087,6 +2213,8 @@ impl FactorSetFilterSpec {
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FactorSetItemSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cne5: Option<Cne5Metrics>,
     #[serde(
         flatten,
         serialize_with = "serialize_item_metrics",
@@ -2116,6 +2244,8 @@ pub struct FactorSetItemSummary {
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FactorSetPreview {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cne5_coverage: Option<Cne5Coverage>,
     pub source_count: usize,
     pub metric_passed_count: usize,
     pub corr_folded_count: usize,
@@ -2218,6 +2348,10 @@ factor_set_records! {
         updated_at: String,
     }
     detail {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cne5_coverage: Option<Cne5Coverage>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cne5_summary: Option<Cne5Summary>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         task_id: Option<i64>,
         factor_ids: Vec<i64>,
