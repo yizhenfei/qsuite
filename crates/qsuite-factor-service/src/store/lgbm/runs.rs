@@ -551,6 +551,12 @@ fn admit<'a>(
             "sample_filter.ownership_types is only supported on market cn_a (not crypto)".into(),
         ));
     }
+    if study.market != "cn_a" && input.combine_config.feature_neutralize.is_some() {
+        return Err(InvalidInput(format!(
+            "feature_neutralize is only supported on market cn_a (got {})",
+            study.market
+        )));
+    }
     if study.market == "crypto" && input.combine_config.post_neutralize.is_some() {
         return Err(InvalidInput(
             "post_neutralize is only supported on market cn_a (not crypto)".into(),
@@ -571,13 +577,13 @@ fn admit<'a>(
     if normalized_config.scope_universe.is_some() {
         normalized_config.predict_scope = Some(normalized_config.predict_scope.unwrap_or_default());
     }
-    require_phase(study, PhaseKind::FactorCombine)?;
     if study.universe == "all-etf" {
         normalized_config.validate_for_universe(&qsuite_factor_types::eval::UniverseSpec::AllEtf)
     } else {
         normalized_config.validate()
     }
     .map_err(|e| InvalidInput(e.to_string()))?;
+    require_phase(study, PhaseKind::FactorCombine)?;
     let name = input
         .target_name
         .as_deref()
@@ -634,13 +640,14 @@ impl FactorService {
         study_target: Option<&str>,
         input: &CreateStudyCombineRunInput,
     ) -> Result<serde_json::Value> {
-        let (_, dates) = self.combine_calendar_snapshot();
+        let (snapshot, dates) = self.combine_calendar_snapshot();
         let mut conn = self.initialized_reader()?;
         let tx = conn.transaction()?;
         let study = load_study(&tx, Some(study::resolve_id(&tx, study_target)?))?;
         let Admission {
             ids,
             config: normalized_config,
+            plan,
             ..
         } = admit(&tx, &study, input, dates.as_deref())?;
         qsuite_core::meta::normalize_tags(&input.tags).map_err(InvalidInput)?;
@@ -657,7 +664,7 @@ impl FactorService {
         } else {
             train
         };
-        Ok(serde_json::json!({
+        let mut output = serde_json::json!({
             "valid": true,
             "selection_universe": selection.as_ref().unwrap_or(&study.universe),
             "train_universe": train,
@@ -669,7 +676,24 @@ impl FactorService {
             "factor_count": ids.len(),
             "model_kind": normalized_config.model_kind().to_string(),
             "resolved_config": normalized_config,
-        }))
+        });
+        let history = feature::nested_history(&tx, &study, &ids, &normalized_config)?;
+        if normalized_config.feature_neutralize.is_some() {
+            let warnings = feature::broadcast_warnings(&tx, &ids, &normalized_config)?;
+            output["warnings"] = serde_json::json!(warnings);
+        }
+        drop(tx);
+        drop(conn);
+        let revision =
+            self.feature_revision(&plan, history, snapshot.as_deref(), dates.as_deref())?;
+        if normalized_config.feature_neutralize.is_some() || history.is_some() {
+            output["feature_requirements"] = serde_json::json!({
+                "folds":plan.folds,
+                "circ_cap":normalized_config.feature_neutralize.as_ref().is_some_and(|c| !c.is_cne5()),
+                "cne5_observation_digest":revision,
+            });
+        }
+        Ok(output)
     }
 
     pub fn prepare_combine_retry_in(
@@ -718,7 +742,11 @@ impl FactorService {
             "SELECT json_type(training_plan_json,'$.folds') IS 'null' FROM study_combine_runs WHERE task_id=?",
             [task_id], |row| row.get(0),
         )?;
-        let plan = if pending { plan.pending() } else { plan };
+        let plan = if pending || plan.cne5_observation_digest.is_some() {
+            plan.pending()
+        } else {
+            plan
+        };
         Ok((run.target_name, serde_json::to_string(&plan)?, reuse))
     }
 
@@ -736,11 +764,39 @@ impl FactorService {
         input: &CreateStudyCombineRunInput,
         submitted_by: Option<&str>,
     ) -> Result<StudyCombineRunRecord> {
-        let (_, dates) = self.combine_calendar_snapshot();
+        let (snapshot, dates) = self.combine_calendar_snapshot();
+        // Check immutable manifest metadata without holding the SQLite writer.
+        let preview = if input
+            .combine_config
+            .feature_neutralize
+            .as_ref()
+            .is_some_and(|c| c.is_cne5())
+            || input.combine_config.is_fixed_weights()
+        {
+            let mut conn = self.initialized_reader()?;
+            let tx = conn.transaction()?;
+            let study = load_study(&tx, Some(study::resolve_id(&tx, study_target)?))?;
+            let admission = admit(&tx, &study, input, dates.as_deref())?;
+            let history = feature::nested_history(&tx, &study, &admission.ids, &admission.config)?;
+            drop(tx);
+            drop(conn);
+            self.feature_revision(
+                &admission.plan,
+                history,
+                snapshot.as_deref(),
+                dates.as_deref(),
+            )?;
+            Some(admission.plan.key)
+        } else {
+            None
+        };
         self.write_tx(|tx| {
             let study = load_study(tx, Some(study::resolve_id(tx, study_target)?))?;
             let Admission { name, ids, config: normalized_config, plan, reuse } =
                 admit(tx, &study, input, dates.as_deref())?;
+            if preview.as_ref().is_some_and(|key| key != &plan.key) {
+                return Err(Conflict("combine plan changed during feature_neutralize preflight".into()));
+            }
             let stamp = now();
             let task_id = TaskStore::create_task_with_submitter_in(
                 tx,
@@ -1159,7 +1215,7 @@ impl FactorService {
         run: &StudyCombineRunRecord,
         persist: bool,
     ) -> Result<CombineExecution> {
-        let dates = self.combine_execution_dates(run)?;
+        let (snapshot, dates) = self.combine_execution_dates(run)?;
         let mut db = self.initialized_reader()?;
         let tx = db.transaction()?;
         let study = load_study(&tx, Some(run.study_id))?;
@@ -1169,7 +1225,9 @@ impl FactorService {
             config: &run.combine_config,
             dates: dates.as_deref(),
         };
-        let plan = inputs.restore(&tx, run)?;
+        let mut plan = inputs.restore(&tx, run)?;
+        let history =
+            feature::nested_history(&tx, &study, &run.input_factor_ids, &run.combine_config)?;
         let factors = run
             .input_factor_ids
             .iter()
@@ -1187,6 +1245,16 @@ impl FactorService {
         }
         drop(tx);
         drop(db);
+        if persist {
+            let revision =
+                self.feature_revision(&plan, history, snapshot.as_deref(), dates.as_deref())?;
+            if !needs_plan && plan.cne5_observation_digest != revision {
+                return Err(Conflict(format!(
+                    "feature_neutralize: CNE5 observations changed for snapshot {snapshot:?}"
+                )));
+            }
+            plan.cne5_observation_digest = revision;
+        }
         let reuse = if persist && needs_plan {
             let raw = serde_json::to_string(&plan)?;
             self.write_tx(|tx| {
@@ -1339,6 +1407,7 @@ impl FactorService {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
             let plan: FrozenPlan = serde_json::from_str(&raw)?;
+            plan.check_feature(&run.combine_config)?;
             plan.check_report(&report.folds)?;
             if !input_factors.iter().map(|f| f.id).eq(run
                 .input_factor_ids

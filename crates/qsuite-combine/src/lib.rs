@@ -1,4 +1,6 @@
 mod engine;
+mod feature_projection;
+pub use feature_projection::{FeaturePlan, FeatureProjector};
 mod linear;
 mod post_neutralize;
 mod preprocess;

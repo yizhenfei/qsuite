@@ -1,5 +1,5 @@
 import { parse } from 'smol-toml';
-import type { FactorSetFilterSpec, MiningUniverse, SampleOptions, StudyRecord, StudySegment } from '../api/types.ts';
+import type { FactorSetFilterSpec, MiningUniverse, SampleOptions, StudyRecord, StudySegment, TrainingOptions } from '../api/types.ts';
 
 export function supportsScope(study?: Pick<StudyRecord, 'market' | 'universe'>) {
   return study?.universe === 'all-stock' && (study.market ?? 'cn_a') === 'cn_a';
@@ -75,14 +75,23 @@ export function archivedScope(config: SampleOptions, selectionUniverse?: string)
   };
 }
 
+export function featureNeutralizeLabel(config: TrainingOptions) {
+  const feature = config.feature_neutralize;
+  if (!feature) return;
+  if (feature.mode === 'sector_size') return '行业 + 流通市值';
+  const controls = feature.controls === 'none' ? '仅截距' : '行业';
+  const styles = feature.cne5_styles?.join('、') ?? '全部风格';
+  return `${controls} + CNE5（${styles}）`;
+}
+
 export function gruRunScope(toml: string) {
   try {
     const config = parse(toml) as {
-      train?: SampleOptions;
-      mine?: { walk_forward?: SampleOptions };
+      train?: TrainingOptions;
+      mine?: { walk_forward?: TrainingOptions };
     };
     const settings = config.train ?? config.mine?.walk_forward;
-    if (typeof settings?.scope_universe === 'string' && settings.scope_universe) {
+    if (settings?.feature_neutralize || (typeof settings?.scope_universe === 'string' && settings.scope_universe)) {
       return settings;
     }
   } catch {

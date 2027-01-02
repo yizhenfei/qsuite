@@ -1,5 +1,5 @@
-import type { MiningUniverse, SampleOptions } from '../api/types';
-import { archivedScope, predictionLabel, scopeChoices, setTrainingScope } from './scopeUniverse';
+import type { MiningUniverse, SampleOptions, TrainingOptions } from '../api/types';
+import { archivedScope, featureNeutralizeLabel, predictionLabel, scopeChoices, setTrainingScope } from './scopeUniverse';
 import { UniverseSelect } from './UniverseSelect';
 import { ErrorText } from './ui';
 
@@ -63,13 +63,17 @@ export function TrainingScope<T extends SampleOptions>({ universes, inherited, c
 }
 
 export function ModelScopeSummary({ config, selectionUniverse }: {
-  config: SampleOptions; selectionUniverse?: string;
+  config: TrainingOptions; selectionUniverse?: string;
 }) {
   const scope = archivedScope(config, selectionUniverse);
-  if (!scope) return null;
+  const feature = featureNeutralizeLabel(config);
+  if (!scope && !feature) return null;
   return <dl className="combine-contract">
-    <div><dt className="muted">选片范围</dt><dd>{scope.selection}</dd></div>
-    <div><dt className="muted">训练股票池</dt><dd>{scope.training}</dd></div>
-    <div><dt className="muted">预测范围</dt><dd>{scope.prediction}</dd></div>
+    {scope && <>
+      <div><dt className="muted">选片范围</dt><dd>{scope.selection}</dd></div>
+      <div><dt className="muted">训练股票池</dt><dd>{scope.training}</dd></div>
+      <div><dt className="muted">预测范围</dt><dd>{scope.prediction}</dd></div>
+    </>}
+    {feature && <div><dt className="muted">输入特征中性化</dt><dd className="wrap-anywhere">{feature}</dd></div>}
   </dl>;
 }

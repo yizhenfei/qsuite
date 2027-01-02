@@ -118,7 +118,7 @@ fn median(len: usize, value_at: impl Fn(usize) -> f64) -> f64 {
 /// At index `t`, uses only finite values in `[t + 1 - window ..= t]`.
 pub fn ts_zscore_column(series: &[f64], window: usize) -> Vec<f64> {
     let w = window.max(2);
-    let min_valid = (w / 4).max(10).min(w).max(2);
+    let min_valid = ts_min_valid(w);
     let mut out = vec![f64::NAN; series.len()];
     let mut buf = Vec::with_capacity(w);
     let mut devs = Vec::with_capacity(w);
@@ -136,36 +136,46 @@ pub fn ts_zscore_column(series: &[f64], window: usize) -> Vec<f64> {
         if buf.len() < min_valid {
             continue;
         }
-        buf.sort_unstable_by(f64::total_cmp);
-        let center = median(buf.len(), |i| buf[i]);
-        devs.clear();
-        devs.extend(buf.iter().map(|&v| (v - center).abs()));
-        devs.sort_unstable_by(f64::total_cmp);
-        let mad = median(devs.len(), |i| devs[i]);
-        let radius = 3.0 * 1.4826 * mad;
-        let (lo, hi) = if mad > EPSILON {
-            (center - radius, center + radius)
-        } else {
-            (f64::NEG_INFINITY, f64::INFINITY)
-        };
-        let n = buf.len() as f64;
-        let mean = buf.iter().map(|&v| v.clamp(lo, hi)).sum::<f64>() / n;
-        let var = buf
-            .iter()
-            .map(|&v| {
-                let d = v.clamp(lo, hi) - mean;
-                d * d
-            })
-            .sum::<f64>()
-            / (n - 1.0);
-        let std = var.sqrt();
-        out[t] = if std <= EPSILON {
-            0.0
-        } else {
-            (x.clamp(lo, hi) - mean) / std
-        };
+        out[t] = finish_ts_zscore(x, &mut buf, &mut devs);
     }
     out
+}
+
+pub(crate) fn ts_min_valid(w: usize) -> usize {
+    (w / 4).max(10).min(w).max(2)
+}
+
+/// Shared by the full series and the bounded projected series. Both collect
+/// finite observations in chronological order before evaluating the same MAD.
+pub(crate) fn finish_ts_zscore(x: f64, buf: &mut [f64], devs: &mut Vec<f64>) -> f64 {
+    buf.sort_unstable_by(f64::total_cmp);
+    let center = median(buf.len(), |i| buf[i]);
+    devs.clear();
+    devs.extend(buf.iter().map(|&v| (v - center).abs()));
+    devs.sort_unstable_by(f64::total_cmp);
+    let mad = median(devs.len(), |i| devs[i]);
+    let radius = 3.0 * 1.4826 * mad;
+    let (lo, hi) = if mad > EPSILON {
+        (center - radius, center + radius)
+    } else {
+        (f64::NEG_INFINITY, f64::INFINITY)
+    };
+    let n = buf.len() as f64;
+    let mean = buf.iter().map(|&v| v.clamp(lo, hi)).sum::<f64>() / n;
+    let var = buf
+        .iter()
+        .map(|&v| {
+            let d = v.clamp(lo, hi) - mean;
+            d * d
+        })
+        .sum::<f64>()
+        / (n - 1.0);
+    let std = var.sqrt();
+    if std <= EPSILON {
+        0.0
+    } else {
+        (x.clamp(lo, hi) - mean) / std
+    }
 }
 
 /// Strictly causal EWMA-volatility-scaled forward return label with `Delay = 1 Bar`.

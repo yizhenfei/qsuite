@@ -6,6 +6,7 @@ use qsuite_factor::{
 };
 use std::{fs::File, io, ops::Range, path::Path};
 
+mod project;
 mod spill;
 pub use spill::{
     ScratchAdmission, ScratchLease, ScratchVolumeStats, combine_scratch_required_bytes,
@@ -241,11 +242,14 @@ fn evaluate_ts_column(
 }
 
 enum ColumnStream<'a> {
+    ProjectedTs(Box<project::CausalSeries<'a>>),
     CrossSection(FactorStream<'a>),
     TsZscore(TsColumn),
 }
 
 pub(super) struct Features<'a> {
+    panel: &'a MarketPanel,
+    pub(super) projector: Option<crate::FeatureProjector>,
     pub layout: Samples,
     pub next: usize,
     reference: Option<&'a [bool]>,
@@ -273,7 +277,18 @@ impl<'a> Features<'a> {
         threads: usize,
         pool: Option<&'a SamplePool>,
     ) -> Result<Self, CombineError> {
-        Self::new_with_ts_cols(panel, mask, origin, checked, &[], None, mode, threads, pool)
+        Self::new_with_ts_cols(
+            panel,
+            mask,
+            origin,
+            checked,
+            &[],
+            None,
+            mode,
+            threads,
+            pool,
+            None,
+        )
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -287,6 +302,7 @@ impl<'a> Features<'a> {
         mode: FeaturePreprocess,
         threads: usize,
         pool: Option<&'a SamplePool>,
+        projector: Option<crate::FeatureProjector>,
     ) -> Result<Self, CombineError> {
         Self::new_for_range_with_ts_cols(
             panel,
@@ -300,6 +316,7 @@ impl<'a> Features<'a> {
             pool,
             0,
             None,
+            projector,
             &|| false,
         )
     }
@@ -317,6 +334,7 @@ impl<'a> Features<'a> {
         pool: Option<&'a SamplePool>,
         start_row: usize,
         override_start_row: Option<usize>,
+        projector: Option<crate::FeatureProjector>,
         stopped: &(impl Fn() -> bool + Sync),
     ) -> Result<Self, CombineError> {
         let clamped_threads = threads.clamp(1, MAX_FEATURE_THREADS);
@@ -382,29 +400,30 @@ impl<'a> Features<'a> {
                 } else {
                     target_ts_origin
                 };
-                let primary = evaluate_ts_column(
-                    factor,
-                    panel,
-                    mask,
-                    primary_origin,
-                    target_abs,
-                    start_row,
-                    norm_w,
-                    stopped,
-                )?;
+                let evaluate = |start, target, first| {
+                    if projector.is_some() {
+                        let stream = FactorStream::new(factor, panel, mask, start)?;
+                        let series = project::CausalSeries::new(
+                            stream,
+                            start,
+                            target,
+                            panel.securities.len(),
+                            norm_w,
+                            stopped,
+                        )?;
+                        Ok::<_, CombineError>(ColumnStream::ProjectedTs(Box::new(series)))
+                    } else {
+                        evaluate_ts_column(
+                            factor, panel, mask, start, target, first, norm_w, stopped,
+                        )
+                        .map(ColumnStream::TsZscore)
+                    }
+                };
+                let primary = evaluate(primary_origin, target_abs, start_row)?;
                 let ov = if depends && origin < panel.eval_start_idx {
                     Some((
                         idx,
-                        evaluate_ts_column(
-                            factor,
-                            panel,
-                            mask,
-                            eval_ts_origin,
-                            override_target_abs,
-                            override_target_rel,
-                            norm_w,
-                            stopped,
-                        )?,
+                        evaluate(eval_ts_origin, override_target_abs, override_target_rel)?,
                     ))
                 } else {
                     None
@@ -413,9 +432,9 @@ impl<'a> Features<'a> {
             });
             for item in results {
                 let (idx, primary, ov) = item?;
-                columns[idx] = Some(ColumnStream::TsZscore(primary));
+                columns[idx] = Some(primary);
                 if let Some((oidx, ov_col)) = ov {
-                    overrides.push((oidx, ColumnStream::TsZscore(ov_col)));
+                    overrides.push((oidx, ov_col));
                 }
             }
             overrides.sort_by_key(|(idx, _)| *idx);
@@ -426,6 +445,8 @@ impl<'a> Features<'a> {
             .collect();
         Ok(Self {
             layout: Samples::new(panel, mask, origin)?,
+            panel,
+            projector,
             reference: pool
                 .and_then(|p| p.reference())
                 .map(|members| &members[origin * panel.securities.len()..]),
@@ -452,7 +473,16 @@ impl<'a> Features<'a> {
     fn block_end(&self, limit: usize) -> usize {
         let total_features = self.columns.len().max(1);
         let max_samples = BLOCK_BYTES / size_of::<f32>() / total_features;
-        let mut end = limit.min(self.next + MAX_BLOCK_DAYS);
+        let days = if self.projector.is_some() {
+            // Temporary f64 raw columns, including prediction overrides.
+            let stride = (total_features + self.overrides.len())
+                * self.layout.securities.max(1)
+                * size_of::<f64>();
+            (8 * 1024 * 1024 / stride).clamp(1, 4)
+        } else {
+            MAX_BLOCK_DAYS
+        };
+        let mut end = limit.min(self.next + days);
         if self.next < self.oos_start {
             end = end.min(self.oos_start);
         }
@@ -501,6 +531,9 @@ impl<'a> Features<'a> {
                 self.columns[index] = stream;
             }
         }
+        if self.projector.is_some() {
+            return self.advance_projected(rows, predicting, cache, stopped);
+        }
         let layout = &self.layout;
         let mode = self.mode;
         let winsor_clip_sigma = self.winsor_clip_sigma;
@@ -519,6 +552,9 @@ impl<'a> Features<'a> {
                         winsor_clip_sigma,
                         reference,
                     ))
+                }
+                ColumnStream::ProjectedTs(_) => {
+                    unreachable!("projected time series use the daily batch path")
                 }
                 ColumnStream::TsZscore(ts) => {
                     let mut out = vec![f32::NAN; samples.len()];
@@ -567,6 +603,9 @@ impl<'a> Features<'a> {
                                 reference,
                             ),
                         ))
+                    }
+                    ColumnStream::ProjectedTs(_) => {
+                        unreachable!("projected time series use the daily batch path")
                     }
                     ColumnStream::TsZscore(ts) => {
                         let mut out = vec![f32::NAN; samples.len()];

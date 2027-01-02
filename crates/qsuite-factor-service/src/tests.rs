@@ -1,4 +1,5 @@
 mod arena_intake;
+mod feature_neutralize;
 mod fingerprint_entries;
 mod gp_correlation_stats;
 mod gru_scope;
@@ -1646,6 +1647,7 @@ fn migrates_v4_and_archives_lgbm_factor() {
         },
         eval,
         folds: vec![FoldSummary {
+            feature_neutralize: None,
             pool: None,
             fold_index: 0,
             slice_seq: None,

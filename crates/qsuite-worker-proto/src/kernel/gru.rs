@@ -224,6 +224,7 @@ fn corr_panel_cache_key_inner(
             sampling,
             signal_ema_halflife,
             post_neutralize,
+            feature_neutralize,
             winsor_clip_sigma,
             train_universe,
             train_benchmark,
@@ -259,6 +260,16 @@ fn corr_panel_cache_key_inner(
                 &leg_keys,
                 model_sha256,
             ))?;
+            if let Some(config) = &feature_neutralize {
+                let extension = serde_json::to_vec(&(
+                    qsuite_factor_types::combine::FEATURE_NEUTRALIZE_VERSION,
+                    config,
+                ))?;
+                return Ok(format!(
+                    "combine_v1:{}",
+                    sha256_hex(&[raw, extension].concat())
+                ));
+            }
             Ok(format!("combine_v1:{}", sha256_hex(&raw)))
         }
         WireFactorSource::Gru {
@@ -282,6 +293,13 @@ fn corr_panel_cache_key_inner(
                 extra_factors,
                 model_sha256,
             ))?;
+            if let Some(config) = &gru_config.feature_neutralize {
+                let extension = serde_json::to_vec(&(
+                    qsuite_factor_types::combine::FEATURE_NEUTRALIZE_VERSION,
+                    config,
+                ))?;
+                return Ok(format!("gru_v1:{}", sha256_hex(&[raw, extension].concat())));
+            }
             Ok(format!("gru_v1:{}", sha256_hex(&raw)))
         }
     }
@@ -323,6 +341,7 @@ fn project_source<T>(
             sampling,
             signal_ema_halflife,
             post_neutralize,
+            feature_neutralize,
             winsor_clip_sigma,
             input_exprs,
             extra_exprs,
@@ -348,6 +367,7 @@ fn project_source<T>(
                 sampling: sampling.clone(),
                 signal_ema_halflife: *signal_ema_halflife,
                 post_neutralize: post_neutralize.clone(),
+                feature_neutralize: feature_neutralize.clone(),
                 winsor_clip_sigma: *winsor_clip_sigma,
                 ts_norm_window: *ts_norm_window,
                 ts_zscore_col_indices: ts_zscore_col_indices.clone(),
@@ -355,8 +375,11 @@ fn project_source<T>(
             if !leg_sources.is_empty() {
                 let warmup =
                     super::combine::wire_legs_warmup_days(leg_sources, post_neutralize.as_ref())?;
-                let fields =
-                    qsuite_combine::combine_fields_for_projection(&[], post_neutralize.as_ref());
+                let fields = qsuite_combine::combine_fields_for_projection(
+                    &[],
+                    post_neutralize.as_ref(),
+                    feature_neutralize.as_ref(),
+                );
                 let mut pred_engine = data.fork_admitted_session();
                 let ctx = EvalContext::prepare(data, eval, warmup, fields.clone())?;
                 let obs_start = ctx.obs_dates().first().copied().unwrap_or(eval.start);
@@ -432,6 +455,7 @@ fn project_source<T>(
                 let fields = qsuite_combine::combine_fields_for_projection(
                     &unified_checked,
                     post_neutralize.as_ref(),
+                    feature_neutralize.as_ref(),
                 );
                 let mut pred_engine = data.fork_admitted_session();
                 let ctx = EvalContext::prepare(data, eval, warmup, fields.clone())?;
@@ -1722,6 +1746,7 @@ fn corr_matrix_exact_and_screen_reject_invalid_combine_post_neutralize() {
         preprocess: FeaturePreprocess::CsRank,
         sampling: None,
         signal_ema_halflife: None,
+        feature_neutralize: None,
         post_neutralize: Some(pn),
         winsor_clip_sigma: None,
         train_universe: eval.universe.clone(),

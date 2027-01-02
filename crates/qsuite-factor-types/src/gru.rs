@@ -4,7 +4,7 @@ use qsuite_core::TradeDate;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::combine::CombineConfig;
+use crate::combine::{CombineConfig, FEATURE_NEUTRALIZE_VERSION, FeatureNeutralizeConfig};
 pub use crate::combine::{FeaturePreprocess, LabelMode, WindowMode};
 use crate::eval::{EvalConfig, ExecPriceMode, NeutralizeMode, UniverseSpec};
 pub use crate::gate::{DedupGateConfig, QualityGateConfig};
@@ -169,6 +169,8 @@ pub struct GruTrainConfig {
     pub label_horizon: usize,
     pub label_mode: LabelMode,
     pub preprocess: FeaturePreprocess,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feature_neutralize: Option<FeatureNeutralizeConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scope_universe: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -195,6 +197,7 @@ impl Default for GruTrainConfig {
             label_horizon: common.label_horizon,
             label_mode: common.label_mode,
             preprocess: common.preprocess,
+            feature_neutralize: common.feature_neutralize,
             scope_universe: None,
             sample_filter: None,
             rank_within_filtered: None,
@@ -218,6 +221,7 @@ impl GruTrainConfig {
             label_horizon: self.label_horizon,
             label_mode: self.label_mode,
             preprocess: self.preprocess,
+            feature_neutralize: self.feature_neutralize.clone(),
             scope_universe: self.scope_universe.clone(),
             sample_filter: self.sample_filter.clone(),
             rank_within_filtered: self.rank_within_filtered,
@@ -287,6 +291,9 @@ impl GruTrainConfig {
         manifest_id: &str,
     ) -> Result<String, GruTypeError> {
         self.validate(extra_hashes.len())?;
+        if let Some(feature) = &self.feature_neutralize {
+            feature.check_universe(&eval.universe)?;
+        }
         let manifest_id = manifest_id.trim();
         if manifest_id.is_empty() {
             return Err(GruTypeError::InvalidConfig(
@@ -305,6 +312,9 @@ impl GruTrainConfig {
         canonical.gru.weight_decay = canonical.gru.weight_decay.abs();
         canonical.gru.grad_clip = canonical.gru.grad_clip.max(0.0).abs();
         let mut config = serde_json::to_value(canonical)?;
+        if self.feature_neutralize.is_some() {
+            config["feature_neutralize_version"] = FEATURE_NEUTRALIZE_VERSION.into();
+        }
         config["gru"]
             .as_object_mut()
             .expect("serialized GRU hyperparameters")
@@ -347,6 +357,8 @@ pub struct GruSlice {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GruFoldSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feature_neutralize: Option<crate::combine::FeatureNeutralizeSummary>,
     pub fold_index: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slice_seq: Option<usize>,
@@ -849,6 +861,8 @@ pub struct GruWalkForwardConfig {
     pub embargo_days: Option<usize>,
     pub label_mode: LabelMode,
     pub preprocess: FeaturePreprocess,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feature_neutralize: Option<FeatureNeutralizeConfig>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -908,7 +922,10 @@ pub struct GruMineCandidate {
 
 impl GruMineConfig {
     pub fn validate(&self) -> Result<(), GruTypeError> {
-        self.eval.to_eval_config()?;
+        let eval = self.eval.to_eval_config()?;
+        if let Some(feature) = &self.walk_forward.feature_neutralize {
+            feature.check_universe(&eval.universe)?;
+        }
         let search = &self.search;
         let lengths = search.lengths();
         validate_fields(&[
@@ -953,7 +970,12 @@ impl GruMineConfig {
         canonical.search.max_trials = 1;
         canonical.search.max_accepted = 1;
         canonical.eval.quantiles = Some(self.eval.quantiles.unwrap_or(true));
-        Ok(sha256(&serde_json::to_vec(&canonical)?))
+        let bytes = if canonical.walk_forward.feature_neutralize.is_some() {
+            serde_json::to_vec(&(FEATURE_NEUTRALIZE_VERSION, canonical))?
+        } else {
+            serde_json::to_vec(&canonical)?
+        };
+        Ok(sha256(&bytes))
     }
 
     pub fn trial_count(&self) -> Result<usize, GruTypeError> {
@@ -994,6 +1016,7 @@ impl GruMineConfig {
             label_horizon: s.label_horizons[horizon],
             label_mode: w.label_mode,
             preprocess: w.preprocess,
+            feature_neutralize: w.feature_neutralize.clone(),
             sample_filter: None,
             rank_within_filtered: None,
             scope_universe: w.scope_universe.clone(),
@@ -1049,6 +1072,7 @@ fn validate_fields(fields: &[(bool, &str)]) -> Result<(), GruTypeError> {
 
 #[cfg(test)]
 mod tests {
+    mod feature_neutralize;
     mod scope_tests;
     use super::*;
 

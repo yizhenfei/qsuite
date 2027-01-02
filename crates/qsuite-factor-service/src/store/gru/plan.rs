@@ -1,8 +1,11 @@
-//! All scoped GRU candidates in a run share one immutable selection.
+//! All scoped or feature-neutralized GRU candidates in a run share one immutable selection.
 //! The optional live-set foreign key can disappear after the run starts.
 use super::*;
 use lgbm::plan::{Source, check_snapshot, effective_rule, selection};
-use qsuite_factor_types::{combine::Sampling, gru::GruTrainConfig};
+use qsuite_factor_types::{
+    combine::{FEATURE_NEUTRALIZE_VERSION, FeatureNeutralizeConfig, Sampling},
+    gru::GruTrainConfig,
+};
 use sha2::{Digest, Sha256};
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -14,13 +17,20 @@ struct Plan {
     universe: String,
     benchmark: String,
     min_list_days: i32,
-    sampling: Sampling,
+    sampling: Option<Sampling>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    feature_neutralize: Option<FeatureNeutralizeConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    feature_neutralize_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cne5_observation_digest: Option<String>,
     source: Source,
 }
 
 fn conflict() -> FactorServiceError {
     FactorServiceError::Conflict(
-        "GRU scope_universe conflicts with or lacks frozen training plan".into(),
+        "GRU scope_universe or feature_neutralize conflicts with or lacks frozen training plan"
+            .into(),
     )
 }
 
@@ -37,6 +47,9 @@ impl Plan {
             &self.selection_scope,
             columns,
         ))?);
+        if let Some(feature) = &self.feature_neutralize {
+            h.update(serde_json::to_vec(&(FEATURE_NEUTRALIZE_VERSION, feature))?);
+        }
         if let Source::Rolling(p) = &self.source {
             check_snapshot(p)?;
             if p.slices.is_empty()
@@ -75,13 +88,19 @@ impl Plan {
         config: &GruTrainConfig,
         inputs: &[GruExtraFactorSnapshot],
     ) -> Result<Option<Self>> {
-        if raw.is_none() && config.scope_universe.is_none() {
+        if raw.is_none() && config.scope_universe.is_none() && config.feature_neutralize.is_none() {
             return Ok(None);
         }
         let plan: Self = serde_json::from_str(raw.ok_or_else(conflict)?).map_err(|_| conflict())?;
-        if config.scope_universe.is_none()
-            || plan.universe != "all-stock"
-            || config.walk_forward().sampling().as_ref() != Some(&plan.sampling)
+        if (config.scope_universe.is_none() && config.feature_neutralize.is_none())
+            || (config.scope_universe.is_some() && plan.universe != "all-stock")
+            || plan.feature_neutralize != config.feature_neutralize
+            || plan.feature_neutralize_version.as_deref()
+                != config
+                    .feature_neutralize
+                    .as_ref()
+                    .map(|_| FEATURE_NEUTRALIZE_VERSION)
+            || config.walk_forward().sampling() != plan.sampling
             || plan.key != plan.identity(inputs)?
         {
             return Err(conflict());
@@ -111,8 +130,23 @@ impl FactorService {
         sampling: Sampling,
         inputs: &[GruExtraFactorSnapshot],
     ) -> Result<()> {
-        let scope = sampling.scope_universe.as_deref().ok_or_else(conflict)?;
-        Self::resolve_model_scope_in(tx, study, Some(set_id), Some(scope))?;
+        Self::freeze_gru_training_plan_in(tx, study, run_id, set_id, Some(sampling), None, inputs)
+    }
+
+    pub fn freeze_gru_training_plan_in(
+        tx: &Transaction<'_>,
+        study: &StudyRecord,
+        run_id: i64,
+        set_id: i64,
+        sampling: Option<Sampling>,
+        feature: Option<&FeatureNeutralizeConfig>,
+        inputs: &[GruExtraFactorSnapshot],
+    ) -> Result<()> {
+        let scope = sampling.as_ref().and_then(|s| s.scope_universe.as_deref());
+        if scope.is_none() && feature.is_none() {
+            return Err(conflict());
+        }
+        Self::resolve_model_scope_in(tx, study, Some(set_id), scope)?;
         let mut plan = Plan {
             key: String::new(),
             study_id: study.id,
@@ -122,6 +156,9 @@ impl FactorService {
             benchmark: study.benchmark.clone(),
             min_list_days: study.min_list_days,
             sampling,
+            feature_neutralize: feature.cloned(),
+            feature_neutralize_version: feature.map(|_| FEATURE_NEUTRALIZE_VERSION.into()),
+            cne5_observation_digest: None,
             source: selection(tx, study, set_id)?,
         };
         plan.key = plan.identity(inputs)?;
@@ -216,7 +253,12 @@ impl FactorService {
 fn model_plan(raw: Option<&str>, spec: &FactorGruSpec) -> Result<Option<Plan>> {
     let plan = Plan::restore(raw, &spec.gru_config, &spec.extra_factors)?;
     if let Some(p) = &plan
-        && (p.sampling.scope_universe.as_ref() != Some(&spec.train_universe)
+        && (p
+            .sampling
+            .as_ref()
+            .and_then(|s| s.scope_universe.as_ref())
+            .unwrap_or(&p.universe)
+            != &spec.train_universe
             || p.benchmark != spec.train_benchmark
             || p.min_list_days != spec.train_min_list_days)
     {

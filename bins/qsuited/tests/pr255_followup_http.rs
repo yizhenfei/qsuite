@@ -500,6 +500,7 @@ async fn http_eval_backfill_and_combine_run_fee_bps_followup() {
             combine_config: lin_cfg.clone(),
             eval: make_eval(&chash, &format!("lin_0bps_{tag}"), 0.0, 0.22, 0.24),
             folds: vec![FoldSummary {
+                feature_neutralize: None,
                 pool: None,
                 fold_index: 0,
                 slice_seq: None,
@@ -713,6 +714,7 @@ async fn http_eval_backfill_and_combine_run_fee_bps_followup() {
         combine_config: eq_cfg.clone(),
         eval: make_eval(&eq_hash, "eq_15bps_http", 15.0, 0.21, 0.23),
         folds: vec![FoldSummary {
+            feature_neutralize: None,
             pool: None,
             fold_index: 0,
             slice_seq: None,
@@ -843,6 +845,7 @@ async fn http_eval_backfill_and_combine_run_fee_bps_followup() {
         },
         eval: make_eval(&stale_eq_hash, "stale_eq_0bps_http", 0.0, 0.19, 0.20),
         folds: vec![FoldSummary {
+            feature_neutralize: None,
             pool: None,
             fold_index: 0,
             slice_seq: None,

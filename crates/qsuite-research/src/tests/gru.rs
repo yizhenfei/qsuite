@@ -248,6 +248,7 @@ fn gru_train_archive_replay_and_cancel() {
             sampling: None,
             signal_ema_halflife: None,
             post_neutralize: None,
+            feature_neutralize: None,
             winsor_clip_sigma: None,
             ts_norm_window: None,
             ts_zscore_col_indices: vec![],

@@ -1,7 +1,8 @@
 #![allow(clippy::float_arithmetic, clippy::float_cmp, clippy::float_cmp_const)]
 
-use qsuite_combine::{FeaturePreprocess, preprocess_section};
-use qsuite_data_engine::SamplePool;
+mod projection;
+use qsuite_combine::{FeaturePlan, FeaturePreprocess, FeatureProjector, preprocess_section};
+use qsuite_data_engine::{DataView, SamplePool};
 use qsuite_factor::{
     BuiltinField::*, CheckedFactor, FactorStream, FieldSet, MarketPanel, UniverseMask,
     evaluate_on_panel_from, fill_base_investable_row,
@@ -45,6 +46,19 @@ pub fn feature_fields(set: BuiltinFeatureSet, extras: &[CheckedFactor]) -> Field
     }
     fields
 }
+
+pub fn feature_fields_for_config(config: &GruTrainConfig, extras: &[CheckedFactor]) -> FieldSet {
+    let mut fields = feature_fields(config.feature_set, extras);
+    if config
+        .feature_neutralize
+        .as_ref()
+        .is_some_and(|f| !f.is_cne5())
+    {
+        fields.insert(CircCap);
+    }
+    fields
+}
+
 pub fn required_warmup_days(set: BuiltinFeatureSet, extra_warmup: usize, seq_len: usize) -> usize {
     let builtin = match set {
         BuiltinFeatureSet::None => 0,
@@ -74,6 +88,7 @@ pub struct FeatureGrid {
     values: Vec<f32>,
     seq_len: usize,
     min_valid_steps_ratio: f64,
+    require_valid_step: bool,
 }
 
 #[derive(Debug)]
@@ -226,6 +241,30 @@ impl FeatureGrid {
             None,
         )
     }
+
+    /// Build all channels from the requested observation row using the pinned
+    /// snapshot for CNE5 and, when configured, the historical reference pool.
+    pub fn build_on_view(
+        view: &DataView,
+        extras: &[CheckedFactor],
+        config: &GruTrainConfig,
+        eval_start_row: usize,
+        compute_threads: Option<usize>,
+    ) -> Result<Self, GruError> {
+        let pool =
+            view.sample_pool_from(config.walk_forward().sampling(), false, eval_start_row)?;
+        Self::build_inner(
+            view.panel(),
+            view.mask(),
+            extras,
+            config,
+            eval_start_row,
+            compute_threads,
+            pool.as_ref(),
+            Some(view),
+        )
+    }
+
     pub(crate) fn build_with_pool(
         panel: &MarketPanel,
         mask: &UniverseMask,
@@ -234,6 +273,32 @@ impl FeatureGrid {
         eval_start_row: usize,
         compute_threads: Option<usize>,
         pool: Option<&SamplePool>,
+    ) -> Result<Self, GruError> {
+        Self::build_inner(
+            panel,
+            mask,
+            extras,
+            config,
+            eval_start_row,
+            compute_threads,
+            pool,
+            None,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the panel-only and snapshot grid builders share one input transform"
+    )]
+    fn build_inner(
+        panel: &MarketPanel,
+        mask: &UniverseMask,
+        extras: &[CheckedFactor],
+        config: &GruTrainConfig,
+        eval_start_row: usize,
+        compute_threads: Option<usize>,
+        pool: Option<&SamplePool>,
+        view: Option<&DataView>,
     ) -> Result<Self, GruError> {
         config.validate(extras.len())?;
         validate_pool(config, pool)?;
@@ -268,7 +333,7 @@ impl FeatureGrid {
             || mask.cols() != securities
             || panel.trade_status.len() != cells
             || panel.risk_status.len() != cells
-            || feature_fields(config.feature_set, &[]).iter().any(|field| {
+            || feature_fields_for_config(config, &[]).iter().any(|field| {
                 panel
                     .loaded
                     .numeric
@@ -280,6 +345,8 @@ impl FeatureGrid {
                 "incompatible market panel dimensions".into(),
             ));
         }
+        let mut projector =
+            projection::grid_projector(view, panel, config, features, eval_start_row)?;
         let threads = compute_threads.unwrap_or(1).max(1);
         let extra_values = if threads > 1 && extras.len() > 1 {
             qsuite_eval::evaluate_batch(extras.iter().collect(), threads, |extra| {
@@ -313,6 +380,7 @@ impl FeatureGrid {
             values: vec![0.0; size],
             seq_len: config.seq_len,
             min_valid_steps_ratio: config.min_valid_steps_ratio,
+            require_valid_step: projector.is_some(),
         };
         let mut daily = vec![f64::NAN; securities * features];
         let mut section = Vec::with_capacity(securities);
@@ -337,7 +405,8 @@ impl FeatureGrid {
                 valid_row,
                 None,
                 out_row,
-            );
+                projector.as_mut(),
+            )?;
         }
         if let Some(pool) = pool {
             for (k, member) in grid.members.iter_mut().enumerate() {
@@ -395,12 +464,14 @@ impl FeatureGrid {
             let valid_steps = (day + 1 - self.seq_len..=day)
                 .filter(|&row| self.valid[row * self.securities + col])
                 .count();
-            valid_steps as f64 / self.seq_len as f64 >= self.min_valid_steps_ratio
+            (valid_steps > 0 || !self.require_valid_step)
+                && valid_steps as f64 / self.seq_len as f64 >= self.min_valid_steps_ratio
         })
     }
 }
 
 struct DayFeatureRow {
+    width: usize,
     members: Vec<bool>,
     valid: Vec<bool>,
     builtin_valid: Vec<bool>,
@@ -416,6 +487,10 @@ pub(crate) struct RollingFeatureWindow<'a> {
     pool: Option<&'a SamplePool>,
     config: &'a GruTrainConfig,
     streams: Vec<FactorStream<'a>>,
+    // Only recursive extras can have a different origin in archived inference.
+    prediction_slots: Vec<usize>,
+    prediction_origin: usize,
+    projector: Option<FeatureProjector>,
     builtin: bool,
     builtin_count: usize,
     features: usize,
@@ -430,6 +505,7 @@ pub(crate) struct RollingFeatureWindow<'a> {
 }
 
 impl<'a> RollingFeatureWindow<'a> {
+    #[cfg(test)]
     pub(crate) fn new(
         panel: &'a MarketPanel,
         mask: &'a UniverseMask,
@@ -439,7 +515,11 @@ impl<'a> RollingFeatureWindow<'a> {
         pool: Option<&'a SamplePool>,
     ) -> Result<Self, GruError> {
         let never = AtomicBool::new(false);
-        Self::new_for_range(panel, mask, extras, config, origin, origin, pool, &never)
+        let mut window =
+            Self::new_for_range(panel, mask, extras, config, origin, origin, pool, &never)?;
+        window.projector =
+            projection::grid_projector(None, panel, config, window.features, origin)?;
+        Ok(window)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -476,7 +556,7 @@ impl<'a> RollingFeatureWindow<'a> {
             || mask.cols() != securities
             || panel.trade_status.len() != cells
             || panel.risk_status.len() != cells
-            || feature_fields(config.feature_set, &[]).iter().any(|field| {
+            || feature_fields_for_config(config, &[]).iter().any(|field| {
                 panel
                     .loaded
                     .numeric
@@ -518,6 +598,9 @@ impl<'a> RollingFeatureWindow<'a> {
             pool,
             config,
             streams,
+            prediction_slots: Vec::new(),
+            prediction_origin: 0,
+            projector: None,
             builtin,
             builtin_count,
             features,
@@ -553,21 +636,46 @@ impl<'a> RollingFeatureWindow<'a> {
             }
             let chunk_start = self.next_row;
             let chunk_end = target.min(chunk_start + ROLLING_CHUNK_DAYS);
-            let extra_chunks: Vec<Vec<f64>> = if threads > 1 && self.streams.len() > 1 {
-                qsuite_eval::evaluate_batch(self.streams.iter_mut().collect(), threads, |stream| {
+            let chunk_end = if chunk_start < self.prediction_origin {
+                chunk_end.min(self.prediction_origin)
+            } else {
+                chunk_end
+            };
+            let streams = if chunk_start < self.prediction_origin {
+                &mut self.streams[..self.features - self.builtin_count]
+            } else {
+                &mut self.streams[..]
+            };
+            let extra_chunks: Vec<Vec<f64>> = if threads > 1 && streams.len() > 1 {
+                qsuite_eval::evaluate_batch(streams.iter_mut().collect(), threads, |stream| {
                     stream.advance(chunk_end)
                 })
                 .into_iter()
                 .collect::<Result<Vec<_>, _>>()?
             } else {
-                self.streams
+                streams
                     .iter_mut()
                     .map(|stream| stream.advance(chunk_end))
                     .collect::<Result<Vec<_>, _>>()?
             };
             for day in chunk_start..chunk_end {
+                if self.projector.is_some() && stop.load(Ordering::Acquire) {
+                    return Err(GruError::Cancelled);
+                }
                 let extra_row = (day - chunk_start) * self.securities;
-                let extra_count = self.features - self.builtin_count;
+                // Historical rows without a second recursive input keep the
+                // original width, including in an expanding training window.
+                let width = if !self.prediction_slots.is_empty()
+                    && self
+                        .projector
+                        .as_ref()
+                        .is_some_and(|p| p.roles(day).iter().skip(self.features).any(|&r| r != 0))
+                {
+                    self.builtin_count + self.streams.len()
+                } else {
+                    self.features
+                };
+                let extra_count = width - self.builtin_count;
                 let mut members = vec![false; self.securities];
                 fill_base_investable_row(self.panel, self.mask, day, &mut members);
                 let mut valid = vec![false; self.securities];
@@ -577,14 +685,14 @@ impl<'a> RollingFeatureWindow<'a> {
                 } else {
                     Vec::new()
                 };
-                let mut values = vec![0.0_f32; self.securities * self.features];
+                let mut values = vec![0.0_f32; self.securities * width];
                 fill_day_features(
                     self.panel,
                     day,
                     self.config,
                     self.builtin,
                     self.builtin_count,
-                    self.features,
+                    width,
                     self.pool,
                     &members,
                     |f, col| extra_chunks[f][extra_row + col],
@@ -593,7 +701,8 @@ impl<'a> RollingFeatureWindow<'a> {
                     &mut valid,
                     Some((&mut builtin_valid, &mut extra_valid)),
                     &mut values,
-                );
+                    self.projector.as_mut(),
+                )?;
                 if let Some(pool) = self.pool {
                     let base = day * self.securities;
                     for (col, m) in members.iter_mut().enumerate() {
@@ -601,6 +710,7 @@ impl<'a> RollingFeatureWindow<'a> {
                     }
                 }
                 self.window.push_back(DayFeatureRow {
+                    width,
                     members,
                     valid,
                     builtin_valid,
@@ -631,26 +741,63 @@ impl<'a> RollingFeatureWindow<'a> {
         self.builtin_count + active.map_or(self.features - self.builtin_count, <[u16]>::len)
     }
 
+    fn extra_slots<'b>(
+        &'b self,
+        active: Option<&'b [u16]>,
+        prediction: bool,
+    ) -> impl Iterator<Item = usize> + 'b {
+        (0..self.fold_feature_count(active) - self.builtin_count).map(move |pos| {
+            let slot = active.map_or(pos, |indices| usize::from(indices[pos]));
+            if prediction && !self.prediction_slots.is_empty() {
+                self.prediction_slots[slot]
+            } else {
+                slot
+            }
+        })
+    }
+
     fn col_valid_for_active(
         &self,
         row: &DayFeatureRow,
         col: usize,
         active: Option<&[u16]>,
+        prediction: bool,
     ) -> bool {
-        let Some(indices) = active else {
+        if active.is_none() && self.prediction_slots.is_empty() {
             return row.valid[col];
-        };
-        if row.builtin_valid[col] {
-            return true;
         }
-        let extra_count = self.features - self.builtin_count;
-        if extra_count == 0 {
-            return false;
+        let base = col * (row.width - self.builtin_count);
+        row.builtin_valid[col]
+            || self
+                .extra_slots(active, prediction)
+                .any(|idx| row.extra_valid[base + idx])
+    }
+
+    fn pack_sequence(
+        &self,
+        rows: &[Option<&DayFeatureRow>],
+        cols: &[usize],
+        active: Option<&[u16]>,
+        prediction: bool,
+    ) -> Vec<f32> {
+        let output_width = self.fold_feature_count(active);
+        let mut values = vec![0.0_f32; rows.len() * output_width * cols.len()];
+        for (step, row) in rows.iter().enumerate() {
+            let Some(row) = row else { continue };
+            let width = row.width;
+            let base = step * output_width * cols.len();
+            for (i, &col) in cols.iter().enumerate() {
+                let src = &row.values[col * width..(col + 1) * width];
+                let slots = (0..self.builtin_count).chain(
+                    self.extra_slots(active, prediction)
+                        .map(|slot| self.builtin_count + slot),
+                );
+                for (pos, slot) in slots.enumerate() {
+                    values[base + pos * cols.len() + i] = src[slot];
+                }
+            }
         }
-        let base = col * extra_count;
-        indices
-            .iter()
-            .any(|&idx| row.extra_valid[base + usize::from(idx)])
+        values
     }
 
     pub(crate) fn sequence_members_active<'b>(
@@ -676,10 +823,11 @@ impl<'a> RollingFeatureWindow<'a> {
             let valid_steps = (day + 1 - seq_len..=day)
                 .filter(|&row| {
                     self.day_row(row)
-                        .is_some_and(|r| self.col_valid_for_active(r, col, active))
+                        .is_some_and(|r| self.col_valid_for_active(r, col, active, false))
                 })
                 .count();
-            valid_steps as f64 / seq_len as f64 >= ratio
+            (valid_steps > 0 || self.projector.is_none())
+                && valid_steps as f64 / seq_len as f64 >= ratio
         })
     }
 
@@ -714,44 +862,19 @@ impl<'a> RollingFeatureWindow<'a> {
             }
             let valid_steps = rows_in_seq
                 .iter()
-                .filter(|r| r.is_some_and(|row| self.col_valid_for_active(row, col, active)))
+                .filter(|r| r.is_some_and(|row| self.col_valid_for_active(row, col, active, false)))
                 .count();
-            if valid_steps as f64 / seq_len as f64 >= ratio {
+            if (valid_steps > 0 || self.projector.is_none())
+                && valid_steps as f64 / seq_len as f64 >= ratio
+            {
                 cols.push(col);
             }
         }
         if cols.len() < min_samples {
             return None;
         }
-        let n_cols = cols.len();
-        let f_len = self.features;
-        let out_f_len = self.fold_feature_count(active);
-        let mut values = vec![0.0_f32; seq_len * out_f_len * n_cols];
         let targets: Vec<f32> = cols.iter().map(|&col| labels[col]).collect();
-        for (offset, row_opt) in rows_in_seq.iter().enumerate() {
-            let row = start + offset;
-            if row < self.origin {
-                continue;
-            }
-            let r = row_opt.expect("rolling window row retained");
-            let t_base = offset * out_f_len * n_cols;
-            for (i, &col) in cols.iter().enumerate() {
-                let src = &r.values[col * f_len..(col + 1) * f_len];
-                if let Some(indices) = active {
-                    for f in 0..self.builtin_count {
-                        values[t_base + f * n_cols + i] = src[f];
-                    }
-                    for (pos, &extra_idx) in indices.iter().enumerate() {
-                        values[t_base + (self.builtin_count + pos) * n_cols + i] =
-                            src[self.builtin_count + usize::from(extra_idx)];
-                    }
-                } else {
-                    for f in 0..f_len {
-                        values[t_base + f * n_cols + i] = src[f];
-                    }
-                }
-            }
-        }
+        let values = self.pack_sequence(&rows_in_seq, &cols, active, false);
         Some(CachedDaySection {
             securities: targets.len(),
             values,
@@ -805,9 +928,11 @@ impl<'a> RollingFeatureWindow<'a> {
             }
             let valid_steps = rows_in_seq
                 .iter()
-                .filter(|r| r.is_some_and(|row| self.col_valid_for_active(row, col, active)))
+                .filter(|r| r.is_some_and(|row| self.col_valid_for_active(row, col, active, true)))
                 .count();
-            if valid_steps as f64 / seq_len as f64 >= ratio {
+            if (valid_steps > 0 || self.projector.is_none())
+                && valid_steps as f64 / seq_len as f64 >= ratio
+            {
                 cols.push(col);
             }
         }
@@ -825,34 +950,7 @@ impl<'a> RollingFeatureWindow<'a> {
         if reference.as_ref().is_some_and(Vec::is_empty) {
             return PredictDaySection::default();
         }
-        let n_cols = cols.len();
-        let f_len = self.features;
-        let out_f_len = self.fold_feature_count(active);
-        let mut values = vec![0.0_f32; seq_len * out_f_len * n_cols];
-        for (offset, row_opt) in rows_in_seq.iter().enumerate() {
-            let row = start + offset;
-            if row < self.origin {
-                continue;
-            }
-            let r = row_opt.expect("rolling window row retained");
-            let t_base = offset * out_f_len * n_cols;
-            for (i, &col) in cols.iter().enumerate() {
-                let src = &r.values[col * f_len..(col + 1) * f_len];
-                if let Some(indices) = active {
-                    for f in 0..self.builtin_count {
-                        values[t_base + f * n_cols + i] = src[f];
-                    }
-                    for (pos, &extra_idx) in indices.iter().enumerate() {
-                        values[t_base + (self.builtin_count + pos) * n_cols + i] =
-                            src[self.builtin_count + usize::from(extra_idx)];
-                    }
-                } else {
-                    for f in 0..f_len {
-                        values[t_base + f * n_cols + i] = src[f];
-                    }
-                }
-            }
-        }
+        let values = self.pack_sequence(&rows_in_seq, &cols, active, true);
         PredictDaySection {
             reference,
             output: expanded.map(|_| today.members.clone()),
@@ -896,7 +994,9 @@ impl<'a> RollingFeatureWindow<'a> {
                 .iter()
                 .filter(|r| r.is_some_and(|row| row.valid[col]))
                 .count();
-            if valid_steps as f64 / seq_len as f64 >= ratio {
+            if (valid_steps > 0 || self.projector.is_none())
+                && valid_steps as f64 / seq_len as f64 >= ratio
+            {
                 cols.push(col);
             }
         }
@@ -936,7 +1036,15 @@ fn fill_day_features(
     valid_row: &mut [bool],
     mut per_channel_valid: Option<(&mut [bool], &mut [bool])>,
     out_row: &mut [f32],
-) {
+    projector: Option<&mut FeatureProjector>,
+) -> Result<(), GruError> {
+    if config.feature_neutralize.is_some() && projector.is_none() {
+        return Err(GruError::Data("missing GRU feature_neutralize plan".into()));
+    }
+    let roles = projector.as_ref().map(|p| p.roles(day));
+    if roles.is_some_and(<[u8]>::is_empty) {
+        return Ok(());
+    }
     let securities = panel.securities.len();
     let extra_count = features - builtin_count;
     daily.fill(f64::NAN);
@@ -949,10 +1057,12 @@ fn fill_day_features(
             builtin_features(raw, panel, day, col, config.feature_set);
         }
         for (f, slot) in raw[builtin_count..].iter_mut().enumerate() {
-            *slot = extra_at(f, col);
+            if roles.is_none_or(|r| r[builtin_count + f] != 0) {
+                *slot = extra_at(f, col);
+            }
         }
         // A scoped channel is valid only after a successful reference transform.
-        if config.scope_universe.is_some() {
+        if roles.is_some() || config.scope_universe.is_some() {
             continue;
         }
         let b_valid = raw[..builtin_count].iter().any(|value| value.is_finite());
@@ -969,35 +1079,72 @@ fn fill_day_features(
         }
         valid_row[col] = b_valid || any_extra;
     }
+    let transformed_validity = roles.is_some() || config.scope_universe.is_some();
+    let mut write = |feature: usize, col: usize, value: f64| {
+        let value = value as f32;
+        if !value.is_finite() {
+            return;
+        }
+        out_row[col * features + feature] = value;
+        if transformed_validity {
+            valid_row[col] = true;
+            if let Some((ref mut builtin_valid, ref mut extra_valid)) = per_channel_valid {
+                if feature < builtin_count {
+                    builtin_valid[col] = true;
+                } else {
+                    extra_valid[col * extra_count + feature - builtin_count] = true;
+                }
+            }
+        }
+    };
+    let mut columns = Vec::new();
+    let mut slots = Vec::new();
+    let mut report = Vec::new();
+    let reference_row = pool
+        .and_then(SamplePool::reference)
+        .map(|m| &m[day * securities..(day + 1) * securities]);
     for feature in 0..features {
+        if roles.is_some_and(|r| r[feature] == 0) {
+            continue;
+        }
         section.clear();
         section.extend((0..securities).filter_map(|col| {
             let raw = daily[col * features + feature];
             raw.is_finite().then_some((col, raw))
         }));
-        if let Some(reference) = pool.and_then(SamplePool::reference) {
-            let ref_row = &reference[day * securities..(day + 1) * securities];
+        if let Some(ref_row) = reference_row {
             preprocess_section(section, config.preprocess, Some(&|col| ref_row[col]));
         } else {
             preprocess_section(section, config.preprocess, None);
         }
+        if let Some(roles) = roles {
+            let mut dense = vec![f64::NAN; securities];
+            for &(col, value) in section.iter() {
+                dense[col] = value;
+            }
+            slots.push(feature);
+            report.push(roles[feature] & 2 != 0);
+            columns.push(dense);
+            continue;
+        }
         for &(col, value) in section.iter() {
-            let value = value as f32;
-            if value.is_finite() {
-                out_row[col * features + feature] = value;
-                if config.scope_universe.is_some() {
-                    valid_row[col] = true;
-                    if let Some((ref mut builtin_valid, ref mut extra_valid)) = per_channel_valid {
-                        if feature < builtin_count {
-                            builtin_valid[col] = true;
-                        } else {
-                            extra_valid[col * extra_count + feature - builtin_count] = true;
-                        }
-                    }
-                }
+            write(feature, col, value);
+        }
+    }
+    if let Some(projector) = projector {
+        let reference = member_row
+            .iter()
+            .enumerate()
+            .map(|(i, &base)| base && reference_row.is_none_or(|m| m[i]))
+            .collect::<Vec<_>>();
+        projector.apply(panel, day, &reference, &mut columns, &report)?;
+        for (feature, column) in slots.into_iter().zip(columns) {
+            for (col, value) in column.into_iter().enumerate() {
+                write(feature, col, value);
             }
         }
     }
+    Ok(())
 }
 
 fn positive_ratio(a: f64, b: f64) -> f64 {
@@ -1084,6 +1231,11 @@ impl TsFeatureGrid {
         config: &GruTrainConfig,
         norm_window: usize,
     ) -> Result<Self, GruError> {
+        if config.feature_neutralize.is_some() {
+            return Err(GruError::InvalidConfig(
+                "feature_neutralize is unsupported for crypto GRU".into(),
+            ));
+        }
         let rows = view.panel.rows();
         let cols = view.instrument_ids.len();
         let cells = rows

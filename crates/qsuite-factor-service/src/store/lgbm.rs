@@ -4,6 +4,7 @@ use qsuite_storage::blobs::{put_blob, validate_sha256};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 mod active_folds;
+mod feature;
 mod input_proof;
 pub(super) use input_proof::{archived_issue, require_editable};
 pub(super) mod plan;
@@ -278,6 +279,26 @@ fn register(
     validate_sha256(input.model_blob_sha256)
         .map_err(|e| FactorServiceError::InvalidInput(e.to_string()))?;
     let study = load_study(tx, Some(study_id))?;
+    if let Some(feature) = &input.report.combine_config.feature_neutralize {
+        if study.market != "cn_a" {
+            return Err(FactorServiceError::InvalidInput(format!(
+                "feature_neutralize is not supported on market {}",
+                study.market
+            )));
+        }
+        feature
+            .validate_universe(&study.universe)
+            .map_err(|e| FactorServiceError::InvalidInput(e.to_string()))?;
+        input
+            .report
+            .combine_config
+            .validate()
+            .map_err(|e| FactorServiceError::InvalidInput(e.to_string()))?;
+        plan.ok_or_else(|| {
+            FactorServiceError::InvalidInput("feature_neutralize requires frozen input IDs".into())
+        })?
+        .check_feature(&input.report.combine_config)?;
+    }
     require_phase(&study, PhaseKind::FactorCombine)?;
     input_proof::validate_registration(&input)?;
     let report = input.report;
@@ -538,8 +559,21 @@ pub(super) fn load_spec(conn: &Connection, study_id: i64, id: i64) -> Result<Lgb
     };
     let train_benchmark: String = row.get("train_benchmark")?;
     let train_min_list_days = row.get("train_min_list_days")?;
+    let frozen: Option<String> =
+        if combine_config.scope_universe.is_some() || combine_config.feature_neutralize.is_some() {
+            row.get("training_plan_json")?
+        } else {
+            None
+        };
+    if combine_config.feature_neutralize.is_some() {
+        let raw = frozen.as_deref().ok_or_else(|| {
+            FactorServiceError::Conflict(
+                "feature_neutralize requires a frozen training plan".into(),
+            )
+        })?;
+        serde_json::from_str::<plan::FrozenPlan>(raw)?.check_feature(&combine_config)?;
+    }
     let selection_universe = if combine_config.scope_universe.is_some() {
-        let frozen: Option<String> = row.get("training_plan_json")?;
         Some(plan::model_selection(
             frozen.as_deref(),
             &combine_config,
@@ -674,6 +708,17 @@ fn param_changes(base: &CombineConfig, current: &CombineConfig) -> Vec<CombinePa
         current
             .signal_ema_halflife
             .map_or_else(|| "关闭".into(), |h| h.to_string()),
+    );
+    compare(
+        "feature_neutralize",
+        "组合输入特征中性化",
+        base.feature_neutralize
+            .as_ref()
+            .map_or_else(|| "关闭".into(), ToString::to_string),
+        current
+            .feature_neutralize
+            .as_ref()
+            .map_or_else(|| "关闭".into(), ToString::to_string),
     );
     compare(
         "post_neutralize",

@@ -236,6 +236,7 @@ fn make_combine_report(
         combine_config,
         eval: make_eval_report(combo_hash, eval_config_hash, fee_bps, 1.5),
         folds: vec![FoldSummary {
+            feature_neutralize: None,
             pool: None,
             fold_index: 0,
             slice_seq: None,

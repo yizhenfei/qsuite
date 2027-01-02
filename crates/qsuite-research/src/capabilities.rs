@@ -3,10 +3,11 @@ use qsuite_combine::{
     MAX_POST_NEUTRALIZE_LOOKBACK_DAYS, MIN_POST_NEUTRALIZE_LOOKBACK_DAYS, PostNeutralizeControls,
     PostNeutralizeStyle,
 };
-use qsuite_core::MarketDomain;
+use qsuite_core::{MarketDomain, cne5::STYLE_NAMES};
 use qsuite_factor::{
     BuiltinField, FieldGroup, Op, SYNTAX_OPERATORS, Shape, ValueType, dsl_typing_rules,
 };
+use qsuite_factor_types::combine::{FEATURE_NEUTRALIZE_VERSION, MIN_FEATURE_NEUTRALIZE_SAMPLES};
 use qsuite_factor_types::gp::{
     GP_FIELD_GROUP_CONTRACTS, GP_LEGACY_FIELD_GROUP_ALIASES, GP_SUPPORTED_CANONICAL_FIELD_GROUPS,
     GpFieldGroupContract,
@@ -293,8 +294,30 @@ pub struct CombineCapabilities {
     pub model_kinds: Vec<&'static str>,
     pub linear_methods: Vec<&'static str>,
     pub config_fields: &'static [&'static str],
+    pub feature_neutralize: FeatureNeutralizeCapabilities,
     pub post_neutralize: PostNeutralizeCapabilities,
     pub fixed_weights: FixedWeightsCapabilities,
+}
+
+#[derive(Serialize)]
+pub struct FeatureNeutralizeCapabilities {
+    pub available: bool,
+    pub version: &'static str,
+    pub markets: &'static [&'static str],
+    pub universes: &'static [&'static str],
+    pub modes: &'static [&'static str],
+    pub required_fields: &'static [&'static str],
+    pub default_enabled: bool,
+    pub cne5_only_fields: &'static [&'static str],
+    pub controls: &'static [&'static str],
+    pub default_controls: &'static str,
+    pub cne5_styles: &'static [&'static str],
+    pub default_cne5_styles: &'static [&'static str],
+    pub cne5_styles_count_range: [usize; 2],
+    pub unique_styles: bool,
+    pub conflicts: &'static [&'static str],
+    pub min_samples: usize,
+    pub missing_policy: &'static str,
 }
 
 #[derive(Serialize)]
@@ -339,6 +362,29 @@ pub fn build_combine_capabilities_for_market(market: Option<MarketDomain>) -> Co
         model_kinds: vec!["lgbm", "linear"],
         linear_methods,
         config_fields: COMBINE_CONFIG_FIELDS,
+        feature_neutralize: FeatureNeutralizeCapabilities {
+            available: market != Some(MarketDomain::Crypto),
+            version: FEATURE_NEUTRALIZE_VERSION,
+            markets: &["cn_a"],
+            universes: &["all-stock", "index", "scope_universe"],
+            modes: &["sector_size", "cne5"],
+            required_fields: &["mode"],
+            default_enabled: false,
+            cne5_only_fields: &["controls", "cne5_styles"],
+            controls: &["sector", "none"],
+            default_controls: "sector",
+            cne5_styles: &STYLE_NAMES,
+            default_cne5_styles: &STYLE_NAMES,
+            cne5_styles_count_range: [1, STYLE_NAMES.len()],
+            unique_styles: true,
+            conflicts: &[
+                "all-etf",
+                "preprocess=ts_zscore",
+                "label_mode=vol_scaled_return",
+            ],
+            min_samples: MIN_FEATURE_NEUTRALIZE_SAMPLES,
+            missing_policy: "Fit each column on its own valid reference rows. Missing inputs, required exposures or unidentified predictions stay missing. Insufficient samples or nonpositive residual degrees of freedom make the whole column missing for that day.",
+        },
         post_neutralize: PostNeutralizeCapabilities {
             markets: vec!["cn_a"],
             styles: styles.iter().map(ToString::to_string).collect(),

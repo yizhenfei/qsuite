@@ -2919,6 +2919,7 @@ async fn sharded_gru_across_two_workers_matches_single_worker_bit_for_bit() {
     };
 
     let train_cfg = GruTrainConfig {
+        feature_neutralize: None,
         scope_universe: None,
         window_mode: WindowMode::Rolling,
         train_window: 3,
@@ -3124,6 +3125,7 @@ async fn sharded_gru_and_combine_validate_checkpoints_across_restart() {
         .unwrap();
 
     let train_cfg = GruTrainConfig {
+        feature_neutralize: None,
         scope_universe: None,
         window_mode: WindowMode::Rolling,
         train_window: 3,

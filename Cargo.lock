@@ -2363,6 +2363,7 @@ dependencies = [
  "qsuite-factor",
  "qsuite-factor-types",
  "qsuite-lgbm",
+ "qsuite-risk-cne5",
  "qsuite-store",
  "rustix",
  "serde_json",
